@@ -522,7 +522,16 @@ struct AppWorkers {
 struct CommittedWorker {
     #[serde(flatten)]
     view: supervisor::WorkerView,
-    config: serde_json::Map<String, Value>,
+    /// Shared by the Workers that name one Artifact.
+    #[serde(serialize_with = "shared_config")]
+    config: Arc<serde_json::Map<String, Value>>,
+}
+
+fn shared_config<S: serde::Serializer>(
+    config: &Arc<serde_json::Map<String, Value>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    config.as_ref().serialize(serializer)
 }
 
 async fn update_app(

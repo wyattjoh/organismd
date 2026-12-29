@@ -4,13 +4,14 @@
 
 mod candidate;
 mod d1;
+mod limits;
 mod worker_access;
 mod workerd_restore;
 mod workerd_roll;
 pub(super) use workerd_roll::RollChange;
 mod workerd_secrets;
 
-use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
@@ -264,7 +265,7 @@ fn workerd_worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec
     } else {
         members
     };
-    let mut seen = Vec::with_capacity(named.len());
+    let mut seen = HashSet::with_capacity(named.len());
     for (index, worker) in named.iter().enumerate() {
         let Some(script) = worker.script.as_deref() else {
             return Err(Error::Invalid(match per_worker {
@@ -291,15 +292,14 @@ fn workerd_worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec
             )));
         }
         let anchor_own = !per_worker && anchor.script.as_deref() == Some(script);
-        if seen.contains(&script) || anchor_own {
+        if !seen.insert(script) || anchor_own {
             return Err(refused(&format!(
                 "{script} names two Workers of this Commit"
             )));
         }
-        seen.push(script);
     }
     if let Some(default) = commit.default_script.as_deref()
-        && !seen.contains(&default)
+        && !seen.contains(default)
     {
         return Err(Error::Invalid(format!(
             "defaultScript: {default} names no Worker of this Commit"
@@ -422,18 +422,36 @@ pub struct CommittedWorkers {
     /// In deploy order; empty before any Commit, when the Version was
     /// adopted from a legacy record, or for a record from before an App could have
     /// several Workers.
-    pub workers: Vec<(WorkerView, serde_json::Map<String, Value>)>,
+    pub workers: Vec<(WorkerView, Arc<serde_json::Map<String, Value>>)>,
 }
 
-/// `artifacts` with `vars` added to each one's own.
-fn with_vars(
-    artifacts: Vec<Artifact>,
-    vars: &BTreeMap<String, String>,
-) -> Result<Vec<Artifact>, Error> {
-    (artifacts.into_iter())
-        .map(|artifact| artifact.with_vars(vars))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(Error::Invalid)
+/// The Artifacts one operation has read, by id, so each is read and held
+/// once however many Workers name it.
+type LoadedArtifacts = HashMap<String, Arc<Artifact>>;
+
+/// `artifacts`, one per Worker, each distinct one changed once by `change`
+/// and still shared by the Workers that share it. `change` also gets the
+/// index of the first of those Workers.
+fn change_shared(
+    artifacts: Vec<Arc<Artifact>>,
+    change: impl Fn(usize, Artifact) -> Result<Artifact, Error>,
+) -> Result<Vec<Arc<Artifact>>, Error> {
+    let mut positions = HashMap::new();
+    let mut distinct = Vec::new();
+    let mut order = Vec::with_capacity(artifacts.len());
+    for (index, artifact) in artifacts.into_iter().enumerate() {
+        let position = *(positions.entry(Arc::as_ptr(&artifact))).or_insert(distinct.len());
+        if position == distinct.len() {
+            distinct.push((index, artifact));
+        }
+        order.push(position);
+    }
+    let changed = (distinct.into_iter())
+        .map(|(index, artifact)| change(index, Arc::unwrap_or_clone(artifact)).map(Arc::new))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((order.into_iter())
+        .map(|position| changed[position].clone())
+        .collect())
 }
 
 impl Supervisor {
@@ -467,6 +485,7 @@ impl Supervisor {
         settings: Option<crate::app::CommitSettings>,
         claim: Option<Claim>,
     ) -> Result<Committed, Error> {
+        limits::check(&commit)?;
         let (lock, managed_by, created) = self.live_entry(name, |entry| {
             (
                 entry.roll_lock.clone(),
@@ -502,12 +521,14 @@ impl Supervisor {
     }
 
     /// Load the native Artifacts in Commit order, preflighting routing and
-    /// refusing service bindings to Workers outside the Commit.
+    /// refusing service bindings to Workers outside the Commit. An Artifact
+    /// already in `loaded`, which gains the rest, isn't read again.
     async fn load_workerd_workers(
         &self,
         name: &str,
         commit: &Deployed,
-    ) -> Result<Vec<Artifact>, Error> {
+        loaded: &mut LoadedArtifacts,
+    ) -> Result<Vec<Arc<Artifact>>, Error> {
         worker_access::router_plan(name, commit, self.max_request_body_bytes)?;
         self.require_access_sandbox(commit)?;
         let scripts = workerd_worker_scripts(name, commit)?;
@@ -519,17 +540,27 @@ impl Supervisor {
         let alias = (anchor.script.as_deref()).filter(|_| commit.default_script.is_none());
         let mut artifacts = Vec::with_capacity(commit.workers.len());
         for worker in &commit.workers {
-            let artifact = self.load_artifact(&worker.artifact).await?;
-            artifacts.push(match alias {
-                Some(script) => artifact.retarget_services(script, name),
-                None => artifact,
-            });
+            let artifact = match loaded.get(&worker.artifact) {
+                Some(artifact) => artifact.clone(),
+                None => {
+                    let artifact = Arc::new(self.load_artifact(&worker.artifact).await?);
+                    loaded.insert(worker.artifact.clone(), artifact.clone());
+                    artifact
+                }
+            };
+            artifacts.push(artifact);
+        }
+        if let Some(script) = alias {
+            artifacts = change_shared(artifacts, |_, artifact| {
+                Ok(artifact.retarget_services(script, name))
+            })?;
         }
         // The router is no Worker a service binding may reach.
         let own = commit.default_script.is_none();
         let field = if own { "artifacts" } else { "workers" };
+        let deployed: HashSet<&str> = scripts.iter().copied().collect();
         let reachable = |target: &str| {
-            (own && target == name) || (target != ROUTER_SCRIPT && scripts.contains(&target))
+            (own && target == name) || (target != ROUTER_SCRIPT && deployed.contains(target))
         };
         for (script, artifact) in scripts.iter().zip(&artifacts) {
             let outside =
@@ -603,9 +634,17 @@ impl Supervisor {
                 entry.worker_views(),
             )
         };
+        let mut configs = HashMap::new();
         let mut workers = Vec::with_capacity(views.len());
         for view in views {
-            let config = self.recorded_config(name, &view.artifact).await?;
+            let config = match configs.get(&view.artifact) {
+                Some(config) => Arc::clone(config),
+                None => {
+                    let config = Arc::new(self.recorded_config(name, &view.artifact).await?);
+                    configs.insert(view.artifact.clone(), config.clone());
+                    config
+                }
+            };
             workers.push((view, config));
         }
         Ok(CommittedWorkers {

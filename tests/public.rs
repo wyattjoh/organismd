@@ -183,6 +183,33 @@ fn each_worker_takes_public_hostnames_no_other_app_holds() {
 }
 
 #[test]
+fn a_commit_takes_as_many_public_hostnames_as_its_limit() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let fakes = FakePublic::default();
+    let daemon = harness.daemon_with(&bucket, public(&fakes));
+
+    let hostnames: Vec<String> = (0..65).map(|name| format!("h{name}.example.com")).collect();
+    let hostnames: Vec<&str> = hostnames.iter().map(String::as_str).collect();
+    let shop = public_app(&daemon, "shop", &hostnames[..64]);
+    let routes: Vec<(&str, u64)> = (hostnames[..64].iter())
+        .map(|hostname| (*hostname, port(&shop)))
+        .collect();
+    routed(&daemon, &routes);
+
+    let artifact = daemon.stage(harness::greeter("shop"));
+    refused(
+        &daemon,
+        "POST",
+        "/apps/shop/commit",
+        json!({ "workers": [member(&artifact, "shop", &hostnames)], "defaultScript": "shop" }),
+        400,
+        "workers[].public.hostnames: a Commit takes at most 64 public hostnames, not 65",
+    );
+    routed(&daemon, &routes);
+}
+
+#[test]
 fn a_dropped_hostname_is_free_and_the_registry_keeps_each_workers() {
     let harness = Harness::start();
     let bucket = harness.bucket();

@@ -1,6 +1,6 @@
 //! Commit contract for tailnet Worker Access.
 
-use std::{collections::BTreeMap, fmt, marker::PhantomData};
+use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
 
 use crate::token::sha256_hex;
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
@@ -206,7 +206,7 @@ fn validate_policy(marker: &WorkerAccess, raw: &str) -> Result<(), Error> {
 /// than silently treating a Commit without native markers as ungated.
 pub(super) fn reject_legacy_policy_vars(
     commit: &Deployed,
-    artifacts: &[Artifact],
+    artifacts: &[Arc<Artifact>],
 ) -> Result<(), Error> {
     if commit.vars.contains_key(ACCESS_VAR)
         || artifacts.iter().any(|artifact| {

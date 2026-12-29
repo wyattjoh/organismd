@@ -1395,6 +1395,19 @@ fn a_workers_own_tags_define_its_service() {
         assert!(body.to_string().contains(named), "{body}");
     }
 
+    // A service takes 16 tags and no more.
+    let tags: Vec<String> = (0..17).map(|tag| format!("tag:shop-{tag}")).collect();
+    let (status, body) = tagged(json!(tags));
+    assert_eq!(status, 400, "{body}");
+    let limit = "workers[0].service.tags: a Service takes at most 16 tags, not 17";
+    assert_eq!(body["error"], limit);
+    let (status, body) = tagged(json!(tags[..16]));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_service_tags(&api, "svc:shop", json!(tags[..16]));
+    let (status, body) = tagged(json!(["tag:shop-v2"]));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_service_tags(&api, "svc:shop", json!(["tag:shop-v2"]));
+
     // The tags persist in the Registry, so a restart defines the service
     // with them again.
     let record: Value =

@@ -3,11 +3,11 @@
 
 mod harness;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harness::{
-    Daemon, DaemonConfig, Harness, counter, greeter, http_get, only_worker, signal, try_http_get,
-    wait_until,
+    Daemon, DaemonConfig, Harness, TestBucket, counter, greeter, http_get, only_worker, signal,
+    try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -790,6 +790,239 @@ fn refuses_invalid_artifacts_and_commits() {
     assert!(status >= 400, "{status}: {body}");
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], Value::Null);
+}
+
+/// A Commit of `count` Workers, `w0` and on, that all name `artifact`, with
+/// `w0` as the default.
+fn repeated(artifact: &str, count: usize) -> Value {
+    let workers: Vec<Value> = (0..count)
+        .map(|index| member(artifact, &format!("w{index}")))
+        .collect();
+    json!({ "workers": workers, "defaultScript": "w0" })
+}
+
+const MAX_VARS_BYTES: usize = 8 * 1024 * 1024;
+
+#[test]
+fn a_commit_at_its_limits_succeeds_and_one_past_them_is_refused() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let id = daemon.stage(greeter("hello"));
+    let commit = |request: Value| daemon.request("POST", "/apps/shop/commit", Some(request));
+
+    // 64 Workers, each with a Service, and vars that come to 8 MiB once each
+    // Worker has them, counting the var's name.
+    let mut full = repeated(&id, 64);
+    for worker in full["workers"].as_array_mut().unwrap() {
+        worker["service"] = json!({});
+    }
+    let value = "x".repeat(MAX_VARS_BYTES / 64 - "BIG".len());
+    full["vars"] = json!({ "BIG": value });
+    let (status, body) = commit(full.clone());
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    let version = body["version"].clone();
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".to_string()));
+
+    let mut vars = full.clone();
+    vars["vars"]["BIG"] = format!("{value}x").into();
+    let mut services = repeated(&id, 65);
+    for worker in services["workers"].as_array_mut().unwrap() {
+        worker["service"] = json!({});
+    }
+    let mut hostnames = repeated(&id, 2);
+    for (index, count) in [(0, 64), (1, 1)] {
+        let names: Vec<String> = (0..count)
+            .map(|name| format!("h{index}-{name}.example.com"))
+            .collect();
+        hostnames["workers"][index]["public"] = json!({ "hostnames": names });
+    }
+    let mut tags = repeated(&id, 2);
+    let names: Vec<String> = (0..17).map(|name| format!("tag:t{name}")).collect();
+    tags["workers"][1]["service"] = json!({ "tags": names });
+    // An unstaged Artifact answers 404 once it is looked up, so a 400 shows
+    // the limits come first.
+    let unstaged = repeated(&"0".repeat(64), 65);
+    for (request, field, limit) in [
+        (repeated(&id, 65), "workers:", "at most 64 Workers"),
+        (unstaged, "workers:", "at most 64 Workers"),
+        (services, "workers[].service:", "at most 64 Services"),
+        (
+            hostnames,
+            "workers[].public.hostnames:",
+            "at most 64 public hostnames",
+        ),
+        (tags, "workers[1].service.tags:", "at most 16 tags"),
+        (vars, "vars:", "at most 8388608 bytes"),
+    ] {
+        let (status, body) = commit(request);
+        assert_eq!(status, 400, "{field} {limit} -> {body}");
+        let message = body["error"].as_str().unwrap();
+        assert!(message.starts_with(field), "{field} -> {body}");
+        assert!(message.contains(limit), "{limit} -> {body}");
+    }
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["version"], version, "a refused Commit changes nothing");
+}
+
+#[test]
+fn an_artifact_several_workers_name_is_loaded_once() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let first = daemon.stage(greeter("first"));
+    let second = daemon.stage(greeter("second"));
+
+    // The proxy lets one read of the Artifact through and refuses the next.
+    let read = |id: &str| format!("_organism/artifacts/{id}.json");
+    let commit = |id: &str| {
+        proxy.refuse_after_matching(&read(id), 1);
+        let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(repeated(id, 8)));
+        assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+        assert_eq!(proxy.refused_matches(), 1);
+    };
+    commit(&first);
+    // The Roll's previous Commit names the Artifact too.
+    commit(&first);
+    commit(&second);
+    assert_eq!(daemon.app_get("shop", "/"), (200, "second".to_string()));
+
+    proxy.refuse_after_matching(&read(&second), 1);
+    let (status, body) = daemon.request("GET", "/apps/shop/workers", None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(proxy.refused_matches(), 1);
+    let workers = body["workers"].as_array().unwrap();
+    assert_eq!(workers.len(), 8, "{body}");
+    for worker in workers {
+        assert_eq!(worker["config"], staged_config(&greeter("second")));
+    }
+}
+
+/// Rewrites the App `shop`'s stored record to have committed `deployed`.
+fn record_commit(bucket: &TestBucket, deployed: Value) {
+    let key = "_organism/apps/shop.json";
+    let mut record: Value = serde_json::from_str(&bucket.get(key).expect("shop's record")).unwrap();
+    record["deployed"] = deployed;
+    bucket.put(key, &record.to_string());
+}
+
+#[test]
+fn an_app_over_the_commit_limits_restores_and_rolls() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let id = daemon.stage(greeter("hello"));
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(repeated(&id, 1)));
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    daemon.stop();
+
+    // An App committed before the limits: over each of them.
+    let mut over = repeated(&id, 65);
+    over["vars"] = json!({ "BIG": "x".repeat(MAX_VARS_BYTES / 64) });
+    let tags: Vec<String> = (0..17).map(|name| format!("tag:t{name}")).collect();
+    for (index, worker) in over["workers"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        worker["service"] = json!({ "tags": tags });
+        worker["public"] = json!({ "hostnames": [format!("h{index}.example.com")] });
+    }
+    record_commit(&bucket, over.clone());
+
+    let daemon = harness.daemon(&bucket);
+    daemon.wait_restored();
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".to_string()));
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["workers"].as_array().unwrap().len(), 65, "{app}");
+
+    // A settings change Rolls the same Commit, so it isn't refused either.
+    let (status, body) = daemon.request("PATCH", "/apps/shop", Some(json!({ "memoryMb": 512 })));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".to_string()));
+
+    // Its next Commit is held to them.
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(over));
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(repeated(&id, 64)));
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+}
+
+/// How long the API may take to answer while oversized Commits are refused.
+/// Decoding a body of the largest size takes a debug build a while.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[test]
+fn oversized_commits_leave_the_daemon_answering() {
+    const RUNTIME_THREADS: usize = 2;
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            env: vec![("TOKIO_WORKER_THREADS".into(), RUNTIME_THREADS.to_string())],
+            ..DaemonConfig::default()
+        },
+    );
+    // Just under the API's 2 MB limit for a Commit body.
+    let workers = repeated("", 30_000);
+    let hostnames: Vec<String> = (0..150_000).map(|name| format!("h{name}")).collect();
+    let mut hosts = repeated("", 1);
+    hosts["workers"][0]["public"] = json!({ "hostnames": hostnames });
+
+    for (field, request) in [
+        ("workers[].public.hostnames:", hosts),
+        ("workers:", workers),
+    ] {
+        // One Commit per runtime thread, each to an App of its own, since an
+        // App takes one Commit at a time.
+        let apps: Vec<String> = (0..RUNTIME_THREADS)
+            .map(|app| format!("app{app}"))
+            .collect();
+        for app in &apps {
+            daemon.create_app(app);
+        }
+        std::thread::scope(|scope| {
+            let commits: Vec<_> = (apps.iter())
+                .map(|app| {
+                    let (daemon, request) = (&daemon, request.clone());
+                    scope.spawn(move || {
+                        daemon.request("POST", &format!("/apps/{app}/commit"), Some(request))
+                    })
+                })
+                .collect();
+            while !commits.iter().all(|commit| commit.is_finished()) {
+                let asked = Instant::now();
+                let (status, _) = daemon.request("GET", "/status", None);
+                assert_eq!(status, 200);
+                assert!(
+                    asked.elapsed() < ANSWER_TIMEOUT,
+                    "{field} the API took {:?}",
+                    asked.elapsed()
+                );
+            }
+            for commit in commits {
+                let (status, body) = commit.join().unwrap();
+                assert_eq!(status, 400, "{body}");
+                assert!(body["error"].as_str().unwrap().starts_with(field), "{body}");
+            }
+        });
+        for app in &apps {
+            let (status, body) = daemon.request("DELETE", &format!("/apps/{app}"), None);
+            assert_eq!(status, 204, "{body}");
+        }
+    }
 }
 
 /// A Worker that answers with an id it picks on its first request, so

@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
 
-use super::{Error, Supervisor, with_vars, worker_access, workerd_worker_scripts};
+use super::{Error, Supervisor, change_shared, worker_access, workerd_worker_scripts};
 use crate::app_config::ClassKeys;
 use crate::artifact::{Artifact, assets};
 use crate::registry::{Deployed, Record};
@@ -126,7 +127,7 @@ impl Supervisor {
         &self,
         record: &Record,
         deployed: &Deployed,
-        artifacts: Vec<Artifact>,
+        artifacts: Vec<Arc<Artifact>>,
         classes: CandidateClasses,
         secrets: &SecretBindings,
     ) -> Result<WorkerdCandidate<'_>, Error> {
@@ -140,7 +141,7 @@ impl Supervisor {
         &self,
         record: &Record,
         deployed: &Deployed,
-        artifacts: Vec<Artifact>,
+        artifacts: Vec<Arc<Artifact>>,
         classes: CandidateClasses,
         secrets: &SecretBindings,
         before_launch: impl Future<Output = Result<(), Error>>,
@@ -175,11 +176,14 @@ impl Supervisor {
                 )));
             }
         }
-        let mut artifacts = with_vars(artifacts, &deployed.vars)?;
-        for (script, artifact) in scripts.iter().zip(&mut artifacts) {
+        // Every Worker takes the same vars, so those naming one Artifact can
+        // go on sharing it.
+        let artifacts = change_shared(artifacts, |index, artifact| {
+            let mut artifact = artifact.with_vars(&deployed.vars).map_err(Error::Invalid)?;
             crate::artifact::d1::normalize_workerd_bindings(&mut artifact.config)
-                .map_err(|error| Error::Invalid(format!("Worker {script}: {error}")))?;
-        }
+                .map_err(|error| Error::Invalid(format!("Worker {}: {error}", scripts[index])))?;
+            Ok(artifact)
+        })?;
         let workers: Vec<_> = scripts
             .into_iter()
             .zip(&artifacts)
@@ -495,6 +499,10 @@ mod tests {
         (dir, supervisor, record, deployed, workers)
     }
 
+    fn shared(artifacts: Vec<Artifact>) -> Vec<Arc<Artifact>> {
+        artifacts.into_iter().map(Arc::new).collect()
+    }
+
     #[tokio::test]
     async fn restoring_a_commit_cannot_invent_a_missing_class_key() {
         let (_dir, supervisor, mut record, deployed, artifacts) = fixture(None);
@@ -503,7 +511,7 @@ mod tests {
             .start_workerd_candidate(
                 &record,
                 &deployed,
-                artifacts,
+                shared(artifacts),
                 CandidateClasses::Restore,
                 &Default::default(),
             )
@@ -553,7 +561,7 @@ mod tests {
             .start_workerd_candidate(
                 &record,
                 &deployed,
-                artifacts.clone(),
+                shared(artifacts.clone()),
                 CandidateClasses::Commit,
                 &Default::default(),
             )
@@ -600,7 +608,7 @@ mod tests {
             .start_workerd_candidate(
                 &record,
                 &deployed,
-                artifacts,
+                shared(artifacts),
                 CandidateClasses::Commit,
                 &Default::default(),
             )
@@ -618,7 +626,7 @@ mod tests {
             .start_workerd_candidate(
                 &record,
                 &deployed,
-                artifacts,
+                shared(artifacts),
                 CandidateClasses::Commit,
                 &Default::default(),
             )

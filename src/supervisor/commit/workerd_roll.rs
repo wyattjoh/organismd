@@ -7,8 +7,8 @@ use std::time::Duration;
 use super::candidate::CandidateClasses;
 use super::d1;
 use super::{
-    Committed, Error, Supervisor, check_incarnation, commit_default_artifact, deployed_scripts,
-    workerd_worker_scripts,
+    Committed, Error, LoadedArtifacts, Supervisor, check_incarnation, commit_default_artifact,
+    deployed_scripts, workerd_worker_scripts,
 };
 use crate::app::{self, App, CommitSettings};
 use crate::artifact::Artifact;
@@ -80,7 +80,10 @@ impl Supervisor {
             app::log_warnings(&warnings);
             next.app = app;
         }
-        let artifacts = self.load_workerd_workers(name, &commit).await?;
+        let mut loaded = LoadedArtifacts::new();
+        let artifacts = self
+            .load_workerd_workers(name, &commit, &mut loaded)
+            .await?;
         let after = inputs(name, &commit, &artifacts)?;
         let settings_roll = matches!(&change, RollChange::Settings(_));
         let migrations = if settings_roll {
@@ -106,7 +109,9 @@ impl Supervisor {
         let (plan, stop_first) = if settings_roll {
             (None, false)
         } else if let Some(previous) = &fallback.deployed {
-            let previous_artifacts = self.load_workerd_workers(name, previous).await?;
+            let previous_artifacts = self
+                .load_workerd_workers(name, previous, &mut loaded)
+                .await?;
             let before = inputs(name, previous, &previous_artifacts)?;
             let previous_classes =
                 restore_class_plan(&before, &fallback.class_keys).map_err(Error::Invalid)?;
@@ -123,6 +128,7 @@ impl Supervisor {
                 preflight_class_update(&after, &fallback.class_keys).map_err(Error::Invalid)?;
             (Some(classes), false)
         };
+        drop(loaded);
         let same_block = old.as_ref().is_some_and(|instance| instance.running());
         let needs_handoff = same_block && !migrations.is_empty();
         self.reserve_exposure(name, &commit)?;
@@ -434,7 +440,7 @@ async fn retire_predecessor(old: &WorkerdInstance, needs_handoff: bool) -> Resul
 fn inputs<'a>(
     name: &'a str,
     commit: &'a Deployed,
-    artifacts: &'a [Artifact],
+    artifacts: &'a [Arc<Artifact>],
 ) -> Result<Vec<WorkerInput<'a>>, Error> {
     Ok(workerd_worker_scripts(name, commit)?
         .into_iter()

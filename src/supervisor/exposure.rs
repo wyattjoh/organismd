@@ -3,7 +3,7 @@
 //! Roll reserves the new names without publishing them. An App with a
 //! legacy record from before per-Worker exposure keeps its recorded exposure.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use super::{Deletion, Entry, Error, Supervisor};
 use crate::app::App;
@@ -77,16 +77,20 @@ impl Exposure {
     /// it, while a Commit changing `self` to `other` deploys.
     fn joined(&self, other: &Self) -> Self {
         let mut joined = self.clone();
-        for service in &other.services {
-            if !joined.labels().any(|label| label == service.label) {
-                joined.services.push(service.clone());
-            }
-        }
-        for hostname in &other.hostnames {
-            if !joined.hostnames.contains(hostname) {
-                joined.hostnames.push(hostname.clone());
-            }
-        }
+        let labels: HashSet<&str> = self.labels().collect();
+        let services = other.services.iter();
+        (joined.services).extend(
+            services
+                .filter(|service| !labels.contains(service.label.as_str()))
+                .cloned(),
+        );
+        let held: HashSet<&String> = self.hostnames.iter().collect();
+        let hostnames = other.hostnames.iter();
+        (joined.hostnames).extend(
+            hostnames
+                .filter(|hostname| !held.contains(hostname))
+                .cloned(),
+        );
         joined
     }
 }
@@ -112,7 +116,7 @@ impl Entry {
 /// normalized. Whether another App holds them is [`Supervisor::reserve_exposure`]'s
 /// to check.
 pub(super) fn checked(mut commit: Deployed) -> Result<Deployed, Error> {
-    let mut hostnames = Vec::new();
+    let mut hostnames = HashSet::new();
     for (index, worker) in commit.workers.iter_mut().enumerate() {
         if let Some(tags) = worker
             .service
@@ -121,13 +125,8 @@ pub(super) fn checked(mut commit: Deployed) -> Result<Deployed, Error> {
         {
             let field = format!("workers[{index}].service.tags");
             config::check_tags(&field, tags).map_err(Error::Invalid)?;
-            let mut unique = Vec::with_capacity(tags.len());
-            for tag in tags.drain(..) {
-                if !unique.contains(&tag) {
-                    unique.push(tag);
-                }
-            }
-            *tags = unique;
+            let mut seen = HashSet::new();
+            tags.retain(|tag| seen.insert(tag.clone()));
         }
         for hostname in worker
             .public
@@ -138,10 +137,9 @@ pub(super) fn checked(mut commit: Deployed) -> Result<Deployed, Error> {
                 |why: String| Error::Invalid(format!("workers[{index}].public.hostnames: {why}"));
             *hostname = config::dns_name(hostname)
                 .ok_or_else(|| refused(format!("{hostname:?} is not a valid DNS name")))?;
-            if hostnames.contains(hostname) {
+            if !hostnames.insert(hostname.clone()) {
                 return Err(refused(format!("{hostname} is listed twice")));
             }
-            hostnames.push(hostname.clone());
         }
     }
     Ok(commit)
@@ -210,9 +208,9 @@ impl Supervisor {
         let others = (apps.values()).filter(|entry| entry.app.name != name);
         for other in others {
             let holds = other.holds(public);
-            let taken = (next.labels()).find(|label| {
-                *label == other.app.name || holds.labels().any(|held| held == *label)
-            });
+            let labels: HashSet<&str> = holds.labels().collect();
+            let taken =
+                (next.labels()).find(|label| *label == other.app.name || labels.contains(label));
             if let Some(label) = taken {
                 return Err(Error::Conflict(format!(
                     "{}.service: svc:{label}, which is already App {}'s, can't be this Worker's; choose another script name",
@@ -221,8 +219,9 @@ impl Supervisor {
                 )));
             }
             let live = matches!(other.deletion, Deletion::Live | Deletion::Active);
+            let hostnames: HashSet<&String> = holds.hostnames.iter().collect();
             let taken =
-                (next.hostnames.iter()).find(|hostname| live && holds.hostnames.contains(hostname));
+                (next.hostnames.iter()).find(|hostname| live && hostnames.contains(hostname));
             if let Some(hostname) = taken {
                 let deleting = match other.deletion {
                     Deletion::Live => "",

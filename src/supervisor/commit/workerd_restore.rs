@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use super::{Deletion, Error, Supervisor, check_incarnation};
+use super::{Deletion, Error, LoadedArtifacts, Supervisor, check_incarnation};
 use crate::registry::Record;
 use crate::supervisor::Backoff;
 use crate::supervisor::workerd_instance::WorkerdInstance;
@@ -180,12 +180,14 @@ impl Supervisor {
         // A no-op restore must not publish against an uncertain record left
         // by a previous failed write, either.
         self.finish_repair(name).await?;
+        let mut loaded = LoadedArtifacts::new();
         let artifacts = tokio::select! {
             biased;
             _ = self.cleanup_stop.cancelled() => return Err(Error::Conflict("organismd is stopping".into())),
             _ = self.bucket.fence().cancelled() => return Err(Error::Conflict("organismd no longer holds the Bucket lease".into())),
-            artifacts = self.load_workerd_workers(name, deployed) => artifacts?,
+            artifacts = self.load_workerd_workers(name, deployed, &mut loaded) => artifacts?,
         };
+        drop(loaded);
         let secrets = self.load_workerd_secrets(&fallback).await?;
         let candidate = self
             .start_workerd_candidate(

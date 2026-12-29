@@ -272,6 +272,13 @@ fn encode_config(
         }
         validate_binding_names(worker.artifact, secrets.get(worker.script))?;
     }
+    let asset_only: BTreeSet<&str> = workers
+        .iter()
+        .filter(|worker| {
+            worker.artifact.module.is_none() && worker.artifact.config.contains_key("assets")
+        })
+        .map(|worker| worker.script)
+        .collect();
     let mut worker_service_index = 0;
     for worker in workers {
         if worker.script.is_empty() {
@@ -431,12 +438,7 @@ fn encode_config(
             let mut designator = binding.init_service();
             let entrypoint = service_binding.get("entrypoint").and_then(Value::as_str);
             // A module-less member has only the generated assets service.
-            let asset_only = workers.iter().any(|target| {
-                target.script == service_name
-                    && target.artifact.module.is_none()
-                    && target.artifact.config.contains_key("assets")
-            });
-            if asset_only {
+            if asset_only.contains(service_name) {
                 if entrypoint.is_some_and(|name| name != "default") {
                     return Err(format!(
                         "service binding {binding_name:?} cannot select a named entrypoint on asset-only Worker {service_name:?}"

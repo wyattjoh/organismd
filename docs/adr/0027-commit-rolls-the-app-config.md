@@ -13,6 +13,22 @@ The candidate must stay alive, announce every listener and return 200 from `/rea
 
 For an ordinary Roll the Slots share a private peer key unique to the App's live incarnation, which allows routing an object request to its current owner while the Slots overlap. If an effective class name or hosting service changes under one uniqueKey, that hop cannot resolve by name, so stop the old Instance before starting the candidate. There is no explicit Worker service rename operation: conservatively treat removing and adding service names in the same Commit as a possible rename. Validate and prepare the Config before stopping. If the replacement fails, restart the last acknowledged generation from the Registry. The App still owns that class's key and its SQL capability across renames, transfers and retirement ([ADR 0025](0025-durable-object-unique-keys.md)).
 
+## Commit limits
+
+One organismd serves every App, so what one Commit costs it is bounded by fixed limits. They are constants rather than configuration, so a stack that deploys to one Organism is not refused by another:
+
+| Field | Limit |
+| --- | --- |
+| `workers` | 64 Workers |
+| `workers[].service` | 64 Services |
+| `workers[].public.hostnames` | 64 public hostnames across the Commit |
+| `workers[].service.tags` | 16 tags per Service |
+| `vars` | 8 MiB of names and values, counted once for each Worker, since each Worker's Config carries them all |
+
+organismd counts these before it reads any Artifact and refuses a Commit over one with a 400 naming the field and the limit. It reads each distinct Artifact once for a Commit, and Workers naming the same Artifact share it.
+
+The limits apply to a Commit as it is requested, never to a recorded one. An App committed before them, or over one that a later release lowers, still restores, restarts after a crash and Rolls onto new settings. Only its next Commit must fit.
+
 ## Managed App settings
 
 A Worker Commit can optionally include `settings: { memoryMb?, env? }` under the same Roll lock and Stack claim as its Workers. Omitted fields preserve the current App value, `memoryMb: null` selects automatic allocation, and a supplied `env` replaces the map (including `{}` to clear it). This input cannot change ownership, legacy placement or exposure. The candidate is built from the prospective App; budget validation is repeated under the settings lock at Registry settlement, and the same acknowledged record installs the settings and Config together. The App env remains compatibility metadata on workerd, not Worker bindings or process environment.
