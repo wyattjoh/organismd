@@ -45,7 +45,7 @@ pack() {
   out=$(cd "$out" && pwd)
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
-  (cd packages/alchemy && bun pm pack --destination "$work" >&2)
+  (cd packages/alchemy && bun pm pack --ignore-scripts --destination "$work" >&2)
   packed=("$work"/*.tgz)
   tar -xzf "${packed[0]}" -C "$work"
   node -e '

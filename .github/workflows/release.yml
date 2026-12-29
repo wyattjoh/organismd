@@ -41,18 +41,19 @@ jobs:
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: please
 
-  # Dependencies run here, without the publishing identity.
-  pack:
+  # Dependencies run only here. Nothing from this job reaches the package.
+  check:
     needs: [release]
     # A dispatch skips release, so this needs a status function of its own.
     if: >-
       !cancelled() && github.server_url == 'https://github.com' && vars.NPM_PUBLISH == 'true' &&
-      (inputs.tag || needs.release.outputs.tag) &&
-      (github.ref == 'refs/heads/main' || github.ref == format('refs/tags/{0}', inputs.tag))
+      github.ref == 'refs/heads/main' && (inputs.tag || needs.release.outputs.tag)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
     env:
       RELEASE_TAG: ${{ inputs.tag || needs.release.outputs.tag }}
     steps:
@@ -62,6 +63,40 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Later jobs use this commit, so moving the tag meanwhile changes nothing.
+      - name: Require a tag on main
+        id: tag
+        run: |
+          git merge-base --is-ancestor HEAD "$GITHUB_SHA" || { echo "$RELEASE_TAG is not on main." >&2; exit 1; }
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: ./.forgejo/actions/devenv
+      - name: Check the released package
+        run: |
+          devenv shell -- bash -euo pipefail -c '
+            bun install --cwd packages --frozen-lockfile
+            bun run --cwd packages/alchemy format:check
+            bun run --cwd packages/alchemy lint
+            bun run --cwd packages/alchemy typecheck
+            timeout 5m bun run --cwd packages/alchemy test
+          '
+
+  # Packs a fresh checkout and never installs the project's dependencies, so
+  # none of their code can change what is published.
+  pack:
+    needs: [release, check]
+    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ inputs.tag || needs.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
       # Publication tooling comes from this run's commit, so a dispatch can
       # publish an existing release with fixed scripts.
@@ -71,20 +106,12 @@ jobs:
           path: .release-tooling
           sparse-checkout: .github/scripts
           persist-credentials: false
-      - uses: ./.forgejo/actions/devenv
-      - name: Check and pack the released package
-        run: |
-          # The inner shell expands the single-quoted script's variables.
-          # shellcheck disable=SC2016
-          devenv shell -- bash -euo pipefail -c '
-            bun install --cwd packages --frozen-lockfile
-            bun run --cwd packages/alchemy format:check
-            bun run --cwd packages/alchemy lint
-            bun run --cwd packages/alchemy typecheck
-            timeout 5m bun run --cwd packages/alchemy test
-            bash .release-tooling/.github/scripts/npm-release-test.sh
-            bash .release-tooling/.github/scripts/npm-release.sh pack "$RELEASE_TAG" "$RUNNER_TEMP/pack"
-          '
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm install --global bun@1.4.4
+      - run: bash .release-tooling/.github/scripts/npm-release.sh pack "$RELEASE_TAG" "$RUNNER_TEMP/pack"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: package

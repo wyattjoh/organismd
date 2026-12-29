@@ -21,6 +21,8 @@ Forgejo and GitHub both run CI. `.github/workflows/` mirrors `.forgejo/workflows
   gh workflow run release.yml -f tag=organism-alchemy-vX.Y.Z
   ```
 
+It runs only from `main`, for a tag whose commit is on `main`. Dependencies run only in the `check` job; `pack` builds the tarball from a fresh checkout without installing them, and only `publish` has the publishing identity.
+
 `.github/scripts/npm-release.sh` rewrites `publishConfig` in the packed copy only, because the Forgejo release asserts the one in the repository. A version already on npm is skipped. npm refuses to publish a version lower than `latest`.
 
 npm generates provenance only when the repository and package are public. While the repository is private, publishing works and the version has no provenance; it cannot be added later.
@@ -38,7 +40,7 @@ npm generates provenance only when the repository and package are public. While 
    npm publish /tmp/organism-release/wyattjoh-organism-alchemy-X.Y.Z.tgz --access public --registry https://registry.npmjs.org/
    ```
 
-4. In GitHub, create the environment `npm` (limit it to `main` and release tags; add a required reviewer if wanted), and under Actions settings allow GitHub Actions to create and approve pull requests.
+4. In GitHub, create the environment `npm`, limited to `main`, with yourself as a required reviewer. Add a tag ruleset that restricts who can create, move or delete `organism-alchemy-v*`. Under Actions settings, allow GitHub Actions to create and approve pull requests.
 5. On npmjs.com, open the package, then Settings, Trusted publishing, GitHub Actions:
 
    | Field | Value |
