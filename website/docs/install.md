@@ -14,13 +14,15 @@ Try it without installing anything:
 
 ```sh
 nix run github:wyattjoh/organismd -- --version
-nix shell github:wyattjoh/organismd#organismctl github:wyattjoh/organismd#workerd
+nix shell github:wyattjoh/organismd#organismctl \
+  github:wyattjoh/organismd#workerd
 ```
 
 Or install both programs:
 
 ```sh
-nix profile install github:wyattjoh/organismd#organismctl github:wyattjoh/organismd#workerd
+nix profile install github:wyattjoh/organismd#organismctl \
+  github:wyattjoh/organismd#workerd
 ```
 
 Nix needs the `nix-command` and `flakes` features turned on. It builds `organismctl` from source, so the first run takes a while. To pin a version, add a tag or commit, as in `github:wyattjoh/organismd/<commit>`.
