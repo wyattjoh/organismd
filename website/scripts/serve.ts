@@ -18,4 +18,4 @@ const server = Bun.serve({
     return handler(request);
   },
 });
-console.log(`http://127.0.0.1:${server.port}/?variant=A (process ${process.pid})`);
+console.log(`http://127.0.0.1:${server.port}/ (process ${process.pid})`);

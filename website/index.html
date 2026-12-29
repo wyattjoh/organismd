@@ -14,12 +14,6 @@
           document.querySelector("meta[name=theme-color]").content = "#f3f2f6";
         }
       } catch {}
-      // The prerendered page is variant A. Hide it until the app has switched
-      // to the variant in the URL, so B never flashes A first.
-      if (/[?&]variant=B/.test(location.search)) {
-        document.documentElement.classList.add("switching");
-        setTimeout(() => document.documentElement.classList.remove("switching"), 3000);
-      }
     </script>
   </head>
   <body>

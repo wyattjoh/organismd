@@ -1,0 +1,51 @@
+.a section + section { border-top: 1px solid var(--hair); }
+.a .a-hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 3rem 4rem; align-items: center; padding-block: 3rem 3.5rem; }
+.a-pitch { display: grid; gap: 1.6rem; justify-items: start; }
+.a-pitch .lead { max-width: 44ch; }
+.a-dish-wrap { min-width: 0; justify-self: end; width: min(100%, 68vh, 600px); }
+/* A dish with a printed counting grid, seen from above. */
+.a-dish {
+  position: relative; aspect-ratio: 1; border: 1px solid var(--edge); border-radius: 50%;
+  background:
+    linear-gradient(var(--hair) 1px, transparent 1px) 50% 50% / 12.5% 12.5%,
+    linear-gradient(90deg, var(--hair) 1px, transparent 1px) 50% 50% / 12.5% 12.5%,
+    var(--panel);
+  box-shadow: inset 0 0 0 11px var(--bg), inset 0 0 0 12px var(--edge);
+}
+.a-cell {
+  position: absolute; translate: -50% -50%; padding: 0; border: 0; background: none; border-radius: 50%;
+  transition: left 0.55s var(--ease), top 0.55s var(--ease), width 0.55s var(--ease);
+}
+.a-cell.born { animation: bud 0.55s var(--ease); }
+@keyframes bud { from { left: var(--from-x); top: var(--from-y); scale: 0.6; opacity: 0; } }
+.a-cell:hover .mascot { --keyline: var(--text); }
+.a-cell:focus-visible { outline-offset: -6px; border-radius: 50%; }
+.a-tags { position: absolute; inset: 0; pointer-events: none; }
+.a-tags .tag { position: absolute; translate: -50% -50%; transition: left 0.55s var(--ease), top 0.55s var(--ease); }
+.a-tags .born { animation: appear 0.3s 0.35s backwards; }
+@keyframes appear { from { opacity: 0; } }
+.a-caption { min-height: 6.4em; padding-top: 1.4rem; text-align: center; font-size: 0.95rem; color: var(--muted); }
+.a-caption p { margin-inline: auto; text-wrap: balance; overflow-wrap: anywhere; }
+
+.a-works p { color: var(--muted); }
+.a-works ul { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; overflow: hidden; border: 1px solid var(--hair); border-radius: 12px; background: var(--hair); }
+.a-works li { display: grid; gap: 0.9rem; padding: 1.4rem; background: var(--panel); font-weight: 500; }
+.a-works .glyph { width: 36px; }
+.a-code p { color: var(--muted); }
+.a-code p code { color: var(--text); }
+
+.a-end { display: grid; justify-items: center; gap: 2.5rem; }
+.a-crowd { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); width: min(100%, 900px); }
+
+@media (max-width: 960px) {
+  .a .a-hero { grid-template-columns: minmax(0, 1fr); padding-block: 2.25rem; }
+  .a-dish-wrap { justify-self: center; width: min(100%, 560px); }
+}
+@media (max-width: 600px) {
+  .a-tags .tag { font-size: 0.7rem; translate: -50% -25%; }
+  .a-works ul { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .a-works li { padding: 1.1rem; font-size: 0.92rem; }
+  .a-works li:last-child { grid-column: 1 / -1; }
+  .a-crowd { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .a-crowd .mascot:nth-child(n + 5) { display: none; }
+}

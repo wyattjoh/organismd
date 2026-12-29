@@ -1,11 +1,11 @@
-// PROTOTYPE variant A, "The dish": a scrolling page led by a living petri dish.
-import { Effect, Schema } from "effect";
-import { Command, UiSchema } from "effect/ui";
+// The homepage: a living petri dish, what it can run, and the code change.
+import { Schema } from "effect";
+import { UiSchema } from "effect/ui";
 import { Html } from "effect/ui/html";
-import { Code, GITHUB, swap } from "../content.ts";
-import { Mascot, type Tone } from "../Mascot.ts";
+import { Code, GITHUB, swap } from "./content.ts";
+import { Mascot, type Tone } from "./Mascot.ts";
 import { divide, names, start } from "./dish.ts";
-import { Glyph } from "./stickers.ts";
+import { Glyph } from "./Glyph.ts";
 
 const Cell = Schema.Struct({
   id: Schema.Number,
@@ -20,13 +20,7 @@ const Cell = Schema.Struct({
 const Message = UiSchema.TaggedEnum({
   ClickedCell: { id: Schema.Number },
   ClickedStartOver: {},
-  ClickedDeploy: {},
-  CompletedWait: {},
 });
-
-const Wait = Command.make("Wait", { args: { ms: Schema.Number } }, ({ ms }) =>
-  Effect.sleep(ms).pipe(Effect.as(Message.CompletedWait())),
-);
 
 const tones: ReadonlyArray<Tone> = ["purple", "violet", "dusk"];
 
@@ -42,42 +36,21 @@ const works = [
   { id: "bindings", name: "Service bindings" },
 ] as const;
 
-const anatomy = [
-  { side: "left", part: "The skin", text: "A Landlock sandbox keeps each app away from the others. It needs Linux 7.1 or newer." },
-  { side: "left", part: "The body", text: "Every app gets a workerd process of its own." },
-  { side: "left", part: "The size", text: "A memory limit sets how big an app may grow." },
-  { side: "right", part: "The eye", text: "A live web console watches what is running. It is read-only." },
-  { side: "right", part: "The arms", text: "Apps are private on your tailnet through Tailscale Services, and public through Cloudflare Tunnel when you choose." },
-  { side: "right", part: "The memory", text: "State lives in your S3 bucket. A replacement host restores from it and your secrets identity key." },
-] as const;
-
-export const VariantA = Html.component({
-  name: "VariantA",
+export const Home = Html.component({
+  name: "Home",
   model: Schema.Struct({
     cells: Schema.Array(Cell),
-    version: Schema.Number,
-    deploy: Schema.Literals(["idle", "starting", "taking over"]),
   }),
   message: Message,
 }).make({
-  init: () => ({ cells: start, version: 1, deploy: "idle" as const }),
+  init: () => ({ cells: start }),
   update: {
     ClickedCell: ($, { id }) => $.evolve({ cells: (cells) => divide(cells, id) }),
     ClickedStartOver: ($) => $.evolve({ cells: start }),
-    ClickedDeploy: ($) =>
-      $.model.deploy === "idle"
-        ? $.evolve({ deploy: "starting" }).run(Wait.make({ ms: 1700 }))
-        : $.model,
-    CompletedWait: ($) =>
-      $.model.deploy === "starting"
-        ? $.evolve({ deploy: "taking over" }).run(Wait.make({ ms: 1700 }))
-        : $.evolve({ deploy: "idle", version: (version) => version + 1 }),
   },
-  view: (h, { cells, version, deploy }) => {
+  view: (h, { cells }) => {
     const newest = cells.at(-1)!;
     const full = cells.length === names.length;
-    const serving = deploy === "taking over" ? version + 1 : version;
-    const shown = deploy === "idle" ? [version] : [version, version + 1];
     return h.div.class("a").children(
       h.main(
         h.section.class("a-hero").children(
@@ -157,67 +130,6 @@ export const VariantA = Html.component({
             ),
           ),
           Code(h, swap, "alchemy.run.ts, before and after"),
-        ),
-        h.section.class("a-anatomy").children(
-          h.h2("Anatomy of an app"),
-          h.div.class("a-figure").children(
-            Mascot(h, { uid: "a-anatomy", label: "The Organism mascot, a round purple cell with one big eye" }),
-            h.dl(
-              anatomy.map(({ side, part, text }) =>
-                h.div.key(part).class(side).children(h.dt(part), h.dd(text)),
-              ),
-            ),
-          ),
-        ),
-        h.section.class("a-deploy split").children(
-          h.div.children(
-            h.h2("New versions grow beside the old one"),
-            h.p("The old version keeps serving until the new one is ready. Then the traffic moves over."),
-            h.button
-              .class("button")
-              .attrs({ type: "button", "aria-disabled": `${deploy !== "idle"}` })
-              .on("click", Message.ClickedDeploy())
-              .children(deploy === "idle" ? `Deploy version ${version + 1}` : "Deploying"),
-          ),
-          h.div.class("a-stage").children(
-            h.div.class("a-traffic", serving % 2 === 0 && "right").children(
-              h.span("Traffic"),
-              h.i.class("to-left"),
-              h.i.class("to-right"),
-            ),
-            shown.map((v) =>
-              h.div
-                .key(`v${v}`)
-                .class("a-version", v % 2 === 0 && "right", v > version && "young", v < serving && "leaving")
-                .children(
-                  Mascot(h, {
-                    uid: `a-v${v}`,
-                    tone: v % 2 === 0 ? "violet" : "purple",
-                    asleep: v > version && deploy === "starting",
-                  }),
-                  h.span.class("tag").children(`version ${v}`),
-                ),
-            ),
-            h.p.attr("role", "status").children(
-              deploy === "idle"
-                ? `Version ${version} serves all the traffic.`
-                : deploy === "starting"
-                  ? `Version ${version + 1} is starting. Version ${version} still serves.`
-                  : `Version ${version + 1} is ready and takes over.`,
-            ),
-          ),
-        ),
-        h.section.class("a-story split").children(
-          h.h2("Why it is called Organism"),
-          h.div(
-            h.p(
-              "I found celld, self-hosted and distributed Durable Objects by the Deno team, and wanted Cloudflare’s primitives in my homelab. Each celld fleet runs one app, so I needed many cells. Many cells make an organism.",
-            ),
-            h.p(
-              "I later rewrote it on workerd, the open-source runtime behind Cloudflare Workers. The name stayed.",
-            ),
-            h.p.class("sign").children("Wyatt"),
-          ),
         ),
         h.section.class("a-end").children(
           h.div.class("a-crowd").attr("aria-hidden", "true").children(

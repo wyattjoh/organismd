@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5301 --strictPort",
     "build": "vite build",
-    "preview": "VITE_PROTOTYPE=1 vite build && bun scripts/serve.ts",
+    "preview": "vite build && bun scripts/serve.ts",
     "typecheck": "tsc -p .",
     "deploy": "alchemy deploy"
   },

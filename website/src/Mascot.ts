@@ -44,8 +44,6 @@ export interface MascotOptions {
   /** The simplified artwork, for 32 to 64 px. */
   readonly small?: boolean;
   readonly class?: string;
-  /** Closed eye, for a cell that has not woken up yet. */
-  readonly asleep?: boolean;
   readonly label?: string;
 }
 
@@ -76,7 +74,6 @@ export const Mascot = <M>(h: Html.H<M>, options: MascotOptions) => {
     .class(
       "mascot",
       `tone-${options.tone ?? "purple"}`,
-      options.asleep && "asleep",
       options.class,
     )
     .style({ "--blink-delay": delayOf(options.uid) })
