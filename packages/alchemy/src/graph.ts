@@ -6,9 +6,10 @@ import { createHash } from "node:crypto";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Output from "alchemy/Output";
 import { isResourceState, State } from "alchemy/State";
+import { isPlainData } from "alchemy/Util/data";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { type BindingRow, itemsOf } from "./bindings.ts";
+import { type BindingRow, type Item, itemsOf } from "./bindings.ts";
 
 /**
  * The resources and binding data of a stack, as the checks read them.
@@ -130,23 +131,57 @@ export const reachedWorkersOf = (stack: Declared, root: string) => {
 };
 
 /**
- * Whether a service binding's declared target names its Worker without
- * waiting on it: a literal, or the Worker's `workerId`, which an update
- * keeps, so the plan resolves it at once.
+ * The attributes of a Worker that an update keeps (`UPDATE` in
+ * `worker.ts`), so the plan resolves an expression over them at once: a
+ * resource reading only these doesn't wait on the Worker.
  */
-const namesOnly = (service: unknown) =>
-  typeof service === "string" ||
-  (Output.isPropExpr(service) &&
-    service.identifier === "workerId" &&
-    Output.isResourceExpr(service.expr));
+export const WORKER_STABLES = ["workerId", "accountId"];
 
 /**
- * Orders each Worker after the Workers it binds by name alone. Alchemy
- * deploys a Worker before the ones whose bindings hold its `workerName`
- * output, and plans an update for them when it changes; a name orders
- * nothing, so a root could Commit its App before a callee staged, or not at
- * all. Each such binding therefore gets the callee's `workerName`, which
- * resolves to the same name, unless the callee already waits on the caller.
+ * The FQNs of the resources and Actions `value` waits on when they change:
+ * every one it reads, except a Worker it reads only {@link WORKER_STABLES}
+ * of, however the expression derives from them.
+ */
+const awaitedBy = (value: unknown, seen: WeakSet<object> = new WeakSet()): string[] => {
+  if (!Output.isExpr(value)) {
+    if (!isPlainData(value)) {
+      return Object.keys(Output.upstreamAny(value));
+    }
+    if (seen.has(value)) {
+      return [];
+    }
+    seen.add(value);
+    return Object.values(value).flatMap((child) => awaitedBy(child, seen));
+  }
+  if (Output.isPropExpr(value)) {
+    const stable =
+      (Output.isResourceExpr(value.expr) || Output.isRefExpr(value.expr)) &&
+      WORKER_STABLES.includes(String(value.identifier)) &&
+      Object.values(Output.upstreamAny(value)).every(
+        (resource) => resource.Type === Cloudflare.Worker.Type,
+      );
+    return stable ? [] : awaitedBy(value.expr, seen);
+  }
+  if (Output.isAllExpr(value)) {
+    return value.outs.flatMap((out) => awaitedBy(out, seen));
+  }
+  return Output.isApplyExpr(value) ||
+    Output.isEffectExpr(value) ||
+    Output.isFlatMapExpr(value) ||
+    Output.isNamedExpr(value)
+    ? awaitedBy(value.expr, seen)
+    : Object.keys(Output.upstreamAny(value));
+};
+
+/**
+ * Orders each Worker after the Workers it binds by name alone: a literal, or
+ * any expression that doesn't wait on the callee, such as its `workerId`.
+ * Alchemy deploys a Worker before the ones whose bindings hold its
+ * `workerName` output, and plans an update for them when it changes; a name
+ * orders nothing, so a root could Commit its App before a callee staged, or
+ * not at all. Each such binding therefore waits on the callee's
+ * `workerName` too and keeps its value, unless the callee already waits on
+ * the caller.
  *
  * @param stack - The stack's declared resources, which stay as they are.
  * @returns `bindings`, the new binding rows of each Worker that has one, by
@@ -154,21 +189,38 @@ const namesOnly = (service: unknown) =>
  *   reaches, or `undefined`.
  */
 export const orderNamedCallees = (stack: Declared) => {
-  const upstreamOf = (value: unknown) =>
-    new Set(Object.values(Output.upstreamAny(value)).map((resource) => resource.FQN));
-  const upstream = new Map([
-    ...Object.values(stack.resources).map(
-      (resource) =>
-        [resource.FQN, upstreamOf([resource.Props, stack.bindings[resource.FQN] ?? []])] as const,
-    ),
-    ...Object.values(stack.actions ?? {}).map(
-      (action) => [action.FQN, upstreamOf([action.Input, action.Captures])] as const,
-    ),
-  ]);
-  const waitsOn = (from: string, to: string) => {
+  const calleeNamedBy = (item: Item) => {
+    const callee = item.type === "service" ? workerNamedBy(stack, item.service) : undefined;
+    return callee === undefined || awaitedBy(item.service).includes(callee) ? undefined : callee;
+  };
+  const mapItems = (rows: readonly unknown[] | undefined, change: (item: Item) => Item) =>
+    ((rows ?? []) as BindingRow[]).map((row) =>
+      row.data?.bindings === undefined
+        ? row
+        : { ...row, data: { ...row.data, bindings: itemsOf([row]).map(change) } },
+    );
+  // What each resource and Action refers to, bindings by name aside, which
+  // decides the orders that would close a cycle.
+  const refersTo = new Map<string, Set<string>>();
+  // What each waits on when it changes, which decides what a Commit misses.
+  const awaits = new Map<string, Set<string>>();
+  for (const resource of Object.values(stack.resources)) {
+    const rows = stack.bindings[resource.FQN];
+    const unnamed = mapItems(rows, (item) =>
+      calleeNamedBy(item) === undefined ? item : { ...item, service: undefined },
+    );
+    refersTo.set(resource.FQN, new Set(Object.keys(Output.upstreamAny([resource.Props, unnamed]))));
+    awaits.set(resource.FQN, new Set(awaitedBy([resource.Props, rows])));
+  }
+  for (const action of Object.values(stack.actions ?? {})) {
+    const inputs = [action.Input, action.Captures];
+    refersTo.set(action.FQN, new Set(Object.keys(Output.upstreamAny(inputs))));
+    awaits.set(action.FQN, new Set(awaitedBy(inputs)));
+  }
+  const reaches = (graph: ReadonlyMap<string, Set<string>>, from: string, to: string) => {
     const seen = new Set([from]);
     for (const fqn of seen) {
-      upstream.get(fqn)?.forEach((dependency) => seen.add(dependency));
+      graph.get(fqn)?.forEach((dependency) => seen.add(dependency));
     }
     return seen.has(to);
   };
@@ -179,27 +231,24 @@ export const orderNamedCallees = (stack: Declared) => {
       continue;
     }
     let changed = false;
-    const rows = ((stack.bindings[caller] ?? []) as BindingRow[]).map((row) => {
-      const items = itemsOf([row]).map((item) => {
-        const callee =
-          item.type === "service" && namesOnly(item.service)
-            ? workerNamedBy(stack, item.service)
-            : undefined;
-        if (callee === undefined || callee === caller) {
-          return item;
-        }
-        if (waitsOn(callee, caller)) {
-          unordered.push({ caller, name: item.name, callee });
-          return item;
-        }
-        changed = true;
-        upstream.get(caller)!.add(callee);
-        const worker = Output.of(stack.resources[callee] as never);
-        return { ...item, service: new Output.PropExpr(worker, "workerName" as never) };
-      });
-      return row.data?.bindings === undefined
-        ? row
-        : { ...row, data: { ...row.data, bindings: items } };
+    const rows = mapItems(stack.bindings[caller], (item) => {
+      const callee = calleeNamedBy(item);
+      if (callee === undefined || callee === caller) {
+        return item;
+      }
+      if (reaches(refersTo, callee, caller)) {
+        unordered.push({ caller, name: item.name, callee });
+        return item;
+      }
+      changed = true;
+      refersTo.get(caller)!.add(callee);
+      awaits.get(caller)!.add(callee);
+      const worker = Output.of(stack.resources[callee] as never);
+      const service = Output.all(
+        new Output.PropExpr(worker, "workerName" as never),
+        Output.asOutput(item.service),
+      ).pipe(Output.map(([, name]) => name));
+      return { ...item, service };
     });
     if (changed) {
       bindings[caller] = rows;
@@ -213,7 +262,9 @@ export const orderNamedCallees = (stack: Declared) => {
       const reached = reachedWorkersOf(stack, root);
       return unordered.filter(
         ({ caller, callee }) =>
-          reached.includes(caller) && waitsOn(root, caller) && !waitsOn(root, callee),
+          reached.includes(caller) &&
+          reaches(awaits, root, caller) &&
+          !reaches(awaits, root, callee),
       );
     })[0];
   return {
@@ -221,7 +272,7 @@ export const orderNamedCallees = (stack: Declared) => {
     refusal:
       early === undefined
         ? undefined
-        : `Worker ${nameOf(early.caller)} binds Worker ${nameOf(early.callee)} by its name (service binding ${early.name}), and Worker ${nameOf(early.callee)} waits on an output of Worker ${nameOf(early.caller)}, so their App would be Committed before a change to Worker ${nameOf(early.callee)}; bind that Worker by its own value or output, not a name, or remove that dependency`,
+        : `Worker ${nameOf(early.caller)} binds Worker ${nameOf(early.callee)} by its name (service binding ${early.name}), and Worker ${nameOf(early.callee)} waits on an output of Worker ${nameOf(early.caller)}, so their App would be Committed before a change to Worker ${nameOf(early.callee)}; bind that Worker by its own value or its workerName output, or remove that dependency`,
   };
 };
 

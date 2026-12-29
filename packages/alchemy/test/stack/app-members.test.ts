@@ -25,6 +25,7 @@ import {
 const program = (body: string) => `
 import * as Alchemy from "alchemy";
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Organism from ${JSON.stringify(ORGANISM)};
@@ -209,6 +210,20 @@ describe("a callee bound by its pinned name", () => {
   );
 
   test(
+    "is selected along with the root that binds it",
+    async () => {
+      const alone = await shop.deploy({}, "--include", "Api");
+      expect(alone.exitCode).not.toBe(0);
+      expect(alone.output).toContain("unselected dependency 'Greeter'");
+      expectSuccess(
+        "alchemy deploy",
+        await shop.deploy({}, "--include", "Api", "--include", "Greeter"),
+      );
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
     "is refused when it waits on the root that binds it, naming both",
     async () => {
       shop.write(
@@ -223,105 +238,165 @@ describe("a callee bound by its pinned name", () => {
   );
 });
 
-describe("a callee bound by its pinned name with an Access policy", () => {
-  const pinned = unique("gated");
-  const source = (email: string) =>
+describe("a callee bound by an expression over its workerId", () => {
+  const source = (service: string, secret: string, greeterProps = "") =>
     program(`const root = yield* Cloudflare.Worker("Api", { main: "./api.js", compatibility });
-    yield* root.bind("Greeter", { bindings: [{ type: "service", name: "GREETER", service: "${pinned}" }] });
-    const policy = yield* Cloudflare.Access.Policy("TeamOnly", {
-      decision: "allow",
-      include: [{ email: { email: "${email}" } }],
-    });
-    yield* Cloudflare.Worker("Greeter", {
-      name: "${pinned}",
+    const greeter = yield* Cloudflare.Worker("Greeter", {
       main: "./greeter.js",
       compatibility,
-      access: { policies: [policy.policyId] },
-    });`);
+      env: { TOKEN: Redacted.make("${secret}") },
+      ${greeterProps}
+    });
+    yield* root.bind("Greeter", { bindings: [{ type: "service", name: "GREETER", service: ${service} }] });`);
+  const mapped = "Output.map(greeter.workerId, (id) => id)";
   const shop = stack({
-    "alchemy.run.ts": source("sam@example.com"),
+    "alchemy.run.ts": source(mapped, "first-secret"),
     "api.js": caller("api"),
-    "greeter.js": greeterSource("hello"),
+    "greeter.js": "export default { fetch(request, env) { return new Response(env.TOKEN); } };",
   });
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
 
-  /**
-   * Deploys through a proxy that records the Access policies each Commit
-   * carries. A gated Commit needs the Landlock sandbox, so without it the
-   * proxy reports one and Commits the Workers ungated.
-   */
-  const deployGated = async (landlock: boolean) => {
-    const policies: string[] = [];
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      idleTimeout: 0,
-      fetch: async (request) => {
-        const { pathname, search } = new URL(request.url);
-        let body = request.method === "GET" ? undefined : await request.text();
-        if (commits(request.method, pathname)) {
-          const commit = JSON.parse(body!);
-          for (const worker of commit.workers) {
-            if (worker.access !== undefined) policies.push(worker.access.policy);
-            if (!landlock) delete worker.access;
-          }
-          body = JSON.stringify(commit);
-        }
-        const headers = new Headers(request.headers);
-        headers.delete("content-length");
-        const response = await fetch(`${process.env.ORGANISM_URL}${pathname}${search}`, {
-          method: request.method,
-          headers,
-          body,
-        });
-        if (landlock || pathname !== "/status") return response;
-        const status = (await response.json()) as any;
-        return Response.json({ ...status, sandbox: { ...status.sandbox, mode: "landlock" } });
-      },
-    });
-    try {
-      const run = await shop.deploy({ ORGANISM_URL: `http://127.0.0.1:${server.port}` });
-      return { run, policies };
-    } finally {
-      server.stop(true);
-    }
-  };
+  test(
+    "serves its rotated secret in the same deploy",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const { app } = (await attributes(shop.stage, "Api")).organism;
+      for (const [index, service] of [
+        mapped,
+        "Output.interpolate`${greeter.workerId}`",
+        '(yield* Cloudflare.Worker.ref("Greeter")).workerId',
+      ].entries()) {
+        const secret = `rotated-secret-${index}`;
+        shop.write("alchemy.run.ts", source(service, secret));
+        const { run, commits } = await deployCounting(shop);
+        expectSuccess("alchemy deploy", run);
+        expect(commits).toBe(1);
+        expect((await fetchHost(app, "elsewhere.example")).body).toBe(`api: ${secret}`);
+      }
+      await expectSettled(shop);
+    },
+    DEPLOY_TIMEOUT,
+  );
 
   test(
-    "Commits its tightened policy in the same deploy",
+    "is refused when it waits on the root that binds it",
     async () => {
-      const landlock = (await api("GET", "/status")).body.sandbox?.mode === "landlock";
-      const first = await deployGated(landlock);
-      expectSuccess("alchemy deploy", first.run);
-      expect(first.policies).toHaveLength(1);
-      expect(first.policies[0]).toContain("sam@example.com");
-
-      shop.write("alchemy.run.ts", source("kim@example.com"));
-      const tightened = await deployGated(landlock);
-      expectSuccess("alchemy deploy", tightened.run);
-      expect(tightened.policies).toHaveLength(1);
-      expect(tightened.policies[0]).toContain("kim@example.com");
-      expect(tightened.policies[0]).not.toContain("sam@example.com");
-      if (landlock) {
-        const { app } = (await attributes(shop.stage, "Api")).organism;
-        const reach = async (login: string) =>
-          (
-            await fetch(`http://${await nodeAddress(app)}/`, {
-              headers: { Host: `${pinned}.fake-tailnet.ts.net`, "Tailscale-User-Login": login },
-              signal: AbortSignal.timeout(5000),
-            })
-          ).status;
-        expect(await reach("sam@example.com")).toBe(403);
-        expect(await reach("kim@example.com")).toBe(200);
+      for (const service of ["greeter.workerId", mapped]) {
+        shop.write("alchemy.run.ts", source(service, "late-secret", "tags: [root.workerName],"));
+        const plan = await shop.plan();
+        expect(plan.exitCode).not.toBe(0);
+        expect(plan.output).toContain("Worker Api binds Worker Greeter by its name");
       }
-
-      const again = await deployGated(landlock);
-      expectSuccess("alchemy deploy", again.run);
-      expect(again.policies).toEqual([]);
     },
     DEPLOY_TIMEOUT,
   );
 });
+
+for (const [how, serviceOf] of [
+  ["its pinned name", (pinned: string) => `"${pinned}"`],
+  ["its mapped workerId", () => "Output.map(greeter.workerId, (id) => id)"],
+] as const)
+  describe(`a callee bound by ${how} with an Access policy`, () => {
+    const pinned = unique("gated");
+    const source = (email: string) =>
+      program(`const root = yield* Cloudflare.Worker("Api", { main: "./api.js", compatibility });
+    const policy = yield* Cloudflare.Access.Policy("TeamOnly", {
+      decision: "allow",
+      include: [{ email: { email: "${email}" } }],
+    });
+    const greeter = yield* Cloudflare.Worker("Greeter", {
+      name: "${pinned}",
+      main: "./greeter.js",
+      compatibility,
+      access: { policies: [policy.policyId] },
+    });
+    yield* root.bind("Greeter", { bindings: [{ type: "service", name: "GREETER", service: ${serviceOf(pinned)} }] });`);
+    const shop = stack({
+      "alchemy.run.ts": source("sam@example.com"),
+      "api.js": caller("api"),
+      "greeter.js": greeterSource("hello"),
+    });
+    afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+    /**
+     * Deploys through a proxy that records the Access policies each Commit
+     * carries. A gated Commit needs the Landlock sandbox, so without it the
+     * proxy reports one and Commits the Workers ungated.
+     */
+    const deployGated = async (landlock: boolean) => {
+      const policies: string[] = [];
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        idleTimeout: 0,
+        fetch: async (request) => {
+          const { pathname, search } = new URL(request.url);
+          let body = request.method === "GET" ? undefined : await request.text();
+          // Greeter stages late, so a root that doesn't wait on it is caught.
+          if (pathname === "/artifacts" && body?.includes("hello")) await Bun.sleep(1500);
+          if (commits(request.method, pathname)) {
+            const commit = JSON.parse(body!);
+            for (const worker of commit.workers) {
+              if (worker.access !== undefined) policies.push(worker.access.policy);
+              if (!landlock) delete worker.access;
+            }
+            body = JSON.stringify(commit);
+          }
+          const headers = new Headers(request.headers);
+          headers.delete("content-length");
+          const response = await fetch(`${process.env.ORGANISM_URL}${pathname}${search}`, {
+            method: request.method,
+            headers,
+            body,
+          });
+          if (landlock || pathname !== "/status") return response;
+          const status = (await response.json()) as any;
+          return Response.json({ ...status, sandbox: { ...status.sandbox, mode: "landlock" } });
+        },
+      });
+      try {
+        const run = await shop.deploy({ ORGANISM_URL: `http://127.0.0.1:${server.port}` });
+        return { run, policies };
+      } finally {
+        server.stop(true);
+      }
+    };
+
+    test(
+      "Commits its tightened policy in the same deploy",
+      async () => {
+        const landlock = (await api("GET", "/status")).body.sandbox?.mode === "landlock";
+        const first = await deployGated(landlock);
+        expectSuccess("alchemy deploy", first.run);
+        expect(first.policies).toHaveLength(1);
+        expect(first.policies[0]).toContain("sam@example.com");
+
+        shop.write("alchemy.run.ts", source("kim@example.com"));
+        const tightened = await deployGated(landlock);
+        expectSuccess("alchemy deploy", tightened.run);
+        expect(tightened.policies).toHaveLength(1);
+        expect(tightened.policies[0]).toContain("kim@example.com");
+        expect(tightened.policies[0]).not.toContain("sam@example.com");
+        if (landlock) {
+          const { app } = (await attributes(shop.stage, "Api")).organism;
+          const reach = async (login: string) =>
+            (
+              await fetch(`http://${await nodeAddress(app)}/`, {
+                headers: { Host: `${pinned}.fake-tailnet.ts.net`, "Tailscale-User-Login": login },
+                signal: AbortSignal.timeout(5000),
+              })
+            ).status;
+          expect(await reach("sam@example.com")).toBe(403);
+          expect(await reach("kim@example.com")).toBe(200);
+        }
+
+        const again = await deployGated(landlock);
+        expectSuccess("alchemy deploy", again.run);
+        expect(again.policies).toEqual([]);
+      },
+      DEPLOY_TIMEOUT,
+    );
+  });
 
 describe("a deploy that stops before the root reconciles", () => {
   const source = (secret: string, mailer = false) =>

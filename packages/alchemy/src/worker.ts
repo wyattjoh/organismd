@@ -85,6 +85,7 @@ import {
   readRecordedWorkers,
   recordedAppsOf,
   recordedWorkersOf,
+  WORKER_STABLES,
 } from "./graph.ts";
 import { legacyPrimaryAlias } from "./legacy.ts";
 import { defaultScriptName } from "./name.ts";
@@ -720,7 +721,7 @@ const attributesOf = (
  * reading it, such as its Queue Consumers, plans an update too and is
  * checked again against the Worker it will be.
  */
-const UPDATE = { action: "update" as const, stables: ["workerId", "accountId"] };
+const UPDATE = { action: "update" as const, stables: WORKER_STABLES };
 
 /**
  * The live Worker provider: builds and stages the Worker as an Artifact.
