@@ -26,7 +26,7 @@ workerd isolates each worker in V8, but isolates can have bugs. Organism therefo
 | Files | Its own data directory; read-only system paths such as `/usr`, `/lib` and `/nix/store` | Other apps' data and everything else, unless listed in `readPaths` |
 | Running programs | Programs in the system paths | Files the app wrote |
 | TCP listen | One internal port of its own | Every other port |
-| TCP connect | Ports outside `portRange`, except the API port | Other apps and the API |
+| TCP connect | Ports outside `portRange`, except the API and Pingap ports | Other apps, the API and Pingap |
 | Signals and Unix sockets | Its own processes, and the host's name resolver | Everything else |
 
 If the bucket endpoint is on loopback, its port is always allowed.
@@ -63,8 +63,8 @@ Workers can connect to the public internet, loopback, your LAN and your tailnet.
 
 Two limits apply:
 
-- workerd denies link-local addresses and known cloud metadata addresses: `169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254` and `100.100.100.200`. This does not hold for native code after an escape.
-- Landlock denies the TCP ports in `portRange` and the API port, on every host.
+- workerd denies link-local addresses and known cloud metadata addresses: `169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `fd20:ce::254`, `fd00:c1::a9fe:a9fe`, `fd00:42::42`, `100.100.100.200` and `168.63.129.16`. This does not hold for native code after an escape.
+- Landlock denies the TCP ports in `portRange`, the API port and the [Pingap](/docs/public-hostnames) port, on every host.
 
 Landlock does not filter by address, and UDP is not filtered. There is no per-app egress allowlist.
 
