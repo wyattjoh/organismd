@@ -690,7 +690,7 @@ fn workerd_refuses_a_module_scope_timeout_loudly_and_serves_a_handler_timeout() 
 }
 
 #[test]
-fn public_router_caps_announced_and_chunked_bodies_before_dispatch() {
+fn public_router_caps_announced_and_chunked_bodies() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon_with(
@@ -705,12 +705,18 @@ fn public_router_caps_announced_and_chunked_bodies_before_dispatch() {
         "shop",
         json!({
             "module": {"name": "worker.js", "content": r#"
-            let ignored = 0;
+            let hits = 0, read = 0;
             export default {
               async fetch(request) {
                 switch (new URL(request.url).pathname) {
-                  case '/ignore': ignored++; return new Response('ignored');
-                  case '/hits': return new Response(String(ignored));
+                  case '/hits': return new Response(hits + ' ' + read);
+                  case '/ignore': hits++; return new Response('ignored');
+                  case '/count': {
+                    hits++;
+                    const { length } = await request.text();
+                    read++;
+                    return new Response(String(length));
+                  }
                   default: return new Response(await request.text());
                 }
               }
@@ -729,6 +735,15 @@ fn public_router_caps_announced_and_chunked_bodies_before_dispatch() {
             ),
         )
     };
+    let post_method = |method, path, chunks| {
+        raw_router_request(
+            &address,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: shop.example\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}"
+            ),
+        )
+        .0
+    };
     assert_eq!(
         post("/echo", "Content-Length: 5", "12345"),
         (200, "12345".into())
@@ -742,16 +757,25 @@ fn public_router_caps_announced_and_chunked_bodies_before_dispatch() {
         (200, "12345".into())
     );
     assert_eq!(post("/ignore", "Content-Length: 6", "123456").0, 413);
+    // A declared length is refused before the Worker starts.
+    assert_eq!(http_get(&address, "/hits"), (200, "0 0".into()));
+    // Without one the Worker is already reading, but never sees a whole body.
     assert_eq!(
         post(
-            "/ignore",
+            "/count",
             "Transfer-Encoding: chunked",
             "3\r\n123\r\n3\r\n456\r\n0\r\n\r\n"
         )
         .0,
         413
     );
-    assert_eq!(http_get(&address, "/hits"), (200, "0".into()));
+    assert_eq!(http_get(&address, "/hits"), (200, "1 0".into()));
+    // GET and HEAD bodies cannot be streamed, so they are still counted first.
+    assert_eq!(
+        post_method("GET", "/ignore", "3\r\n123\r\n3\r\n456\r\n0\r\n\r\n"),
+        413
+    );
+    assert_eq!(http_get(&address, "/hits"), (200, "1 0".into()));
     for (method, chunk) in [
         ("GET", "0\r\n\r\n"),
         ("GET", "2\r\nab\r\n0\r\n\r\n"),
@@ -768,6 +792,190 @@ fn public_router_caps_announced_and_chunked_bodies_before_dispatch() {
             assert_eq!(body, "ab");
         }
     }
+}
+
+/// A Worker that reads its body to the end in the background and records how
+/// that went, as `<path> complete|failed <bytes>` lines at `/outcomes`.
+const BODY_READER: &str = r#"
+    const outcomes = [];
+    let released = false;
+    const read = async (path, body) => {
+      let bytes = 0;
+      try {
+        for await (const chunk of body) bytes += chunk.byteLength;
+        outcomes.push(path + ' complete ' + bytes);
+      } catch {
+        outcomes.push(path + ' failed ' + bytes);
+      }
+      return bytes;
+    };
+    export default {
+      async fetch(request, env, ctx) {
+        const path = new URL(request.url).pathname;
+        if (path === '/outcomes') return new Response(outcomes.join('\n'));
+        if (path === '/release') { released = true; return new Response('released'); }
+        if (path === '/held') while (!released) await scheduler.wait(20);
+        const reading = read(path, request.body);
+        ctx.waitUntil(reading);
+        if (path !== '/early') return new Response(String(await reading));
+        const { readable, writable } = new TransformStream();
+        const writer = writable.getWriter();
+        ctx.waitUntil((async () => {
+          await writer.write(new TextEncoder().encode('started'));
+          await reading;
+          await writer.close();
+        })().catch(() => {}));
+        return new Response(readable);
+      }
+    };
+"#;
+
+fn commit_body_reader(daemon: &harness::Daemon) -> String {
+    daemon.create_app("shop");
+    daemon.commit_artifact(
+        "shop",
+        json!({
+            "module": {"name": "worker.js", "content": BODY_READER},
+            "config": {"compatibility_date": "2026-09-01"},
+        }),
+    );
+    daemon.app_address("shop")
+}
+
+const CHUNKED_HEAD: &str =
+    "HTTP/1.1\r\nHost: shop.example\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+#[test]
+fn public_router_streams_a_body_without_a_length_at_the_workers_pace() {
+    use std::io::Read as _;
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const MIB: usize = 1 << 20;
+    const BODY_MIB: usize = 256;
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let address = commit_body_reader(&daemon);
+
+    let mut stream = TcpStream::connect(&address).unwrap();
+    let timeout = Some(Duration::from_secs(60));
+    stream.set_read_timeout(timeout).unwrap();
+    stream.set_write_timeout(timeout).unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let client = thread::spawn({
+        let sent = sent.clone();
+        move || {
+            write!(stream, "POST /held {CHUNKED_HEAD}").unwrap();
+            let chunk = vec![7; MIB];
+            for _ in 0..BODY_MIB {
+                write!(stream, "{MIB:x}\r\n").unwrap();
+                stream.write_all(&chunk).unwrap();
+                stream.write_all(b"\r\n").unwrap();
+                sent.fetch_add(1, Ordering::Relaxed);
+            }
+            stream.write_all(b"0\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        }
+    });
+    // The Worker reads nothing yet, so the upload stalls once the buffers
+    // between them are full, instead of piling up in the Instance.
+    let mut last = 0;
+    let accepted = wait_until("the upload stalls", Duration::from_secs(60), || {
+        thread::sleep(Duration::from_secs(1));
+        let now = sent.load(Ordering::Relaxed);
+        let stalled = now == last;
+        last = now;
+        stalled.then_some(now)
+    });
+    assert!(
+        accepted < BODY_MIB / 4,
+        "the Instance took {accepted} MiB of a body its Worker had not read"
+    );
+    assert_eq!(http_get(&address, "/release"), (200, "released".into()));
+    let response = client.join().unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.ends_with(&format!("\r\n\r\n{}", BODY_MIB * MIB)),
+        "{response}"
+    );
+
+    // workerd cannot stream a GET body through, so the router holds a small one.
+    const HELD: usize = 64 * 1024;
+    for (bytes, status) in [(HELD, 200), (HELD + 1, 413)] {
+        let request = format!(
+            "GET /get {CHUNKED_HEAD}{bytes:x}\r\n{}\r\n0\r\n\r\n",
+            "a".repeat(bytes)
+        );
+        assert_eq!(raw_router_request(&address, &request).0, status, "{bytes}");
+    }
+}
+
+#[test]
+fn public_router_never_ends_a_cut_off_body_as_if_it_were_complete() {
+    use std::io::Read as _;
+    use std::net::TcpStream;
+
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            router_body_limit: Some(5),
+            ..DaemonConfig::default()
+        },
+    );
+    let address = commit_body_reader(&daemon);
+    let outcome = |path: &str| {
+        wait_until("the Worker's read settles", Duration::from_secs(10), || {
+            let (_, outcomes) = http_get(&address, "/outcomes");
+            let line = outcomes.lines().find(|line| line.starts_with(path))?;
+            Some(line.to_owned())
+        })
+    };
+    let post = |path: &str, chunks: &str| {
+        raw_router_request(&address, &format!("POST {path} {CHUNKED_HEAD}{chunks}")).0
+    };
+
+    assert_eq!(post("/exact", "2\r\n12\r\n3\r\n345\r\n0\r\n\r\n"), 200);
+    assert_eq!(outcome("/exact"), "/exact complete 5");
+    assert_eq!(post("/over", "3\r\n123\r\n3\r\n456\r\n0\r\n\r\n"), 413);
+    assert!(outcome("/over").starts_with("/over failed"));
+    assert_eq!(post("/at-once", "6\r\n123456\r\n0\r\n\r\n"), 413);
+    assert!(outcome("/at-once").starts_with("/at-once failed"));
+    assert_eq!(post("/malformed", "3\r\n123\r\nnot a chunk\r\n"), 400);
+    assert!(outcome("/malformed").starts_with("/malformed failed"));
+
+    // Once the Worker has answered, the status is out: its response is cut too.
+    let mut stream = TcpStream::connect(&address).unwrap();
+    let timeout = Some(Duration::from_secs(10));
+    stream.set_read_timeout(timeout).unwrap();
+    stream.set_write_timeout(timeout).unwrap();
+    write!(stream, "POST /early {CHUNKED_HEAD}3\r\n123\r\n").unwrap();
+    let mut response = Vec::new();
+    let mut buffer = [0; 1024];
+    while !String::from_utf8_lossy(&response).contains("started") {
+        let read = stream.read(&mut buffer).unwrap();
+        assert_ne!(read, 0, "{}", String::from_utf8_lossy(&response));
+        response.extend_from_slice(&buffer[..read]);
+    }
+    stream.write_all(b"3\r\n456\r\n").unwrap();
+    // The connection may end in a reset, which is as good a cut as any.
+    let _ = stream.read_to_end(&mut response);
+    let response = String::from_utf8(response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(!response.ends_with("0\r\n\r\n"), "{response}");
+    assert!(outcome("/early").starts_with("/early failed"));
+
+    // So is the body of a client that goes away halfway through.
+    let mut stream = TcpStream::connect(&address).unwrap();
+    write!(stream, "POST /gone {CHUNKED_HEAD}3\r\n123\r\n").unwrap();
+    thread::sleep(Duration::from_millis(200));
+    drop(stream);
+    assert!(outcome("/gone").starts_with("/gone failed"));
 }
 
 #[test]

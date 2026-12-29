@@ -199,9 +199,59 @@ const tooLarge = () => new Response(null, { status: 413 });
 const emailHeader = "Cf-Access-Authenticated-User-Email";
 const jwtHeader = "Cf-Access-Jwt-Assertion";
 
-// workerd's HTTP framing bounds a Content-Length body; without a length we
-// must count to EOF before dispatch, even if the destination ignores its body.
+// workerd's HTTP framing bounds a Content-Length body; without a length the
+// router counts. It streams the body, so an upload costs the Instance only the
+// buffers between them however large it is, and the Worker sets the pace.
+//
+// A Worker reads the end of a stream that errors here as an ordinary end of
+// body: workerd passes only bytes and EOF between services. Aborting the whole
+// request instead makes the Worker's read throw. The abort drops the body before
+// the request, so a response still on its way to the router would leave a moment
+// where the read sees EOF; hold the body open until such a response is in.
+const ABORT_DELAY_MS = 20;
+const streamWithinLimit = (request, limit) => {
+  const reader = request.body.getReader();
+  const abort = new AbortController();
+  let remaining = limit;
+  let refusal;
+  const cut = async (response, reason) => {
+    refusal = response;
+    await scheduler.wait(ABORT_DELAY_MS);
+    abort.abort(reason);
+    throw reason;
+  };
+  const body = new ReadableStream(
+    {
+      async pull(controller) {
+        let chunk;
+        try {
+          chunk = await reader.read();
+        } catch (error) {
+          return cut(new Response(null, { status: 400 }), error);
+        }
+        if (chunk.done) return controller.close();
+        remaining -= chunk.value.byteLength;
+        if (remaining < 0) {
+          reader.cancel().catch(() => {});
+          return cut(tooLarge(), new Error("request body over limits.maxRequestBodyBytes"));
+        }
+        controller.enqueue(chunk.value);
+      },
+      cancel: (reason) => reader.cancel(reason),
+    },
+    { highWaterMark: 0 },
+  );
+  return {
+    forwarded: new Request(request, { body, signal: abort.signal }),
+    refusal: () => refusal,
+  };
+};
+
+// workerd forwards a GET or HEAD body only as it arrived, never as a stream of
+// ours, so these are still counted to EOF before dispatch, under a cap small
+// enough to hold in memory. A client with more to send can declare its length.
 // Keep the cloned branch for dispatch; cancel both branches on overflow.
+const MAX_BUFFERED_BODY_BYTES = 64 * 1024;
 const withinLimit = async (body, replay, limit) => {
   const reader = body.getReader();
   let remaining = limit;
@@ -257,12 +307,16 @@ export default {
     }
 
     let forwarded = request;
-    if (length === null && request.body !== null) {
+    let refusal;
+    if (length === null && request.body !== null && !/^(GET|HEAD)$/.test(request.method)) {
+      ({ forwarded, refusal } = streamWithinLimit(request, env.MAX_REQUEST_BODY_BYTES));
+    } else if (length === null && request.body !== null) {
+      const limit = Math.min(env.MAX_REQUEST_BODY_BYTES, MAX_BUFFERED_BODY_BYTES);
       try {
         // Clone before reading the original. Unlike assigning an explicit
         // body in RequestInit, this preserves framed GET and HEAD bodies.
         forwarded = new Request(request.clone());
-        if (!(await withinLimit(request.body, forwarded.body, env.MAX_REQUEST_BODY_BYTES))) {
+        if (!(await withinLimit(request.body, forwarded.body, limit))) {
           return tooLarge();
         }
       } catch {
@@ -280,6 +334,13 @@ export default {
       forwarded.headers.delete(jwtHeader);
       if (login != null) forwarded.headers.set(emailHeader, login);
     }
-    return target.fetch(forwarded);
+    try {
+      return await target.fetch(forwarded);
+    } catch (error) {
+      // The Worker had not answered when its body was cut off.
+      const response = refusal?.();
+      if (response !== undefined) return response;
+      throw error;
+    }
   },
 };

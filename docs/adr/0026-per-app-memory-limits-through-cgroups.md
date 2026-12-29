@@ -13,11 +13,17 @@ Open-source workerd enforces no CPU, heap or request-body limit: every isolate g
 - **The sub-cgroup is also what stops an Instance.** Once workerd has exited, or at once when it must not drain, organismd writes `cgroup.kill`, which ends every process the Instance started, whatever process group or session it moved to, then waits up to 2 s for them to go and for the Instance's output to close. Under `limits.mode` `none` it kills the Instance's process group instead, which a process can leave, so only `cgroup` guarantees that nothing outlives an Instance.
 - **`limits.mode` mirrors `sandbox.mode`.** `cgroup`, the default, refuses to start without a delegated cgroup v2 subtree (macOS included). `none` runs unenforced, warns at startup and says so in status.
 - **CPU is not split.** `placementWeight` and `budget.placementWeight` are removed, and the API and the Alchemy provider refuse it. A workerd process runs its Workers on one thread, so an App is already bounded to about one core.
-- **The router caps request bodies** at the daemon-wide `limits.maxRequestBodyBytes` (default 1 GiB, celld's), answering 413.
+- **The router caps request bodies** at the daemon-wide `limits.maxRequestBodyBytes` (default 1 GiB, celld's). That is a limit on transfer, never on memory: the router holds no whole body up to it.
+  - A declared `Content-Length` over the limit gets 413 before the Worker starts.
+  - A body without a declared length is streamed to the Worker as it reads, and counted on the way. At the limit the router aborts the Worker's request, so the Worker's read throws rather than ending as if the body were complete. The client gets 413 if the Worker had not answered yet; otherwise the status is already out, and a response still being sent is cut off. A client that breaks off or misframes such a body aborts the Worker's request the same way (400 if anyone is left to answer).
+  - workerd forwards a `GET` or `HEAD` body only untouched, so one without a declared length is still read before dispatch, up to 64 KiB (or the limit, when that is lower), and gets 413 past it. A larger one needs a `Content-Length`.
 - Status reports each Instance's figures from its cgroup (current and peak memory, OOM kills, CPU), and none under `limits.mode` `none`.
 
 ## Considered Options
 
+- **Read a body without a length to its end before dispatch**, so the Worker never starts on one that is too large. Rejected: the Instance holds the whole body, so one upload under the limit can pass the Ceiling and stop every Worker of the App.
+- **Answer 411 to a body without a length.** Rejected: it refuses legitimate streamed uploads.
+- **End the streamed body with an error, without aborting the request.** Rejected: workerd passes only bytes and EOF between services, so the Worker would read a cut-off body as a complete one.
 - **V8 `--max-old-space-size` in `v8Flags`.** Rejected: it is process-wide, caps only the JS heap (not SQLite pages or buffers), and still ends the process when hit.
 - **`RLIMIT_AS`.** Rejected: V8 reserves far more address space than it uses, so any useful limit breaks startup.
 - **`memory.high` as a soft Ceiling** (throttle and reclaim, close to celld's pressure) with `memory.max` above it. Rejected for now: two numbers to explain for little gain without shedding behind it.
@@ -28,5 +34,6 @@ Open-source workerd enforces no CPU, heap or request-body limit: every isolate g
 ## Consequences
 
 - An App on an automatic share is killed at that share where celld would have shed its coldest cells, so a host whose Apps grow needs explicit `memoryMb` or a larger budget.
+- A Worker may have started, and acted on part of a body without a length, when that body passes the limit. It must treat a failed read as no body, as for any client that disconnects. A Worker that re-wraps the body in a stream of its own for another service loses the failure on that hop.
 - Limits are Linux-only; macOS development and the test harness run `limits.mode` `none`.
 - celld's `idleEvictSeconds`, `maxResidentCells` and `ltxRetentionSeconds` have no workerd meaning and are refused.
