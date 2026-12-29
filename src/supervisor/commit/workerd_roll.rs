@@ -80,12 +80,12 @@ impl Supervisor {
             app::log_warnings(&warnings);
             next.app = app;
         }
+        let settings_roll = matches!(&change, RollChange::Settings(_));
         let mut loaded = LoadedArtifacts::new();
         let artifacts = self
-            .load_workerd_workers(name, &commit, &mut loaded)
+            .load_workerd_workers(name, &commit, !settings_roll, &mut loaded)
             .await?;
         let after = inputs(name, &commit, &artifacts)?;
-        let settings_roll = matches!(&change, RollChange::Settings(_));
         let migrations = if settings_roll {
             Vec::new()
         } else {
@@ -110,7 +110,7 @@ impl Supervisor {
             (None, false)
         } else if let Some(previous) = &fallback.deployed {
             let previous_artifacts = self
-                .load_workerd_workers(name, previous, &mut loaded)
+                .load_workerd_workers(name, previous, false, &mut loaded)
                 .await?;
             let before = inputs(name, previous, &previous_artifacts)?;
             let previous_classes =

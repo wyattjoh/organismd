@@ -14,9 +14,13 @@ const MAX_PUBLIC_HOSTNAMES: usize = 64;
 const MAX_TAGS_PER_SERVICE: usize = 16;
 /// The names and values of a Commit's vars, times its Workers.
 const MAX_EXPANDED_VARS_BYTES: usize = 8 * 1024 * 1024;
+/// A Commit's Artifacts as they are stored, each once for every Worker that
+/// names it: the App Config embeds each Worker's modules on their own.
+const MAX_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
 
 /// Refuses a requested `commit` over a limit, naming the field and the limit.
-/// It only counts, so it comes before every other check.
+/// It only counts, so it comes before every other check. The Artifacts are
+/// left to [`check_artifacts`], as they are read.
 pub(super) fn check(commit: &Deployed) -> Result<(), Error> {
     let workers = &commit.workers;
     // Before the Worker count, which would otherwise always refuse first.
@@ -53,6 +57,17 @@ pub(super) fn check(commit: &Deployed) -> Result<(), Error> {
         return Err(Error::Invalid(format!(
             "vars: a Commit takes at most {MAX_EXPANDED_VARS_BYTES} bytes of vars counted once for each of its Workers, not {expanded} ({vars} bytes for each of {} Workers)",
             workers.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a requested Commit whose first Workers' Artifacts, already `bytes`
+/// long together, are over the limit.
+pub(super) fn check_artifacts(bytes: usize) -> Result<(), Error> {
+    if bytes > MAX_ARTIFACT_BYTES {
+        return Err(Error::Invalid(format!(
+            "workers[].artifact: a Commit takes at most {MAX_ARTIFACT_BYTES} bytes of Artifacts, counted once for each Worker that names one"
         )));
     }
     Ok(())

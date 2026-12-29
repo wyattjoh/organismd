@@ -962,6 +962,71 @@ fn an_app_over_the_commit_limits_restores_and_rolls() {
     assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
 }
 
+const MAX_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Stages `artifact` with its D1 migration padded until organismd stores it
+/// in `bytes`, and returns its id. A migration isn't part of the App Config,
+/// so an Instance starts on it fast.
+fn stage_of(daemon: &Daemon, bucket: &TestBucket, artifact: &Value, bytes: usize) -> String {
+    let padded = |pad: usize| {
+        let mut artifact = artifact.clone();
+        artifact["d1Migrations"][0]["content"] = format!("--{}", "x".repeat(pad)).into();
+        daemon.stage(artifact)
+    };
+    let stored = |id: &str| {
+        let key = format!("_organism/artifacts/{id}.json");
+        bucket.get_bytes(&key).expect("the staged Artifact").len()
+    };
+    let id = padded(bytes - stored(&padded(0)));
+    assert_eq!(stored(&id), bytes);
+    id
+}
+
+#[test]
+fn a_commits_artifacts_are_bounded_once_for_each_worker() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let id = daemon.stage(greeter("hello"));
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(repeated(&id, 1)));
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+
+    // Refused for its service binding only once every Artifact is read, so
+    // the refusal shows that a Commit at the limit gets past it.
+    let each = MAX_ARTIFACT_BYTES / 32;
+    let mut unbound = sized(1, 1, 0, 0);
+    unbound["config"]["services"] = json!([{ "binding": "OUT", "service": "elsewhere" }]);
+    let full = stage_of(&daemon, &bucket, &unbound, each);
+    let more = stage_of(&daemon, &bucket, &unbound, each + 1);
+    let mut past = repeated(&full, 32);
+    past["workers"][31]["artifact"] = more.into();
+    for (request, error) in [
+        (repeated(&full, 32), "which this Commit doesn't deploy"),
+        (
+            past,
+            "workers[].artifact: a Commit takes at most 268435456 bytes of Artifacts",
+        ),
+    ] {
+        let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+        assert_eq!(status, 400, "{body}");
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains(error), "{error} -> {body}");
+    }
+
+    // An App that committed more before the limit restores and Rolls.
+    let over = repeated(&stage_of(&daemon, &bucket, &sized(1, 1, 0, 0), each), 33);
+    daemon.stop();
+    record_commit(&bucket, over.clone());
+    let daemon = harness.daemon(&bucket);
+    daemon.wait_restored();
+    assert_eq!(daemon.app_get("shop", "/"), (200, "sized".to_string()));
+    let (status, body) = daemon.request("PATCH", "/apps/shop", Some(json!({ "memoryMb": 512 })));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(over));
+    assert_eq!(status, 400, "{body}");
+}
+
 /// How long the API may take to answer while oversized Commits are refused.
 /// Decoding a body of the largest size takes a debug build a while.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);

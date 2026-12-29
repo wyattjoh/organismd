@@ -186,7 +186,7 @@ impl Supervisor {
             biased;
             _ = self.cleanup_stop.cancelled() => return Err(Error::Conflict("organismd is stopping".into())),
             _ = self.bucket.fence().cancelled() => return Err(Error::Conflict("organismd no longer holds the Bucket lease".into())),
-            artifacts = self.load_workerd_workers(name, deployed, &mut loaded) => artifacts?,
+            artifacts = self.load_workerd_workers(name, deployed, false, &mut loaded) => artifacts?,
         };
         drop(loaded);
         let secrets = self.load_workerd_secrets(&fallback).await?;

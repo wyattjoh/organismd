@@ -425,9 +425,9 @@ pub struct CommittedWorkers {
     pub workers: Vec<(WorkerView, Arc<serde_json::Map<String, Value>>)>,
 }
 
-/// The Artifacts one operation has read, by id, so each is read and held
-/// once however many Workers name it.
-type LoadedArtifacts = HashMap<String, Arc<Artifact>>;
+/// The Artifacts one operation has read, by id, each with the bytes it is
+/// stored in, so each is read and held once however many Workers name it.
+type LoadedArtifacts = HashMap<String, (Arc<Artifact>, usize)>;
 
 /// `artifacts`, one per Worker, each distinct one changed once by `change`
 /// and still shared by the Workers that share it. `change` also gets the
@@ -525,11 +525,14 @@ impl Supervisor {
 
     /// Load the native Artifacts in Commit order, preflighting routing and
     /// refusing service bindings to Workers outside the Commit. An Artifact
-    /// already in `loaded`, which gains the rest, isn't read again.
+    /// already in `loaded`, which gains the rest, isn't read again. A
+    /// `requested` Commit is refused as soon as its Artifacts are over the
+    /// limit; a recorded one never is.
     async fn load_workerd_workers(
         &self,
         name: &str,
         commit: &Deployed,
+        requested: bool,
         loaded: &mut LoadedArtifacts,
     ) -> Result<Vec<Arc<Artifact>>, Error> {
         worker_access::router_plan(name, commit, self.max_request_body_bytes)?;
@@ -542,15 +545,21 @@ impl Supervisor {
         // name, is reached by another script than its own (REGISTRY-COMPAT (ADR 0013)).
         let alias = (anchor.script.as_deref()).filter(|_| commit.default_script.is_none());
         let mut artifacts = Vec::with_capacity(commit.workers.len());
+        let mut total = 0;
         for worker in &commit.workers {
-            let artifact = match loaded.get(&worker.artifact) {
+            let (artifact, bytes) = match loaded.get(&worker.artifact) {
                 Some(artifact) => artifact.clone(),
                 None => {
-                    let artifact = Arc::new(self.load_artifact(&worker.artifact).await?);
+                    let (artifact, bytes) = self.load_artifact(&worker.artifact).await?;
+                    let artifact = (Arc::new(artifact), bytes);
                     loaded.insert(worker.artifact.clone(), artifact.clone());
                     artifact
                 }
             };
+            total += bytes;
+            if requested {
+                limits::check_artifacts(total)?;
+            }
             artifacts.push(artifact);
         }
         if let Some(script) = alias {
@@ -667,7 +676,7 @@ impl Supervisor {
         id: &str,
     ) -> Result<serde_json::Map<String, Value>, Error> {
         match self.load_artifact(id).await {
-            Ok(staged) => Ok(staged.config),
+            Ok((staged, _)) => Ok(staged.config),
             Err(Error::NotFound(why)) => Err(Error::Internal(anyhow!(
                 "App {name} recorded Artifact {id}, but {why}"
             ))),
@@ -675,7 +684,8 @@ impl Supervisor {
         }
     }
 
-    async fn load_artifact(&self, id: &str) -> Result<Artifact, Error> {
+    /// The staged Artifact `id` and the bytes it is stored in.
+    async fn load_artifact(&self, id: &str) -> Result<(Artifact, usize), Error> {
         let not_staged = || Error::NotFound(format!("Artifact {id} is not staged"));
         if !artifact::valid_id(id) {
             return Err(not_staged());
@@ -688,6 +698,7 @@ impl Supervisor {
             .map_err(Error::Internal)?
             .ok_or_else(not_staged)?;
         serde_json::from_slice(&bytes)
+            .map(|artifact| (artifact, bytes.len()))
             .with_context(|| format!("decode Artifact {id}"))
             .map_err(Error::Internal)
     }

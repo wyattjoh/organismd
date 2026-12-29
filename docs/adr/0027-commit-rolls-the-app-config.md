@@ -24,8 +24,9 @@ One organismd serves every App, so what one Commit costs it is bounded by fixed 
 | `workers[].public.hostnames` | 64 public hostnames across the Commit |
 | `workers[].service.tags` | 16 tags per Service |
 | `vars` | 8 MiB of names and values, counted once for each Worker, since each Worker's Config carries them all |
+| `workers[].artifact` | 256 MiB of Artifacts as stored, counted once for each Worker, since the App Config embeds each Worker's modules on their own |
 
-organismd counts these before it reads any Artifact and refuses a Commit over one with a 400 naming the field and the limit. It reads each distinct Artifact once for a Commit, and Workers naming the same Artifact share it.
+organismd counts all but the last before it reads any Artifact, and the Artifacts as it reads them, before it encodes the App Config. It refuses a Commit over one with a 400 naming the field and the limit. organismd reads each distinct Artifact once for a Commit, and Workers naming the same Artifact share it.
 
 The limits apply to a Commit as it is requested, never to a recorded one. An App committed before them, or over one that a later release lowers, still restores, restarts after a crash and Rolls onto new settings. Only its next Commit must fit.
 
