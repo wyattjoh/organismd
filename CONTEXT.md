@@ -65,7 +65,7 @@ The private Unix socket each Instance holds for organismd's D1, KV and R2 operat
 _Avoid_: operator port, control plane, admin socket
 
 **Sandbox**:
-The Landlock domain each Instance runs in, which confines it to its own data directory, its App's Port block and what every Instance needs.
+The Landlock domain each Instance runs in, which confines it to its own data directory, its own credentials file, its App's Port block and what every Instance needs.
 _Avoid_: jail, container, isolation (for this specifically)
 
 ### Code and deployments

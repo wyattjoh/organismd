@@ -5,6 +5,7 @@
 
 mod harness;
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
@@ -342,6 +343,212 @@ fn a_rotation_replaces_a_running_instances_key_in_place_under_load() {
         view_of(&daemon, "shop")["storageCredentials"],
         json!({ "state": "issued" })
     );
+}
+
+/// The environment variable `key` of the App's running Instance.
+fn instance_env(daemon: &Daemon, app: &str, key: &str) -> String {
+    process_environ(running_instance(daemon, app))
+        .expect("read the Instance's environment")
+        .iter()
+        .find_map(|entry| entry.strip_prefix(&format!("{key}=")).map(str::to_string))
+        .unwrap_or_else(|| panic!("the Instance's environment has no {key}"))
+}
+
+/// A directory outside every Instance's data directory, holding what
+/// organismd writes for an Instance, so a write through a symlink shows.
+struct Outside(tempfile::TempDir);
+
+impl Outside {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("aws-credentials"), "another App's").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self(dir)
+    }
+
+    /// Replaces each of `names` in `data_dir` with a symlink to this
+    /// directory, as the Instance could.
+    fn plant(&self, data_dir: &Path, names: &[&str]) {
+        for name in names {
+            let link = data_dir.join(name);
+            let _ = std::fs::remove_dir_all(&link);
+            std::os::unix::fs::symlink(self.0.path(), &link).unwrap();
+        }
+    }
+
+    fn assert_untouched(&self, when: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let entries: Vec<_> = std::fs::read_dir(self.0.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["aws-credentials"], "{when}");
+        assert_eq!(
+            std::fs::read_to_string(self.0.path().join("aws-credentials")).unwrap(),
+            "another App's",
+            "{when}"
+        );
+        let mode = std::fs::metadata(self.0.path()).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o755, "{when}");
+    }
+}
+
+/// Every directory organismd makes in an Instance's data directory, and
+/// where the credentials file once was.
+const PLANTED: &[&str] = &[
+    "credentials",
+    "assets",
+    "tmp",
+    "durable-objects",
+    "kv",
+    "d1",
+    "queues",
+    "workflows",
+    "cron",
+];
+
+#[test]
+fn a_symlink_in_an_instances_data_directory_redirects_no_write_of_organismds() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let data = tempfile::TempDir::new().unwrap();
+    let identity = identity();
+    let config = || DaemonConfig {
+        data_dir: Some(data.path().to_path_buf()),
+        storage_credentials: prefix_mode(),
+        secrets_identity: Some(identity.clone()),
+        ..DaemonConfig::default()
+    };
+    let outside = Outside::new();
+    let mut daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", writer());
+    let data_dir = PathBuf::from(instance_env(&daemon, "shop", "HOME"));
+
+    // A rotation, which still reaches the running Instance and its R2 proxy.
+    let pid = running_instance(&daemon, "shop");
+    let (old, _, _) = instance_key(&daemon, "shop");
+    outside.plant(&data_dir, &["credentials"]);
+    let (status, body) = daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
+    outside.assert_untouched("rotation");
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_ne!(instance_key(&daemon, "shop").0, old);
+    assert_eq!(running_instance(&daemon, "shop"), pid);
+    assert_eq!(wait_to_serve(&daemon, "shop", "/r2?k=rotated"), "ok");
+    let count =
+        |daemon: &Daemon| -> u64 { wait_to_serve(daemon, "shop", "/do?name=a").parse().unwrap() };
+    let rotated = count(&daemon);
+
+    // A crash restart, which starts the same generation again.
+    outside.plant(&data_dir, PLANTED);
+    harness::signal(pid, libc::SIGKILL);
+    wait_until("the Instance to restart", INSTANCE_TIMEOUT, || {
+        let instance = view_of(&daemon, "shop")["instances"][0].clone();
+        (instance["running"] == true && instance["pid"] != pid).then_some(())
+    });
+    outside.assert_untouched("crash restart");
+    assert_eq!(
+        instance_env(&daemon, "shop", "HOME"),
+        data_dir.display().to_string()
+    );
+    // Its state comes back from the bucket. A request that timed out while
+    // the killed Instance's ownership lapsed may have counted too.
+    let restarted = count(&daemon);
+    assert!(restarted > rotated, "{restarted} after {rotated}");
+
+    // A Roll, onto a generation whose directory an earlier attempt left.
+    let next = data_dir.with_file_name("1");
+    std::fs::create_dir_all(&next).unwrap();
+    outside.plant(&next, PLANTED);
+    daemon.commit_artifact("shop", writer());
+    outside.assert_untouched("Roll");
+    assert_eq!(
+        instance_env(&daemon, "shop", "HOME"),
+        next.display().to_string()
+    );
+
+    // A daemon restart.
+    daemon.stop();
+    outside.plant(&next, PLANTED);
+    let daemon = harness.daemon_with(&bucket, config());
+    running_instance(&daemon, "shop");
+    outside.assert_untouched("daemon restart");
+    assert!(count(&daemon) > restarted);
+    assert_eq!(wait_to_serve(&daemon, "shop", "/r2?k=restarted"), "ok");
+}
+
+#[test]
+fn an_instances_credentials_file_is_outside_its_data_directory_and_goes_with_it() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = daemon(&harness, &bucket, prefix_mode());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
+    let file =
+        |daemon: &Daemon| PathBuf::from(instance_env(daemon, "shop", "AWS_CREDENTIALS_FILE"));
+    let first = file(&daemon);
+    assert!(first.is_file());
+    assert!(
+        !first.starts_with(instance_env(&daemon, "shop", "HOME")),
+        "{}",
+        first.display()
+    );
+
+    // A Roll retires the old generation's file with its data directory.
+    daemon.commit_artifact("shop", greeter("howdy"));
+    let second = file(&daemon);
+    assert_ne!(first, second);
+    assert!(second.is_file());
+    wait_until(
+        "the old credentials to be removed",
+        INSTANCE_TIMEOUT,
+        || (!first.parent().unwrap().exists()).then_some(()),
+    );
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    assert!(!second.exists());
+}
+
+/// organismd once kept the credentials file in the Instance's data
+/// directory; an App it left that way restarts and loses that copy.
+#[test]
+fn an_app_whose_credentials_file_is_in_its_data_directory_restarts() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let data = tempfile::TempDir::new().unwrap();
+    let identity = identity();
+    let config = || DaemonConfig {
+        data_dir: Some(data.path().to_path_buf()),
+        storage_credentials: prefix_mode(),
+        secrets_identity: Some(identity.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", writer());
+    assert_eq!(wait_to_serve(&daemon, "shop", "/do?name=a"), "1");
+    let data_dir = PathBuf::from(instance_env(&daemon, "shop", "HOME"));
+    let now = PathBuf::from(instance_env(&daemon, "shop", "AWS_CREDENTIALS_FILE"));
+    let version = view_of(&daemon, "shop")["version"].clone();
+    daemon.stop();
+
+    let earlier = data_dir.join("credentials/aws-credentials");
+    std::fs::create_dir_all(earlier.parent().unwrap()).unwrap();
+    std::fs::rename(&now, &earlier).unwrap();
+    std::fs::remove_dir_all(data.path().join("apps/shop/credentials")).unwrap();
+
+    let daemon = harness.daemon_with(&bucket, config());
+    let count: u64 = wait_to_serve(&daemon, "shop", "/do?name=a")
+        .parse()
+        .unwrap();
+    assert!(count > 1, "{count}");
+    assert_eq!(wait_to_serve(&daemon, "shop", "/r2?k=upgraded"), "ok");
+    assert_eq!(view_of(&daemon, "shop")["version"], version);
+    assert!(now.is_file());
+    assert!(!earlier.exists());
 }
 
 #[test]

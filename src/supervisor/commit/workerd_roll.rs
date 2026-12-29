@@ -392,7 +392,7 @@ impl Supervisor {
     }
 
     fn remove_workerd_generation(&self, name: &str, generation: u64) {
-        if let Err(error) = crate::supervisor::remove_dir(&self.instance_dir(name, generation)) {
+        if let Err(error) = self.remove_generation(name, generation) {
             eprintln!(
                 "organismd: could not remove App {name}'s retired generation {generation}: {error:#}"
             );

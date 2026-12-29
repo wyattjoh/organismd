@@ -1330,6 +1330,22 @@ impl Supervisor {
         self.app_dir(app).join("nodes").join(generation.to_string())
     }
 
+    /// The directory of that Instance's credentials file, which organismd
+    /// writes for as long as the Instance runs: outside its data directory,
+    /// where the Instance could swap it for a symlink.
+    fn credentials_dir(&self, app: &str, generation: u64) -> PathBuf {
+        self.app_dir(app)
+            .join("credentials")
+            .join(generation.to_string())
+    }
+
+    /// Removes what the App's Instance at `generation`, which no longer runs,
+    /// left on disk. Its state is in the bucket.
+    fn remove_generation(&self, app: &str, generation: u64) -> anyhow::Result<()> {
+        remove_dir(&self.instance_dir(app, generation))?;
+        remove_dir(&self.credentials_dir(app, generation))
+    }
+
     /// The public and operator ports of App `app`'s Instance of `generation`:
     /// its slot of the block `placement` names, while the range still holds
     /// that block, no other App's Instance or record holds it, no reserved port

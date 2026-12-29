@@ -130,7 +130,8 @@ pub struct InstanceSpec {
     pub cgroup: Option<InstanceCgroup>,
 }
 
-/// A rename-rotated workerd AWS credentials file.
+/// A rename-rotated workerd AWS credentials file, in a directory only
+/// organismd writes: these writes follow symlinks.
 #[derive(Clone)]
 pub struct CredentialsFile {
     path: PathBuf,
@@ -260,13 +261,13 @@ impl Instance {
         if data_dir.starts_with(&operator_dir) || operator_dir.starts_with(&data_dir) {
             bail!("Operator socket directory must be outside the Instance data directory");
         }
-        if !spec
+        if spec
             .credentials
             .path()
             .canonicalize()?
             .starts_with(&data_dir)
         {
-            bail!("workerd credentials file must be inside the Instance data directory");
+            bail!("workerd credentials file must be outside the Instance data directory");
         }
         fs::create_dir_all(data_dir.join("tmp"))?;
         let (control, child_control) = control_stream_pair()?;
@@ -709,7 +710,8 @@ mod tests {
     async fn interrupted_config_write_reaps_the_child(fenced: bool) {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");
-        let credentials = CredentialsFile::new(&data_dir, "id", "secret", None).unwrap();
+        let credentials =
+            CredentialsFile::new(&dir.path().join("credentials"), "id", "secret", None).unwrap();
         let program = dir.path().join("hold-stdin");
         fs::write(
             &program,
@@ -1199,7 +1201,13 @@ export class MovedCounter {
         let dir = tempfile::tempdir().unwrap();
         let app = format!("app-{}", std::process::id());
         let data_dir = dir.path().join("node");
-        let credentials = CredentialsFile::new(&data_dir, &access_key, &secret_key, None).unwrap();
+        let credentials = CredentialsFile::new(
+            &dir.path().join("credentials"),
+            &access_key,
+            &secret_key,
+            None,
+        )
+        .unwrap();
         crate::workerd::config::prepare_storage_dirs(&data_dir).unwrap();
         let compiled = app_config_fixture(
             bucket,
@@ -1326,8 +1334,13 @@ export class MovedCounter {
         // Test the reusable update seam without enabling a second daemon Commit.
         // Another Worker must host the existing ID and its value on empty disk.
         let restarted_data_dir = dir.path().join("node-restarted");
-        let restarted_credentials =
-            CredentialsFile::new(&restarted_data_dir, &access_key, &secret_key, None).unwrap();
+        let restarted_credentials = CredentialsFile::new(
+            &dir.path().join("credentials-restarted"),
+            &access_key,
+            &secret_key,
+            None,
+        )
+        .unwrap();
         crate::workerd::config::prepare_storage_dirs(&restarted_data_dir).unwrap();
         let restarted_config = app_config_fixture(
             bucket,

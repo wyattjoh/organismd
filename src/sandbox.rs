@@ -7,8 +7,8 @@
 //! and connect, and the signal and abstract UNIX socket scopes, and allows
 //! only what [`Sandbox`] grants: connecting to any port but `portRange`,
 //! the API's and `public.pingap.listen`'s, binding its own slot's ports and
-//! connecting to the other slot's operator port, its data directory, workerd
-//! and the libraries and host files it reads.
+//! connecting to the other slot's operator port, its data directory, reading
+//! its credentials file, workerd and the libraries and host files it reads.
 //!
 //! What to allow is planned by pure functions ([`connect_ports`],
 //! `Supervisor`'s instance ports, [`path_plan`]); only [`Sandbox::prepare`] and
@@ -270,8 +270,10 @@ pub struct BaseRuleset {
 }
 
 impl BaseRuleset {
-    /// Adds the rules of a workerd Instance with data directory `instance_dir`
-    /// and cluster port `cluster`: its directory, binding that cluster port
+    /// Adds the rules of a workerd Instance with data directory `instance_dir`,
+    /// credentials file in `credentials_dir` and cluster port `cluster`: its
+    /// directory, reading that file (a grant on the directory, since a
+    /// rotation replaces the file by rename), binding that cluster port
     /// and connecting to the other slot's cluster port. An App with a private
     /// API binding may also connect to the authenticated API's bound port.
     /// The child still adds
@@ -284,6 +286,7 @@ impl BaseRuleset {
         self,
         program: &Path,
         instance_dir: &Path,
+        credentials_dir: &Path,
         cluster: u16,
         api_app: Option<&str>,
     ) -> anyhow::Result<Ruleset> {
@@ -298,6 +301,7 @@ impl BaseRuleset {
         std::fs::create_dir_all(&tmp)
             .with_context(|| format!("sandbox: creating {}", tmp.display()))?;
         allow(&self.ruleset, &Grant::new(instance_dir, INSTANCE_DIR))?;
+        allow(&self.ruleset, &Grant::new(credentials_dir, READ))?;
         self.ruleset
             .add_net_port(bind, ACCESS_NET_BIND_TCP)
             .with_context(|| format!("sandbox: allowing cluster bind port {bind}"))?;
@@ -698,6 +702,79 @@ mod tests {
         Sandbox::new(settings(vec![])).unwrap();
         let err = Sandbox::new(settings(vec![dir.path().to_path_buf()])).unwrap_err();
         assert!(err.to_string().contains("overlaps dataDir"), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_instance_reads_its_credentials_but_never_changes_them() {
+        if let Err(error) = check_abi() {
+            assert!(
+                std::env::var("ORGANISM_REQUIRE_SANDBOX").as_deref() != Ok("1"),
+                "{error}"
+            );
+            eprintln!("SKIPPED an_instance_reads_its_credentials_but_never_changes_them: {error}");
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let instance = root.join("data/apps/a/nodes/0");
+        let own = root.join("data/apps/a/credentials/0");
+        let other = root.join("data/apps/b/credentials/0");
+        for path in [&instance, &own, &other] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        for path in [&own, &other] {
+            std::fs::write(path.join("aws-credentials"), "key").unwrap();
+        }
+        let workerd = root.join("workerd");
+        std::fs::write(&workerd, "").unwrap();
+        let sandbox = Sandbox::new(Settings {
+            port_range: RANGE,
+            api_port: None,
+            pingap_port: None,
+            s3_port: None,
+            workerd: workerd.clone(),
+            data_dir: root.join("data"),
+            read_paths: vec![],
+            api_apps: vec![],
+        })
+        .unwrap();
+        let script = r#"
+            set -u
+            fail() { echo "$1"; exit 1; }
+            [ "$(cat "$OWN/aws-credentials")" = key ] || fail "can't read its own"
+            echo x > "$INSTANCE/file" || fail "can't write its data directory"
+            ln -s "$OTHER" "$INSTANCE/link" || fail "can't link in its data directory"
+            if cat "$OTHER/aws-credentials"; then fail "reads another App's"; fi
+            if echo x >> "$OWN/aws-credentials"; then fail "writes"; fi
+            if echo x > "$OWN/new"; then fail "creates"; fi
+            if ln -s "$OTHER" "$OWN/link"; then fail "links"; fi
+            if rm -f "$OWN/aws-credentials"; then fail "removes"; fi
+            if mv "$OWN" "$INSTANCE/moved"; then fail "moves"; fi
+            exit 0
+        "#;
+        let ruleset = sandbox
+            .prepare()
+            .await
+            .unwrap()
+            .for_workerd(&workerd, &instance, &own, RANGE.first + 1, None)
+            .unwrap();
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", script])
+            .env("OWN", &own)
+            .env("OTHER", &other)
+            .env("INSTANCE", &instance)
+            .current_dir(&instance);
+        // SAFETY: the closure makes only syscalls and allocates nothing.
+        unsafe { command.pre_exec(confinement(ruleset)) };
+        let output = command.output().await.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(own.join("aws-credentials")).unwrap(),
+            "key"
+        );
+        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 1);
     }
 
     #[cfg(not(target_os = "linux"))]

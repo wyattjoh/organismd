@@ -12,7 +12,7 @@ use crate::app_config::ClassKeys;
 use crate::artifact::{Artifact, assets};
 use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
-use crate::supervisor::{Placement, check_incarnation, not_found, remove_dir};
+use crate::supervisor::{Placement, check_incarnation, not_found};
 use crate::workerd::config::{
     AppConfigInput, ClassPlan, ClusterSettings, R2Store, ROUTER_SERVICE, SocketBindings,
     WorkerInput, encode_preflighted_app_config, restore_class_plan,
@@ -234,6 +234,11 @@ impl Supervisor {
         let generation = record.generation;
         let (public, cluster, key, ceiling, reservation) =
             self.reserve_workerd_slot(record, same_block).await?;
+        // An earlier Instance of this generation could write anywhere in its
+        // data directory, symlinks included, so organismd follows nothing it
+        // left there.
+        self.remove_generation(app, generation)
+            .map_err(Error::Internal)?;
         let data_dir = self.instance_dir(app, generation);
         fs::create_dir_all(&data_dir).map_err(|error| Error::Internal(error.into()))?;
         let data_dir = data_dir
@@ -245,7 +250,7 @@ impl Supervisor {
             .await
             .map_err(Error::Internal)?;
         let app_credentials = self.app_credentials(app).map_err(Error::Internal)?;
-        let credentials_dir = data_dir.join("credentials");
+        let credentials_dir = self.credentials_dir(app, generation);
         let credentials = CredentialsFile::new(
             &credentials_dir,
             &app_credentials.access_key_id,
@@ -253,6 +258,9 @@ impl Supervisor {
             app_credentials.session_token.as_deref(),
         )
         .map_err(Error::Internal)?;
+        let credentials_dir = credentials_dir
+            .canonicalize()
+            .map_err(|error| Error::Internal(error.into()))?;
         let (endpoint, region) = self.storage.storage_location();
         let fleet = self.fleet_bucket(app);
         let bucket = format!("s3://{fleet}");
@@ -262,7 +270,7 @@ impl Supervisor {
             bucket: store_bucket.to_owned(),
             prefix: app.clone(),
             region: region.to_owned(),
-            credentials_dir,
+            credentials_dir: credentials_dir.clone(),
         };
         let mut bucket_options = vec![
             format!("aws_region={region}"),
@@ -272,8 +280,6 @@ impl Supervisor {
             bucket_options.push(format!("aws_endpoint={endpoint}"));
         }
         let directives = crate::lease::guard(fence, async {
-            // An unpublished attempt may have staged different files in the same slot.
-            remove_dir(&assets_root)?;
             let mut directives = BTreeMap::new();
             for worker in workers
                 .iter()
@@ -335,6 +341,7 @@ impl Supervisor {
                 base.for_workerd(
                     &program,
                     &data_dir,
+                    &credentials_dir,
                     cluster.port(),
                     console_api.map(|_| app.as_str()),
                 )
