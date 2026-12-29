@@ -46,6 +46,7 @@ mod reseal;
 pub mod seal;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -238,11 +239,50 @@ pub struct Stacks {
     sealer: Option<Sealer>,
     /// The reseal pass's progress and rotation report.
     reseal: Arc<Reseal>,
-    leases: Mutex<HashMap<(String, String), Arc<StageLease>>>,
+    leases: Mutex<InUse<(String, String), StageLease>>,
     /// Per stack: held shared by its stage writes and lease acquisitions,
     /// and exclusively by a whole-stack delete through its lease scan and
     /// deletion.
-    gates: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    gates: Mutex<InUse<String, RwLock<()>>>,
+}
+
+/// How many entries an [`InUse`] holds before it first looks for some to drop.
+const SWEEP: usize = 64;
+
+/// What requests naming the same key share, made on its first use. One that
+/// no request holds and that holds nothing itself is dropped again, or each
+/// stack and stage ever named would stay in memory: the bucket has it all.
+struct InUse<K, V> {
+    entries: HashMap<K, Arc<V>>,
+    /// How many entries to reach before looking for some to drop.
+    sweep_at: usize,
+}
+
+impl<K, V> Default for InUse<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            sweep_at: SWEEP,
+        }
+    }
+}
+
+impl<K: Eq + Hash, V> InUse<K, V> {
+    /// The entry of `key`, else a new one of `make`. `keep` tells which
+    /// entries stay though no request holds them.
+    fn get(&mut self, key: K, make: impl FnOnce() -> V, keep: impl Fn(&V) -> bool) -> Arc<V> {
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.sweep_at {
+            // Requests take their hold here, under the map's lock, so an
+            // entry nothing else holds can't gain one meanwhile.
+            self.entries
+                .retain(|_, entry| Arc::strong_count(entry) > 1 || keep(entry));
+            self.sweep_at = SWEEP.max(self.entries.len() * 2);
+        }
+        self.entries
+            .entry(key)
+            .or_insert_with(|| Arc::new(make()))
+            .clone()
+    }
 }
 
 impl Stacks {
@@ -836,6 +876,7 @@ impl Stacks {
             self.leases
                 .lock()
                 .expect("the lease map is never poisoned")
+                .entries
                 .keys()
                 .cloned(),
         );
@@ -1046,20 +1087,22 @@ impl Stacks {
 
     fn stage_lease(&self, stack: &str, stage: &str) -> Arc<StageLease> {
         let mut leases = self.leases.lock().expect("the lease map is never poisoned");
-        leases
-            .entry((stack.to_string(), stage.to_string()))
-            .or_insert_with(|| {
-                Arc::new(StageLease {
-                    transition: tokio::sync::Mutex::new(()),
-                    known: watch::Sender::new(Known::Unloaded),
-                })
-            })
-            .clone()
+        leases.get(
+            (stack.to_string(), stage.to_string()),
+            || StageLease {
+                transition: tokio::sync::Mutex::new(()),
+                known: watch::Sender::new(Known::Unloaded),
+            },
+            |lease| match &*lease.known.borrow() {
+                Known::Held(record, _) => record.remaining().is_some(),
+                Known::Unloaded | Known::Absent => false,
+            },
+        )
     }
 
     fn gate(&self, stack: &str) -> Arc<RwLock<()>> {
         let mut gates = self.gates.lock().expect("the gate map is never poisoned");
-        gates.entry(stack.to_string()).or_default().clone()
+        gates.get(stack.to_string(), RwLock::default, |_| false)
     }
 
     /// organismd's view of the stage's lease, read from the bucket the first
@@ -1797,4 +1840,58 @@ fn digest(token: &str) -> String {
 fn new_token() -> anyhow::Result<String> {
     let bytes = token::random::<32>().context("generate a fresh State or Stack lease nonce")?;
     Ok(token::hex(&bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, Credentials};
+
+    fn stacks() -> Stacks {
+        let config =
+            Config::parse(r#"{ "bucket": "organism", "budget": { "memoryMb": 4096 } }"#).unwrap();
+        let credentials = Credentials {
+            access_key_id: "id".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+        };
+        Stacks::new(Bucket::new(&config, &credentials).unwrap(), None)
+    }
+
+    fn known(expires_at: u64) -> Known {
+        let version = UpdateVersion {
+            e_tag: None,
+            version: None,
+        };
+        let record = LeaseRecord {
+            expires_at,
+            ..LeaseRecord::default()
+        };
+        Known::Held(record, version)
+    }
+
+    #[test]
+    fn a_stage_without_a_live_lease_is_forgotten() {
+        let stacks = stacks();
+        let live = stacks.stage_lease("shop", "live");
+        live.known.send_replace(known(now_ms() + 60_000));
+        let live = Arc::downgrade(&live);
+        // A request still at work on its stage and stack, with no lease yet.
+        let used = stacks.stage_lease("shop", "used");
+        let gate = stacks.gate("shop");
+        for stage in 0..10_000 {
+            let lease = stacks.stage_lease(&format!("stack-{stage}"), "prod");
+            lease.known.send_replace(known(0));
+            stacks.gate(&format!("stack-{stage}"));
+        }
+        assert!(stacks.leases.lock().unwrap().entries.len() < 200);
+        assert!(stacks.gates.lock().unwrap().entries.len() < 200);
+        let kept = |weak: &std::sync::Weak<StageLease>, stage| {
+            weak.upgrade()
+                .is_some_and(|lease| Arc::ptr_eq(&lease, &stacks.stage_lease("shop", stage)))
+        };
+        assert!(kept(&live, "live"));
+        assert!(kept(&Arc::downgrade(&used), "used"));
+        assert!(Arc::ptr_eq(&gate, &stacks.gate("shop")));
+    }
 }
