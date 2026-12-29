@@ -231,7 +231,7 @@ async fn d1_query(
     session
         .d1_request(database, Some(body))
         .await
-        .map(Json)
+        .map(raw_json)
         .into_response()
 }
 
@@ -239,9 +239,14 @@ async fn d1_migrations(
     State(supervisor): State<Arc<Supervisor>>,
     Extension(principal): Extension<Principal>,
     Path((name, database)): Path<(String, String)>,
-) -> Result<Json<serde_json::Value>, supervisor::operator::OperatorError> {
+) -> Result<Response, supervisor::operator::OperatorError> {
     let session = supervisor.operator_session(&name, scope_of(&principal))?;
-    session.d1_request(database, None).await.map(Json)
+    session.d1_request(database, None).await.map(raw_json)
+}
+
+/// A 200 whose body is `json` as it stands.
+fn raw_json(json: Bytes) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], json).into_response()
 }
 
 /// A streamed NDJSON answer that ends once the access of the request it

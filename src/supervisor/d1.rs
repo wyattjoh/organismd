@@ -6,7 +6,8 @@ use anyhow::{Context, anyhow};
 use bytes::Bytes;
 use hyper::{Method, StatusCode};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use serde_json::Value;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use tokio::net::UnixStream;
 
 use super::Error;
@@ -37,7 +38,7 @@ impl Session {
         self,
         database: String,
         body: Option<Bytes>,
-    ) -> Result<Value, OperatorError> {
+    ) -> Result<Bytes, OperatorError> {
         // Once sent, SQL may run even if the HTTP caller disconnects. Keep
         // the Roll lock until the Operator answers or the request is fenced.
         tokio::spawn(async move { self.run(&database, body).await })
@@ -45,7 +46,7 @@ impl Session {
             .map_err(|error| Error::Internal(anyhow!("D1 Operator task failed: {error}")))?
     }
 
-    async fn run(mut self, database: &str, body: Option<Bytes>) -> Result<Value, OperatorError> {
+    async fn run(mut self, database: &str, body: Option<Bytes>) -> Result<Bytes, OperatorError> {
         let writes_sql = body.is_some();
         let request = match body {
             Some(body) => request(
@@ -95,13 +96,15 @@ impl Session {
     }
 }
 
+/// Answers with the JSON of the reply as workerd wrote it, checked to be an
+/// array.
 pub(super) async fn request(
     path: &Path,
     database: &str,
     method: Method,
     operation: &str,
     body: Option<Bytes>,
-) -> Result<Value, QueryError> {
+) -> Result<Bytes, QueryError> {
     let encoded = utf8_percent_encode(database, NON_ALPHANUMERIC);
     let uri = format!("/d1/{encoded}/{operation}");
     let socket = UnixStream::connect(path)
@@ -121,10 +124,19 @@ pub(super) async fn request(
             MAX_REPLY_BYTES / (1024 * 1024)
         ))));
     };
-    decode_reply(database, status, &bytes).map_err(QueryError::Reply)
+    decode_reply(database, status, bytes).map_err(QueryError::Reply)
 }
 
-fn decode_reply(database: &str, status: StatusCode, bytes: &[u8]) -> Result<Value, Error> {
+/// What D1 answers instead of results when it refuses the SQL.
+#[derive(Deserialize)]
+struct Refusal {
+    error: String,
+}
+
+/// Checks a reply without building its values: many small rows take far more
+/// memory as a `serde_json::Value` than as JSON, so the limit on the bytes
+/// would not bound it.
+fn decode_reply(database: &str, status: StatusCode, bytes: Bytes) -> Result<Bytes, Error> {
     if status == StatusCode::NOT_FOUND {
         return Err(Error::NotFound(format!(
             "D1 database {database:?} is not bound by this Commit"
@@ -135,16 +147,70 @@ fn decode_reply(database: &str, status: StatusCode, bytes: &[u8]) -> Result<Valu
             "workerd Operator answered {status}"
         )));
     }
-    let result: Value = serde_json::from_slice(bytes)
+    // Skipping a value does not check that its strings are UTF-8.
+    let text = std::str::from_utf8(&bytes)
         .context("decode D1 reply")
         .map_err(Error::Internal)?;
-    if let Some(error) = result.get("error").and_then(Value::as_str) {
-        return Err(Error::Invalid(format!("D1 database {database:?}: {error}")));
-    }
-    if !result.is_array() {
-        return Err(Error::Internal(anyhow!(
-            "workerd Operator returned no D1 results"
+    if !text.trim_start().starts_with('[') {
+        let refusal: Refusal = serde_json::from_str(text)
+            .context("workerd Operator returned no D1 results")
+            .map_err(Error::Internal)?;
+        return Err(Error::Invalid(format!(
+            "D1 database {database:?}: {}",
+            refusal.error
         )));
     }
-    Ok(result)
+    // `IgnoredAny` has no size, so this allocates nothing per element.
+    serde_json::from_str::<Vec<IgnoredAny>>(text)
+        .context("decode D1 reply")
+        .map_err(Error::Internal)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(reply: impl Into<Bytes>) -> Result<Bytes, Error> {
+        decode_reply("shop-db", StatusCode::OK, reply.into())
+    }
+
+    #[test]
+    fn a_reply_of_many_small_rows_is_passed_on_as_the_bytes_received() {
+        let row = r#"{"b":0,"a":1.50}"#;
+        let rows = vec![row; MAX_REPLY_BYTES / (row.len() + 1) - 4].join(",");
+        let reply = Bytes::from(format!(r#"[{{"success":true,"results":[{rows}]}}]"#));
+        assert!(reply.len() <= MAX_REPLY_BYTES);
+        let decoded = decode(reply.clone()).ok().expect("a reply");
+        // The same buffer, not a copy or a second serialization.
+        assert_eq!(decoded.as_ptr(), reply.as_ptr());
+        assert_eq!(decoded.len(), reply.len());
+    }
+
+    #[test]
+    fn a_refusal_from_d1_is_reported_with_its_error() {
+        let Err(Error::Invalid(message)) = decode(r#"{"success":false,"error":"no such table"}"#)
+        else {
+            panic!("expected a refusal");
+        };
+        assert_eq!(message, r#"D1 database "shop-db": no such table"#);
+    }
+
+    #[test]
+    fn a_reply_that_is_not_a_json_array_is_an_internal_error() {
+        for reply in [
+            &b""[..],
+            b"null",
+            b"{}",
+            br#"{"error":[{}]}"#,
+            br#"[{"success":true}"#,
+            b"[] []",
+            b"[\"\xff\"]",
+        ] {
+            assert!(
+                matches!(decode(reply), Err(Error::Internal(_))),
+                "{reply:?}"
+            );
+        }
+    }
 }

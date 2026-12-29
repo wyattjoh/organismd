@@ -1,11 +1,15 @@
 //! The ordered, per-database migration plan for a native Commit (ADR 0020).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, ensure};
+use bytes::Bytes;
 use hyper::Method;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
 
@@ -18,6 +22,26 @@ pub(super) struct Database {
     table: String,
     script: String,
     files: Vec<(u64, String, String)>,
+}
+
+/// One statement's result in a D1 reply. The reply is the Instance's, so only
+/// what the migrations need is read from it, never a whole `Value`.
+#[derive(Deserialize)]
+struct Statement {
+    success: bool,
+}
+
+/// The result of listing the tracking table.
+#[derive(Deserialize)]
+struct History<'a> {
+    #[serde(borrow)]
+    results: Vec<Applied<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Applied<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
 }
 
 pub(super) fn plan(workers: &[WorkerInput<'_>]) -> Result<Vec<Database>, Error> {
@@ -83,16 +107,13 @@ pub(super) async fn apply(
 async fn apply_database(socket: &Path, db: &Database, deadline: Instant) -> anyhow::Result<()> {
     // Keep organismd's column definitions and filename keys unchanged (ADR 0020).
     let table = &db.table;
-    let results = query(socket, &db.identity, deadline, json!([
+    let reply = query(socket, &db.identity, deadline, json!([
         {"sql": format!("CREATE TABLE IF NOT EXISTS \"{table}\" (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);")},
         {"sql": format!("SELECT name FROM \"{table}\"")},
     ])).await.context("read migration history")?;
-    let applied = results[1]["results"]
-        .as_array()
-        .context("missing applied names")?
-        .iter()
-        .map(|row| row["name"].as_str().context("invalid applied name"))
-        .collect::<anyhow::Result<BTreeSet<_>>>()?;
+    let (_, history): (IgnoredAny, History) =
+        serde_json::from_slice(&reply).context("read applied names")?;
+    let applied: BTreeSet<&str> = history.results.iter().map(|row| &*row.name).collect();
     for (_, name, sql) in db
         .files
         .iter()
@@ -124,12 +145,12 @@ async fn query(
     database: &str,
     deadline: Instant,
     batch: Value,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<Bytes> {
     ensure!(
         Instant::now() < deadline,
         "migration timed out before sending the query"
     );
-    let response = timeout_at(
+    let reply = timeout_at(
         deadline,
         crate::supervisor::d1::request(
             socket,
@@ -144,11 +165,11 @@ async fn query(
     .map_err(|error| anyhow!("{}", error.into_error().message()))?;
     // workerd omits empty and comment-only statements from its results. A
     // migration consisting only of comments still records its tracking row.
+    let statements: Vec<Statement> =
+        serde_json::from_slice(&reply).context("D1 did not acknowledge the query batch")?;
     ensure!(
-        response.as_array().is_some_and(
-            |rows| !rows.is_empty() && rows.iter().all(|result| result["success"] == true)
-        ),
+        !statements.is_empty() && statements.iter().all(|statement| statement.success),
         "D1 did not acknowledge the query batch"
     );
-    Ok(response)
+    Ok(reply)
 }

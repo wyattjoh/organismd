@@ -515,6 +515,16 @@ fn an_oversized_d1_reply_is_refused_and_the_app_keeps_serving() {
     assert_eq!(rows.len(), 5);
     assert_eq!(rows[4]["text"], "\u{1}".repeat(1024 * 1024));
 
+    // So does one of many small rows.
+    let (status, body) = query(json!({ "sql":
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200000) \
+         SELECT n AS b, 0 AS a FROM c"
+    }));
+    assert_eq!(status, 200, "{}", daemon.logs());
+    let rows = body[0]["results"].as_array().expect("results");
+    assert_eq!(rows.len(), 200_000);
+    assert_eq!(rows[199_999], json!({ "b": 200_000, "a": 0 }));
+
     let (status, body) = query(escaped_rows(6));
     assert_eq!(status, 400, "{}", daemon.logs());
     let error = body["error"].as_str().expect("an error");
