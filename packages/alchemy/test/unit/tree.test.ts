@@ -1,13 +1,9 @@
 import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 
-// Only these may name the forge: Renovate runs on it, and past releases link to it.
+// Only these may name the forge: Renovate runs on it, and this test looks for it.
 const forge = "git.trex-neon.ts.net";
-const forgeFiles = [
-  ".forgejo/workflows/renovate.yml",
-  "packages/alchemy/CHANGELOG.md",
-  "packages/alchemy/test/unit/tree.test.ts",
-];
+const forgeFiles = [".forgejo/workflows/renovate.yml", "packages/alchemy/test/unit/tree.test.ts"];
 const placeholderTailnets = ["example", "fake-tailnet", "tailnet", "tailnet-1234", "your-tailnet"];
 
 test("tracked files name no real tailnet host or Tailscale node ID", async () => {
