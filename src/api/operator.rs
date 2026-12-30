@@ -134,11 +134,7 @@ pub(super) async fn forward(
 
 /// The whole of `body` and its length, refused past `limit`, as soon as a
 /// declared `length` is.
-async fn upload(
-    mut body: Body,
-    length: Option<u64>,
-    limit: usize,
-) -> Result<(u64, Body), UploadError> {
+async fn upload(body: Body, length: Option<u64>, limit: usize) -> Result<(u64, Body), UploadError> {
     let limit = limit as u64;
     if length.is_some_and(|length| length > limit) {
         return Err(UploadError::TooLarge);
@@ -148,9 +144,16 @@ async fn upload(
     // the Instance. R2 needs an exact length too. Stage the body, whether it
     // declares its length (which hyper holds it to) or not, in an anonymous
     // file, never in RAM: it goes with the request.
-    let mut file = tempfile::tempfile()
-        .map(tokio::fs::File::from_std)
-        .map_err(UploadError::Stage)?;
+    let file = tempfile::tempfile().map_err(UploadError::Stage)?;
+    stage(body, tokio::fs::File::from_std(file), limit).await
+}
+
+/// [`upload`]'s body once `file` holds all of it.
+async fn stage(
+    mut body: Body,
+    mut file: tokio::fs::File,
+    limit: u64,
+) -> Result<(u64, Body), UploadError> {
     let mut length = 0;
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| UploadError::Incomplete)?;
@@ -163,6 +166,9 @@ async fn upload(
             length += count;
         }
     }
+    // The last write's failure shows only here: a rewind would lose it, and a
+    // short body forwarded under its whole length reaps the Instance.
+    file.flush().await.map_err(UploadError::Stage)?;
     file.rewind().await.map_err(UploadError::Stage)?;
     Ok((length, crate::http::reader_body(file)))
 }
@@ -188,5 +194,20 @@ impl IntoResponse for UploadError {
             )
             .into_response(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_body_whose_last_write_fails_is_never_forwarded() {
+        // Opened for reading only, it takes no bytes, as on a full disk. A
+        // tokio file reports a failed write only on the call after it.
+        let path = tempfile::NamedTempFile::new().unwrap();
+        let file = tokio::fs::File::open(path.path()).await.unwrap();
+        let staged = stage(Body::from("the whole body"), file, 1024).await;
+        assert!(matches!(staged, Err(UploadError::Stage(_))));
     }
 }
