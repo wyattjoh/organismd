@@ -17,45 +17,47 @@ set -euo pipefail
 
 RUST_SHARDS=3
 STACKS_SHARDS=3
-RUST_SHARD_1=(workerd_activation registry_lease public stack_lease_apps supervision app_management static_assets containers app_cli events harness_smoke state_read_bench)
-RUST_SHARD_2=(tailscale daemon_apps status remote_api)
-RUST_SHARD_3=(state_service commit_race storage_credentials commit sandbox api_scopes logs d1_migrations token_revocation)
+RUST_SHARD_1=(public storage_credentials state_service daemon_apps)
+RUST_SHARD_2=(workerd_activation registry_lease supervision d1_migrations state_seal events harness_smoke static_assets app_cli)
+RUST_SHARD_3=(tailscale status commit token_revocation stack_lease_apps state_read_bench commit_race api_scopes logs workerd_r2 app_management sandbox remote_api)
 STACKS_SHARD_1=(
   test/stack/queues.test.ts
-  test/stack/state.test.ts
-  test/stack/secrets.test.ts
-  test/stack/adopt.test.ts
-  test/stack/ownership.test.ts
   test/stack/recovery.test.ts
   test/stack/warnings.test.ts
-  test/stack/retire.test.ts
+  test/stack/websockets.test.ts
+  test/stack/worker-access.test.ts
+  test/stack/bindings.test.ts
+  test/stack/workflows.test.ts
+  test/stack/secrets.test.ts
+  test/stack/assets.test.ts
   test/stack/d1.test.ts
 )
 STACKS_SHARD_2=(
-  test/stack/member-bindings.test.ts
-  test/stack/bindings.test.ts
-  test/stack/component.test.ts
-  test/stack/assets-only.test.ts
-  test/stack/vite.test.ts
+  test/stack/app-members.test.ts
   test/stack/tailscale.test.ts
   test/stack/astro.test.ts
+  test/stack/containers.test.ts
+  test/stack/worker.test.ts
+  test/stack/component.test.ts
+  test/stack/vite.test.ts
+  test/stack/ownership.test.ts
+  test/stack/public.test.ts
 )
 STACKS_SHARD_3=(
-  test/stack/worker.test.ts
-  test/stack/app.test.ts
-  test/stack/public.test.ts
+  test/stack/retire.test.ts
+  test/stack/member-bindings.test.ts
+  test/stack/state.test.ts
+  test/stack/effect-ui.test.ts
   test/stack/roots.test.ts
-  test/stack/app-members.test.ts
-  test/stack/containers.test.ts
-  test/stack/assets.test.ts
-  test/stack/console.test.ts
-  test/stack/replacement.test.ts
-  test/stack/websockets.test.ts
   test/stack/plain.test.ts
+  test/stack/assets-only.test.ts
+  test/stack/console.test.ts
+  test/stack/app.test.ts
+  test/stack/domain.test.ts
   test/stack/roll.test.ts
   test/stack/scopes.test.ts
-  test/stack/workflows.test.ts
-  test/stack/domain.test.ts
+  test/stack/adopt.test.ts
+  test/stack/replacement.test.ts
 )
 
 contains() {
@@ -129,6 +131,20 @@ rust_test_args() {
 # Prints the stack files of a shard: the scope's list when narrowed.
 stack_test_files() {
   if scoped; then printf '%s\n' "${ORGANISM_SCOPE_STACK_FILES-}"; else stack_files "$1"; fi
+}
+
+# Runs the Rust test binaries of a shard; a narrowed shard may have none.
+run_rust() {
+  local tests
+  tests=" $(rust_test_args "$1") "
+  # Verify workerd before the legacy App test binaries, which can still fail on
+  # legacy expectations. Keep all selected binaries required.
+  if [[ "$tests" == *" --test workerd_activation "* ]]; then
+    cargo test --test workerd_activation
+    tests=${tests/ --test workerd_activation / }
+  fi
+  # shellcheck disable=SC2086
+  [[ -z "${tests// /}" ]] || cargo test $tests
 }
 
 # Runs the Alchemy stack files of a shard; a narrowed shard may have none.
@@ -208,27 +224,14 @@ main() {
   local shard=$1
   wait_for_seaweedfs
   case "$shard" in
-    rust-1)
-      local tests
-      cargo fmt --check
-      cargo clippy --all-targets -- -D warnings
-      cargo test --bins
-      run_workerd_fixture
-      tests=" $(rust_test_args 1) "
-      # Verify workerd before the legacy App test binaries, which can still
-      # fail on legacy expectations. Keep all selected binaries required.
-      if [[ "$tests" == *" --test workerd_activation "* ]]; then
-        cargo test --test workerd_activation
-        tests=${tests/ --test workerd_activation / }
+    rust-1 | rust-2 | rust-3)
+      if [[ "$shard" == rust-1 ]]; then
+        cargo fmt --check
+        cargo clippy --all-targets -- -D warnings
+        cargo test --bins
+        run_workerd_fixture
       fi
-      # shellcheck disable=SC2086
-      [[ -z "${tests// /}" ]] || cargo test $tests
-      ;;
-    rust-2 | rust-3)
-      local tests
-      tests=$(rust_test_args "${shard#rust-}")
-      # shellcheck disable=SC2086
-      [[ -z "$tests" ]] || cargo test $tests
+      run_rust "${shard#rust-}"
       # tools/ changes always run every shard, so a narrowed run skips the tool.
       if [[ "$shard" == rust-3 ]] && ! scoped; then run_migrate_tool; fi
       ;;
