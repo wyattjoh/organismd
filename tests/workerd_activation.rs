@@ -2301,7 +2301,7 @@ fn mixed_roll_rechecks_budget_after_another_apps_patch() {
         DaemonConfig {
             endpoint: Some(proxy.endpoint.clone()),
             budget_memory_mb: Some(2048),
-            // Away from the other tests' daemons, one of which could take the
+            // Away from other tests' Instances, one of which could hold the
             // candidate's slot: a 409 too, before the budget is checked again.
             port_range: Some((first, first + 7)),
             ..DaemonConfig::default()
