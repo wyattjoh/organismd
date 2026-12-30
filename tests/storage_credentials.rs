@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, Harness, KeyAccess, TestBucket, counter, greeter, process_environ,
+    Daemon, DaemonConfig, Harness, KeyAccess, Proxy, TestBucket, counter, greeter, process_environ,
     try_http_get, wait_until,
 };
 use serde_json::{Value, json};
@@ -78,6 +78,19 @@ fn daemon(harness: &Harness, bucket: &TestBucket, storage: Option<Value>) -> Dae
     )
 }
 
+/// A daemon in `prefix` mode that reaches the store through `proxy`.
+fn proxied_prefix(harness: &Harness, bucket: &TestBucket, proxy: &Proxy) -> Daemon {
+    harness.daemon_with(
+        bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            storage_credentials: prefix_mode(),
+            secrets_identity: Some(identity()),
+            ..DaemonConfig::default()
+        },
+    )
+}
+
 #[test]
 fn each_apps_node_holds_a_key_that_reaches_only_its_own_prefix() {
     let harness = Harness::start();
@@ -134,15 +147,7 @@ fn a_deleted_apps_key_is_revoked_once_the_store_answers_again() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
-    let daemon = harness.daemon_with(
-        &bucket,
-        DaemonConfig {
-            endpoint: Some(proxy.endpoint.clone()),
-            storage_credentials: prefix_mode(),
-            secrets_identity: Some(identity()),
-            ..DaemonConfig::default()
-        },
-    );
+    let daemon = proxied_prefix(&harness, &bucket, &proxy);
     daemon.create_app("shop");
     daemon.commit_artifact("shop", greeter("hello"));
     let (access, secret, _) = instance_key(&daemon, "shop");
@@ -206,15 +211,7 @@ fn nothing_a_deleted_apps_key_writes_during_the_delete_outlives_it() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
-    let daemon = harness.daemon_with(
-        &bucket,
-        DaemonConfig {
-            endpoint: Some(proxy.endpoint.clone()),
-            storage_credentials: prefix_mode(),
-            secrets_identity: Some(identity()),
-            ..DaemonConfig::default()
-        },
-    );
+    let daemon = proxied_prefix(&harness, &bucket, &proxy);
     daemon.create_app("shop");
     daemon.commit_artifact("shop", greeter("hello"));
     let (access, secret, _) = instance_key(&daemon, "shop");
@@ -240,15 +237,7 @@ fn a_prefix_is_emptied_only_once_the_store_refuses_the_revoked_key() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
-    let daemon = harness.daemon_with(
-        &bucket,
-        DaemonConfig {
-            endpoint: Some(proxy.endpoint.clone()),
-            storage_credentials: prefix_mode(),
-            secrets_identity: Some(identity()),
-            ..DaemonConfig::default()
-        },
-    );
+    let daemon = proxied_prefix(&harness, &bucket, &proxy);
     daemon.create_app("shop");
     daemon.commit_artifact("shop", greeter("hello"));
     let (access, secret, _) = instance_key(&daemon, "shop");
@@ -290,15 +279,7 @@ fn a_prefix_is_emptied_only_once_the_store_refuses_a_key_rotated_off() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
-    let daemon = harness.daemon_with(
-        &bucket,
-        DaemonConfig {
-            endpoint: Some(proxy.endpoint.clone()),
-            storage_credentials: prefix_mode(),
-            secrets_identity: Some(identity()),
-            ..DaemonConfig::default()
-        },
-    );
+    let daemon = proxied_prefix(&harness, &bucket, &proxy);
     daemon.create_app("shop");
     daemon.commit_artifact("shop", greeter("hello"));
     let (access, secret, _) = instance_key(&daemon, "shop");
@@ -926,15 +907,7 @@ fn a_second_rotation_never_leaks_the_key_a_failed_first_one_left_live() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
-    let daemon = harness.daemon_with(
-        &bucket,
-        DaemonConfig {
-            endpoint: Some(proxy.endpoint.clone()),
-            storage_credentials: prefix_mode(),
-            secrets_identity: Some(identity()),
-            ..DaemonConfig::default()
-        },
-    );
+    let daemon = proxied_prefix(&harness, &bucket, &proxy);
     daemon.create_app("shop");
     daemon.commit_artifact("shop", writer());
     let (first, first_secret, _) = instance_key(&daemon, "shop");
@@ -991,15 +964,7 @@ fn a_rotation_waiting_behind_a_takeover_is_refused() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
-    let daemon = harness.daemon_with(
-        &bucket,
-        DaemonConfig {
-            endpoint: Some(proxy.endpoint.clone()),
-            storage_credentials: prefix_mode(),
-            secrets_identity: Some(identity()),
-            ..DaemonConfig::default()
-        },
-    );
+    let daemon = proxied_prefix(&harness, &bucket, &proxy);
     // One request under a Stack lease of the stage `stage`.
     let leased = |stage: &str, token: &str, method: &str, path: &str, body| {
         daemon.request_with(
@@ -1245,15 +1210,7 @@ fn an_app_whose_key_fails_the_probe_is_not_committed() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
-    let daemon = harness.daemon_with(
-        &bucket,
-        DaemonConfig {
-            endpoint: Some(proxy.endpoint.clone()),
-            storage_credentials: prefix_mode(),
-            secrets_identity: Some(identity()),
-            ..DaemonConfig::default()
-        },
-    );
+    let daemon = proxied_prefix(&harness, &bucket, &proxy);
     // An App's credentials are issued with its first Commit, and its own key
     // can't write its own Prefix.
     daemon.create_app("shop");
