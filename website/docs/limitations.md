@@ -20,7 +20,7 @@ You also need to look after a Linux host, a bucket and their backups.
 
 ## Performance and scale
 
-- **An app's size is limited.** It holds at most 64 workers and 256 MiB of built code, among [other limits](/docs/deploys#size-limits).
+- **An app's size is limited.** It holds at most 64 workers and 256 MiB of built code, configuration and D1 migrations, among [other limits](/docs/deploys#size-limits).
 - **An app doesn't scale out.** It can't spread across processes or hosts. Each Durable Object, KV namespace and D1 database is handled by one object, which limits its throughput.
 - **There is no edge.** Requests go to your host wherever the user is. There is no built-in CDN, and the Cache API has no cache behind it.
 - **CPU time isn't limited.** A busy loop in one app can take CPU time from the others.

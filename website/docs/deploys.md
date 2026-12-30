@@ -65,7 +65,7 @@ Organism refuses a deploy that is over one of these fixed limits, and names the 
 | Public hostnames | 64 |
 | Tailscale tags on one service | 16 |
 | Plain variables, names and values | 8 MiB, counted once for each worker |
-| Built code of all workers | 256 MiB as stored, counted once for each worker |
+| Built code, configuration and D1 migrations of all workers | 256 MiB as stored, counted once for each worker |
 
 | For one worker | Limit |
 | --- | --- |
