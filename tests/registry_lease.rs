@@ -885,11 +885,54 @@ fn a_restarted_daemon_finishes_an_interrupted_delete() {
     bucket.put("shop/leftover", "data");
 
     let second = harness.daemon(&bucket);
-    let (status, _) = second.request("GET", "/apps/shop", None);
-    assert_eq!(status, 404, "{}", second.logs());
+    wait_until("the interrupted delete to finish", INSTANCE_TIMEOUT, || {
+        (second.request("GET", "/apps/shop", None).0 == 404).then_some(())
+    });
     assert!(bucket.keys("shop").is_empty());
     assert_deleted(&bucket, "shop");
     assert!(process_alive(running_instance(&second, "blog")));
+}
+
+#[test]
+fn a_restart_with_a_slow_unfinished_delete_serves_other_apps_and_the_api_at_once() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    // The Registry lists shop, the App being deleted, before web.
+    daemon.create_app("shop");
+    daemon.create_app("web");
+    daemon.commit_artifact("web", greeter("hello"));
+    bucket.put("shop/leftover", "data");
+    // Fault only the App Prefix listing, which no other step sends.
+    let listing = "?list-type=2&prefix=shop%2F HTTP/1.1";
+    proxy.refuse_matching(Some(listing));
+    assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
+    daemon.stop();
+    proxy.refuse_matching(None);
+
+    proxy.hold_matching(listing);
+    let daemon = harness.daemon_with(&bucket, config());
+    assert_eq!(daemon.app_get("web", "/"), (200, "hello".to_string()));
+    wait_until("the delete to reach the store", INSTANCE_TIMEOUT, || {
+        proxy.holding().then_some(())
+    });
+    let (status, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!((status, &app["deleting"]), (200, &json!(true)), "{app}");
+    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "shop" })));
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(bucket.get("shop/leftover").as_deref(), Some("data"));
+
+    proxy.forward_held();
+    wait_until("the delete to finish", INSTANCE_TIMEOUT, || {
+        (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(())
+    });
+    assert!(bucket.keys("shop").is_empty());
+    assert_deleted(&bucket, "shop");
 }
 
 /// A failed cleanup must keep its durable tombstone, including after restore.

@@ -628,10 +628,11 @@ impl Supervisor {
         }
     }
 
-    /// Starts the Instances of every App the Registry holds, and finishes the
-    /// delete of every App whose record is a tombstone. An App that fails to
-    /// start is reported and skipped; it stays in the Registry. Stops once
-    /// the Bucket lease's fence fires.
+    /// Starts the Instances of every App the Registry holds, then leaves the
+    /// delete of every App whose record is a tombstone to finish in the
+    /// background, since a slow store can hold one up for minutes. An App that
+    /// fails to start is reported and skipped; it stays in the Registry. Stops
+    /// once the Bucket lease's fence fires.
     pub async fn restore(self: &Arc<Self>, mut records: Vec<Record>) {
         // New Apps number above every restored one, deleted ones included,
         // so no incarnation number is ever reused.
@@ -654,27 +655,13 @@ impl Supervisor {
                 eprintln!("organismd: the restored Apps don't fit the host budget: {error}");
             }
         }
-        for record in records {
+        let (unfinished, live): (Vec<_>, Vec<_>) =
+            records.into_iter().partition(|record| record.deleting);
+        for record in live {
             if self.registry.fence().is_cancelled() {
                 return;
             }
             let name = record.app.name.clone();
-            if record.deleting {
-                self.apps
-                    .lock()
-                    .unwrap()
-                    .get_mut(&name)
-                    .expect("tracked")
-                    .deletion = Deletion::Active;
-                match self.finish_delete(&record).await {
-                    Ok(()) => {
-                        self.apps.lock().unwrap().remove(&name);
-                        println!("organismd: finished deleting App {name}");
-                    }
-                    Err(error) => self.schedule_cleanup(&name, record.created, &error),
-                }
-                continue;
-            }
             // Never guess that a legacy record was migrated, and never start
             // a legacy runtime's record through workerd.
             if !record.is_workerd() {
@@ -692,6 +679,10 @@ impl Supervisor {
             }
         }
         self.publish_services();
+        for record in unfinished {
+            // The generation a restored App's entry starts at.
+            self.retry_cleanup(record.app.name, record.created, 0, Instant::now());
+        }
     }
 
     /// Writes the App's Registry record, under the request's Stack lease
@@ -1154,8 +1145,19 @@ impl Supervisor {
                 error.message()
             );
         }
+        self.retry_cleanup(name.to_string(), created, generation, deadline);
+    }
+
+    /// Finishes the App's delete at `deadline`, unless another DELETE or a
+    /// later failure has moved its cleanup on from `generation` by then.
+    fn retry_cleanup(
+        self: &Arc<Self>,
+        name: String,
+        created: u64,
+        generation: u64,
+        deadline: Instant,
+    ) {
         let supervisor = self.clone();
-        let name = name.to_string();
         tokio::spawn(async move {
             tokio::select! {
                 () = tokio::time::sleep_until(deadline.into()) => {}
@@ -1182,7 +1184,11 @@ impl Supervisor {
             tokio::select! {
                 _ = supervisor.cleanup_stop.cancelled() => {}
                 _ = supervisor.registry.fence().cancelled() => {}
-                _ = supervisor.delete_incarnation(&name, Authority::default(), created, Some(generation)) => {}
+                deleted = supervisor.delete_incarnation(&name, Authority::default(), created, Some(generation)) => {
+                    if deleted.is_ok() {
+                        println!("organismd: finished deleting App {name}");
+                    }
+                }
             }
         });
     }
