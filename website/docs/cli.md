@@ -85,7 +85,7 @@ organismctl token revoke <id>
 
 ## Data commands
 
-The `d1`, `kv` and `r2` commands go through the app's running process, so they fail while the app is down or in the middle of a deploy. They reach only resources that the app's workers bind. Only one can run against an app at a time; a second is refused with a `409`. Uploads are limited by `operator.maxBodyBytes`, 100 MiB by default.
+The `d1`, `kv` and `r2` commands go through the app's running process, so they fail while the app is down or in the middle of a deploy. They reach only resources that the app's workers bind. Only one can run against an app at a time; a second is refused with a `409`. Uploads are limited by `operator.maxBodyBytes`, 100 MiB by default. The daemon first writes each upload to its `TMPDIR`, `/tmp` by default, so leave room there.
 
 ### d1
 

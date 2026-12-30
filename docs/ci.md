@@ -37,23 +37,21 @@ GitHub already has the older tags, a release for `organism-alchemy-v1.0.0` as re
 
 1. Make the repository public.
 2. Add yourself as a required reviewer of the `npm` environment. GitHub does not offer that for a private repository on this plan.
-3. Set `RELEASES_ENABLED` to `true`, run `release.yml` from `main`, and merge the release pull request it opens.
-4. Publish that version by hand, since a trusted publisher can only be added to an existing package. From a checkout of its tag:
+3. Create the package on npm, since a trusted publisher can only be added to an existing one. Staging it is enough: npm shows a `0.0.0-stage` placeholder, and the staged code stays hidden until someone approves it. From a checkout of `main`, with npm 11.15 or newer:
 
    ```sh
-   bash .github/scripts/npm-release.sh pack organism-alchemy-vX.Y.Z /tmp/organism-release
    npm login
-   npm publish /tmp/organism-release/wyattjoh-organism-alchemy-X.Y.Z.tgz --access public
+   (cd packages/alchemy && bun pm pack --ignore-scripts --destination /tmp/organism-stage)
+   npm stage publish /tmp/organism-stage/wyattjoh-organism-alchemy-X.Y.Z.tgz --access public
    ```
 
-5. When the next version is ready to release, open the package on npmjs.com, then Settings, Trusted publishing, GitHub Actions:
+4. Add the trusted publisher, which asks for two-factor confirmation:
 
-   | Field | Value |
-   | --- | --- |
-   | Organization or user | `wyattjoh` |
-   | Repository | `organismd` |
-   | Workflow filename | `release.yml` |
-   | Environment name | `npm` |
-   | Allowed actions | also allow `npm publish` (new publishers allow only `npm stage publish`) |
+   ```sh
+   npm trust github @wyattjoh/organism-alchemy --repo wyattjoh/organismd \
+     --file release.yml --env npm --allow-publish
+   ```
 
-   Then set `NPM_PUBLISH` to `true`. A new trusted publisher expires unless it publishes within 2 days, and a skipped version does not count. If it expires, delete it and add it again.
+   It expires unless it publishes within 2 days, and a skipped version does not count. If it expires, delete it and add it again.
+5. Set `RELEASES_ENABLED` and `NPM_PUBLISH` to `true`, then merge the open release pull request. GitHub publishes that version.
+6. Reject the staged version, so nobody approves it later: `npm stage list @wyattjoh/organism-alchemy`, then `npm stage reject <stage-id>`.

@@ -19,8 +19,8 @@ bun run deploy --stage prod   # organismd.dev, with your Alchemy profile
 
 ## Deploy from CI
 
-`.forgejo/workflows/website.yml` checks every pull request that touches `website/` or `skills/`. On `main` it also deploys `organismd.dev`, after such a change and after every release, once these are set:
+`.github/workflows/website.yml` checks every pull request that touches `website/` or `skills/`. On `main` it also deploys `organismd.dev`, after such a change and after every release, once these are set:
 
 1. Deploy once from your own machine, which creates Alchemy's state store in the Cloudflare account.
 2. Add the repository secrets `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`.
-3. Set the repository variable `DEPLOY_WEBSITE` to `true`.
+3. Set the repository variables `DEPLOY_WEBSITE` to `true` and `DEPLOY_WEBSITE_FORGE` to `github`.

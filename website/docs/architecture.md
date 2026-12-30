@@ -45,7 +45,7 @@ The bucket is the source of truth, and only one organismd may use it at a time. 
 
 1. The request arrives through a [Tailscale Service](/docs/tailscale), a [public hostname](/docs/public-hostnames), or a proxy that you run. All of them forward to the app's port on `127.0.0.1`.
 2. A small router inside the workerd process picks the worker. It checks for an exact public hostname, then for a worker name as the first label of the host. Otherwise it uses the app's default worker.
-3. The router applies the worker's [access policy](/docs/tailscale#limit-who-can-reach-a-worker), if it has one, and refuses a body over the configured limit.
+3. The router applies the worker's [access policy](/docs/tailscale#limit-who-can-reach-a-worker), if it has one, and enforces the [request size limit](/docs/resources#request-size).
 4. The worker runs. Calls to other workers in the app stay inside the process.
 
 Without Tailscale or a public hostname, an app is reachable only on its loopback port, which can change with each deploy.
