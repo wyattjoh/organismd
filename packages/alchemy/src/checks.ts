@@ -661,12 +661,75 @@ export const consumersOf = (stack: Declared, fqn: string) =>
   );
 
 /**
+ * What identifies the queue `value` names, or `undefined` when that isn't
+ * known: its name, when a literal or its Queue's pinned `name` gives it, else
+ * the resources it reads, since an unpinned name is generated for its Queue
+ * alone.
+ */
+const queueKeyOf = Effect.fn(function* (stack: Declared, value: unknown) {
+  const known = yield* resolveKnown(value);
+  if (typeof known === "string") {
+    return `name ${known}`;
+  }
+  const upstream = Output.isExpr(value) ? Object.keys(Output.upstreamAny(value)).sort() : [];
+  const queue = upstream.length === 1 ? stack.resources[upstream[0]!] : undefined;
+  const pinned =
+    queue?.Type === Cloudflare.Queues.Queue.Type
+      ? yield* resolveKnown(propsOf(queue).name)
+      : undefined;
+  if (typeof pinned === "string") {
+    return `name ${pinned}`;
+  }
+  return upstream.length === 0 ? undefined : upstream.join(",");
+});
+
+/**
+ * What puts messages in each queue of the stack, by {@link queueKeyOf}: the
+ * Workers whose queue bindings send to it, and those whose Consumer
+ * dead-letters into it. `does` words that for a message, after the Worker.
+ */
+const queueSendersOf = Effect.fn(function* (stack: Declared) {
+  const senders = new Map<string, { worker: string; does: string }[]>();
+  const add = (queue: string | undefined, worker: string, does: string) => {
+    if (queue !== undefined) {
+      senders.set(queue, [...(senders.get(queue) ?? []), { worker, does }]);
+    }
+  };
+  for (const resource of Object.values(stack.resources)) {
+    if (resource.Type === Cloudflare.Worker.Type) {
+      for (const item of declaredItemsOf(stack, resource.FQN)) {
+        if (item.type === "queue") {
+          add(yield* queueKeyOf(stack, item.queueName), resource.FQN, "sends to its queue");
+        }
+      }
+    }
+    if (resource.Type === Cloudflare.Queues.Consumer.Type) {
+      const { scriptName, deadLetterQueue } = propsOf(resource);
+      const worker = workerNamedBy(stack, scriptName);
+      if (worker !== undefined && isSet(deadLetterQueue)) {
+        add(
+          yield* queueKeyOf(stack, deadLetterQueue),
+          worker,
+          `dead-letters into its queue (Queue Consumer ${resource.FQN})`,
+        );
+      }
+    }
+  }
+  return senders;
+});
+
+/**
  * Why a stack's Queue Consumers can't be deployed, or `undefined` when they
  * can: each must name a Worker its component deploys, whose own Artifact
- * carries the consumer; and no two may consume one queue, because organismd delivers a queue to one consumer.
+ * carries the consumer; no two may consume one queue, because organismd
+ * delivers a queue to one consumer; and everything that puts messages in its
+ * queue must be in its own App, because each App keeps a queue of its own
+ * (ADR 0002), so messages from another App would never reach it.
  */
 const consumersRefusal = Effect.fn(function* (stack: Declared) {
   const consumed = new Map<string, string>();
+  const senders = yield* queueSendersOf(stack);
+  const apart: string[] = [];
   for (const resource of Object.values(stack.resources)) {
     if (resource.Type !== Cloudflare.Queues.Consumer.Type) {
       continue;
@@ -679,18 +742,46 @@ const consumersRefusal = Effect.fn(function* (stack: Declared) {
     if (!componentOf(stack, worker).deploys) {
       return `Queue Consumer ${resource.FQN}: Worker ${worker} is joined through service bindings to Workers no root reaches, whose App organism doesn't deploy yet; bind them from a Worker no other binds`;
     }
-    const queueId = yield* resolveKnown(declared.queueId);
-    const queue =
-      typeof queueId === "string"
-        ? `name ${queueId}`
-        : Object.keys(Output.upstreamAny(declared.queueId)).sort().join(",");
-    const other = queue === "" ? undefined : consumed.get(queue);
+    const queue = yield* queueKeyOf(stack, declared.queueId);
+    if (queue === undefined) {
+      continue;
+    }
+    const other = consumed.get(queue);
     if (other !== undefined) {
       return `Queue Consumers ${other} and ${resource.FQN} consume the same queue; an Organism delivers a queue to one consumer`;
     }
     consumed.set(queue, resource.FQN);
+    const members = componentOf(stack, worker).workers;
+    const sender = senders.get(queue)?.find((sender) => !members.includes(sender.worker));
+    if (sender !== undefined) {
+      apart.push(
+        `Queue Consumer ${resource.FQN}: Worker ${sender.worker} ${sender.does}, but it and the consuming Worker ${worker} are separate Apps, and each App keeps its own copy of a queue, so those messages would never be delivered; consume the queue from a Worker of ${sender.worker}'s App, or join the two with a service binding, which only works before both are deployed`,
+      );
+    }
   }
-  return undefined;
+  return apart[0];
+});
+
+/**
+ * The plan warnings for Queue Consumers whose queue nothing in the stack puts
+ * messages in, one each. A sender in another stack is another App, which the
+ * sweep can't see and whose messages would never arrive.
+ */
+const unsentQueueWarnings = Effect.fn(function* (stack: Declared) {
+  const senders = yield* queueSendersOf(stack);
+  const warnings: string[] = [];
+  for (const resource of Object.values(stack.resources)) {
+    if (resource.Type !== Cloudflare.Queues.Consumer.Type) {
+      continue;
+    }
+    const queue = yield* queueKeyOf(stack, propsOf(resource).queueId);
+    if (queue !== undefined && !senders.has(queue)) {
+      warnings.push(
+        `Queue Consumer ${resource.FQN} consumes a queue no Worker of this stack sends to; each App keeps its own copy of a queue, so it never receives messages sent from another stack`,
+      );
+    }
+  }
+  return warnings;
 });
 
 /**
@@ -1080,6 +1171,7 @@ export const refuseUnsupported = Effect.fn(function* () {
     }
     warnings.push(unboundMigrationsWarning(stack, resource, props));
   }
+  warnings.push(...(yield* unsentQueueWarnings(stack)));
   warnings.push(...(yield* workflowRemovalWarnings(stack)));
   warnings.push(...(yield* backfillWarnings(stack)));
   // A stack an Organism refuses gets its refusal alone.

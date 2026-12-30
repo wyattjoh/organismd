@@ -28,7 +28,7 @@ A rotation changes the Worker's input and takes effect on its next successful Co
 
 Use stock Alchemy Workers bindings for KV, D1, R2, Queue producers/consumers, and Durable Objects. The provider translates them into the App Config organismd generates for workerd; it does not provision real Cloudflare resources. Data lives under each App's Prefix even when two Apps reference the same resource declaration.
 
-- Queue consumers must target a Worker the stack deploys (one a root of its App reaches). Multiple consumers of the same queue are refused.
+- Queue consumers must target a Worker the stack deploys (one a root of its App reaches). Multiple consumers of the same queue are refused, as is a consumer whose queue (or dead-letter queue) is fed by a Worker of another App: each App has its own copy of a queue, so join them with a service binding before the first deploy, or consume in the sending App.
 - Durable Object classes must be hosted by the Worker binding them, and stay keyed by that Worker's script name. Cross-Worker classes (`Counter.from(WorkerA)`), two Workers of one App hosting the same class, are refused. Renames and same-App transfers are carried, and a class a Worker stops hosting is retired.
 - Keep the application's scheduled handlers and stock cron declarations on any Worker. The App Config dispatches each cron to the Worker declaring it; there is no router fan-out.
 

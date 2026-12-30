@@ -45,7 +45,7 @@ const api = yield* Cloudflare.Worker("Api", {
 `fetch()`, RPC methods, named entrypoints and Alchemy's `bindWorker` all work. The grouping has consequences that Cloudflare does not have:
 
 - **Members share a fate.** They share deploys, memory, crashes and a [security boundary](/docs/security).
-- **Data does not cross apps.** Members that bind the same KV namespace, D1 database, R2 bucket or queue see the same data. Workers in different apps each get a separate, private copy, and the plan warns about this.
+- **Data does not cross apps.** Members that bind the same KV namespace, D1 database, R2 bucket or queue see the same data. Workers in different apps each get a separate, private copy, and the plan warns about this. It refuses a queue that one app sends to and another consumes.
 - **Grouping is fixed once deployed.** A change that would join two deployed apps, or split one, is refused.
 - **Bindings stay inside the stack.** A service binding to a worker declared elsewhere is refused.
 - **A group needs an entry worker.** Every member must be reachable from a worker that no other member binds. Workers that only bind each other in a circle do not deploy.

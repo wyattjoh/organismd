@@ -1218,6 +1218,86 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       ]),
     ).toContain("Queue Consumers Jobs1 and Jobs2 consume the same queue");
   });
+
+  const sendsTo = (queue: unknown) => ({
+    sid: "Jobs",
+    data: { bindings: [{ type: "queue", name: "JOBS", queueName: queue }] },
+  });
+  const jobsName = new Output.PropExpr(Output.of(jobs as any), "queueName");
+  const queueOf = (id: string, Props: Record<string, unknown> = {}): Declared => ({
+    Type: "Cloudflare.Queues.Queue",
+    id,
+    Props,
+  });
+
+  test("refuses a Consumer whose queue a Worker of another App sends to", async () => {
+    const declared = [
+      worker({}),
+      helperOf({}),
+      queueOf("Jobs"),
+      consumer("Jobs1", { scriptName: nameOf(helper) }),
+    ];
+    const refusal =
+      "Queue Consumer Jobs1: Worker Api sends to its queue, but it and the consuming Worker Helper are separate Apps";
+    expect(await sweep(declared, { Api: [sendsTo(jobsName)] })).toContain(refusal);
+    // Also when the consuming App sends to it as well.
+    expect(
+      await sweep(declared, { Helper: [sendsTo(jobsName)], Api: [sendsTo(jobsName)] }),
+    ).toContain(refusal);
+    // A service binding either way makes them one App.
+    expect(await sweep(declared, { Api: [sendsTo(jobsName), bindsTo(helper)] })).toBeUndefined();
+    expect(
+      await sweep(declared, { Api: [sendsTo(jobsName)], Helper: [bindsTo(api)] }),
+    ).toBeUndefined();
+  });
+
+  test("matches a queue named by a literal with its Queue's pinned name", async () => {
+    const pinned = queueOf("Jobs", { name: "jobs" });
+    const byResource = {
+      queueId: new Output.PropExpr(Output.of(resource(pinned) as any), "queueId"),
+      scriptName: nameOf(helper),
+    };
+    expect(
+      await sweep([worker({}), helperOf({}), pinned, consumer("Jobs1", byResource)], {
+        Api: [sendsTo("jobs")],
+      }),
+    ).toContain("Queue Consumer Jobs1: Worker Api sends to its queue");
+    expect(
+      await sweep([
+        worker({}),
+        pinned,
+        consumer("Jobs1", { ...byResource, scriptName: nameOf(api) }),
+        consumer("Jobs2", { queueId: "jobs", scriptName: nameOf(api) }),
+      ]),
+    ).toContain("Queue Consumers Jobs1 and Jobs2 consume the same queue");
+    expect(
+      await sweep([worker({}), helperOf({}), pinned, consumer("Jobs1", byResource)], {
+        Api: [sendsTo("other")],
+      }),
+    ).toBeUndefined();
+  });
+
+  test("refuses a dead-letter queue consumed in another App", async () => {
+    const dlq = resource(queueOf("Dlq"));
+    const declared = [
+      worker({}),
+      helperOf({}),
+      queueOf("Jobs"),
+      queueOf("Dlq"),
+      consumer("Jobs1", {
+        scriptName: nameOf(api),
+        deadLetterQueue: new Output.PropExpr(Output.of(dlq as any), "queueName"),
+      }),
+      consumer("Dead", {
+        queueId: new Output.PropExpr(Output.of(dlq as any), "queueId"),
+        scriptName: nameOf(helper),
+      }),
+    ];
+    expect(await sweep(declared, { Api: [sendsTo(jobsName)] })).toContain(
+      "Queue Consumer Dead: Worker Api dead-letters into its queue (Queue Consumer Jobs1), but it and the consuming Worker Helper are separate Apps",
+    );
+    expect(await sweep(declared, { Api: [sendsTo(jobsName), bindsTo(helper)] })).toBeUndefined();
+  });
 });
 
 describe("refuseUnsupported for Containers", () => {
@@ -1851,6 +1931,30 @@ describe("plan warnings for props an Organism ignores", () => {
     expect(
       await warningsOf([named("Plain", { logpush: false }), bucket({ name: "plain-files" })]),
     ).toEqual([]);
+  });
+
+  test("warns about a Queue Consumer whose queue no Worker of the stack sends to", async () => {
+    const queue = { Type: "Cloudflare.Queues.Queue", id: "Lonely", Props: {} };
+    const read = (output: string) => new Output.PropExpr(Output.of(resource(queue) as any), output);
+    const consumer = {
+      Type: "Cloudflare.Queues.Consumer",
+      id: "LonelyConsumer",
+      Props: { queueId: read("queueId"), scriptName: "lonely" },
+    };
+    const declared = [named("LonelyWorker", { name: "lonely" }), queue, consumer];
+    expect(
+      await warningsOf(declared, {
+        LonelyWorker: [
+          {
+            sid: "Lonely",
+            data: { bindings: [{ type: "queue", name: "JOBS", queueName: read("queueName") }] },
+          },
+        ],
+      }),
+    ).toEqual([]);
+    expect(await warningsOf(declared)).toEqual([
+      "Organism: Queue Consumer LonelyConsumer consumes a queue no Worker of this stack sends to; each App keeps its own copy of a queue, so it never receives messages sent from another stack",
+    ]);
   });
 
   test("logs each warning once per command however often the stack is swept", async () => {

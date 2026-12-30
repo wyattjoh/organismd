@@ -48,7 +48,7 @@ In an Effect-native worker, `Cloudflare.Queues.consumeQueueMessages` declares th
 
 The sending and consuming workers must be the same worker, or be [joined by service bindings](/docs/workers). The same applies to the consumer of a dead-letter queue.
 
-> If they are in separate apps, the consumer watches its own empty queue and never receives the messages. The plan does not currently detect this case.
+Each app has its own copy of a queue, so a consumer in another app would never receive the messages. A plan refuses that. It can't see into other stacks, so it only warns when no worker in the stack sends to a consumer's queue.
 
 ### Delivery and retries
 
