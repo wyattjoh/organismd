@@ -7,8 +7,8 @@ use std::time::Duration;
 use super::candidate::CandidateClasses;
 use super::d1;
 use super::{
-    Committed, Error, LoadedArtifacts, Supervisor, check_incarnation, commit_default_artifact,
-    deployed_scripts, workerd_worker_scripts,
+    CommitOrigin, Committed, Error, LoadedArtifacts, Supervisor, check_incarnation,
+    commit_default_artifact, deployed_scripts, workerd_worker_scripts,
 };
 use crate::app::{self, App, CommitSettings};
 use crate::artifact::Artifact;
@@ -81,9 +81,13 @@ impl Supervisor {
             next.app = app;
         }
         let settings_roll = matches!(&change, RollChange::Settings(_));
+        let origin = match &change {
+            RollChange::Commit(_) => CommitOrigin::Requested,
+            RollChange::Settings(_) => CommitOrigin::Recorded,
+        };
         let mut loaded = LoadedArtifacts::new();
         let artifacts = self
-            .load_workerd_workers(name, &commit, !settings_roll, &mut loaded)
+            .load_workerd_workers(name, &commit, origin, &mut loaded)
             .await?;
         let after = inputs(name, &commit, &artifacts)?;
         let migrations = if settings_roll {
@@ -110,7 +114,7 @@ impl Supervisor {
             (None, false)
         } else if let Some(previous) = &fallback.deployed {
             let previous_artifacts = self
-                .load_workerd_workers(name, previous, false, &mut loaded)
+                .load_workerd_workers(name, previous, CommitOrigin::Recorded, &mut loaded)
                 .await?;
             let before = inputs(name, previous, &previous_artifacts)?;
             let previous_classes =

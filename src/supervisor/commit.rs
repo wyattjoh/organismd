@@ -429,6 +429,15 @@ pub struct CommittedWorkers {
 /// stored in, so each is read and held once however many Workers name it.
 type LoadedArtifacts = HashMap<String, (Arc<Artifact>, usize)>;
 
+/// Whether a Commit's Artifacts are held to the size limit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitOrigin {
+    /// Refused as soon as its Artifacts are over the limit.
+    Requested,
+    /// Deployed before, so never refused for its size.
+    Recorded,
+}
+
 /// `artifacts`, one per Worker, each distinct one changed once by `change`
 /// and still shared by the Workers that share it. `change` also gets the
 /// index of the first of those Workers.
@@ -525,14 +534,12 @@ impl Supervisor {
 
     /// Load the native Artifacts in Commit order, preflighting routing and
     /// refusing service bindings to Workers outside the Commit. An Artifact
-    /// already in `loaded`, which gains the rest, isn't read again. A
-    /// `requested` Commit is refused as soon as its Artifacts are over the
-    /// limit; a recorded one never is.
+    /// already in `loaded`, which gains the rest, isn't read again.
     async fn load_workerd_workers(
         &self,
         name: &str,
         commit: &Deployed,
-        requested: bool,
+        origin: CommitOrigin,
         loaded: &mut LoadedArtifacts,
     ) -> Result<Vec<Arc<Artifact>>, Error> {
         worker_access::router_plan(name, commit, self.max_request_body_bytes)?;
@@ -557,7 +564,7 @@ impl Supervisor {
                 }
             };
             total += bytes;
-            if requested {
+            if origin == CommitOrigin::Requested {
                 limits::check_artifacts(total)?;
             }
             artifacts.push(artifact);

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use super::{Deletion, Error, LoadedArtifacts, Supervisor, check_incarnation};
+use super::{CommitOrigin, Deletion, Error, LoadedArtifacts, Supervisor, check_incarnation};
 use crate::registry::Record;
 use crate::state::Authority;
 use crate::supervisor::Backoff;
@@ -192,7 +192,7 @@ impl Supervisor {
             biased;
             _ = self.cleanup_stop.cancelled() => return Err(Error::Conflict("organismd is stopping".into())),
             _ = self.bucket.fence().cancelled() => return Err(Error::Conflict("organismd no longer holds the Bucket lease".into())),
-            artifacts = self.load_workerd_workers(name, deployed, false, &mut loaded) => artifacts?,
+            artifacts = self.load_workerd_workers(name, deployed, CommitOrigin::Recorded, &mut loaded) => artifacts?,
         };
         // An Artifact still shared is copied when it is next changed
         // (`change_shared`), so let go of these references.
