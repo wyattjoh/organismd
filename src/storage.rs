@@ -588,11 +588,17 @@ impl AppCredentials {
     /// them. Status reports them `revoking` until a revoke succeeds.
     pub async fn revoke(&self, app: &str) -> anyhow::Result<()> {
         let _changing = self.changing.lock().await;
+        let revoked = self.revoked(app).await;
+        self.settle_revoke(app, revoked)
+    }
+
+    /// [`Self::revoke`], under the `changing` lock, leaving the App
+    /// `revoking` for [`Self::settle_revoke`].
+    async fn revoked(&self, app: &str) -> anyhow::Result<()> {
         self.issued.lock().unwrap().remove(app);
         self.revoking.lock().unwrap().insert(app.to_string());
-        let revoked = (self.backend.revoke(app).await)
-            .with_context(|| format!("revoke App {app}'s storage credentials"));
-        self.settle_revoke(app, revoked)
+        (self.backend.revoke(app).await)
+            .with_context(|| format!("revoke App {app}'s storage credentials"))
     }
 
     /// Revokes the credentials of App `app`, incarnation `created`, as it is
@@ -602,9 +608,11 @@ impl AppCredentials {
     pub async fn revoke_for_delete(&self, app: &str, created: u64) -> anyhow::Result<()> {
         // First, since this process may not hold the key and needs it after.
         let keys = self.keys(app, created).await?;
-        self.revoke(app).await?;
-        self.revoking.lock().unwrap().insert(app.to_string());
         let refused = async {
+            {
+                let _changing = self.changing.lock().await;
+                self.revoked(app).await?;
+            }
             let config = Config {
                 bucket: self
                     .bucket(app)
