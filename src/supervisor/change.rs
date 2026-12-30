@@ -63,11 +63,11 @@ impl Supervisor {
             }
             let view = supervisor.live_entry(&name, |entry| entry.view())?;
             let view = supervisor.with_service(view);
-            let done = format!("the change to App {name} is recorded and rolled out, but its");
+            let done = format!("the change to App {name} is recorded and rolled out");
             authority
                 .check()
                 .await
-                .map_err(|refused| refused.after(&done))?;
+                .map_err(|refused| refused.after(&done, "change"))?;
             Ok(view)
         })
         .await

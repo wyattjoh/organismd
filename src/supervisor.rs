@@ -1108,8 +1108,8 @@ impl Supervisor {
         self.publish_services();
         // The App is gone either way; the answer says whether the deploy
         // that asked still held its lease.
-        let done = format!("App {name} was deleted, but the delete's");
-        (authority.check().await).map_err(|refused| refused.after(&done))
+        let done = format!("App {name} was deleted");
+        (authority.check().await).map_err(|refused| refused.after(&done, "delete"))
     }
 
     /// Only a confirmed tombstone reaches here. A timer carries the original
@@ -1488,12 +1488,12 @@ impl Error {
         }
     }
 
-    /// The refusal of a change's authority once the change is recorded:
-    /// `done` says what was done, up to whose Stack lease or API token ended.
-    fn after(self, done: &str) -> Self {
+    /// The refusal of a `change`'s authority once the change is recorded, as
+    /// `done` says.
+    fn after(self, done: &str, change: &str) -> Self {
         match self {
             Self::Conflict(why) => Self::Conflict(format!(
-                "{done} Stack lease was lost or its API token ended before it finished: {why}"
+                "{done}, but the {change}'s Stack lease was lost or its API token ended before it finished: {why}"
             )),
             other => other,
         }

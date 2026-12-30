@@ -312,8 +312,8 @@ impl Supervisor {
                 return Err(Error::Conflict(format!("App {name} committed Version {}, but its Instance could not be published", candidate.version)));
             }
             self.supervise_workerd(name.to_owned(), created, Some(instance));
-            let done = format!("App {name} committed Version {}, but the Commit's", candidate.version);
-            claimed().await.map_err(|refused| refused.after(&done))?;
+            let done = format!("App {name} committed Version {}", candidate.version);
+            claimed().await.map_err(|refused| refused.after(&done, "Commit"))?;
             Ok(Committed { version: candidate.version, artifact })
         }.await;
         if result.is_err() {
