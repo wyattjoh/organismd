@@ -52,7 +52,7 @@ Amended 2026-12-31. A trivial App with a Ceiling of 256 MB was OOM-killed after 
 
 Neither is a limit, so an App that needs more heap still gets it, up to its Ceiling. The flags follow the Ceiling, so like it they are no part of the App Config's Version. Under `limits.mode` `none` there is no Ceiling to stay under, and none are set.
 
-Measured with a 256 MB Ceiling on x86-64 Linux, two runs of each case, before and after:
+Measured with workerd 1.20261201.1 and a 256 MB Ceiling on x86-64 Linux, two runs of each case, before and after (1.20261229.1 accepts both flags, but none of this was measured again on it):
 
 | Load | Before | After |
 | --- | --- | --- |
