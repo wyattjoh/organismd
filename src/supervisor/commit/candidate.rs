@@ -205,7 +205,9 @@ impl Supervisor {
             }
             _ => (self.app_machines, self.app_machines),
         };
-        if own_listeners {
+        // A machine leads to its Worker's own listener whatever the setting
+        // says now.
+        if own_listeners || record.machine.is_some() {
             router.addresses = deployed.addresses().collect();
         }
         let scripts = workerd_worker_scripts(app, deployed)?;

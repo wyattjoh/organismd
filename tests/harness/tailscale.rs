@@ -285,8 +285,9 @@ impl FakeTailscaled {
         let bun = which("bun");
         let log = dir.path().join("log.jsonl");
         let script = format!(
-            "#!/bin/sh\nFAKE_TAILSCALED_VERSION='{version}' FAKE_TAILSCALED_LOG='{}' exec '{}' '{}' \"$@\"\n",
+            "#!/bin/sh\nFAKE_TAILSCALED_VERSION='{version}' FAKE_TAILSCALED_LOG='{}' FAKE_TAILNET_DEVICES='{}' exec '{}' '{}' \"$@\"\n",
             log.display(),
+            dir.path().join("devices.json").display(),
             bun.display(),
             fixture.display()
         );
@@ -303,6 +304,20 @@ impl FakeTailscaled {
             self.dir.path().display(),
             std::env::var("PATH").unwrap_or_default()
         )
+    }
+
+    /// Has a device organismd doesn't run hold `name` on the tailnet, or, with
+    /// `held` false, no longer.
+    pub fn hold_name(&self, name: &str, held: bool) {
+        let path = self.dir.path().join("devices.json");
+        let devices = std::fs::read_to_string(&path).unwrap_or_else(|_| "{}".to_string());
+        let mut devices: Value = serde_json::from_str(&devices).unwrap();
+        let devices_by_name = devices.as_object_mut().unwrap();
+        match held {
+            true => devices_by_name.insert(name.to_string(), json!("elsewhere")),
+            false => devices_by_name.remove(name),
+        };
+        std::fs::write(&path, devices.to_string()).unwrap();
     }
 
     /// Every spawn and LocalAPI call so far, oldest first.

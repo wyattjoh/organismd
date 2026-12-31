@@ -140,6 +140,9 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
             let socket = tailscale::socket_path(&config.data_dir)?;
             let socket_dir = tailscale::socket_dir(&config.data_dir);
             tailscale::ensure_socket_dir(&socket_dir)?;
+            if settings.app_machines {
+                tailscale::check_machine_sockets(&config.data_dir)?;
+            }
             if let Some((sandbox, _)) = &sandbox {
                 sandbox.check_private("the tailscaled socket directory", &socket_dir)?;
             }

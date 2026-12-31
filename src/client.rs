@@ -97,6 +97,8 @@ struct App {
     #[serde(default)]
     migration_error: Option<String>,
     version: Option<String>,
+    #[serde(default)]
+    machine: Option<Machine>,
     port: u16,
     #[serde(default)]
     converged: bool,
@@ -202,6 +204,19 @@ struct Roll {
     state: String,
     generation: u64,
     overcommit_mb: Option<u64>,
+    error: Option<String>,
+}
+
+/// An App's machine on the tailnet.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Machine {
+    name: String,
+    state: String,
+    url: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    restarts: u32,
     error: Option<String>,
 }
 
@@ -389,6 +404,7 @@ fn render(status: &Status) -> String {
         table(&apps),
         instances,
         services(&status.apps),
+        machines(&status.apps),
         errors,
         outbound,
         cleanup,
@@ -549,6 +565,34 @@ fn services(apps: &[App]) -> String {
         .filter_map(|(app, service)| {
             let error = service.error.as_ref()?;
             Some(format!("{}: {}: {error}\n", app.name, service.service))
+        })
+        .collect();
+    format!("{}{errors}", table(&rows))
+}
+
+/// The machine of each App that has one, then the latest error of each that
+/// has one; nothing when no App has a machine.
+fn machines(apps: &[App]) -> String {
+    let machines: Vec<(&App, &Machine)> = (apps.iter())
+        .filter_map(|app| Some((app, app.machine.as_ref()?)))
+        .collect();
+    if machines.is_empty() {
+        return String::new();
+    }
+    let mut rows = vec![["APP", "MACHINE", "STATE", "TAGS", "RESTARTS"].map(String::from)];
+    for (app, machine) in &machines {
+        rows.push([
+            app.name.clone(),
+            machine.name.clone(),
+            machine.state.clone(),
+            machine.tags.join(","),
+            machine.restarts.to_string(),
+        ]);
+    }
+    let errors: String = (machines.iter())
+        .filter_map(|(app, machine)| {
+            let error = machine.error.as_ref()?;
+            Some(format!("{}: machine {}: {error}\n", app.name, machine.name))
         })
         .collect();
     format!("{}{errors}", table(&rows))

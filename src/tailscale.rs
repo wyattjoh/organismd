@@ -28,6 +28,10 @@
 //! is advertised again on every pass, since the node never re-checks a
 //! definition on its own.
 //!
+//! An App whose Registry record gives it a machine also has a `tailscaled` of
+//! its own ([`machine`], ADR 0035), run and joined by the same code
+//! ([`Node`]), which serves its Primary Worker and never hosts a service.
+//!
 //! With `apiService` set, the API Service, `svc:<apiService>`, is kept the
 //! same way, proxying to the TCP API at `api.listen`, whose bearer token
 //! still guards every request, and marked as the Organism's API Service.
@@ -65,6 +69,10 @@ use crate::daemon::{check_owned_by_us, ensure_private_dir};
 use crate::log::pass_through;
 use crate::process::inherited_env;
 use crate::supervisor::backoff::Backoff;
+
+mod machine;
+use machine::Machines;
+pub use machine::{AppMachine, MachineTarget, MachineView, machine_state_dir};
 
 /// The daemon's environment variable holding the OAuth client secret, with
 /// the `auth_keys` and `services` scopes.
@@ -218,6 +226,25 @@ pub fn ensure_socket_dir(dir: &Path) -> anyhow::Result<()> {
 /// would overflow `sun_path`.
 pub fn socket_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
     let path = socket_dir(data_dir).join("tailscaled.sock");
+    check_socket_length(&path)?;
+    Ok(path)
+}
+
+/// The LocalAPI socket of the machine of App `app`, in [`socket_dir`]: named
+/// by a hash, so an App name of any length gives a path of the same length.
+fn machine_socket_path(data_dir: &Path, app: &str) -> PathBuf {
+    let hash = crate::token::hex(&Sha256::digest(app)[..8]);
+    socket_dir(data_dir).join(format!("app-{hash}.sock"))
+}
+
+/// Refuses a data directory whose App machines' sockets would overflow
+/// `sun_path`.
+pub fn check_machine_sockets(data_dir: &Path) -> anyhow::Result<()> {
+    check_socket_length(&machine_socket_path(data_dir, ""))
+}
+
+/// Refuses a socket path that would overflow `sun_path`.
+fn check_socket_length(path: &Path) -> anyhow::Result<()> {
     // SAFETY: sockaddr_un is plain old data, valid when zeroed.
     let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     // One byte goes to the terminating NUL.
@@ -229,7 +256,7 @@ pub fn socket_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
             path.display()
         );
     }
-    Ok(path)
+    Ok(())
 }
 
 /// The node as status reports it.
@@ -304,13 +331,18 @@ pub struct ServiceView {
     pub error: Option<String>,
 }
 
-/// What organismd remembers between reads of the node.
+/// What organismd remembers between reads of a node.
 #[derive(Default)]
-struct Diagnostics {
+struct NodeDiagnostics {
     pid: Option<u32>,
     restarts: u32,
     error: Option<String>,
     magic_dns_suffix: Option<String>,
+}
+
+/// Where the services stand.
+#[derive(Default)]
+struct Diagnostics {
     /// Each live App's service state and its latest error, by App name.
     services: BTreeMap<String, (ServiceState, Option<String>)>,
     /// The API Service's state and its latest error, once a pass reached it.
@@ -410,7 +442,7 @@ impl ServedService {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProxyTarget {
     address: SocketAddr,
     accept_access_cap: bool,
@@ -431,6 +463,9 @@ struct Served {
     /// service's, comes without one. The next pass that reaches the serve
     /// config settles them.
     doubtful: BTreeSet<(u16, Option<String>)>,
+    /// A machine may proxy to a port that isn't in `doubtful`, since the list
+    /// an earlier organismd kept is missing or doesn't read.
+    unlisted: bool,
 }
 
 impl Served {
@@ -465,14 +500,14 @@ struct Target {
     proxy: ProxyTarget,
 }
 
-/// organismd's supervised `tailscaled`.
+/// organismd's Tailnet node, which hosts the Apps' Services, and the machine
+/// of each App that has one.
 pub struct Tailscaled {
     config: TailscaleConfig,
     /// The Organism's id, which each service's ownership marker names.
     organism_id: String,
-    state_dir: PathBuf,
-    local: LocalApi,
-    api: Api,
+    data_dir: PathBuf,
+    node: Node,
     diagnostics: Mutex<Diagnostics>,
     /// The live Apps, each of which gets a service, with the tags each App
     /// sets for it; `None` until the supervisor first sets them, once the
@@ -480,28 +515,12 @@ pub struct Tailscaled {
     /// restored yet" for "no Apps" and tears down the services the node
     /// still serves.
     services: watch::Sender<Option<Apps>>,
-    /// The ports Serve proxies to.
-    served: watch::Sender<Served>,
     /// The tailnet's MagicDNS suffix, once the node knows it, for the Apps'
     /// Outbound filters.
     suffix: watch::Sender<Option<String>>,
-    /// Held by whatever changes the serve config or advertised services: a
-    /// reconcile pass, a removal, or the drain. A pass reads the live Apps
-    /// under it, so once a deleting App is unpublished no pass serves it
-    /// again after its removal.
-    writes: tokio::sync::Mutex<()>,
-    /// Set once a clean stop drains the services; no pass runs after it.
-    draining: AtomicBool,
-    /// Woken whenever a service's state changes, so status subscribers see
-    /// it without waiting for a sample.
-    changed: OnceLock<Arc<Notify>>,
+    machines: Mutex<Machines>,
     /// The TCP API's bound address, which the API Service proxies to.
     api_listen: OnceLock<SocketAddr>,
-    /// Asks the supervision loop to stop `tailscaled` gracefully.
-    stop: CancellationToken,
-    /// Asks it to kill `tailscaled` at once.
-    kill: CancellationToken,
-    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Tailscaled {
@@ -516,36 +535,37 @@ impl Tailscaled {
             .timeout(Duration::from_secs(30))
             .build()
             .context("build the Tailscale API client")?;
+        let api = Arc::new(Api {
+            http,
+            base: config.api_url.trim_end_matches('/').to_string(),
+            secret,
+            token: Mutex::new(None),
+        });
+        let join = Join {
+            hostname: config.hostname.clone(),
+            tags: config.tags.clone(),
+            ephemeral: false,
+            port: config.port,
+        };
         Ok(Self {
-            api: Api {
-                http,
-                base: config.api_url.trim_end_matches('/').to_string(),
-                secret,
-                token: Mutex::new(None),
-            },
             config,
             organism_id,
-            state_dir: data_dir.join("tailscale"),
-            local: LocalApi { socket },
+            data_dir: data_dir.to_path_buf(),
+            node: Node::new(None, join, data_dir.join("tailscale"), socket, api),
             diagnostics: Mutex::default(),
             services: watch::channel(None).0,
-            served: watch::channel(Served::default()).0,
             suffix: watch::channel(None).0,
-            writes: tokio::sync::Mutex::new(()),
-            draining: AtomicBool::new(false),
-            changed: OnceLock::new(),
+            machines: Mutex::default(),
             api_listen: OnceLock::new(),
-            stop: CancellationToken::new(),
-            kill: CancellationToken::new(),
-            task: Mutex::new(None),
         })
     }
 
-    /// Starts supervising `tailscaled`: it is spawned, joined, and started
-    /// again with backoff whenever it exits on its own.
+    /// Starts supervising the Tailnet node's `tailscaled`: it is spawned,
+    /// joined, and started again with backoff whenever it exits on its own.
     pub fn start(self: &Arc<Self>) {
-        let task = tokio::spawn(self.clone().supervise());
-        *self.task.lock().unwrap() = Some(task);
+        let tailscaled = self.clone();
+        let task = tokio::spawn(async move { tailscaled.node.supervise(&*tailscaled).await });
+        *self.node.task.lock().unwrap() = Some(task);
     }
 
     /// Has the API Service, when `apiService` is set, proxy to the TCP API
@@ -559,6 +579,11 @@ impl Tailscaled {
         self.config.api_service.as_deref()
     }
 
+    /// The Tailnet node's own hostname.
+    pub fn hostname(&self) -> &str {
+        &self.config.hostname
+    }
+
     /// Sets the live Apps, each of which gets a service carrying the App's
     /// own tags, or else the configured `serviceTags`, and proxying to its
     /// Instance's port; the reconcile takes them up at once.
@@ -570,69 +595,75 @@ impl Tailscaled {
         });
     }
 
-    /// Waits, up to `timeout`, until Serve proxies no service to an
-    /// Instance's `public` port or any of its `addresses`, each the port of
-    /// the service it names, as once a pass takes up the new Instance's
-    /// ports for every one of the App's services; returns whether it did. A
-    /// port is one Instance's while that Instance runs, so no other App's
-    /// service can hold it. After a timeout they count as `proxied` until a
-    /// pass has settled them.
+    /// Waits, up to `timeout`, until Serve proxies neither to the `public` port
+    /// of an Instance of `app` nor to any of its `addresses`, each the port of
+    /// the Worker it names, on the shared node or the App's machine, as once a
+    /// pass of each takes up the new Instance's ports; returns whether it did.
+    /// A port is one Instance's while that Instance runs, so no other App's
+    /// service or machine can hold it.
     pub async fn unserved(
         &self,
+        app: &str,
         public: u16,
         addresses: &[(String, u16)],
         timeout: Duration,
     ) -> bool {
-        let ports: Vec<u16> = (addresses.iter())
-            .map(|(_, port)| *port)
-            .chain([public])
-            .collect();
-        let mut served = self.served.subscribe();
-        // Before the first pass nothing is known. Only an Instance with a
-        // public port alone goes without waiting: its App keeps that block.
-        let public_only = addresses.is_empty();
-        let unserved = tokio::time::timeout(timeout, async {
-            // A pass may already have read the old target but not yet
-            // recorded its Serve write. It holds `writes` through both.
-            drop(self.writes.lock().await);
-            served
-                .wait_for(|served| (served.known || public_only) && !served.any(&ports))
-                .await
-                .map(|_| ())
-        })
-        .await
-        .is_ok_and(|waited| waited.is_ok());
-        if !unserved {
-            let labelled = (addresses.iter()).map(|(label, port)| (*port, Some(label.clone())));
-            self.served
-                .send_modify(|served| served.doubtful.extend(labelled.chain([(public, None)])));
-        }
-        unserved
+        let machine = self.machine(app);
+        let services = self.node.unserved(public, addresses, timeout);
+        let (services, machine) = tokio::join!(services, async {
+            match &machine {
+                Some(machine) => machine.node.unserved(public, addresses, timeout).await,
+                None => true,
+            }
+        });
+        services && machine
     }
 
-    /// Every port Serve proxies to, or may.
+    /// Every port Serve proxies to, or may, on the shared node or a machine.
     pub fn proxied(&self) -> BTreeSet<u16> {
-        self.served.borrow().all().collect()
+        let mut proxied = self.node.proxied();
+        for machine in self.machines.lock().unwrap().running.values() {
+            proxied.extend(machine.node.proxied());
+        }
+        proxied
     }
 
-    /// Whether Serve proxies another service than `label` to `port`, or may.
+    /// Whether a machine may lead to a port that [`Self::proxied`] doesn't
+    /// list, as it may until its first pass when its list was lost.
+    pub fn proxies_unlisted(&self) -> bool {
+        (self.machines.lock().unwrap().running.values())
+            .any(|machine| machine.node.served.borrow().unlisted)
+    }
+
+    /// Whether the shared node or a machine leads another Worker's address
+    /// than `label`'s to `port`, or may.
     pub fn leads_another(&self, label: &str, port: u16) -> bool {
-        (self.served.borrow().leads()).any(|(led, by)| led == port && by != Some(label))
+        self.node.leads_another(label, port)
+            || (self.machines.lock().unwrap().running.values())
+                .any(|machine| machine.node.leads_another(label, port))
     }
 
-    /// The node's state and the last error of an App's services `labels`, a
-    /// failure of the node included, for a refusal they are the cause of. Never
-    /// the node's own last error: it may name other Apps' services, and a
-    /// deploy token reads the refusal.
-    pub async fn cause(&self, labels: &[&str]) -> String {
+    /// The node's state and the last error of App `app`'s services `labels`,
+    /// a failure of the node included, and of its machine, for a refusal they
+    /// are the cause of. Never the node's own last error: it may name other
+    /// Apps' services, and a deploy token reads the refusal.
+    pub async fn cause(&self, app: &str, labels: &[&str]) -> String {
         let state = match self.view().await.state {
             Some(state) => format!("the tailnet node is {state}"),
             None => "the tailnet node doesn't answer".to_string(),
         };
         let error = (labels.iter()).find_map(|label| self.service(label).error);
-        match error {
+        let services = match error {
             Some(error) => format!("{state}, and the App's services last failed with: {error}"),
             None => format!("{state}, and has reported no error for the App's services yet"),
+        };
+        let Some(machine) = self.machine(app) else {
+            return services;
+        };
+        let error = machine.node.diagnostics.lock().unwrap().error.clone();
+        match error {
+            Some(error) => format!("{services}; the App's machine last failed with: {error}"),
+            None => format!("{services}; the App's machine has reported no error"),
         }
     }
 
@@ -649,9 +680,9 @@ impl Tailscaled {
         });
     }
 
-    /// Wakes `changed` whenever a service's state changes.
+    /// Wakes `changed` whenever a service's or a machine's state changes.
     pub fn notify(&self, changed: Arc<Notify>) {
-        let _ = self.changed.set(changed);
+        let _ = self.node.changed.set(changed);
     }
 
     /// The service `label` of a live App, its own or a Worker Service, as
@@ -659,15 +690,13 @@ impl Tailscaled {
     /// once the Registry is restored, nothing is reconciled, and the view
     /// says so.
     pub fn service(&self, label: &str) -> ServiceView {
-        let diagnostics = self.diagnostics.lock().unwrap();
-        let recorded = diagnostics.services.get(label).cloned();
-        self.service_view(&diagnostics, label, recorded)
+        let recorded = (self.diagnostics.lock().unwrap().services.get(label)).cloned();
+        self.service_view(label, recorded)
     }
 
     /// The service `label` as status reports it, from its `recorded` state.
     fn service_view(
         &self,
-        diagnostics: &Diagnostics,
         label: &str,
         recorded: Option<(ServiceState, Option<String>)>,
     ) -> ServiceView {
@@ -677,10 +706,10 @@ impl Tailscaled {
             });
             (ServiceState::Defining, waiting)
         });
+        let node = self.node.diagnostics.lock().unwrap();
         ServiceView {
             service: service_name(label),
-            url: (diagnostics.magic_dns_suffix.as_ref())
-                .map(|suffix| format!("https://{label}.{suffix}")),
+            url: (node.magic_dns_suffix.as_ref()).map(|suffix| format!("https://{label}.{suffix}")),
             state,
             error,
         }
@@ -701,7 +730,7 @@ impl Tailscaled {
         if previous.as_ref() == Some(&(state, error.clone())) {
             return;
         }
-        if let Some(changed) = self.changed.get() {
+        if let Some(changed) = self.node.changed.get() {
             changed.notify_one();
         }
         if previous.map(|(previous, _)| previous) == Some(state) {
@@ -748,20 +777,21 @@ impl Tailscaled {
     pub async fn remove_services(&self, app: &str, labels: &[String]) -> anyhow::Result<()> {
         let names: BTreeSet<String> = labels.iter().map(|label| service_name(label)).collect();
         {
-            let _writing = self.writes.lock().await;
+            let _writing = self.node.writes.lock().await;
             // tailscaled may be starting along with organismd.
-            self.settled_status().await?;
-            let advertised = self.local.advertised().await?;
+            self.node.settled_status().await?;
+            let advertised = self.node.local.advertised().await?;
             if !advertised.is_disjoint(&names) {
-                self.local
+                self.node
+                    .local
                     .advertise(&advertised.difference(&names).cloned().collect())
                     .await?;
             }
-            let (_, current) = self.local.serve_config().await?;
+            let (_, current) = self.node.local.serve_config().await?;
             let served = (current.get("Services").and_then(Value::as_object))
                 .is_some_and(|services| services.keys().any(|name| names.contains(name)));
             if served {
-                let (etag, mut config) = self.closed_serve_config().await?;
+                let (etag, mut config) = self.node.closed_serve_config().await?;
                 if let Some(services) = config.get_mut("Services").and_then(Value::as_object_mut) {
                     services.retain(|name, _| !names.contains(name));
                     if services.is_empty()
@@ -770,11 +800,12 @@ impl Tailscaled {
                         config.remove("Services");
                     }
                 }
-                self.local
+                self.node
+                    .local
                     .set_serve_config(&config, etag.as_deref())
                     .await?;
             }
-            self.served.send_modify(|served| {
+            self.node.served.send_modify(|served| {
                 served.ports.retain(|label, _| !labels.contains(label));
             });
         }
@@ -792,7 +823,7 @@ impl Tailscaled {
     /// didn't define it with `marker`, logging what became of it.
     async fn delete_definition(&self, label: &str, marker: &str) -> anyhow::Result<()> {
         let name = service_name(label);
-        match self.api.delete(label, marker).await? {
+        match self.node.api.delete(label, marker).await? {
             Removal::Deleted => println!("organismd: deleted Tailscale Service {name}"),
             Removal::Absent => {}
             Removal::NotOurs => println!(
@@ -803,19 +834,18 @@ impl Tailscaled {
     }
 
     /// Drains every service, keeping their definitions, then stops
-    /// `tailscaled` gracefully and waits for it to exit. Call it once the
+    /// every `tailscaled` gracefully and waits for it to exit. Call it once the
     /// Instances have stopped: until then every service stays advertised and
     /// served, so the tailnet's clients receive the responses to the
     /// requests the Instances finish while workerd turns new ones away with a 503.
     /// A fence during the drain kills `tailscaled` at once instead.
     pub async fn stop(&self) {
-        println!("organismd: stopping tailscaled");
-        tokio::select! {
-            () = self.drain() => {}
-            () = self.kill.cancelled() => {}
-        }
-        self.stop.cancel();
-        self.join().await;
+        let machines = self.close_machines();
+        let stopping = machines.iter().map(|machine| machine.stop());
+        tokio::join!(
+            self.node.stop(self.drain()),
+            futures::future::join_all(stopping)
+        );
     }
 
     /// Stops serving and advertising every service, so a stopped node
@@ -823,21 +853,13 @@ impl Tailscaled {
     /// service keeps its address when organismd starts again.
     async fn drain(&self) {
         // First, so no pass that starts after a running one serves again.
-        self.draining.store(true, Ordering::SeqCst);
+        self.node.draining.store(true, Ordering::SeqCst);
         let drained = tokio::time::timeout(DRAIN_TIMEOUT, async {
-            let _writing = self.writes.lock().await;
+            let _writing = self.node.writes.lock().await;
             // Unadvertised first, so the tailnet stops sending requests
             // before Serve stops proxying them.
             self.unadvertise_all().await?;
-            let (etag, current) = self.closed_serve_config().await?;
-            // The node's ports stay closed for its next start.
-            let config = serve_config(&BTreeMap::new(), "");
-            if current != config {
-                self.local
-                    .set_serve_config(&config, etag.as_deref())
-                    .await?;
-            }
-            anyhow::Ok(())
+            self.node.serve_nothing().await
         })
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {DRAIN_TIMEOUT:?}")));
@@ -849,32 +871,26 @@ impl Tailscaled {
 
     /// Advertises no service. Hold `writes`.
     async fn unadvertise_all(&self) -> anyhow::Result<()> {
-        let advertised = self.local.advertised().await?;
+        let advertised = self.node.local.advertised().await?;
         if !advertised.is_empty() {
-            self.local.advertise(&BTreeSet::new()).await?;
+            self.node.local.advertise(&BTreeSet::new()).await?;
         }
         Ok(())
     }
 
-    /// Kills `tailscaled` at once, for when organismd loses the bucket.
+    /// Kills every `tailscaled` at once, for when organismd loses the bucket.
     pub async fn kill(&self) {
-        self.kill.cancel();
-        self.join().await;
-    }
-
-    async fn join(&self) {
-        let task = self.task.lock().unwrap().take();
-        if let Some(task) = task {
-            let _ = task.await;
-        }
+        let machines = self.close_machines();
+        let killing = machines.iter().map(|machine| machine.node.kill());
+        tokio::join!(self.node.kill(), futures::future::join_all(killing));
     }
 
     /// The node as status reports it, read from `tailscaled` now.
     pub async fn view(&self) -> TailscaleView {
-        let read = tokio::time::timeout(STATUS_TIMEOUT, self.local.status())
+        let read = tokio::time::timeout(STATUS_TIMEOUT, self.node.local.status())
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("tailscaled didn't answer in time")));
-        let mut diagnostics = self.diagnostics.lock().unwrap();
+        let mut diagnostics = self.node.diagnostics.lock().unwrap();
         let mut view = TailscaleView {
             enabled: true,
             pid: diagnostics.pid,
@@ -902,117 +918,20 @@ impl Tailscaled {
             }
         }
         view.magic_dns_suffix = diagnostics.magic_dns_suffix.clone();
+        // `service_view` reads the suffix itself.
+        drop(diagnostics);
         view.api_service = self.api_service().map(|name| {
-            let recorded = diagnostics.api_service.clone();
-            self.service_view(&diagnostics, name, recorded)
+            let recorded = self.diagnostics.lock().unwrap().api_service.clone();
+            self.service_view(name, recorded)
         });
         view
-    }
-
-    fn record_error(&self, error: Option<String>) {
-        self.diagnostics.lock().unwrap().error = error;
-    }
-
-    /// Records a failure to `what` from `cause` for status, logs it as
-    /// `repeats` decides, and returns how long to wait before retrying.
-    fn retry(
-        &self,
-        backoff: &mut Backoff,
-        repeats: &mut Repeats,
-        what: &str,
-        cause: &str,
-    ) -> Duration {
-        let delay = backoff.delay(Duration::ZERO);
-        let message = format!("{what}: {cause}");
-        if repeats.report(cause) {
-            eprintln!(
-                "organismd: {message}; retrying in {}s (failure {})",
-                delay.as_secs_f64(),
-                repeats.count
-            );
-        }
-        self.record_error(Some(message));
-        delay
-    }
-
-    async fn supervise(self: Arc<Self>) {
-        let mut backoff = Backoff::default();
-        loop {
-            let started = Instant::now();
-            let exit = match self.spawn() {
-                Ok(child) => match self.run(child).await {
-                    Some(status) => format!("tailscaled exited ({status})"),
-                    None => return,
-                },
-                Err(error) => format!("{error:#}"),
-            };
-            let delay = backoff.delay(started.elapsed());
-            eprintln!(
-                "organismd: {exit}; starting it again in {}s",
-                delay.as_secs_f64()
-            );
-            {
-                let mut diagnostics = self.diagnostics.lock().unwrap();
-                diagnostics.pid = None;
-                diagnostics.restarts += 1;
-                diagnostics.error = Some(exit);
-            }
-            tokio::select! {
-                () = tokio::time::sleep(delay) => {}
-                () = self.stop.cancelled() => return,
-                () = self.kill.cancelled() => return,
-            }
-        }
-    }
-
-    /// Runs one `tailscaled` until it exits on its own, returning its exit
-    /// status, or until it is stopped or killed, returning `None`. While it
-    /// runs, the node is kept on the tailnet serving the live Apps.
-    async fn run(&self, mut child: Child) -> Option<ExitStatus> {
-        let pid = child.id();
-        self.diagnostics.lock().unwrap().pid = pid;
-        let maintaining = self.maintain();
-        tokio::pin!(maintaining);
-        loop {
-            tokio::select! {
-                status = child.wait() => {
-                    return Some(status.unwrap_or_else(|error| {
-                        eprintln!("organismd: wait for tailscaled: {error}");
-                        ExitStatus::default()
-                    }));
-                }
-                () = &mut maintaining => {}
-                () = self.kill.cancelled() => {
-                    let _ = child.kill().await;
-                    self.diagnostics.lock().unwrap().pid = None;
-                    return None;
-                }
-                () = self.stop.cancelled() => {
-                    terminate(&mut child, &self.kill).await;
-                    self.diagnostics.lock().unwrap().pid = None;
-                    println!("organismd: tailscaled stopped");
-                    return None;
-                }
-            }
-        }
-    }
-
-    /// Joins the tailnet, then keeps the live Apps' services in place, and
-    /// joins again should the node ever need a login once more.
-    async fn maintain(&self) {
-        let mut services = self.services.subscribe();
-        loop {
-            self.join_tailnet().await;
-            self.keep_services(&mut services).await;
-            eprintln!("organismd: the node left the tailnet; joining it again");
-        }
     }
 
     /// Reconciles the services whenever the live Apps change, retrying a
     /// failed pass with backoff and checking a good one again now and then,
     /// until the node needs a login. Waits for the first set of live Apps
     /// before touching anything.
-    async fn keep_services(&self, services: &mut watch::Receiver<Option<Apps>>) {
+    async fn keep_services(&self) {
         /// What a turn found while it held `writes`.
         enum Turn {
             /// A clean stop drained the services.
@@ -1023,6 +942,7 @@ impl Tailscaled {
             Reconciled(Apps, anyhow::Result<Pass>),
         }
 
+        let mut services = self.services.subscribe();
         let mut backoff = Backoff::default();
         let mut repeats = Repeats::default();
         let mut approval = APPROVAL_INTERVAL;
@@ -1033,8 +953,8 @@ impl Tailscaled {
         let mut workers = BTreeMap::new();
         loop {
             let turn = {
-                let _writing = self.writes.lock().await;
-                if self.draining.load(Ordering::SeqCst) {
+                let _writing = self.node.writes.lock().await;
+                if self.node.draining.load(Ordering::SeqCst) {
                     Turn::Drained
                 } else {
                     let apps = services.borrow_and_update().clone();
@@ -1077,7 +997,7 @@ impl Tailscaled {
                 Ok((awaiting, fresh)) => {
                     backoff = Backoff::default();
                     repeats = Repeats::default();
-                    self.record_error(None);
+                    self.node.record_error(None);
                     // A fresh definition is when approval is likely to come.
                     if fresh {
                         approval = APPROVAL_INTERVAL;
@@ -1090,7 +1010,7 @@ impl Tailscaled {
                         delay
                     }
                 }
-                Err(cause) => self.retry(
+                Err(cause) => self.node.retry(
                     &mut backoff,
                     &mut repeats,
                     "serve the Apps on the tailnet",
@@ -1129,7 +1049,7 @@ impl Tailscaled {
         defined: &mut BTreeMap<String, Vec<String>>,
         workers: &mut BTreeMap<String, String>,
     ) -> anyhow::Result<Pass> {
-        let status = self.local.status().await?;
+        let status = self.node.local.status().await?;
         match status.backend_state.as_str() {
             "Running" => {}
             "NeedsLogin" | "Stopped" => return Ok(Pass::Rejoin),
@@ -1142,16 +1062,16 @@ impl Tailscaled {
         }
         // Defining the services can take long, and until the write below the
         // node serves what an earlier organismd left.
-        if !self.served.borrow().known {
-            let (_, config) = self.local.serve_config().await?;
-            self.served.send_modify(|served| {
+        if !self.node.served.borrow().known {
+            let (_, config) = self.node.local.serve_config().await?;
+            self.node.served.send_modify(|served| {
                 served.ports = proxied_ports(&config);
                 served.known = true;
             });
         }
         {
+            self.node.diagnostics.lock().unwrap().magic_dns_suffix = Some(suffix.clone());
             let mut diagnostics = self.diagnostics.lock().unwrap();
-            diagnostics.magic_dns_suffix = Some(suffix.clone());
             self.learn_suffix(&suffix);
             let live: BTreeSet<&str> = (apps.iter())
                 .filter(|(_, service)| !service.draining)
@@ -1287,7 +1207,7 @@ impl Tailscaled {
             if current && approved.contains(&service_name(label)) {
                 continue;
             }
-            match (self.api)
+            match (self.node.api)
                 .ensure(label, &target.marker, &target.tags, !current)
                 .await
             {
@@ -1339,7 +1259,7 @@ impl Tailscaled {
         approved: &BTreeSet<String>,
         suffix: &str,
     ) -> anyhow::Result<bool> {
-        let advertised = self.local.advertised().await?;
+        let advertised = self.node.local.advertised().await?;
         // A draining App's Instance is finishing the requests the tailnet sent
         // it and turning new ones away with workerd's 503: keep advertising
         // it, since unadvertising drops its established connections, but
@@ -1354,9 +1274,9 @@ impl Tailscaled {
             .collect();
         let kept: BTreeSet<String> = advertised.intersection(&wanted).cloned().collect();
         if kept != advertised {
-            self.local.advertise(&kept).await?;
+            self.node.local.advertise(&kept).await?;
         }
-        let (etag, current) = self.closed_serve_config().await?;
+        let (etag, current) = self.node.closed_serve_config().await?;
         let served = |label: &str| {
             (current.get("Services"))
                 .and_then(|services| services.get(service_name(label)))
@@ -1375,6 +1295,220 @@ impl Tailscaled {
         let ports: BTreeMap<String, u16> = (proxies.iter())
             .map(|(label, proxy)| (label.clone(), proxy.address.port()))
             .collect();
+        self.node.serve((etag, current), config, ports).await?;
+        let awaiting = (defined.keys()).any(|label| !approved.contains(&service_name(label)));
+        if kept != wanted || awaiting {
+            self.node.local.advertise(&wanted).await?;
+        }
+        if kept != wanted {
+            println!(
+                "organismd: advertising {}",
+                wanted.iter().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        Ok(awaiting)
+    }
+}
+
+impl Keeper for Tailscaled {
+    /// The first pass reads what the node still serves, and keeps it.
+    async fn prepare(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn joined(&self) -> anyhow::Result<()> {
+        let _writing = self.node.writes.lock().await;
+        (self.node.closed_serve_config().await).context("close the node's ports to the tailnet")?;
+        Ok(())
+    }
+
+    async fn keep(&self) {
+        self.keep_services().await;
+    }
+
+    /// The live Apps' services can't be served off the tailnet.
+    fn off_tailnet(&self, error: &str) {
+        let apps = self.services.borrow().clone();
+        if let Some(apps) = apps {
+            self.fail_services(&apps, error);
+        }
+    }
+}
+
+/// What a supervised `tailscaled` serves once it is on the tailnet.
+trait Keeper: Send + Sync {
+    /// Readies what an earlier organismd left on the node, as soon as its
+    /// `tailscaled` answers, whatever its state, before it joins the tailnet.
+    fn prepare(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Readies the node once it is on the tailnet, which is part of joining.
+    fn joined(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Keeps what the node serves in place until it needs to join the
+    /// tailnet again.
+    fn keep(&self) -> impl Future<Output = ()> + Send;
+    /// The node couldn't join the tailnet, for `error`.
+    fn off_tailnet(&self, error: &str);
+}
+
+/// How a node joins the tailnet.
+struct Join {
+    hostname: String,
+    tags: Vec<String>,
+    /// Whether the tailnet forgets the node once it logs out or stays away.
+    ephemeral: bool,
+    /// `tailscaled`'s UDP port for peer traffic; 0 picks a random one.
+    port: u16,
+}
+
+/// One `tailscaled` organismd runs and supervises: the shared Tailnet
+/// node's, or an App machine's.
+struct Node {
+    /// Leads its log lines: nothing for the shared node, else its App.
+    who: String,
+    /// Leads each line `tailscaled` itself prints.
+    prefix: String,
+    join: Join,
+    state_dir: PathBuf,
+    local: LocalApi,
+    api: Arc<Api>,
+    diagnostics: Mutex<NodeDiagnostics>,
+    /// The ports Serve proxies to.
+    served: watch::Sender<Served>,
+    /// Held by whatever changes the serve config or advertised services: a
+    /// reconcile pass, a removal, or the drain. A pass reads the live Apps
+    /// under it, so once a deleting App is unpublished no pass serves it
+    /// again after its removal.
+    writes: tokio::sync::Mutex<()>,
+    /// Set once a clean stop drains what it serves; no pass runs after it.
+    draining: AtomicBool,
+    /// Woken whenever what status reports of it changes, so its subscribers
+    /// see it without waiting for a sample.
+    changed: OnceLock<Arc<Notify>>,
+    /// Asks the supervision loop to stop `tailscaled` gracefully.
+    stop: CancellationToken,
+    /// Asks it to kill `tailscaled` at once.
+    kill: CancellationToken,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Node {
+    fn new(
+        app: Option<&str>,
+        join: Join,
+        state_dir: PathBuf,
+        socket: PathBuf,
+        api: Arc<Api>,
+    ) -> Self {
+        Self {
+            who: app.map(|app| format!("App {app}: ")).unwrap_or_default(),
+            prefix: match app {
+                Some(app) => format!("tailscaled[{app}]:"),
+                None => "tailscaled:".to_string(),
+            },
+            join,
+            state_dir,
+            local: LocalApi { socket },
+            api,
+            diagnostics: Mutex::default(),
+            served: watch::channel(Served::default()).0,
+            writes: tokio::sync::Mutex::new(()),
+            draining: AtomicBool::new(false),
+            changed: OnceLock::new(),
+            stop: CancellationToken::new(),
+            kill: CancellationToken::new(),
+            task: Mutex::new(None),
+        }
+    }
+
+    /// Drains what the node serves with `drain`, then stops `tailscaled`
+    /// gracefully and waits for it to exit. A fence during the drain kills
+    /// it at once instead.
+    async fn stop(&self, drain: impl Future<Output = ()>) {
+        println!("organismd: {}stopping tailscaled", self.who);
+        tokio::select! {
+            () = drain => {}
+            () = self.kill.cancelled() => {}
+        }
+        self.stop.cancel();
+        self.finished().await;
+    }
+
+    /// Kills `tailscaled` at once.
+    async fn kill(&self) {
+        self.kill.cancel();
+        self.finished().await;
+    }
+
+    async fn finished(&self) {
+        let task = self.task.lock().unwrap().take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+
+    /// Serves nothing, with every port closed, for the node's next start too.
+    /// Hold `writes`.
+    async fn serve_nothing(&self) -> anyhow::Result<()> {
+        let (etag, current) = self.close_ports(false).await?;
+        let config = serve_config(&BTreeMap::new(), "");
+        if current != config {
+            self.local
+                .set_serve_config(&config, etag.as_deref())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::close_ports`] for the shared node, which then lets peers in:
+    /// its services are reached at their own addresses. Hold `writes`.
+    async fn closed_serve_config(&self) -> anyhow::Result<(Option<String>, Value)> {
+        let closed = self.close_ports(false).await?;
+        self.local.set_shields(false).await?;
+        Ok(closed)
+    }
+
+    /// The serve config and its `Etag`, once it closes every port of the node
+    /// ([`closed_ports`]), but for 443 when the node serves `https` there
+    /// itself, and otherwise as it was. With a port open the node first
+    /// refuses every connection, its services' too, so a failure leaves none
+    /// of them leading to the host's loopback; lowering the shields again is
+    /// the caller's. Hold `writes`.
+    async fn close_ports(&self, https: bool) -> anyhow::Result<(Option<String>, Value)> {
+        let closed = closed_ports(https);
+        let (mut etag, mut config) = self.local.serve_config().await?;
+        if config.get("TCP") == Some(&closed) {
+            return Ok((etag, config));
+        }
+        self.local.set_shields(true).await?;
+        // tailscaled refuses to change what a port serves in one write, so
+        // whatever else a port serves goes first, with what it leads to.
+        if let Some(ports) = config.get_mut("TCP").and_then(Value::as_object_mut) {
+            let before = ports.len();
+            ports.retain(|port, handler| closed.get(port) == Some(handler));
+            if ports.len() != before {
+                if let Some(config) = config.as_object_mut() {
+                    config.remove("Web");
+                }
+                self.local
+                    .set_serve_config(&config, etag.as_deref())
+                    .await?;
+                etag = self.local.serve_config().await?.0;
+            }
+        }
+        config["TCP"] = closed;
+        self.local
+            .set_serve_config(&config, etag.as_deref())
+            .await?;
+        self.local.serve_config().await
+    }
+
+    /// Serves `config`, which proxies to `ports` by label, unless the node
+    /// already does: it serves `current`, read as `etag`. Hold `writes`.
+    async fn serve(
+        &self,
+        (etag, current): (Option<String>, Value),
+        config: Value,
+        ports: BTreeMap<String, u16>,
+    ) -> anyhow::Result<()> {
         if current != config {
             // Should the answer get lost, it may still have taken effect.
             let written = (ports.iter()).map(|(label, port)| (*port, Some(label.clone())));
@@ -1387,32 +1521,189 @@ impl Tailscaled {
         self.served.send_replace(Served {
             known: true,
             ports,
-            doubtful: BTreeSet::new(),
+            ..Served::default()
         });
-        let awaiting = (defined.keys()).any(|label| !approved.contains(&service_name(label)));
-        if kept != wanted || awaiting {
-            self.local.advertise(&wanted).await?;
-        }
-        if kept != wanted {
-            println!(
-                "organismd: advertising {}",
-                wanted.iter().cloned().collect::<Vec<_>>().join(", ")
-            );
-        }
-        Ok(awaiting)
+        Ok(())
     }
 
-    fn spawn(&self) -> anyhow::Result<Child> {
+    /// Waits, up to `timeout`, until Serve proxies nothing to an
+    /// Instance's `public` port or any of its `addresses`, each the port of
+    /// the Worker it names, as once a pass takes up the new Instance's
+    /// ports for everything the node serves of the App; returns whether it did. A
+    /// port is one Instance's while that Instance runs, so no other App
+    /// can hold it. After a timeout they count as `proxied` until a
+    /// pass has settled them.
+    async fn unserved(&self, public: u16, addresses: &[(String, u16)], timeout: Duration) -> bool {
+        let ports: Vec<u16> = (addresses.iter())
+            .map(|(_, port)| *port)
+            .chain([public])
+            .collect();
+        let mut served = self.served.subscribe();
+        // Before the first pass nothing is known. Only an Instance with a
+        // public port alone goes without waiting: its App keeps that block.
+        let public_only = addresses.is_empty();
+        let unserved = tokio::time::timeout(timeout, async {
+            // A pass may already have read the old target but not yet
+            // recorded its Serve write. It holds `writes` through both.
+            drop(self.writes.lock().await);
+            served
+                .wait_for(|served| (served.known || public_only) && !served.any(&ports))
+                .await
+                .map(|_| ())
+        })
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        if !unserved {
+            let labelled = (addresses.iter()).map(|(label, port)| (*port, Some(label.clone())));
+            self.served
+                .send_modify(|served| served.doubtful.extend(labelled.chain([(public, None)])));
+        }
+        unserved
+    }
+
+    /// Whether Serve proxies another address than `label`'s to `port`, or may.
+    fn leads_another(&self, label: &str, port: u16) -> bool {
+        (self.served.borrow().leads()).any(|(led, by)| led == port && by != Some(label))
+    }
+
+    /// Every port Serve proxies to, or may.
+    fn proxied(&self) -> BTreeSet<u16> {
+        self.served.borrow().all().collect()
+    }
+
+    /// Records the latest error for status, waking its subscribers.
+    fn record_error(&self, error: Option<String>) {
+        let previous =
+            std::mem::replace(&mut self.diagnostics.lock().unwrap().error, error.clone());
+        if previous != error {
+            self.notify();
+        }
+    }
+
+    fn notify(&self) {
+        if let Some(changed) = self.changed.get() {
+            changed.notify_one();
+        }
+    }
+
+    /// Records a failure to `what` from `cause` for status, logs it as
+    /// `repeats` decides, and returns how long to wait before retrying.
+    fn retry(
+        &self,
+        backoff: &mut Backoff,
+        repeats: &mut Repeats,
+        what: &str,
+        cause: &str,
+    ) -> Duration {
+        let delay = backoff.delay(Duration::ZERO);
+        let message = format!("{what}: {cause}");
+        if repeats.report(cause) {
+            eprintln!(
+                "organismd: {}{message}; retrying in {}s (failure {})",
+                self.who,
+                delay.as_secs_f64(),
+                repeats.count
+            );
+        }
+        self.record_error(Some(message));
+        delay
+    }
+
+    /// Spawns `tailscaled`, joins it and lets `keeper` keep it serving, and
+    /// starts it again with backoff whenever it exits on its own.
+    async fn supervise(&self, keeper: &impl Keeper) {
+        let mut backoff = Backoff::default();
+        loop {
+            let started = Instant::now();
+            let exit = match self.spawn() {
+                Ok(child) => match self.run(child, keeper).await {
+                    Some(status) => format!("tailscaled exited ({status})"),
+                    None => return,
+                },
+                Err(error) => format!("{error:#}"),
+            };
+            let delay = backoff.delay(started.elapsed());
+            eprintln!(
+                "organismd: {}{exit}; starting it again in {}s",
+                self.who,
+                delay.as_secs_f64()
+            );
+            {
+                let mut diagnostics = self.diagnostics.lock().unwrap();
+                diagnostics.pid = None;
+                diagnostics.restarts += 1;
+                diagnostics.error = Some(exit);
+            }
+            self.notify();
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                () = self.stop.cancelled() => return,
+                () = self.kill.cancelled() => return,
+            }
+        }
+    }
+
+    /// Runs one `tailscaled` until it exits on its own, returning its exit
+    /// status, or until it is stopped or killed, returning `None`. While it
+    /// runs, the node is kept on the tailnet serving what `keeper` keeps.
+    async fn run(&self, mut child: Child, keeper: &impl Keeper) -> Option<ExitStatus> {
+        let pid = child.id();
+        self.diagnostics.lock().unwrap().pid = pid;
+        let maintaining = self.maintain(keeper);
+        tokio::pin!(maintaining);
+        loop {
+            tokio::select! {
+                status = child.wait() => {
+                    return Some(status.unwrap_or_else(|error| {
+                        eprintln!("organismd: {}wait for tailscaled: {error}", self.who);
+                        ExitStatus::default()
+                    }));
+                }
+                () = &mut maintaining => {}
+                () = self.kill.cancelled() => {
+                    let _ = child.kill().await;
+                    self.diagnostics.lock().unwrap().pid = None;
+                    return None;
+                }
+                () = self.stop.cancelled() => {
+                    terminate(&mut child, &self.kill).await;
+                    self.diagnostics.lock().unwrap().pid = None;
+                    println!("organismd: {}tailscaled stopped", self.who);
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Joins the tailnet, then has `keeper` keep what the node serves in
+    /// place, and joins again should the node ever need a login once more.
+    async fn maintain(&self, keeper: &impl Keeper) {
+        loop {
+            self.join_tailnet(keeper).await;
+            keeper.keep().await;
+            eprintln!(
+                "organismd: {}the node left the tailnet; joining it again",
+                self.who
+            );
+        }
+    }
+
+    fn create_state_dir(&self) -> anyhow::Result<()> {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&self.state_dir)
-            .with_context(|| format!("create {}", self.state_dir.display()))?;
+            .with_context(|| format!("create {}", self.state_dir.display()))
+    }
+
+    fn spawn(&self) -> anyhow::Result<Child> {
+        self.create_state_dir()?;
         // Again before every start: tailscaled would make a directory lost
         // since then itself, open to everyone.
         if let Some(dir) = self.local.socket.parent() {
             ensure_socket_dir(dir)?;
         }
+        check_socket_length(&self.local.socket)?;
         check_socket_owner(&self.local.socket, false)?;
         let mut command = Command::new("tailscaled");
         // None of organismd's credentials reach tailscaled. HOME is its own
@@ -1425,7 +1716,7 @@ impl Tailscaled {
             .arg("--tun=userspace-networking")
             .arg(format!("--statedir={}", self.state_dir.display()))
             .arg(format!("--socket={}", self.local.socket.display()))
-            .arg(format!("--port={}", self.config.port))
+            .arg(format!("--port={}", self.join.port))
             .arg("--no-logs-no-support")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1434,40 +1725,26 @@ impl Tailscaled {
         let mut child = command.spawn().context("start tailscaled")?;
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
-        tokio::spawn(pass_through(
-            stdout,
-            "tailscaled:".to_string(),
-            false,
-            |_| {},
-        ));
-        tokio::spawn(pass_through(
-            stderr,
-            "tailscaled:".to_string(),
-            true,
-            |_| {},
-        ));
+        tokio::spawn(pass_through(stdout, self.prefix.clone(), false, |_| {}));
+        tokio::spawn(pass_through(stderr, self.prefix.clone(), true, |_| {}));
         Ok(child)
     }
 
     /// Brings the node onto the tailnet, retrying with backoff until it is
     /// `Running`. A node with persisted state needs no key; one that needs a
     /// login gets a freshly minted one.
-    async fn join_tailnet(&self) {
+    async fn join_tailnet(&self, keeper: &impl Keeper) {
         let mut backoff = Backoff::default();
         let mut repeats = Repeats::default();
         loop {
-            match self.try_join().await {
+            match self.try_join(keeper).await {
                 Ok(()) => {
                     self.record_error(None);
                     return;
                 }
                 Err(error) => {
                     let cause = format!("{error:#}");
-                    // The live Apps' services can't be served off the tailnet.
-                    let apps = self.services.borrow().clone();
-                    if let Some(apps) = apps {
-                        self.fail_services(&apps, &format!("join the tailnet: {cause}"));
-                    }
+                    keeper.off_tailnet(&format!("join the tailnet: {cause}"));
                     let delay = self.retry(&mut backoff, &mut repeats, "join the tailnet", &cause);
                     tokio::time::sleep(delay).await;
                 }
@@ -1475,66 +1752,29 @@ impl Tailscaled {
         }
     }
 
-    /// Puts the node on the tailnet and closes its ports to it.
-    async fn try_join(&self) -> anyhow::Result<()> {
+    async fn try_join(&self, keeper: &impl Keeper) -> anyhow::Result<()> {
+        self.status_once(|_| true).await?;
+        keeper.prepare().await?;
         self.bring_up().await?;
-        let _writing = self.writes.lock().await;
-        self.closed_serve_config()
-            .await
-            .context("close the node's ports to the tailnet")?;
-        Ok(())
-    }
-
-    /// The serve config and its `Etag`, once it closes every port of the node
-    /// ([`closed_ports`]) and otherwise as it was. The node refuses every
-    /// connection until its ports are closed, its services' too, so a failure
-    /// leaves none of them leading to the host's loopback. Hold `writes`.
-    async fn closed_serve_config(&self) -> anyhow::Result<(Option<String>, Value)> {
-        let closed = closed_ports();
-        let (mut etag, mut config) = self.local.serve_config().await?;
-        let mut shields_up = self.local.prefs().await?.shields_up;
-        if config.get("TCP") != Some(&closed) {
-            if !shields_up {
-                self.local.set_shields(true).await?;
-                shields_up = true;
-            }
-            // tailscaled refuses to change what a port serves in one write,
-            // so whatever else a port serves goes first.
-            if let Some(ports) = config.get_mut("TCP").and_then(Value::as_object_mut) {
-                let before = ports.len();
-                ports.retain(|port, handler| closed.get(port) == Some(handler));
-                if ports.len() != before {
-                    self.local
-                        .set_serve_config(&config, etag.as_deref())
-                        .await?;
-                    etag = self.local.serve_config().await?.0;
-                }
-            }
-            config["TCP"] = closed;
-            self.local
-                .set_serve_config(&config, etag.as_deref())
-                .await?;
-            (etag, config) = self.local.serve_config().await?;
-        }
-        if shields_up {
-            self.local.set_shields(false).await?;
-        }
-        Ok((etag, config))
+        keeper.joined().await
     }
 
     async fn bring_up(&self) -> anyhow::Result<()> {
         let status = self.settled_status().await?;
+        // It joins refusing every connection, until its `Keeper` has closed
+        // its ports. These replace every pref, so `prepare`'s alone wouldn't
+        // last.
         let prefs = json!({
             "WantRunning": true,
-            "Hostname": self.config.hostname,
-            "AdvertiseTags": self.config.tags,
+            "Hostname": self.join.hostname,
+            "AdvertiseTags": self.join.tags,
             "ShieldsUp": true,
         });
         match status.backend_state.as_str() {
             "Running" => return Ok(()),
             "Starting" => {}
             "NeedsLogin" => {
-                let key = self.api.mint_key(&self.config).await?;
+                let key = self.api.mint_key(&self.join).await?;
                 // `start` alone leaves a node with no key in NeedsLogin;
                 // `login-interactive` logs in with the key, as `tailscale up`
                 // does.
@@ -1548,8 +1788,8 @@ impl Tailscaled {
                     .post("/localapi/v0/login-interactive", json!({}))
                     .await?;
                 println!(
-                    "organismd: joining the tailnet as {} with a single-use auth key",
-                    self.config.hostname
+                    "organismd: {}joining the tailnet as {} with a single-use auth key",
+                    self.who, self.join.hostname
                 );
             }
             "Stopped" => {
@@ -1567,7 +1807,7 @@ impl Tailscaled {
                     .self_node
                     .map(|node| node.dns_name.trim_end_matches('.').to_string())
                     .unwrap_or_default();
-                println!("organismd: on the tailnet as {name}");
+                println!("organismd: {}on the tailnet as {name}", self.who);
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -1584,13 +1824,23 @@ impl Tailscaled {
     /// The node's status once `tailscaled` serves its LocalAPI and has
     /// loaded its state.
     async fn settled_status(&self) -> anyhow::Result<LocalStatus> {
+        self.status_once(|status| status.backend_state != "NoState")
+            .await
+    }
+
+    /// The node's status once `tailscaled` serves its LocalAPI and `holds` is
+    /// true of it.
+    async fn status_once(
+        &self,
+        holds: impl Fn(&LocalStatus) -> bool,
+    ) -> anyhow::Result<LocalStatus> {
         let deadline = Instant::now() + SOCKET_TIMEOUT;
         loop {
             let status = self.local.status().await;
             match status {
-                Ok(status) if status.backend_state != "NoState" => return Ok(status),
+                Ok(status) if holds(&status) => return Ok(status),
                 Ok(_) | Err(_) if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
                 Ok(status) => bail!("tailscaled is still {}", status.backend_state),
                 Err(error) => {
@@ -1633,10 +1883,14 @@ fn api_ownership_marker(organism_id: &str) -> String {
 /// networking `tailscaled` passes a permitted connection to a port it doesn't
 /// serve on to the same port of the host's loopback, where a peer could skip
 /// Serve and forge the identity headers an App trusts; no setting turns that
-/// off. UDP has no such handler, so it is still passed on.
-fn closed_ports() -> Value {
+/// off. UDP has no such handler, so it is still passed on. With `https`, port
+/// 443 is the node's own HTTPS instead.
+fn closed_ports(https: bool) -> Value {
     let ports: serde_json::Map<String, Value> = (1..=u16::MAX)
-        .map(|port| (port.to_string(), json!({ "HTTP": true })))
+        .map(|port| match port {
+            443 if https => (port.to_string(), json!({ "HTTPS": true })),
+            _ => (port.to_string(), json!({ "HTTP": true })),
+        })
         .collect();
     Value::Object(ports)
 }
@@ -1646,36 +1900,47 @@ fn closed_ports() -> Value {
 /// closed.
 fn serve_config(proxies: &BTreeMap<String, ProxyTarget>, suffix: &str) -> Value {
     if proxies.is_empty() {
-        return json!({ "TCP": closed_ports() });
+        return json!({ "TCP": closed_ports(false) });
     }
     let services: serde_json::Map<String, Value> = proxies
         .iter()
-        .map(|(label, proxy)| {
-            let mut handler = json!({ "Proxy": format!("http://{}", reachable(proxy.address)) });
-            if proxy.accept_access_cap {
-                handler["AcceptAppCaps"] = json!([WORKER_ACCESS_CAP]);
-            }
-            let web = json!({ format!("{label}.{suffix}:443"): { "Handlers": { "/": handler } } });
-            (
-                service_name(label),
-                json!({ "TCP": { "443": { "HTTPS": true } }, "Web": web }),
-            )
-        })
+        .map(|(label, proxy)| (service_name(label), https_config(label, suffix, proxy)))
         .collect();
-    json!({ "TCP": closed_ports(), "Services": services })
+    json!({ "TCP": closed_ports(false), "Services": services })
+}
+
+/// The serve config of a machine that serves `label` over HTTPS on 443,
+/// proxying to `proxy`, with its other ports closed.
+fn machine_config(label: &str, suffix: &str, proxy: &ProxyTarget) -> Value {
+    let mut config = https_config(label, suffix, proxy);
+    config["TCP"] = closed_ports(true);
+    config
+}
+
+/// What a service or a machine serves to proxy HTTPS on 443 for `label` to
+/// `proxy`.
+fn https_config(label: &str, suffix: &str, proxy: &ProxyTarget) -> Value {
+    let mut handler = json!({ "Proxy": format!("http://{}", reachable(proxy.address)) });
+    if proxy.accept_access_cap {
+        handler["AcceptAppCaps"] = json!([WORKER_ACCESS_CAP]);
+    }
+    let web = json!({ format!("{label}.{suffix}:443"): { "Handlers": { "/": handler } } });
+    json!({ "TCP": { "443": { "HTTPS": true } }, "Web": web })
+}
+
+/// The port `serves`, what a service or a machine serves, proxies to.
+fn proxied_port(serves: &Value) -> Option<u16> {
+    let web = serves["Web"].as_object()?.values().next()?;
+    let proxy = web["Handlers"]["/"]["Proxy"].as_str()?;
+    proxy.rsplit_once(':')?.1.parse().ok()
 }
 
 /// The port `config`, a serve config, proxies each service to, by label.
 fn proxied_ports(config: &Value) -> BTreeMap<String, u16> {
-    let port = |service: &Value| {
-        let web = service["Web"].as_object()?.values().next()?;
-        let proxy = web["Handlers"]["/"]["Proxy"].as_str()?;
-        proxy.rsplit_once(':')?.1.parse().ok()
-    };
     (config["Services"].as_object().into_iter().flatten())
         .filter_map(|(name, service)| {
             let label = name.strip_prefix("svc:")?;
-            Some((label.to_string(), port(service)?))
+            Some((label.to_string(), proxied_port(service)?))
         })
         .collect()
 }
@@ -1816,12 +2081,15 @@ impl LocalApi {
         serde_json::from_slice(&body).context("decode tailscaled's prefs")
     }
 
-    /// Has the node refuse every connection from the tailnet, or, with `up`
-    /// false, leave them to the tailnet policy.
+    /// Refuses every connection from the tailnet, or leaves them to the
+    /// policy again. Neither touches connections the node makes, nor those
+    /// already open. `tailscaled` keeps the setting in its state.
     async fn set_shields(&self, up: bool) -> anyhow::Result<()> {
-        let body = json!({ "ShieldsUp": up, "ShieldsUpSet": true });
-        self.request(Method::PATCH, "/localapi/v0/prefs", &[], Some(&body))
-            .await?;
+        if self.prefs().await?.shields_up != up {
+            let body = json!({ "ShieldsUp": up, "ShieldsUpSet": true });
+            self.request(Method::PATCH, "/localapi/v0/prefs", &[], Some(&body))
+                .await?;
+        }
         Ok(())
     }
 
@@ -1983,22 +2251,22 @@ impl Api {
         Ok(token)
     }
 
-    /// A single-use, pre-authorized auth key carrying the node's tags.
-    async fn mint_key(&self, config: &TailscaleConfig) -> anyhow::Result<Secret> {
+    /// A single-use, pre-authorized auth key to `join` with.
+    async fn mint_key(&self, join: &Join) -> anyhow::Result<Secret> {
         let token = self.token().await?;
         let body = json!({
             "capabilities": {
                 "devices": {
                     "create": {
                         "reusable": false,
-                        "ephemeral": false,
+                        "ephemeral": join.ephemeral,
                         "preauthorized": true,
-                        "tags": config.tags,
+                        "tags": join.tags,
                     }
                 }
             },
             "expirySeconds": KEY_EXPIRY_SECONDS,
-            "description": format!("organismd {}", config.hostname),
+            "description": format!("organismd {}", join.hostname),
         });
         let key: Key = self
             .send(
@@ -2224,5 +2492,19 @@ mod tests {
         let dir = a.parent().unwrap().file_name().unwrap().to_str().unwrap();
         assert!(dir.starts_with("organism-"), "{dir}");
         assert_eq!(dir.len(), "organism-".len() + 16);
+    }
+
+    #[test]
+    fn a_machines_socket_path_is_as_long_for_any_app() {
+        let data_dir = Path::new("/a/data/dir");
+        let short = machine_socket_path(data_dir, "a");
+        let longest = machine_socket_path(data_dir, &"a".repeat(63));
+        assert_ne!(short, longest);
+        assert_eq!(short.as_os_str().len(), longest.as_os_str().len());
+        assert_eq!(longest.parent(), Some(socket_dir(data_dir).as_path()));
+        // Under a systemd user's runtime directory it fits with room to
+        // spare; the App's name itself would not.
+        let name = longest.file_name().unwrap().len();
+        assert!("/run/user/4294967295/organism-0123456789abcdef/".len() + name < 107);
     }
 }

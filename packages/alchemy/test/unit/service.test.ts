@@ -20,6 +20,13 @@ describe("a deploy's notice about a Worker's service", () => {
     );
   });
 
+  test("names the machine that serves the primary Worker of its App", () => {
+    const machine = { ...serving, service: "shop", state: "error", error: "the name is taken" };
+    expect(serviceNotice("Shop", machine)).toContain(
+      "Worker Shop's Tailscale machine shop is in error: the name is taken",
+    );
+  });
+
   test("says nothing while it serves, is defined, or doesn't exist", () => {
     expect(serviceNotice("Shop", serving)).toBeUndefined();
     expect(serviceNotice("Shop", { ...serving, state: "defining" })).toBeUndefined();

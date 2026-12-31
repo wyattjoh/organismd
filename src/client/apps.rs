@@ -210,6 +210,18 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
             app.env.keys().cloned().collect::<Vec<_>>().join(","),
         ],
     ];
+    if let Some(machine) = &app.machine {
+        fields.push(["MACHINE".into(), machine.name.clone()]);
+        fields.push(["MACHINE STATE".into(), machine.state.clone()]);
+        fields.push(["MACHINE TAGS".into(), machine.tags.join(",")]);
+        fields.push([
+            "MACHINE URL".into(),
+            super::optional(machine.url.as_deref()),
+        ]);
+        if let Some(error) = &machine.error {
+            fields.push(["MACHINE ERROR".into(), error.clone()]);
+        }
+    }
     for worker in &app.workers {
         fields.push(["WORKER".into(), worker.script.clone()]);
         if let Some(access) = &worker.access {

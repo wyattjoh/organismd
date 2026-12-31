@@ -40,11 +40,14 @@ use crate::config::{BLOCK_PORTS, Budget, PortRange, SandboxMode};
 use crate::lease;
 use crate::log::AppLogs;
 use crate::public::{Public, Route};
-use crate::registry::{Deployed, Layout, Record, Registry};
+use crate::registry::{Deployed, Layout, Machine, Record, Registry};
 use crate::sandbox::{BaseRuleset, Sandbox, SandboxView};
 use crate::secrets::{self, Sealer};
 use crate::state::Authority;
-use crate::tailscale::{AppService, ServedService, ServiceExposure, Tailscaled};
+use crate::tailscale::{
+    AppMachine, AppService, MachineTarget, MachineView, ServedService, ServiceExposure, Tailscaled,
+    machine_state_dir,
+};
 use crate::workerd::cgroup::CgroupStats;
 use backoff::Backoff;
 use workerd_instance::WorkerdInstance;
@@ -138,7 +141,8 @@ pub struct Supervisor {
     created: AtomicU64,
     /// organismd's tailnet node, when it runs one.
     tailscale: Option<Arc<Tailscaled>>,
-    /// Whether a Commit gives each address of its App a listener of its own.
+    /// Whether a Commit gives each address of its App a listener of its own,
+    /// and an App's first one gives it a machine.
     app_machines: bool,
     /// Runs the Outbound filter of each App that has one.
     filters: outbound::Filters,
@@ -206,6 +210,8 @@ struct Entry {
     outbound_filter: bool,
     /// The App's Outbound filter, while an Instance holds it.
     filter: Weak<outbound::Filter>,
+    /// The App's machine; see [`Record::machine`].
+    machine: Option<Machine>,
     /// The Version of the App's last Commit.
     version: Option<String>,
     /// The Artifact that Commit deployed, when known.
@@ -296,6 +302,10 @@ pub struct AppView {
     /// the App's last Commit was one of `workers`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_script: Option<String>,
+    /// The App's machine on the tailnet, while the App is live on an Organism
+    /// that runs Tailscale.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineView>,
     /// The public port of the App's Instance, which its Tailscale Service
     /// proxies to on loopback and an external ingress follows.
     pub port: u16,
@@ -568,7 +578,8 @@ impl Supervisor {
     }
 
     /// Gives each address of an App a listener of its own from its next
-    /// Commit on (`tailscale.appMachines`), or takes them back at it.
+    /// Commit on (`tailscale.appMachines`), or takes them back at it, and
+    /// each App whose first Commit comes while it is on a machine for good.
     pub fn with_app_machines(mut self, app_machines: bool) -> Self {
         self.app_machines = app_machines;
         self
@@ -601,12 +612,28 @@ impl Supervisor {
     /// held.
     fn with_service(&self, mut view: AppView) -> AppView {
         let tailscale = self.tailscale.as_ref().filter(|_| !view.deleting);
+        let machine = view.machine.take();
         if let Some(tailscale) = tailscale {
+            let mut machine =
+                machine.map(|machine| tailscale.machine_view(&view.name, &machine.name));
+            let mut addressed = false;
             for worker in &mut view.workers {
                 if let Some(service) = &mut worker.service {
-                    service.service = Some(tailscale.service(&worker.script));
+                    service.service = Some(match &machine {
+                        Some(machine) if worker.role == WorkerRole::Primary => {
+                            addressed = true;
+                            machine.as_service()
+                        }
+                        _ => tailscale.service(&worker.script),
+                    });
                 }
             }
+            if let Some(machine) = &mut machine
+                && !addressed
+            {
+                machine.url = None;
+            }
+            view.machine = machine;
         }
         view.storage_credentials = Some(self.storage.credentials().app_view(&view.name));
         view
@@ -655,6 +682,7 @@ impl Supervisor {
             port,
             address_blocks: Vec::new(),
             outbound_filter: false,
+            machine: None,
             deleting: false,
             deleted: false,
             nonce: String::new(),
@@ -736,6 +764,12 @@ impl Supervisor {
             if let Err(error) = resources::check(&self.budget, &live(&apps).collect::<Vec<_>>()) {
                 eprintln!("organismd: the restored Apps don't fit the host budget: {error}");
             }
+        }
+        // Before any Instance starts, so none moves to a port a machine may
+        // still lead to.
+        {
+            let _publishing = self.publishing.lock().unwrap();
+            self.publish_machines();
         }
         self.convert_apps(unconverted);
         let (unfinished, live): (Vec<_>, Vec<_>) =
@@ -991,6 +1025,19 @@ impl Supervisor {
         if let Some(tailscale) = &self.tailscale {
             tailscale.set_services(services);
         }
+        self.publish_machines();
+    }
+
+    /// Hands the Tailscale node each App's machine, which lives as its App
+    /// does, whether or not an Instance runs. Hold `publishing`.
+    fn publish_machines(&self) {
+        let Some(tailscale) = &self.tailscale else {
+            return;
+        };
+        let machines = (self.apps.lock().unwrap().iter())
+            .filter_map(|(name, entry)| Some((name.clone(), entry.app_machine()?)))
+            .collect();
+        tailscale.set_machines(machines);
     }
 
     /// Refuses an App named as the Organism's API Service: an App's name
@@ -1281,7 +1328,7 @@ impl Supervisor {
     async fn finish_delete(&self, tombstone: &Record) -> Result<(), Error> {
         let name = &tombstone.app.name;
         let cleared = async {
-            remove_dir(&self.app_dir(name))?;
+            remove_app_dir(&self.app_dir(name))?;
             let credentials = self.storage.credentials();
             // Before the Prefix is emptied, and until the store refuses the
             // App's key, so nothing written with it stays for the next App of
@@ -1304,8 +1351,12 @@ impl Supervisor {
                 // of `workers`.
                 let mut labels: Vec<String> =
                     tombstone.app.service_labels().map(str::to_string).collect();
-                let exposure =
-                    exposure::Exposure::of(&tombstone.app, tombstone.deployed.as_ref(), None);
+                let exposure = exposure::Exposure::of(
+                    &tombstone.app,
+                    tombstone.deployed.as_ref(),
+                    tombstone.machine.as_ref(),
+                    None,
+                );
                 for label in exposure.labels() {
                     if !labels.iter().any(|known| known == label) {
                         labels.push(label.to_string());
@@ -1313,6 +1364,10 @@ impl Supervisor {
                 }
                 let removed = tailscale.remove_services(name, &labels);
                 lease::guard(self.registry.fence(), removed).await?;
+                // Its state stays on disk: the machine is still the
+                // tailnet's until it is logged out.
+                let stopped = tailscale.stop_machine(name);
+                lease::guard(self.registry.fence(), stopped).await?;
             }
             if let Some(public) = &self.public {
                 lease::guard(self.registry.fence(), public.remove_route(name)).await?;
@@ -1324,11 +1379,12 @@ impl Supervisor {
             deleting: false,
             deleted: true,
             // Nothing is stored under the name any more, and an organismd that
-            // knows no layout, address block or Outbound filter must be able to read the record
-            // to reuse it.
+            // knows no layout, address block, Outbound filter or machine must
+            // be able to read the record to reuse it.
             layout: Default::default(),
             address_blocks: Vec::new(),
             outbound_filter: false,
+            machine: None,
             ..tombstone.clone()
         };
         self.write_record(&deleted, &Authority::default(), tombstone.clone())
@@ -1581,7 +1637,8 @@ impl Supervisor {
     /// The slot of `generation` in the first usable block from the one
     /// holding `start` on, other than `skip`, with nothing bound to any port
     /// of either slot: with the other one taken, every Roll that needs it
-    /// would fail.
+    /// would fail. None while a machine may lead to a port nobody knows: it
+    /// could be in any of them.
     fn free_block(
         &self,
         taken: &HashSet<u16>,
@@ -1589,6 +1646,9 @@ impl Supervisor {
         skip: Option<u16>,
         generation: u64,
     ) -> anyhow::Result<(SocketAddr, SocketAddr)> {
+        if (self.tailscale.as_ref()).is_some_and(|tailscale| tailscale.proxies_unlisted()) {
+            return Err(PortsUnknown.into());
+        }
         self.port_range
             .blocks_from(start)
             .filter(|block| Some(*block) != skip && self.usable(*block, taken))
@@ -1653,9 +1713,10 @@ impl Supervisor {
     ) -> Error {
         let proxied = matches!(error.downcast_ref(), Some(SlotTaken::Proxied(_)));
         match (start_failed(app, error), &self.tailscale) {
-            (Error::Conflict(refused), Some(tailscale)) if proxied => {
-                Error::Conflict(format!("{refused}: {}", tailscale.cause(addresses).await))
-            }
+            (Error::Conflict(refused), Some(tailscale)) if proxied => Error::Conflict(format!(
+                "{refused}: {}",
+                tailscale.cause(app, addresses).await
+            )),
             (refused, _) => refused,
         }
     }
@@ -1815,17 +1876,23 @@ fn conflict(apps: &BTreeMap<String, Entry>, name: &str) -> Result<(), Error> {
 }
 
 /// Refuses creating `app` when its name, which reserves that Tailscale
-/// Service label for its Workers, is a Worker Service another App holds,
-/// live or still being deleted: each label names one Tailscale Service,
-/// `svc:<label>`. Another App holds each label it is exposed under, or a
-/// Commit under way adds.
+/// Service label for its Workers, is a Worker Service or the machine of
+/// another App, live or still being deleted: each name is one Tailscale
+/// Service's, `svc:<label>`, or one machine's. Another App holds each name
+/// it is exposed under, or a Commit under way adds.
 fn service_conflict(apps: &BTreeMap<String, Entry>, app: &App) -> Result<(), Error> {
     for other in apps.values().filter(|entry| entry.app.name != app.name) {
         let holds = other.holds(None);
-        let workers: Vec<&str> = (holds.labels())
-            .filter(|label| *label != other.app.name)
-            .collect();
-        if workers.contains(&app.name.as_str()) {
+        if app.name == other.app.name {
+            continue;
+        }
+        if holds.machine.as_deref() == Some(app.name.as_str()) {
+            return Err(Error::Conflict(format!(
+                "App {} would take the tailnet name {}, which is the machine of App {}; choose another name",
+                app.name, app.name, other.app.name
+            )));
+        }
+        if holds.labels().any(|label| label == app.name) {
             return Err(Error::Conflict(format!(
                 "App {} would take the Tailscale Service svc:{}, which is a Worker Service of App {}; choose another name",
                 app.name, app.name, other.app.name
@@ -1902,6 +1969,7 @@ impl Entry {
             address_blocks: record.address_blocks,
             outbound_filter: record.outbound_filter,
             filter: Weak::new(),
+            machine: record.machine,
             version: record.version,
             artifact: record.artifact,
             deployed: record.deployed,
@@ -1969,6 +2037,39 @@ impl Entry {
             .collect()
     }
 
+    /// The App's machine, if it has one and isn't left to its delete's
+    /// cleanup, and what it serves: the listener of the Primary Worker, once
+    /// an Instance says where that is.
+    fn app_machine(&self) -> Option<AppMachine> {
+        let machine = self.machine.as_ref()?;
+        let draining = match self.deletion {
+            Deletion::Live => false,
+            Deletion::Active => true,
+            Deletion::Pending | Deletion::Uncertain => return None,
+        };
+        let primary = (self.deployed.as_ref()).and_then(Deployed::primary_address);
+        let target = match primary {
+            _ if !self.can_publish() => MachineTarget::Unchanged,
+            None => MachineTarget::Nothing,
+            Some(script) => {
+                let exposure = ServiceExposure {
+                    label: script.to_string(),
+                    tags: None,
+                };
+                let served = self.served(vec![exposure]).remove(0);
+                MachineTarget::Listener {
+                    port: served.port,
+                    accept_access_cap: served.accept_access_cap,
+                }
+            }
+        };
+        Some(AppMachine {
+            name: machine.name.clone(),
+            target,
+            draining,
+        })
+    }
+
     /// The App's Registry record.
     fn record(&self) -> Record {
         Record {
@@ -1989,6 +2090,7 @@ impl Entry {
             port: self.public_port(),
             address_blocks: self.address_blocks.clone(),
             outbound_filter: self.outbound_filter,
+            machine: self.machine.clone(),
             deleting: self.deletion != Deletion::Live,
             deleted: false,
             nonce: String::new(),
@@ -2039,6 +2141,9 @@ impl Entry {
             last_deploy_generation: self.deploys.written(),
             default_script: (self.deployed.as_ref())
                 .and_then(|deployed| deployed.default_script.clone()),
+            // Filled in by `Supervisor::with_service`, which knows more.
+            machine: (self.machine.as_ref())
+                .map(|machine| MachineView::unknown(machine.name.clone())),
             port: self.public_port(),
             instance_health: InstanceHealthView {
                 ready: instances.iter().filter(|instance| instance.ready).count(),
@@ -2109,6 +2214,21 @@ impl std::fmt::Display for PortsExhausted {
 
 impl std::error::Error for PortsExhausted {}
 
+/// No block can be given out: an App's machine may still lead to a port of
+/// any. Never names that App, since another App's deploy token reads it.
+#[derive(Debug)]
+struct PortsUnknown;
+
+impl std::fmt::Display for PortsUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "no new port block can be given out until an App's Tailscale machine, whose last ports are unknown, has rejoined the tailnet and serves nothing old; organismd's log names it",
+        )
+    }
+}
+
+impl std::error::Error for PortsUnknown {}
+
 /// The slot of a block an Instance must start in, whose first port this is, is
 /// taken.
 #[derive(Debug)]
@@ -2147,11 +2267,14 @@ impl std::fmt::Display for SlotTaken {
 impl std::error::Error for SlotTaken {}
 
 /// An Instance of App `name` that could not start: a conflict when the port
-/// range is exhausted or the Instance's slot is taken, which the operator
-/// resolves, else an internal error.
+/// range is exhausted, a machine's ports are unknown or the Instance's slot is
+/// taken, which the operator resolves, else an internal error.
 fn start_failed(name: &str, error: anyhow::Error) -> Error {
     if let Some(exhausted) = error.downcast_ref::<PortsExhausted>() {
         return Error::Conflict(format!("App {name}: {exhausted}"));
+    }
+    if let Some(unknown) = error.downcast_ref::<PortsUnknown>() {
+        return Error::Conflict(format!("App {name}: {unknown}"));
     }
     match error.downcast_ref::<SlotTaken>() {
         Some(taken) => Error::Conflict(format!("App {name}: {taken}")),
@@ -2175,6 +2298,25 @@ fn bindable(port: u16) -> bool {
 fn free_slot(public: u16) -> Option<(SocketAddr, SocketAddr)> {
     let operator = public.checked_add(1)?;
     (bindable(public) && bindable(operator)).then(|| (loopback(public), loopback(operator)))
+}
+
+/// Removes everything in `dir`, a deleted App's data directory, but its
+/// machine's state, which the tailnet still knows, and `dir` itself when
+/// nothing is left.
+fn remove_app_dir(dir: &std::path::Path) -> anyhow::Result<()> {
+    let kept = machine_state_dir(dir);
+    if !kept.exists() {
+        return remove_dir(dir);
+    }
+    reopen(dir).with_context(|| format!("reopen {}", dir.display()))?;
+    let entries = std::fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))?;
+    for entry in entries {
+        let path = entry?.path();
+        if path != kept {
+            remove_dir(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Removes `dir` and everything in it, whatever modes an Instance left there:
