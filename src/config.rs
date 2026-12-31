@@ -309,7 +309,7 @@ pub struct SecretsConfig {
 /// The ceiling for `limits.maxRequestBodyBytes`: 1 GiB.
 pub const MAX_REQUEST_BODY_BYTES: u64 = 1 << 30;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PortRange {
     pub first: u16,

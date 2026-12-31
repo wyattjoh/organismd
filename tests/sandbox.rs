@@ -512,6 +512,111 @@ remove: errno {refused}
     std::os::unix::net::UnixStream::connect(&socket).unwrap();
 }
 
+/// An Instance reaches its own App's Outbound filter and nothing else in the
+/// directory of private sockets: a call another App's filter made would count
+/// as that App's, and might be allowed more.
+#[test]
+fn an_instance_reaches_only_its_own_apps_outbound_filter() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !sandbox_available("an_instance_reaches_only_its_own_apps_outbound_filter") {
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = tempfile::TempDir::new().unwrap();
+    let bin = tempfile::TempDir::new().unwrap();
+    let workerd = bin.path().join("workerd");
+    let real = on_path("workerd");
+    let write_workerd = |before: &str| {
+        let script = format!("#!/bin/sh\n{before}exec '{}' \"$@\"\n", real.display());
+        std::fs::write(&workerd, script).unwrap();
+        std::fs::set_permissions(&workerd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_workerd("");
+    let daemon = sandboxed(
+        &harness,
+        &bucket,
+        DaemonConfig {
+            tailscale: Some(json!({
+                "tags": ["tag:organism"], "apiUrl": api.url, "appMachines": true,
+            })),
+            env: vec![
+                (
+                    "PATH".into(),
+                    format!("{}:{}", bin.path().display(), fake.path()),
+                ),
+                (
+                    "XDG_RUNTIME_DIR".into(),
+                    runtime.path().display().to_string(),
+                ),
+                (
+                    "ORGANISM_TAILSCALE_CLIENT_SECRET".into(),
+                    CLIENT_SECRET.into(),
+                ),
+            ],
+            ..DaemonConfig::default()
+        },
+    );
+    let filters = || -> Vec<std::path::PathBuf> {
+        (std::fs::read_dir(runtime.path()).unwrap())
+            .flat_map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.join("s").exists())
+            .collect()
+    };
+    for app in ["other", "shop"] {
+        daemon.create_app(app);
+    }
+    daemon.commit_artifact("other", probe());
+    let other = filters().pop().unwrap();
+    daemon.commit_artifact("shop", probe());
+    let own = filters().into_iter().find(|dir| *dir != other).unwrap();
+
+    // shop's next Instance tries both, confined as it is, before it serves.
+    let script = r#"
+use IO::Socket::UNIX;
+for (@ARGV) {
+    print "list: ", (opendir(my $dir, $_) ? "ok" : "errno " . ($! + 0)), "\n";
+    print "connect: ", (IO::Socket::UNIX->new(Peer => "$_/s") ? "ok" : "errno " . ($! + 0)), "\n";
+    print "remove: ", (unlink("$_/s") ? "ok" : "errno " . ($! + 0)), "\n";
+}
+"#;
+    write_workerd(&format!(
+        "if [ \"$1\" = serve ]; then\n'{}' - '{}' '{}' >\"$HOME/tried\" 2>&1 <<'EOF'\n{script}\nEOF\nfi\n",
+        on_path("perl").display(),
+        own.display(),
+        other.display(),
+    ));
+    daemon.commit_artifact("shop", probe());
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    let generation = only_instance(&app)["generation"].as_u64().unwrap();
+    let tried = daemon
+        .data_dir
+        .join(format!("apps/shop/nodes/{generation}/tried"));
+    let refused = libc::EACCES;
+    assert_eq!(
+        std::fs::read_to_string(tried).unwrap(),
+        format!(
+            "list: errno {refused}
+connect: ok
+remove: errno {refused}
+list: errno {refused}
+connect: errno {refused}
+remove: errno {refused}
+"
+        )
+    );
+
+    // The filter is confined as well, and still makes the App's calls.
+    let filter = app["outbound"]["pid"].as_u64().unwrap() as u32;
+    assert_eq!(process_no_new_privs(filter), Some(true));
+    let url = format!("http://127.0.0.1:{}/", outside_listener());
+    assert_eq!(probe_from(&daemon, "shop", &url), "reached 200");
+}
+
 #[test]
 fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
     if !sandbox_available("a_sandboxed_app_rolls_and_restarts_with_its_durable_objects") {

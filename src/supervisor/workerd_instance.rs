@@ -11,6 +11,7 @@ use anyhow::anyhow;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use super::outbound::Filter;
 use super::{BackoffView, Deletion, Entry, InstanceHealth, InstanceView, Supervisor};
 use crate::workerd::cgroup::CgroupStats;
 use crate::workerd::launcher::{CredentialsFile, Instance, ready};
@@ -64,6 +65,8 @@ pub(super) struct WorkerdInstance {
     /// The Version of the App Config this Instance serves.
     version: String,
     sampled: Arc<Sampled>,
+    /// The App's Outbound filter, which this Instance keeps running.
+    filter: Option<Arc<Filter>>,
 }
 
 /// The ports an Instance takes requests on.
@@ -120,6 +123,7 @@ impl Supervisor {
             ceiling_mb,
             version,
             sampled: Arc::default(),
+            filter: None,
         };
         tokio::spawn(sample(
             Arc::downgrade(self),
@@ -225,6 +229,20 @@ fn refresh(supervisor: Option<Arc<Supervisor>>, published: &AtomicBool) {
 }
 
 impl WorkerdInstance {
+    /// Keeps `filter` running for as long as the Instance is held.
+    pub(super) fn with_filter(mut self, filter: Option<Arc<Filter>>) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// Stops the Instance, then the filter, as its App's last.
+    pub(super) async fn stop_for_good(&self) {
+        self.stop().await;
+        if let Some(filter) = &self.filter {
+            filter.stop().await;
+        }
+    }
+
     /// Every port ingress may proxy to.
     pub(super) fn ingress_ports(&self) -> Vec<u16> {
         [self.port]
@@ -483,6 +501,7 @@ mod tests {
                 cpu_milli_percent: AtomicU64::new(0),
                 cpu_sampled: AtomicBool::new(false),
             }),
+            filter: None,
         }
     }
 

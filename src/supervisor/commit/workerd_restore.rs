@@ -212,7 +212,7 @@ impl Supervisor {
                 &secrets,
             )
             .await?;
-        let instance = Arc::new(self.own_workerd(
+        let instance = self.own_workerd(
             candidate.instance,
             InstancePorts {
                 public: candidate.port,
@@ -222,7 +222,8 @@ impl Supervisor {
             candidate.version.clone(),
             restarts,
             tracked.clone(),
-        ));
+        );
+        let instance = Arc::new(instance.with_filter(candidate.filter));
         if let Some(previous) = previous {
             instance.inherit_leases(previous);
         }

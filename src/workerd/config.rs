@@ -87,6 +87,8 @@ pub struct ClusterSettings {
     pub(crate) console_api: Option<SocketAddr>,
     /// V8 flags for the Instance's Ceiling (`heap_flags`). They never change the Version.
     pub(crate) v8_flags: Vec<String>,
+    /// The socket of the App's Outbound filter, for an App that has one.
+    pub(crate) outbound: Option<PathBuf>,
 }
 
 impl Default for ClusterSettings {
@@ -99,6 +101,7 @@ impl Default for ClusterSettings {
             r2_store: None,
             console_api: None,
             v8_flags: Vec::new(),
+            outbound: None,
         }
     }
 }
@@ -703,37 +706,61 @@ fn encode_config(
     if worker_service_count != 0 {
         let mut service = config_services.reborrow().get(infrastructure_index as u32);
         service.set_name(NETWORK_SERVICE);
-        let mut network = service.init_network();
-        let mut allow = network.reborrow().init_allow(3);
-        allow.set(0, "public");
-        allow.set(1, "private");
-        allow.set(2, "local");
-        // "private" covers link-local and most cloud metadata addresses, so
-        // deny them back out: 169.254.0.0/16 (so 169.254.169.254) and
-        // fe80::/10, the IPv6 metadata servers of AWS (fd00:ec2::254), Google
-        // (fd20:ce::254), Oracle (fd00:c1::a9fe:a9fe) and Scaleway
-        // (fd00:42::42), all inside fc00::/7, and Alibaba's 100.100.100.200
-        // (inside 100.64.0.0/10). Azure's platform endpoint, 168.63.129.16,
-        // is a public address. A deny entry at least as specific as the allow
-        // overrides it. workerd also matches an IPv4-mapped peer
-        // (::ffff:169.254.169.254) against IPv4 ranges, so it needs no entry
-        // of its own.
-        let mut deny = network.reborrow().init_deny(8);
-        deny.set(0, "169.254.0.0/16");
-        deny.set(1, "fe80::/10");
-        deny.set(2, "fd00:ec2::254/128");
-        deny.set(3, "100.100.100.200/32");
-        deny.set(4, "fd20:ce::254/128");
-        deny.set(5, "168.63.129.16/32");
-        deny.set(6, "fd00:c1::a9fe:a9fe/128");
-        deny.set(7, "fd00:42::42/128");
-        // workerd's implicit internet service trusts the browser CAs; an
-        // explicit Network without TLS options can't make any https:// fetch.
-        network.init_tls_options().set_trust_browser_cas(true);
+        match &cluster.outbound {
+            Some(socket) => write_filter(service, socket, redact_secrets),
+            None => write_network(service),
+        }
     }
     write_sockets(&mut config, sockets);
     write_cluster(&mut config, cluster, redact_secrets);
     Ok(capnp::serialize::write_message_to_words(&message))
+}
+
+/// Sends every App Worker's outbound call to the App's Outbound filter. In
+/// `proxy` style the request line carries the whole URL, the only place
+/// workerd tells https from http: in `host` style both arrive alike.
+fn write_filter(service: crate::workerd_capnp::service::Builder<'_>, socket: &Path, redact: bool) {
+    let mut external = service.init_external();
+    // The path differs from one filter to the next, so the Version leaves it out.
+    external.set_address(match redact {
+        true => "unix:<outbound-filter>".to_string(),
+        false => format!("unix:{}", socket.display()),
+    });
+    external
+        .init_http()
+        .set_style(crate::workerd_capnp::http_options::Style::Proxy);
+}
+
+/// Lets App Workers reach every network themselves but for link-local and
+/// cloud metadata addresses.
+fn write_network(service: crate::workerd_capnp::service::Builder<'_>) {
+    let mut network = service.init_network();
+    let mut allow = network.reborrow().init_allow(3);
+    allow.set(0, "public");
+    allow.set(1, "private");
+    allow.set(2, "local");
+    // "private" covers link-local and most cloud metadata addresses, so
+    // deny them back out: 169.254.0.0/16 (so 169.254.169.254) and
+    // fe80::/10, the IPv6 metadata servers of AWS (fd00:ec2::254), Google
+    // (fd20:ce::254), Oracle (fd00:c1::a9fe:a9fe) and Scaleway
+    // (fd00:42::42), all inside fc00::/7, and Alibaba's 100.100.100.200
+    // (inside 100.64.0.0/10). Azure's platform endpoint, 168.63.129.16,
+    // is a public address. A deny entry at least as specific as the allow
+    // overrides it. workerd also matches an IPv4-mapped peer
+    // (::ffff:169.254.169.254) against IPv4 ranges, so it needs no entry
+    // of its own.
+    let mut deny = network.reborrow().init_deny(8);
+    deny.set(0, "169.254.0.0/16");
+    deny.set(1, "fe80::/10");
+    deny.set(2, "fd00:ec2::254/128");
+    deny.set(3, "100.100.100.200/32");
+    deny.set(4, "fd20:ce::254/128");
+    deny.set(5, "168.63.129.16/32");
+    deny.set(6, "fd00:c1::a9fe:a9fe/128");
+    deny.set(7, "fd00:42::42/128");
+    // workerd's implicit internet service trusts the browser CAs; an
+    // explicit Network without TLS options can't make any https:// fetch.
+    network.init_tls_options().set_trust_browser_cas(true);
 }
 
 fn asset_service_name(script: &str) -> String {
@@ -1900,6 +1927,53 @@ mod tests {
     }
 
     #[test]
+    fn app_workers_call_out_through_the_apps_filter() {
+        let worker = WorkerInput {
+            script: "shop",
+            artifact: &artifact(),
+        };
+        let input = AppConfigInput {
+            workers: std::slice::from_ref(&worker),
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+        };
+        let encode = |outbound: Option<&str>| {
+            let cluster = ClusterSettings {
+                outbound: outbound.map(PathBuf::from),
+                ..ClusterSettings::default()
+            };
+            encode_app_config_with_runtime(&input, &SocketBindings::default(), &cluster).unwrap()
+        };
+        let encoded = encode(Some("/run/out-1/s"));
+        let reader =
+            capnp::serialize::read_message(encoded.bytes.as_slice(), ReaderOptions::new()).unwrap();
+        let config = reader
+            .get_root::<crate::workerd_capnp::config::Reader<'_>>()
+            .unwrap();
+        let services = config.get_services().unwrap();
+        let network = (services.iter())
+            .find(|service| service.get_name().unwrap() == NETWORK_SERVICE)
+            .unwrap();
+        let external = match network.which().unwrap() {
+            crate::workerd_capnp::service::Which::External(external) => external.unwrap(),
+            _ => panic!("expected an external service"),
+        };
+        assert_eq!(external.get_address().unwrap(), "unix:/run/out-1/s");
+        let http = match external.which().unwrap() {
+            crate::workerd_capnp::external_server::Which::Http(http) => http.unwrap(),
+            _ => panic!("expected HTTP"),
+        };
+        // Only there does a request say whether it is http or https.
+        assert_eq!(
+            http.get_style().unwrap(),
+            crate::workerd_capnp::http_options::Style::Proxy
+        );
+
+        assert_eq!(encoded.version, encode(Some("/run/out-2/s")).version);
+        assert_ne!(encoded.version, encode(None).version);
+    }
+
+    #[test]
     fn app_workers_share_one_bundled_kv_service_and_namespace() {
         let mut first = artifact();
         first.config.insert(
@@ -2628,6 +2702,7 @@ mod tests {
             r2_store: None,
             console_api: None,
             v8_flags: Vec::new(),
+            outbound: None,
         };
         let two_cluster = ClusterSettings {
             storage_root: PathBuf::from("/another-instance/apps/shop"),
@@ -2640,6 +2715,7 @@ mod tests {
             r2_store: None,
             console_api: None,
             v8_flags: Vec::new(),
+            outbound: None,
         };
         let one = encode_app_config_with_runtime(&input, &sockets, &one_cluster).unwrap();
         let two = encode_app_config_with_runtime(&input, &sockets, &two_cluster).unwrap();

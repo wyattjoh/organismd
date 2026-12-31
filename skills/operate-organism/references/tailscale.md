@@ -12,7 +12,7 @@ An Organism can join a [Tailscale](https://tailscale.com) tailnet as a tagged no
   "apiService": "organism-api", // optional: serve the API as svc:organism-api; needs api.listen
   "apiServiceTags": ["tag:organism-api"], // the API Service's tags; required with apiService
   "port": 41642,                // optional: tailscaled's UDP port; default 0, a random one
-  "appMachines": false,         // lead each Worker's service to that Worker alone; default false
+  "appMachines": false,         // separate each App's traffic from the tailnet's (below); default false
 }
 ```
 
@@ -36,6 +36,16 @@ By default every service of an App leads to one port, where the router picks the
 - **Ports.** An App takes one more block of four ports from `portRange` for every two services, its address blocks. When none is left, the Commit is refused and the App keeps serving as it was. A Commit is also refused while Tailscale Serve still leads a port it needs to another Worker (`Tailscale Serve still leads to port …`): the error gives the tailnet node's state and why the App's services failed last; `organismctl status` shows more. Deploy again once Serve has moved on.
 - **Other processes on the host** can connect to these ports and choose the `Host` and identity headers, as on the public port. Fence the whole `portRange` from other local users.
 - **Before going back to an organismd without the setting**, turn it off and Commit every App, until no Registry record lists `addressBlocks`. An older organismd skips a Registry record that lists address blocks, so that App is neither served nor shown.
+
+### What it does to outbound calls
+
+The same setting sends each App's outbound calls (global `fetch`, WebSockets and `connect()`) through an outbound filter, one sandboxed process per App that organismd runs. Without it a Worker's call to the tailnet leaves as the host. The App takes the filter up, or drops it, at the same Commit as the listeners; its Registry record then shows `outboundFilter`, which an older organismd skips just as it does `addressBlocks`.
+
+- **Refused:** every tailnet address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and name under the tailnet's MagicDNS suffix, link-local and cloud metadata addresses, and, on any address, the ports of `portRange`, `api.listen` (unless `sandbox.apiApps` names the App) and `public.pingap.listen`. The internet, the LAN and other loopback ports stay open. No setting allows a tailnet destination yet, so keep an App that calls the tailnet on an Organism without the setting.
+- **What the Worker sees:** `fetch` answers 403 with `organism-outbound-refused: <reason>` (`tailnet`, `linkLocal`, `metadata`, `instancePorts`, `api`, `pingap`) and a sentence as its body. `connect()` fails. A host that can't be reached, or whose certificate doesn't verify, fails the `fetch`.
+- **No TLS in `connect()`:** workerd can't start TLS on these sockets, so `secureTransport: "on"` and `startTls()` fail. Drivers that use them, such as those of hosted databases, stop working; `https` and `wss` through `fetch` are fine.
+- **Certificates** are checked against the host's CA files, or `SSL_CERT_FILE`/`SSL_CERT_DIR` in organismd's environment. Without any, every `https` call fails.
+- **Look at it** with `organismctl app show <app>` (`OUTBOUND FILTER`, `OUTBOUND REFUSED`) or `outbound` in `GET /apps/{name}`. organismd logs the App and the reason on the 1st, 2nd, 4th, 8th … refusal, and never where a call went. Counts start again with the filter's first start, such as after organismd restarts. If the filter crashes, organismd restarts it with backoff and only that App's calls fail meanwhile.
 
 ## Gate a Worker's tailnet ingress
 

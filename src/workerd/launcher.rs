@@ -1261,6 +1261,7 @@ export class MovedCounter {
                 console_api: None,
                 // Real workerd refuses a V8 flag it doesn't know, so every fixture carries them.
                 v8_flags: crate::workerd::config::heap_flags(256),
+                outbound: None,
             },
             classes,
             &Default::default(),

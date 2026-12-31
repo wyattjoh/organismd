@@ -132,6 +132,8 @@ in
     pkgs.sccache
     workerd
     pkgs.bun
+    # The outbound filter's tests make a CA and certificates of their own.
+    pkgs.openssl
     # Alchemy's Vite/Astro children need Node's module.registerHooks, absent in Bun.
     pkgs.nodejs
     pkgs.lefthook

@@ -26,6 +26,7 @@ use crate::sandbox::{self, Sandbox, SandboxView};
 use crate::secrets;
 use crate::state::Stacks;
 use crate::storage::{self, AppCredentials, StorageAccess};
+use crate::supervisor::outbound::Filters;
 use crate::supervisor::{Supervisor, Unsettled};
 use crate::tailscale::{self, Tailscaled};
 use crate::workerd;
@@ -258,11 +259,14 @@ async fn serve(
         .chain(config.loopback_endpoint_port())
         .collect();
     // With the ports as bound, so a kernel-picked API port is denied too.
+    let settings = sandbox::Settings {
+        api_port: api_address.map(|address| address.port()),
+        ..sandbox_settings(config, &workerd_path)
+    };
+    // Whatever `sandbox.mode` is: the filter refuses what the Sandbox would.
+    let filters = Filters::new(tailscale::socket_dir(&config.data_dir), &settings)?;
     let sandbox = match sandbox_view.mode {
-        SandboxMode::Landlock => Some(Sandbox::new(sandbox::Settings {
-            api_port: api_address.map(|address| address.port()),
-            ..sandbox_settings(config, &workerd_path)
-        })?),
+        SandboxMode::Landlock => Some(Sandbox::new(settings)?),
         SandboxMode::None => None,
     };
     let supervisor = Arc::new(
@@ -293,6 +297,7 @@ async fn serve(
         .with_app_machines(
             (config.tailscale.as_ref()).is_some_and(|tailscale| tailscale.app_machines),
         )
+        .with_filters(filters)
         .with_public(public.clone())
         .with_state_reseal(stacks.resealing()),
     );

@@ -13,6 +13,7 @@ pub use convert::Unsettled;
 pub(crate) mod d1;
 mod deploys;
 pub(crate) mod operator;
+pub(crate) mod outbound;
 mod resources;
 mod status;
 mod workerd_instance;
@@ -21,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -139,6 +140,8 @@ pub struct Supervisor {
     tailscale: Option<Arc<Tailscaled>>,
     /// Whether a Commit gives each address of its App a listener of its own.
     app_machines: bool,
+    /// Runs the Outbound filter of each App that has one.
+    filters: outbound::Filters,
     /// Confines every Instance; `None` with `sandbox.mode` `none`.
     sandbox: Option<Sandbox>,
     sandbox_view: SandboxView,
@@ -199,6 +202,10 @@ struct Entry {
     port: u16,
     /// The App's address blocks; see [`Record::address_blocks`].
     address_blocks: Vec<u16>,
+    /// See [`Record::outbound_filter`].
+    outbound_filter: bool,
+    /// The App's Outbound filter, while an Instance holds it.
+    filter: Weak<outbound::Filter>,
     /// The Version of the App's last Commit.
     version: Option<String>,
     /// The Artifact that Commit deployed, when known.
@@ -299,6 +306,9 @@ pub struct AppView {
     /// A Roll in progress, or the last one, should it have failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roll: Option<RollView>,
+    /// The App's Outbound filter and what it refused, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<outbound::OutboundView>,
     /// Where the App's storage credentials stand; never the credentials.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_credentials: Option<crate::storage::CredentialView>,
@@ -438,6 +448,7 @@ impl Supervisor {
             created: AtomicU64::new(0),
             tailscale: None,
             app_machines: false,
+            filters: outbound::Filters::default(),
             sandbox: None,
             sandbox_view: SandboxView {
                 mode: SandboxMode::None,
@@ -563,6 +574,12 @@ impl Supervisor {
         self
     }
 
+    /// Runs the Apps' Outbound filters as `filters` says.
+    pub fn with_filters(mut self, filters: outbound::Filters) -> Self {
+        self.filters = filters;
+        self
+    }
+
     /// Reports the State reseal pass and its rotation report in status.
     pub fn with_state_reseal(mut self, reseal: Arc<crate::state::Reseal>) -> Self {
         self.reseal = Some(reseal);
@@ -637,6 +654,7 @@ impl Supervisor {
             generation: 0,
             port,
             address_blocks: Vec::new(),
+            outbound_filter: false,
             deleting: false,
             deleted: false,
             nonce: String::new(),
@@ -690,6 +708,7 @@ impl Supervisor {
             self.created.fetch_max(newest + 1, Ordering::SeqCst);
         }
         records.retain(|record| !record.deleted);
+        self.filters.sweep();
         // Every live App is tracked before any Instance starts, so each Instance's
         // share of the host counts every App.
         let mut unconverted = Vec::new();
@@ -1086,7 +1105,7 @@ impl Supervisor {
         };
         let drain = || async {
             if let Some(instance) = &workerd {
-                instance.stop().await;
+                instance.stop_for_good().await;
             }
         };
         // First, so a daemon that dies part-way finishes the delete when it
@@ -1305,10 +1324,11 @@ impl Supervisor {
             deleting: false,
             deleted: true,
             // Nothing is stored under the name any more, and an organismd that
-            // knows no layout or address block must be able to read the record
+            // knows no layout, address block or Outbound filter must be able to read the record
             // to reuse it.
             layout: Default::default(),
             address_blocks: Vec::new(),
+            outbound_filter: false,
             ..tombstone.clone()
         };
         self.write_record(&deleted, &Authority::default(), tombstone.clone())
@@ -1327,6 +1347,7 @@ impl Supervisor {
     pub async fn shutdown(&self) {
         self.close();
         self.workerd_tasks.closed().await;
+        self.filters.stop().await;
     }
 
     /// Kills every Instance of every App at once, with no drain, for when
@@ -1338,6 +1359,7 @@ impl Supervisor {
         tokio::join!(
             futures::future::join_all(operators.iter().map(|operators| operators.closed())),
             self.workerd_tasks.closed(),
+            self.filters.stop(),
         );
     }
 
@@ -1878,6 +1900,8 @@ impl Entry {
             generation: record.generation,
             port: record.port,
             address_blocks: record.address_blocks,
+            outbound_filter: record.outbound_filter,
+            filter: Weak::new(),
             version: record.version,
             artifact: record.artifact,
             deployed: record.deployed,
@@ -1964,6 +1988,7 @@ impl Entry {
             generation: self.generation,
             port: self.public_port(),
             address_blocks: self.address_blocks.clone(),
+            outbound_filter: self.outbound_filter,
             deleting: self.deletion != Deletion::Live,
             deleted: false,
             nonce: String::new(),
@@ -2030,6 +2055,7 @@ impl Entry {
                     overcommit_mb: Some(old.ceiling_mb),
                     error: None,
                 }),
+            outbound: self.filter.upgrade().map(|filter| filter.view()),
             // Filled in by `Supervisor::with_service`, which holds them.
             storage_credentials: None,
         }

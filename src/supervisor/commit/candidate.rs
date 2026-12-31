@@ -12,6 +12,7 @@ use crate::app_config::ClassKeys;
 use crate::artifact::{Artifact, assets};
 use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
+use crate::supervisor::outbound::Filter;
 use crate::supervisor::{Placement, check_incarnation, not_found};
 use crate::workerd::config::{
     AppConfigInput, ClassPlan, ClusterSettings, R2Store, ROUTER_SERVICE, SocketBindings,
@@ -40,6 +41,7 @@ pub(in crate::supervisor) struct WorkerdCandidate<'a> {
     pub(in crate::supervisor) port: u16,
     pub(in crate::supervisor) address_blocks: Vec<u16>,
     pub(in crate::supervisor) addresses: Vec<(String, u16)>,
+    pub(in crate::supervisor) filter: Option<Arc<Filter>>,
     pub(in crate::supervisor) ceiling_mb: u64,
     pub(in crate::supervisor) version: String,
     pub(in crate::supervisor) class_keys: ClassKeys,
@@ -197,11 +199,11 @@ impl Supervisor {
         let mut router = worker_access::router_plan(app, deployed, self.max_request_body_bytes)?;
         // Only a Commit takes the setting up or drops it: any other start
         // brings back what the record says.
-        let own_listeners = match &classes {
+        let (own_listeners, filtered) = match &classes {
             CandidateClasses::Restore | CandidateClasses::SettingsRoll { .. } => {
-                !record.address_blocks.is_empty()
+                (!record.address_blocks.is_empty(), record.outbound_filter)
             }
-            _ => self.app_machines,
+            _ => (self.app_machines, self.app_machines),
         };
         if own_listeners {
             router.addresses = deployed.addresses().collect();
@@ -373,6 +375,10 @@ impl Supervisor {
                 .iter()
                 .any(|worker| worker.artifact.module.is_some())
         });
+        let filter = match filtered {
+            true => Some(self.outbound_filter(app).await?),
+            false => None,
+        };
         let encoded = encode_preflighted_app_config(
             &AppConfigInput {
                 workers: &workers,
@@ -399,6 +405,7 @@ impl Supervisor {
                     .as_ref()
                     .map(|_| workerd::config::heap_flags(ceiling))
                     .unwrap_or_default(),
+                outbound: filter.as_ref().map(|filter| filter.socket()),
             },
             class_plan,
             secrets,
@@ -408,6 +415,9 @@ impl Supervisor {
         let program = workerd::locate().map_err(Error::Internal)?;
         let sandbox = base
             .map(|base| {
+                if let Some(filter) = &filter {
+                    base.allow_filter(filter.dir())?;
+                }
                 base.for_workerd(
                     &program,
                     &data_dir,
@@ -481,6 +491,7 @@ impl Supervisor {
             port: public.port(),
             address_blocks,
             addresses,
+            filter,
             ceiling_mb: ceiling,
             version: encoded.version,
             class_keys: encoded.class_keys,

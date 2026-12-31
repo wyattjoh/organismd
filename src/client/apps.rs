@@ -246,6 +246,12 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
             fields.push(["STORAGE CREDENTIALS ERROR".into(), error.clone()]);
         }
     }
+    if let Some(outbound) = &app.outbound {
+        fields.push(["OUTBOUND FILTER".into(), outbound.state()]);
+        if let Some(refused) = outbound.refused() {
+            fields.push(["OUTBOUND REFUSED".into(), refused]);
+        }
+    }
     if let Some(error) = &app.start_error {
         fields.push(["START ERROR".into(), error.clone()]);
     }

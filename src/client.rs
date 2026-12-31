@@ -104,6 +104,35 @@ struct App {
     roll: Option<Roll>,
     #[serde(default)]
     storage_credentials: Option<AppStorage>,
+    #[serde(default)]
+    outbound: Option<Outbound>,
+}
+
+/// An App's Outbound filter and what it refused.
+#[derive(Deserialize)]
+struct Outbound {
+    running: bool,
+    #[serde(default)]
+    error: Option<String>,
+    refused: BTreeMap<String, u64>,
+}
+
+impl Outbound {
+    fn state(&self) -> String {
+        match (&self.error, self.running) {
+            (Some(error), _) => error.clone(),
+            (None, true) => "running".into(),
+            (None, false) => "starting".into(),
+        }
+    }
+
+    /// Each reason with its count, such as `tailnet 3, api 1`.
+    fn refused(&self) -> Option<String> {
+        let counts: Vec<String> = (self.refused.iter())
+            .map(|(reason, count)| format!("{reason} {count}"))
+            .collect();
+        (!counts.is_empty()).then(|| counts.join(", "))
+    }
 }
 
 /// One Worker of an App's last Commit, and where it is exposed.
@@ -346,11 +375,22 @@ fn render(status: &Status) -> String {
             Some(format!("{}: cleanup failed: {error}; {next}\n", app.name))
         })
         .collect();
+    let outbound: String = (status.apps.iter())
+        .filter_map(|app| {
+            let outbound = app.outbound.as_ref()?;
+            let error = (outbound.error.as_ref())
+                .map(|error| format!("{}: outbound filter: {error}\n", app.name));
+            let refused = (outbound.refused())
+                .map(|refused| format!("{}: outbound calls refused: {refused}\n", app.name));
+            Some(error.unwrap_or_default() + &refused.unwrap_or_default())
+        })
+        .collect();
     [
         table(&apps),
         instances,
         services(&status.apps),
         errors,
+        outbound,
         cleanup,
         sandbox,
         storage,
