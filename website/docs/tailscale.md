@@ -92,6 +92,8 @@ Each extra tag needs the same three policy rules as `tag:organism-svc`.
 > Tags do not isolate workers within one app. Someone who can reach any service of an app can reach all of its workers by changing the `Host` header. Put workers that need separate trust in separate apps.
 >
 > With [`tailscale.appMachines`](/docs/configuration#tailscale) on, each service reaches only its own worker from outside, whatever `Host` a caller sends. Workers of one app can still call each other.
+>
+> The setting also stops an app's workers from calling the tailnet. A refused `fetch` answers 403, and `connect()` works only without TLS.
 
 ## Publishing the API
 

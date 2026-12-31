@@ -24,6 +24,12 @@ organismd joins your tailnet as its own node and gives each Worker a private add
 
 Workers of one App are not isolated from each other: whoever reaches one of its services can reach them all. Put Workers that need separate trust in separate Apps. With `tailscale.appMachines` on, a service reaches only its own Worker from outside, but Workers of one App still call each other.
 
+### What Workers can call
+
+By default a Worker can call the internet, your LAN and the tailnet, and the tailnet sees its calls as the host's own. With `tailscale.appMachines` on, each App's outbound calls go through a small process of its own, which refuses every tailnet address and name. A refused `fetch` answers 403 with an `organism-outbound-refused` header that says why, and `organismctl status` counts refusals per App.
+
+An App takes this up at its next deploy that changes something. Sockets opened with `connect()` can't use TLS then, so a database driver that needs TLS stops working.
+
 ## Serve Apps publicly
 
 A Worker with a `domain` is served on the internet through a Cloudflare Tunnel, with no inbound port open.

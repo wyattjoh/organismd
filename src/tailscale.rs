@@ -482,6 +482,9 @@ pub struct Tailscaled {
     services: watch::Sender<Option<Apps>>,
     /// The ports Serve proxies to.
     served: watch::Sender<Served>,
+    /// The tailnet's MagicDNS suffix, once the node knows it, for the Apps'
+    /// Outbound filters.
+    suffix: watch::Sender<Option<String>>,
     /// Held by whatever changes the serve config or advertised services: a
     /// reconcile pass, a removal, or the drain. A pass reads the live Apps
     /// under it, so once a deleting App is unpublished no pass serves it
@@ -527,6 +530,7 @@ impl Tailscaled {
             diagnostics: Mutex::default(),
             services: watch::channel(None).0,
             served: watch::channel(Served::default()).0,
+            suffix: watch::channel(None).0,
             writes: tokio::sync::Mutex::new(()),
             draining: AtomicBool::new(false),
             changed: OnceLock::new(),
@@ -630,6 +634,19 @@ impl Tailscaled {
             Some(error) => format!("{state}, and the App's services last failed with: {error}"),
             None => format!("{state}, and has reported no error for the App's services yet"),
         }
+    }
+
+    /// The tailnet's MagicDNS suffix, as the node last reported it.
+    pub fn suffix(&self) -> watch::Receiver<Option<String>> {
+        self.suffix.subscribe()
+    }
+
+    fn learn_suffix(&self, suffix: &str) {
+        self.suffix.send_if_modified(|known| {
+            let changed = known.as_deref() != Some(suffix);
+            *known = Some(suffix.to_string());
+            changed
+        });
     }
 
     /// Wakes `changed` whenever a service's state changes.
@@ -869,6 +886,7 @@ impl Tailscaled {
             Ok(status) => {
                 if !status.magic_dns_suffix.is_empty() {
                     diagnostics.magic_dns_suffix = Some(status.magic_dns_suffix.clone());
+                    self.learn_suffix(&status.magic_dns_suffix);
                 }
                 view.state = Some(status.backend_state);
                 if let Some(node) = status.self_node {
@@ -1134,6 +1152,7 @@ impl Tailscaled {
         {
             let mut diagnostics = self.diagnostics.lock().unwrap();
             diagnostics.magic_dns_suffix = Some(suffix.clone());
+            self.learn_suffix(&suffix);
             let live: BTreeSet<&str> = (apps.iter())
                 .filter(|(_, service)| !service.draining)
                 .flat_map(|(_, service)| service.labels())

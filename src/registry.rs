@@ -181,6 +181,10 @@ pub struct Record {
     /// (ADR 0035); empty while its Services proxy to `port`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub address_blocks: Vec<u16>,
+    /// Whether the App's outbound calls go through its Outbound filter (ADR
+    /// 0035), as its last Commit left it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outbound_filter: bool,
     /// A tombstone: the App's delete began, so a restarted daemon finishes
     /// it instead of starting the App's Instances against a half-deleted Prefix.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

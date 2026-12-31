@@ -34,9 +34,9 @@ use serde::Serialize;
 use crate::config::{PortRange, SandboxMode};
 use landlock::{
     ACCESS_FS_EXECUTE, ACCESS_FS_IOCTL_DEV, ACCESS_FS_MAKE_BLOCK, ACCESS_FS_MAKE_CHAR,
-    ACCESS_FS_READ_DIR, ACCESS_FS_READ_FILE, ACCESS_FS_RESOLVE_UNIX, ACCESS_FS_TRUNCATE,
-    ACCESS_FS_WRITE_FILE, ACCESS_NET_BIND_TCP, ACCESS_NET_CONNECT_TCP, Ruleset, RulesetAttr,
-    SCOPE_ABSTRACT_UNIX_SOCKET, SCOPE_SIGNAL,
+    ACCESS_FS_MAKE_SOCK, ACCESS_FS_READ_DIR, ACCESS_FS_READ_FILE, ACCESS_FS_RESOLVE_UNIX,
+    ACCESS_FS_TRUNCATE, ACCESS_FS_WRITE_FILE, ACCESS_NET_BIND_TCP, ACCESS_NET_CONNECT_TCP, Ruleset,
+    RulesetAttr, SCOPE_ABSTRACT_UNIX_SOCKET, SCOPE_SIGNAL,
 };
 
 /// The oldest Landlock ABI that handles everything [`HANDLED`] names
@@ -239,21 +239,44 @@ impl Sandbox {
     /// that moved is followed.
     pub async fn prepare(&self) -> anyhow::Result<BaseRuleset> {
         let plan = self.0.clone();
-        tokio::task::spawn_blocking(move || Plan::build(&plan))
+        tokio::task::spawn_blocking(move || Plan::build(&plan, &plan.paths))
             .await
             .context("sandbox: building the ruleset")?
+    }
+
+    /// The whole ruleset of App `app`'s Outbound filter, which runs `program`
+    /// and makes its socket in `socket_dir` (resolved): the ports an Instance
+    /// may connect to and none to bind, what name resolution and TLS read,
+    /// and no other socket, workerd or `sandbox.readPaths`.
+    pub async fn prepare_filter(
+        &self,
+        program: &Path,
+        socket_dir: &Path,
+        app: &str,
+    ) -> anyhow::Result<Ruleset> {
+        let plan = self.0.clone();
+        let paths = filter_path_plan(program, |key| std::env::var_os(key));
+        let (socket_dir, app) = (socket_dir.to_path_buf(), app.to_string());
+        tokio::task::spawn_blocking(move || {
+            let base = Plan::build(&plan, &paths)?;
+            allow(&base.ruleset, &Grant::new(socket_dir, ACCESS_FS_MAKE_SOCK))?;
+            base.allow_api_port(&app)?;
+            Ok(base.ruleset)
+        })
+        .await
+        .context("sandbox: building the outbound filter's ruleset")?
     }
 }
 
 impl Plan {
-    fn build(self: &Arc<Self>) -> anyhow::Result<BaseRuleset> {
+    fn build(self: &Arc<Self>, paths: &[Grant]) -> anyhow::Result<BaseRuleset> {
         let ruleset = Ruleset::create(&HANDLED).context("sandbox: creating a Landlock ruleset")?;
         for &port in &self.connect {
             ruleset
                 .add_net_port(port, ACCESS_NET_CONNECT_TCP)
                 .with_context(|| format!("sandbox: allowing port {port}"))?;
         }
-        let grants = resolve(&self.paths)?;
+        let grants = resolve(paths)?;
         check_data_dir(&self.data_dir, &grants)?;
         for grant in &grants {
             allow(&ruleset, grant)?;
@@ -323,6 +346,13 @@ impl BaseRuleset {
             self.allow_api_port(app)?;
         }
         Ok(self.ruleset)
+    }
+
+    /// Lets the Instance connect to its App's Outbound filter, whose socket is
+    /// all `dir` holds. A grant on the socket itself would end with it, and a
+    /// filter that restarts makes a new one.
+    pub fn allow_filter(&self, dir: &Path) -> anyhow::Result<()> {
+        allow(&self.ruleset, &Grant::new(dir, ACCESS_FS_RESOLVE_UNIX))
     }
 
     fn allow_api_port(&self, app: &str) -> anyhow::Result<()> {
@@ -418,6 +448,21 @@ pub fn path_plan(
     read_paths: &[PathBuf],
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<Grant> {
+    let mut plan = common_path_plan(program, env);
+    plan.extend(HOST_READ.iter().map(|path| Grant::new(path, READ)));
+    plan.extend(read_paths.iter().map(|path| Grant::new(path, READ)));
+    plan
+}
+
+/// The paths an App's Outbound filter may reach but for its own socket's.
+fn filter_path_plan(program: &Path, env: impl Fn(&str) -> Option<OsString>) -> Vec<Grant> {
+    let mut plan = common_path_plan(program, env);
+    plan.push(Grant::new("/dev/urandom", READ));
+    plan
+}
+
+/// What `program` needs to run, resolve names and verify certificates.
+fn common_path_plan(program: &Path, env: impl Fn(&str) -> Option<OsString>) -> Vec<Grant> {
     let mut plan = vec![Grant::new(program, READ_EXEC)];
     // The system's programs and libraries, which every user reads anyway:
     // a Nix-built workerd links against the store, another workerd (or a
@@ -431,7 +476,6 @@ pub fn path_plan(
             .filter_map(|key| env(key))
             .map(|path| Grant::new(path, READ)),
     );
-    plan.extend(HOST_READ.iter().map(|path| Grant::new(path, READ)));
     plan.push(Grant::new(
         "/dev/null",
         ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE,
@@ -441,7 +485,6 @@ pub fn path_plan(
             .iter()
             .map(|path| Grant::new(path, ACCESS_FS_RESOLVE_UNIX)),
     );
-    plan.extend(read_paths.iter().map(|path| Grant::new(path, READ)));
     plan
 }
 
@@ -788,6 +831,95 @@ mod tests {
             "key"
         );
         assert_eq!(std::fs::read_dir(&own).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_outbound_filter_makes_its_socket_and_reaches_nothing_of_organismds() {
+        if let Err(error) = check_abi() {
+            assert!(
+                std::env::var("ORGANISM_REQUIRE_SANDBOX").as_deref() != Ok("1"),
+                "{error}"
+            );
+            eprintln!(
+                "SKIPPED an_outbound_filter_makes_its_socket_and_reaches_nothing_of_organismds: {error}"
+            );
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (data, own, other) = (root.join("data"), root.join("own"), root.join("other"));
+        for path in [&data, &own, &other] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::write(data.join("secret"), "key").unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(other.join("s")).unwrap();
+        let denied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = |listener: &std::net::TcpListener| listener.local_addr().unwrap().port();
+        let workerd = root.join("workerd");
+        std::fs::write(&workerd, "").unwrap();
+        let sandbox = Sandbox::new(Settings {
+            port_range: PortRange {
+                first: port(&denied),
+                last: port(&denied),
+            },
+            api_port: Some(port(&api)),
+            pingap_port: None,
+            s3_port: None,
+            workerd: workerd.clone(),
+            data_dir: data.clone(),
+            read_paths: vec![],
+            api_apps: vec!["admin".into()],
+        })
+        .unwrap();
+        let script = r#"
+use Socket;
+my ($data, $own, $other, $denied, $api, $open) = @ARGV;
+sub report { print "$_[0]: ", $_[1] ? "ok" : "refused", "\n"; }
+sub tcp {
+    socket(my $socket, PF_INET, SOCK_STREAM, 0) or die;
+    connect($socket, sockaddr_in($_[0], INADDR_LOOPBACK));
+}
+sub unix { socket(my $socket, PF_UNIX, SOCK_STREAM, 0) or die; $socket }
+report("read a secret", open(my $secret, "<", "$data/secret"));
+report("listen", bind(unix(), sockaddr_un("$own/s")));
+report("write", open(my $file, ">", "$own/file"));
+report("listen elsewhere", bind(unix(), sockaddr_un("$other/t")));
+report("another's socket", connect(unix(), sockaddr_un("$other/s")));
+report("an Instance", tcp($denied));
+report("the API", tcp($api));
+report("the outside", tcp($open));
+"#;
+        for (app, reaches_api) in [("shop", "refused"), ("admin", "ok")] {
+            let ruleset = sandbox.prepare_filter(&workerd, &own, app).await.unwrap();
+            let mut command = tokio::process::Command::new("perl");
+            command
+                .args(["-e", script])
+                .args([&data, &own, &other])
+                .args([&denied, &api, &open].map(|listener| port(listener).to_string()))
+                .current_dir("/");
+            // SAFETY: the closure makes only syscalls and allocates nothing.
+            unsafe { command.pre_exec(confinement(ruleset)) };
+            let output = command.output().await.unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!(
+                    "read a secret: refused
+listen: ok
+write: refused
+listen elsewhere: refused
+another's socket: refused
+an Instance: refused
+the API: {reaches_api}
+the outside: ok
+"
+                ),
+                "{output:?}"
+            );
+            std::fs::remove_file(own.join("s")).unwrap();
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
