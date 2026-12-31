@@ -24,6 +24,11 @@ pub struct App {
     /// explicit limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u64>,
+    /// Whether the App's requests are recorded (ADR 0036). Stored only when
+    /// off, so an older organismd, which refuses fields it doesn't know,
+    /// still reads any App that never turned it off.
+    #[serde(default = "recorded", skip_serializing_if = "is_recorded")]
+    pub record_requests: bool,
     /// Legacy Registry field only; it no longer participates in allocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_weight: Option<u64>,
@@ -62,6 +67,8 @@ pub struct NewApp {
     #[serde(default)]
     pub memory_mb: Option<u64>,
     #[serde(default)]
+    pub record_requests: Option<bool>,
+    #[serde(default)]
     placement_weight: Retired,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -83,6 +90,7 @@ impl NewApp {
             name: self.name,
             owner: self.owner,
             memory_mb: self.memory_mb,
+            record_requests: self.record_requests.unwrap_or(true),
             placement_weight: None,
             env: self.env,
             tailscale: None,
@@ -90,6 +98,15 @@ impl NewApp {
             public: None,
         })
     }
+}
+
+/// An App's requests are recorded unless it turns that off.
+fn recorded() -> bool {
+    true
+}
+
+fn is_recorded(record_requests: &bool) -> bool {
+    *record_requests
 }
 
 /// A field the API no longer takes, read only to be refused by name: an
@@ -169,6 +186,8 @@ pub struct Patch {
     #[serde(default, deserialize_with = "present")]
     pub memory_mb: Option<Option<u64>>,
     #[serde(default)]
+    pub record_requests: Option<bool>,
+    #[serde(default)]
     placement_weight: Retired,
     #[serde(default)]
     pub env: Option<BTreeMap<String, String>>,
@@ -212,7 +231,7 @@ impl Patch {
 
     /// Whether the change sets anything but the owner.
     pub fn changes_settings(&self) -> bool {
-        self.memory_mb.is_some() || self.env.is_some()
+        self.memory_mb.is_some() || self.record_requests.is_some() || self.env.is_some()
     }
 
     /// The App as it is once this change applies, validated. An `env` key
@@ -235,6 +254,7 @@ impl Patch {
         App {
             name: app.name.clone(),
             memory_mb: self.memory_mb.unwrap_or(app.memory_mb),
+            record_requests: self.record_requests.unwrap_or(app.record_requests),
             placement_weight: app.placement_weight,
             env: self.env.unwrap_or_else(|| app.env.clone()),
             tailscale: app.tailscale.clone(),
@@ -253,6 +273,8 @@ pub struct CommitSettings {
     #[serde(default, deserialize_with = "present")]
     memory_mb: Option<Option<u64>>,
     #[serde(default)]
+    record_requests: Option<bool>,
+    #[serde(default)]
     env: Option<BTreeMap<String, String>>,
 }
 
@@ -261,6 +283,7 @@ impl CommitSettings {
     pub fn applied(self, app: &App) -> Result<(App, Vec<String>), String> {
         Patch {
             memory_mb: self.memory_mb,
+            record_requests: self.record_requests,
             env: self.env,
             ..Patch::default()
         }
@@ -405,6 +428,7 @@ mod tests {
         App {
             name: name.to_string(),
             memory_mb: None,
+            record_requests: true,
             placement_weight: None,
             env: BTreeMap::new(),
             tailscale: None,
@@ -545,6 +569,31 @@ mod tests {
         assert!(serde_json::from_str::<Patch>(r#"{ "name": "other" }"#).is_err());
         assert!(serde_json::from_str::<Patch>(r#"{ "nodes": 2 }"#).is_err());
         assert!(serde_json::from_str::<Patch>(r#"{ "hosts": ["shop.test"] }"#).is_err());
+    }
+
+    #[test]
+    fn requests_are_recorded_unless_an_app_turns_it_off() {
+        // A record from before the setting, and one that never turned it off,
+        // are stored as they were: an older organismd refuses the field.
+        let record: App = serde_json::from_str(r#"{"name":"shop"}"#).unwrap();
+        assert!(record.record_requests);
+        assert_eq!(
+            serde_json::to_string(&record).unwrap(),
+            r#"{"name":"shop"}"#
+        );
+        let created: NewApp = serde_json::from_str(r#"{"name":"shop"}"#).unwrap();
+        assert!(created.into_app().unwrap().record_requests);
+
+        let patch: Patch = serde_json::from_str(r#"{"recordRequests":false}"#).unwrap();
+        assert!(patch.changes_settings());
+        let off = patch.apply(&record);
+        assert_eq!(
+            serde_json::to_string(&off).unwrap(),
+            r#"{"name":"shop","recordRequests":false}"#
+        );
+        assert!(!Patch::default().apply(&off).record_requests);
+        let settings: CommitSettings = serde_json::from_str(r#"{"recordRequests":true}"#).unwrap();
+        assert!(settings.applied(&off).unwrap().0.record_requests);
     }
 
     #[test]

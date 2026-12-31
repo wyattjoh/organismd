@@ -84,6 +84,8 @@ struct App {
     owner: Option<String>,
     managed_by: Option<ManagedBy>,
     memory_mb: Option<u64>,
+    /// Absent from an organismd without the setting.
+    record_requests: Option<bool>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     #[serde(default)]

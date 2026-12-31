@@ -26,6 +26,8 @@ pub struct Status {
     pub workerd_durable_object_moves: bool,
     /// Whether a Commit can also acknowledge App settings.
     pub workerd_commit_settings: bool,
+    /// Whether an App takes the `recordRequests` setting.
+    pub workerd_record_requests: bool,
     /// Whether a Commit can name the git commit it was made from.
     pub workerd_commit_source: bool,
     pub apps: Vec<AppStatus>,
@@ -122,6 +124,7 @@ impl Supervisor {
             workerd_workflow_aliases: true,
             workerd_durable_object_moves: true,
             workerd_commit_settings: true,
+            workerd_record_requests: true,
             workerd_commit_source: true,
             storage_credentials: self.storage.credentials().view(),
             state_reseal,

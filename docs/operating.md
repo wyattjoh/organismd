@@ -44,7 +44,9 @@ organismctl kv shop list cache --prefix images/
 organismctl r2 shop get photos images/original > original.jpg
 ```
 
-Changing an App's memory or `env` starts a new Instance beside the old one and switches once it is ready. To restart an App by hand, change its memory limit.
+Changing an App's memory, `env` or request recording starts a new Instance beside the old one and switches once it is ready. To restart an App by hand, change its memory limit.
+
+organismd [counts each App's requests](https://organismd.dev/docs/observability#request-metrics), which costs an App some CPU, latency, throughput and memory. An App near its memory limit or serving very many small requests may want it off: `organismctl app update shop --record-requests off`.
 
 **`organismctl app delete` removes the App and all its data.** There is no undo.
 

@@ -19,6 +19,10 @@ organismd knows whether an App runs and how much memory it takes, not how many r
 - **Figures belong to an incarnation.** Deleting an App removes them, and an App created again under its name starts from nothing.
 - **In memory for now.** `GET /apps/{name}/metrics` serves the last 24 hours, and a restart of organismd loses them.
 
+## The off switch
+
+The App setting `recordRequests` (default true) is taken by a create, a PATCH, a Commit's settings, `organismctl app update --record-requests` and the provider's `organism` key. Off leaves the socket out, and with it the tracing, the router's `test` entrypoint and the receiver, rather than sampling nothing, so an App pays nothing for it. A change Rolls the App and leaves its App Config Version alone. The metrics route says `recording: false` and still answers what was counted before. The Registry record holds the field only when it is false, so an older organismd still reads every other App; it skips the record of one that turned recording off, which is why recording is turned back on before a rollback.
+
 ## Storage
 
 A later change adds it.

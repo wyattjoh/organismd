@@ -434,6 +434,7 @@ fn scoped_status(status: Value, scope: &Scope) -> Value {
         "workerdWorkflowAliases": status["workerdWorkflowAliases"],
         "workerdDurableObjectMoves": status["workerdDurableObjectMoves"],
         "workerdCommitSettings": status["workerdCommitSettings"],
+        "workerdRecordRequests": status["workerdRecordRequests"],
         "workerdCommitSource": status["workerdCommitSource"],
         "apps": apps,
         "tailscale": pick(&status["tailscale"], &["enabled", "magicDnsSuffix"]),

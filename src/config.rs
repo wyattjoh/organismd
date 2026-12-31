@@ -1225,6 +1225,7 @@ mod tests {
             name: name.to_string(),
             owner: None,
             memory_mb: None,
+            record_requests: true,
             placement_weight: None,
             env: Default::default(),
             tailscale: None,

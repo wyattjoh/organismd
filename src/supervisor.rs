@@ -256,6 +256,7 @@ pub struct AppView {
     pub managed_by: Option<ManagedBy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u64>,
+    pub record_requests: bool,
     pub env: BTreeMap<String, String>,
     pub deleting: bool,
     /// Latest cleanup failure for this incarnation, not durable authority.
@@ -1847,6 +1848,7 @@ impl Entry {
             previous_owner: self.previous_owner.clone(),
             managed_by: self.managed_by.clone(),
             memory_mb: self.app.memory_mb,
+            record_requests: self.app.record_requests,
             env: self.app.env.clone(),
             deleting: self.deletion != Deletion::Live,
             cleanup_error: self.cleanup_error.clone(),

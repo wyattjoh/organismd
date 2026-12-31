@@ -504,7 +504,9 @@ export default Alchemy.Stack(
     async () => {
       shop.write(
         "alchemy.run.ts",
-        source(`organism: { memoryMb: ${changedMemoryMb}, tailscale: { tags: ["tag:web"] } },`),
+        source(
+          `organism: { memoryMb: ${changedMemoryMb}, recordRequests: false, tailscale: { tags: ["tag:web"] } },`,
+        ),
       );
       const plan = await shop.plan();
       expectSuccess("alchemy plan", plan);
@@ -513,6 +515,7 @@ export default Alchemy.Stack(
       expectSuccess("alchemy deploy", await shop.deploy());
       const view = (await api("GET", `/apps/${name}`)).body;
       expect(view.memoryMb).toBe(changedMemoryMb);
+      expect(view.recordRequests).toBe(false);
       expect(view.env ?? {}).toEqual({});
       if (tailscaleEnabled) {
         expect((await tagsOf())[greeter]).toEqual(["tag:web"]);
@@ -531,6 +534,7 @@ export default Alchemy.Stack(
       expectSuccess("alchemy deploy", await shop.deploy());
       const view = (await api("GET", `/apps/${name}`)).body;
       expect(view.memoryMb ?? undefined).toBeUndefined();
+      expect(view.recordRequests).toBe(true);
       if (tailscaleEnabled) {
         expect((await tagsOf())[greeter]).toBeUndefined();
         expect(await definedTags(greeter, DEFAULT_TAGS)).toEqual(DEFAULT_TAGS);

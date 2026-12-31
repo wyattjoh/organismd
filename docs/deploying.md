@@ -16,7 +16,8 @@ export default Alchemy.Stack(
     const worker = yield* Cloudflare.Worker("Api", {
       main: "./worker.ts",
       compatibility: { date: "2026-09-01" },
-      organism: { memoryMb: 256 }, // optional; only Organism reads it
+      // optional; only Organism reads it. `recordRequests: false` turns request counting off
+      organism: { memoryMb: 256 },
     });
     return { url: worker.url };
   }),
