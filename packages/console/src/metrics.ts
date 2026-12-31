@@ -1,0 +1,501 @@
+// The public shape of an App's metrics, organismd's
+// `GET /apps/{name}/metrics` cut down to what the Metrics page draws.
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+/**
+ * The ranges a viewer may ask for.
+ */
+export const MetricsRange = Schema.Literals(["24h", "7d", "30d"]);
+
+/**
+ * Decoded type of {@link MetricsRange}.
+ */
+export type MetricsRange = typeof MetricsRange.Type;
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+/**
+ * How each range is cut: bins of `step` milliseconds, aligned to UTC
+ * multiples of it, the newest holding the time of the read.
+ */
+export const BINS: Record<MetricsRange, { step: number; bins: number }> = {
+  "24h": { step: 10 * MINUTE, bins: 144 },
+  "7d": { step: HOUR, bins: 168 },
+  "30d": { step: 4 * HOUR, bins: 180 },
+};
+
+const MAX_BINS = 180;
+
+/**
+ * The Versions drawn by name; the rest are `other`.
+ */
+export const VERSIONS_NAMED = 4;
+
+/**
+ * The most Instances a frame holds, those heard from most recently.
+ */
+export const INSTANCES_KEPT = 32;
+
+// What is read of an answer: names longer than this, and entries past these
+// counts, don't reach viewers.
+const NAME_KEPT = 128;
+const SERIES_READ = 16_384;
+const POINTS_READ = 1_500;
+const BUCKETS_READ = 600;
+const INSTANCE_ENTRIES_READ = 1_024;
+// Distinct Workers, and Worker and Version pairs, kept apart; past these they
+// still count, under no name and under `other`.
+const WORKERS_KEPT = 128;
+const PAIRS_KEPT = 1_024;
+
+const OTHER = "other";
+const UNNAMED = "";
+// The generated router is never drawn, and counting it would count a request
+// it passes on twice.
+const ROUTER = "organism-router";
+
+const TRIGGERS = ["http", "service", "queue", "cron", "other"] as const;
+const STATUSES = ["1xx", "2xx", "3xx", "4xx", "5xx", "none"] as const;
+// The histograms' buckets per doubling: `2 ^ scale`.
+const PER_DOUBLING = 8;
+
+const Name = Schema.String.check(Schema.isMaxLength(NAME_KEPT));
+const Time = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 8_640_000_000_000_000 }));
+const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const Figure = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+
+/**
+ * A figure for each bin, `null` where nothing is known.
+ */
+export const Bins = Schema.Array(Schema.NullOr(Figure)).check(Schema.isMaxLength(MAX_BINS));
+
+/**
+ * Decoded type of {@link Bins}.
+ */
+export type Bins = typeof Bins.Type;
+
+const Percentiles = {
+  p50: Schema.NullOr(Figure),
+  p90: Schema.NullOr(Figure),
+  p99: Schema.NullOr(Figure),
+};
+
+const Counted = <const Names extends readonly string[]>(names: Names) =>
+  Schema.Array(Schema.Struct({ name: Schema.Literals(names), count: Bins })).check(
+    Schema.isMaxLength(names.length),
+  );
+
+/**
+ * An Instance's CPU (percent of one core) or memory (bytes) in each bin.
+ */
+export const Gauge = Schema.Struct({ mean: Bins, max: Bins });
+
+/**
+ * One Instance's CPU and memory over the range.
+ */
+export const MetricsInstance = Schema.Struct({
+  id: Name,
+  version: Name,
+  ceilingMb: Schema.NullOr(Figure),
+  cpu: Gauge,
+  memory: Gauge,
+});
+
+/**
+ * Decoded type of {@link MetricsInstance}.
+ */
+export type MetricsInstance = typeof MetricsInstance.Type;
+
+/**
+ * An App's figures over a range, of all its Workers or one, as viewers see
+ * them. Bin `i` starts at `start + i * step`; durations are microseconds. A
+ * bin where nothing was counted is `null` in every series, never zero.
+ */
+export const MetricsFigures = Schema.Struct({
+  recording: Schema.Boolean,
+  start: Time,
+  step: Time,
+  bins: Count.check(Schema.isLessThanOrEqualTo(MAX_BINS)),
+  /** The bin still filling, if any. */
+  partial: Schema.NullOr(Count),
+  /** The earliest time organismd has figures from in the range, if it says. */
+  since: Schema.NullOr(Time),
+  dropped: Schema.Struct({ batches: Count, exporter: Schema.Boolean }),
+  total: Schema.Struct({
+    count: Schema.NullOr(Count),
+    errors: Schema.NullOr(Count),
+    ...Percentiles,
+  }),
+  count: Bins,
+  errors: Bins,
+  p50: Bins,
+  p90: Bins,
+  p99: Bins,
+  /** The most used Versions first, then `other`. */
+  versions: Schema.Array(Schema.Struct({ name: Name, count: Bins })).check(
+    Schema.isMaxLength(VERSIONS_NAMED + 1),
+  ),
+  /** Only the triggers that were seen. */
+  triggers: Counted(TRIGGERS),
+  /** Only the status classes that were seen. */
+  statuses: Counted(STATUSES),
+  /** The App's, whichever Worker is asked for. */
+  instances: Schema.Array(MetricsInstance).check(Schema.isMaxLength(INSTANCES_KEPT)),
+});
+
+/**
+ * Decoded type of {@link MetricsFigures}.
+ */
+export type MetricsFigures = typeof MetricsFigures.Type;
+
+/**
+ * Whether figures were read, can't be from this organismd, or couldn't be
+ * yet.
+ */
+export const MetricsStatus = Schema.Literals(["ready", "unsupported", "failed"]);
+
+/**
+ * Decoded type of {@link MetricsStatus}.
+ */
+export type MetricsStatus = typeof MetricsStatus.Type;
+
+/**
+ * The figures a viewer asked for, replacing the ones before; `metrics` is
+ * `null` unless `state` is `ready`.
+ */
+export const Metrics = Schema.Struct({
+  type: Schema.Literal("metrics"),
+  app: Schema.String,
+  worker: Schema.NullOr(Schema.String),
+  range: MetricsRange,
+  state: MetricsStatus,
+  metrics: Schema.NullOr(MetricsFigures),
+});
+
+/**
+ * Decoded type of {@link Metrics}.
+ */
+export type Metrics = typeof Metrics.Type;
+
+/**
+ * What a viewer follows: an App's figures over a range, of all its Workers
+ * or one.
+ */
+export type MetricsTarget = { app: string; worker: string | null; range: MetricsRange };
+
+// What organismd answers, as far as it is read. Decoding drops every other
+// field.
+const Tally = Schema.optionalKey(Schema.Record(Schema.String, Count));
+const Point = Schema.Struct({
+  t: Time,
+  count: Schema.optionalKey(Count),
+  errors: Schema.optionalKey(Count),
+  triggers: Tally,
+  statuses: Tally,
+  duration: Schema.optionalKey(
+    Schema.Struct({
+      zero: Schema.optionalKey(Count),
+      buckets: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.Int, Count]))),
+    }),
+  ),
+});
+
+const Reading = Schema.optionalKey(Schema.NullOr(Schema.Struct({ mean: Figure, max: Figure })));
+
+const Answer = Schema.Struct({
+  app: Schema.String,
+  range: MetricsRange,
+  end: Time,
+  recording: Schema.Boolean,
+  since: Schema.optionalKey(Schema.NullOr(Time)),
+  histogram: Schema.Struct({ scale: Schema.Literal(3), unit: Schema.Literal("us") }),
+  dropped: Schema.Struct({ batches: Count, exporter: Schema.Boolean }),
+  series: Schema.Array(
+    Schema.Struct({ worker: Schema.String, version: Schema.String, points: Schema.Array(Point) }),
+  ),
+  instances: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        instance: Schema.String,
+        version: Schema.String,
+        ceilingMb: Schema.optionalKey(Schema.NullOr(Figure)),
+        points: Schema.Array(Schema.Struct({ t: Time, cpu: Reading, memory: Reading })),
+      }),
+    ),
+  ),
+});
+
+type Answer = typeof Answer.Type;
+
+// What was counted in one bin.
+type Cell = {
+  count: number;
+  errors: number;
+  triggers: number[];
+  statuses: number[];
+  zero: number;
+  buckets: Map<number, number>;
+};
+
+type Series = { worker: string; version: string; cells: (Cell | undefined)[] };
+
+/**
+ * An answer held by bin, from which the figures of all Workers or one are
+ * made. Much smaller than the answer.
+ */
+export type MetricsReading = Pick<
+  MetricsFigures,
+  "recording" | "start" | "step" | "bins" | "partial" | "since" | "dropped" | "instances"
+> & { series: Series[] };
+
+const emptyCell = (): Cell => ({
+  count: 0,
+  errors: 0,
+  triggers: TRIGGERS.map(() => 0),
+  statuses: STATUSES.map(() => 0),
+  zero: 0,
+  buckets: new Map(),
+});
+
+const addBucket = (cell: Cell, index: number, count: number) =>
+  cell.buckets.set(index, (cell.buckets.get(index) ?? 0) + count);
+
+const addCell = (into: Cell, from: Cell) => {
+  into.count += from.count;
+  into.errors += from.errors;
+  from.triggers.forEach((count, index) => (into.triggers[index]! += count));
+  from.statuses.forEach((count, index) => (into.statuses[index]! += count));
+  into.zero += from.zero;
+  for (const [index, count] of from.buckets) addBucket(into, index, count);
+};
+
+const addPoint = (cell: Cell, point: typeof Point.Type) => {
+  cell.count += point.count ?? 0;
+  cell.errors += point.errors ?? 0;
+  TRIGGERS.forEach((name, index) => (cell.triggers[index]! += point.triggers?.[name] ?? 0));
+  STATUSES.forEach((name, index) => (cell.statuses[index]! += point.statuses?.[name] ?? 0));
+  cell.zero += point.duration?.zero ?? 0;
+  for (const [index, count] of point.duration?.buckets?.slice(0, BUCKETS_READ) ?? []) {
+    // The indexes a duration of at most 24 h, or any `u64`, can have.
+    if (index >= -1 && index < 512) addBucket(cell, index, count);
+  }
+};
+
+// The value at the `percentile`th percentile, as organismd's histogram gives
+// it: the geometric middle of the bucket holding it.
+const percentile = (cell: Cell | undefined, percent: number): number | null => {
+  if (cell === undefined) return null;
+  const count = [...cell.buckets.values()].reduce((sum, value) => sum + value, cell.zero);
+  if (count === 0) return null;
+  const rank = Math.max(1, Math.ceil((percent / 100) * count));
+  let seen = cell.zero;
+  if (rank <= seen) return 0;
+  for (const [index, held] of [...cell.buckets].sort(([a], [b]) => a - b)) {
+    seen += held;
+    if (rank <= seen) return Math.round(2 ** ((index + 0.5) / PER_DOUBLING));
+  }
+  return null;
+};
+
+const percentiles = (cell: Cell | undefined) => ({
+  p50: percentile(cell, 50),
+  p90: percentile(cell, 90),
+  p99: percentile(cell, 99),
+});
+
+type Window = { start: number; step: number; bins: number };
+
+// The bin holding `time`, or `undefined` outside the range.
+const binOf = ({ start, step, bins }: Window, time: number) => {
+  const bin = Math.floor((time - start) / step);
+  return bin >= 0 && bin < bins ? bin : undefined;
+};
+
+const seriesOf = (answer: Answer, window: Window): Series[] => {
+  const pairs = new Map<string, Series>();
+  const workers = new Set<string>();
+  const seriesFor = (worker: string, version: string) => {
+    const key = JSON.stringify([worker, version]);
+    let series = pairs.get(key);
+    if (series === undefined) {
+      series = { worker, version, cells: Array.from({ length: window.bins }) };
+      pairs.set(key, series);
+    }
+    return series;
+  };
+  for (const entry of answer.series.slice(0, SERIES_READ)) {
+    if (entry.worker === ROUTER) continue;
+    let worker = entry.worker.length > NAME_KEPT ? UNNAMED : entry.worker;
+    if (!workers.has(worker)) {
+      if (workers.size >= WORKERS_KEPT) worker = UNNAMED;
+      workers.add(worker);
+    }
+    let version = entry.version.length > NAME_KEPT ? OTHER : entry.version;
+    if (pairs.size >= PAIRS_KEPT && !pairs.has(JSON.stringify([worker, version]))) version = OTHER;
+    for (const point of entry.points.slice(-POINTS_READ)) {
+      const bin = binOf(window, point.t);
+      if (bin === undefined || (point.count ?? 0) === 0) continue;
+      addPoint((seriesFor(worker, version).cells[bin] ??= emptyCell()), point);
+    }
+  }
+  return [...pairs.values()];
+};
+
+type Samples = { sum: number; samples: number; max: number };
+
+const gauge = (samples: readonly (Samples | undefined)[]): typeof Gauge.Type => ({
+  mean: samples.map((bin) => (bin === undefined ? null : bin.sum / bin.samples)),
+  max: samples.map((bin) => bin?.max ?? null),
+});
+
+// organismd says how many samples no mean is of, so a bin's mean is that of
+// its points' means.
+const instancesOf = (answer: Answer, window: Window): MetricsInstance[] => {
+  type Held = {
+    version: string;
+    ceilingMb: number | null;
+    last: number;
+    cpu: (Samples | undefined)[];
+    memory: (Samples | undefined)[];
+  };
+  const held = new Map<string, Held>();
+  const add = (
+    bins: (Samples | undefined)[],
+    bin: number,
+    value: { mean: number; max: number },
+  ) => {
+    const before = bins[bin] ?? { sum: 0, samples: 0, max: 0 };
+    bins[bin] = {
+      sum: before.sum + value.mean,
+      samples: before.samples + 1,
+      max: Math.max(before.max, value.max),
+    };
+  };
+  for (const entry of (answer.instances ?? []).slice(0, INSTANCE_ENTRIES_READ)) {
+    const { instance: id, version } = entry;
+    if (id.length > NAME_KEPT || version.length > NAME_KEPT) continue;
+    for (const point of entry.points.slice(-POINTS_READ)) {
+      const bin = binOf(window, point.t);
+      if (bin === undefined || (!point.cpu && !point.memory)) continue;
+      let instance = held.get(id);
+      if (instance === undefined) {
+        instance = {
+          version,
+          ceilingMb: entry.ceilingMb ?? null,
+          last: point.t,
+          cpu: Array.from({ length: window.bins }),
+          memory: Array.from({ length: window.bins }),
+        };
+        held.set(id, instance);
+      }
+      instance.last = Math.max(instance.last, point.t);
+      if (point.cpu) add(instance.cpu, bin, point.cpu);
+      if (point.memory) add(instance.memory, bin, point.memory);
+    }
+  }
+  return [...held]
+    .sort(([, a], [, b]) => b.last - a.last)
+    .slice(0, INSTANCES_KEPT)
+    .sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true }))
+    .map(([id, { version, ceilingMb, cpu, memory }]) => ({
+      id,
+      version,
+      ceilingMb,
+      cpu: gauge(cpu),
+      memory: gauge(memory),
+    }));
+};
+
+/**
+ * Decodes organismd's answer for `app` over `range` and merges it into the
+ * range's bins, dropping every field viewers don't see.
+ */
+export const readMetrics = (app: string, range: MetricsRange, raw: unknown) =>
+  Effect.gen(function* () {
+    const answer = yield* Schema.decodeUnknownEffect(Answer)(raw);
+    if (answer.app !== app || answer.range !== range) {
+      return yield* Effect.fail(new Error("Other figures than asked for"));
+    }
+    const { step, bins } = BINS[range];
+    const newest = Math.floor(Math.max(answer.end - 1, 0) / step) * step;
+    const window = { start: Math.max(newest - (bins - 1) * step, 0), step, bins };
+    const reading: MetricsReading = {
+      ...window,
+      recording: answer.recording,
+      partial: answer.end < newest + step ? bins - 1 : null,
+      since: answer.since ?? null,
+      dropped: { batches: answer.dropped.batches, exporter: answer.dropped.exporter },
+      series: seriesOf(answer, window),
+      instances: instancesOf(answer, window),
+    };
+    return reading;
+  });
+
+// The Versions drawn by name: the most used, ties by name.
+const namedVersions = (series: readonly Series[]) => {
+  const used = new Map<string, number>();
+  for (const { version, cells } of series) {
+    if (version === OTHER) continue;
+    const count = cells.reduce((sum, cell) => sum + (cell?.count ?? 0), 0);
+    used.set(version, (used.get(version) ?? 0) + count);
+  }
+  return [...used]
+    .sort(([a, x], [b, y]) => y - x || a.localeCompare(b))
+    .slice(0, VERSIONS_NAMED)
+    .map(([version]) => version);
+};
+
+/**
+ * The figures of `worker`, or of all Workers with `null`, as viewers see
+ * them.
+ */
+export const publicMetrics = (reading: MetricsReading, worker: string | null): MetricsFigures => {
+  const { series, ...rest } = reading;
+  const selected = series.filter((entry) => worker === null || entry.worker === worker);
+  const named = namedVersions(selected);
+  const merged: (Cell | undefined)[] = Array.from({ length: reading.bins });
+  const byVersion = new Map<string, number[]>();
+  const total = emptyCell();
+  for (const { version, cells } of selected) {
+    const name = named.includes(version) ? version : OTHER;
+    let counts = byVersion.get(name);
+    if (counts === undefined) {
+      counts = Array.from({ length: reading.bins }, () => 0);
+      byVersion.set(name, counts);
+    }
+    cells.forEach((cell, bin) => {
+      if (cell === undefined) return;
+      addCell((merged[bin] ??= emptyCell()), cell);
+      addCell(total, cell);
+      counts[bin]! += cell.count;
+    });
+  }
+  const perBin = (of: (cell: Cell, bin: number) => number | null): Bins =>
+    merged.map((cell, bin) => (cell === undefined ? null : of(cell, bin)));
+  const counted = <Name extends string>(names: readonly Name[], of: (cell: Cell) => number[]) =>
+    names.flatMap((name, index) =>
+      (of(total)[index] ?? 0) === 0 ? [] : [{ name, count: perBin((cell) => of(cell)[index]!) }],
+    );
+  const empty = total.count === 0;
+  return {
+    ...rest,
+    total: {
+      count: empty ? null : total.count,
+      errors: empty ? null : total.errors,
+      ...percentiles(total),
+    },
+    count: perBin((cell) => cell.count),
+    errors: perBin((cell) => cell.errors),
+    p50: perBin((cell) => percentile(cell, 50)),
+    p90: perBin((cell) => percentile(cell, 90)),
+    p99: perBin((cell) => percentile(cell, 99)),
+    versions: [...named, OTHER].flatMap((name) => {
+      const counts = byVersion.get(name);
+      return counts === undefined ? [] : [{ name, count: perBin((_, bin) => counts[bin]!) }];
+    }),
+    triggers: counted(TRIGGERS, (cell) => cell.triggers),
+    statuses: counted(STATUSES, (cell) => cell.statuses),
+  };
+};

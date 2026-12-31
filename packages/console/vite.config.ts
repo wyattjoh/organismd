@@ -9,11 +9,19 @@ import {
   fixtureCommittedWorkers,
   fixtureDeploys,
   fixtureLogLine,
+  fixtureMetrics,
   fixtureNextDeploy,
   fixtureStatus,
 } from "./src/fixture.ts";
-import { deploysFrame, type LogTarget } from "./src/feed.ts";
-import { decodeSubscribe, decodeWatchDeploys, shownFor, type Snapshot } from "./src/messages.ts";
+import { deploysFrame, METRICS_EVERY_MS, metricsFrame, type LogTarget } from "./src/feed.ts";
+import {
+  decodeSubscribe,
+  decodeWatchDeploys,
+  decodeWatchMetrics,
+  shownFor,
+  type Snapshot,
+} from "./src/messages.ts";
+import { readMetrics, type MetricsTarget } from "./src/metrics.ts";
 import { appHealth } from "./src/status.ts";
 
 // A snapshot frame saved from a real console, shown when it exists, except in
@@ -28,7 +36,8 @@ const savedSnapshot = (): Snapshot | undefined =>
 /**
  * Serves the production WebSocket protocol from fixtures during vite dev,
  * so the SPA runs without organismd: snapshots, sample log lines for the App
- * a socket subscribes to, and sample deploys for the one it asks about.
+ * a socket subscribes to, sample deploys for the one it asks about and sample
+ * figures for the one it measures.
  */
 const fixtureFeed = (): Plugin => ({
   name: "console-fixture-feed",
@@ -108,12 +117,37 @@ const fixtureFeed = (): Plugin => ({
         ),
       );
     };
+    // The figures each socket watches, sent again as often as production reads
+    // them.
+    const measuring = new Map<import("ws").WebSocket, MetricsTarget>();
+    const figures = (target: MetricsTarget) => {
+      const raw = fixtureMetrics(target.app, target.range, Date.now());
+      if (raw === undefined) return metricsFrame(target, { state: "unsupported" });
+      try {
+        const reading = Effect.runSync(readMetrics(target.app, target.range, raw));
+        return metricsFrame(target, { state: "ready", reading });
+      } catch {
+        return metricsFrame(target, { state: "failed" });
+      }
+    };
     sockets.on("connection", (socket) => {
       socket.send(snapshot());
       socket.on("message", (data) => {
         const wanted = decodeWatchDeploys(String(data));
         if (wanted !== undefined) {
           watch(socket, wanted.app);
+          return;
+        }
+        const measured = decodeWatchMetrics(String(data));
+        if (measured !== undefined) {
+          const { app, worker, range } = measured;
+          if (app === null) {
+            measuring.delete(socket);
+            return;
+          }
+          const target = { app, worker, range };
+          measuring.set(socket, target);
+          socket.send(figures(target));
           return;
         }
         const subscription = decodeSubscribe(String(data));
@@ -131,6 +165,7 @@ const fixtureFeed = (): Plugin => ({
       });
       socket.on("close", () => {
         following.delete(socket);
+        measuring.delete(socket);
         watch(socket, null);
       });
       socket.on("error", () => socket.terminate());
@@ -148,7 +183,13 @@ const fixtureFeed = (): Plugin => ({
         socket.send(logs(follow, false, 1));
       }
     }, 1_500);
+    const metricsTimer = setInterval(() => {
+      for (const [socket, target] of measuring) {
+        if (socket.readyState === socket.OPEN) socket.send(figures(target));
+      }
+    }, METRICS_EVERY_MS);
     server.httpServer?.once("close", () => {
+      clearInterval(metricsTimer);
       clearInterval(timer);
       clearInterval(logTimer);
       server.httpServer?.off("upgrade", upgrade);

@@ -13,10 +13,16 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { CommittedWorkers } from "./config.ts";
 import type { LogTarget } from "./feed.ts";
+import type { MetricsRange } from "./metrics.ts";
+
+/**
+ * The most of a metrics answer that is read.
+ */
+export const MAX_METRICS_BYTES = 16 * 1024 * 1024;
 
 /**
  * A client for organismd's `GET /events`, and `GET /apps/{name}/workers`,
- * `/logs` and `/deploys`.
+ * `/logs`, `/deploys` and `/metrics`.
  */
 export const Organism = Effect.gen(function* () {
   const env = Option.getOrUndefined(
@@ -115,6 +121,36 @@ export const Organism = Effect.gen(function* () {
         const ok = yield* HttpClientResponse.filterStatusOk(response);
         return yield* ok.json;
       }).pipe(Effect.timeout("10 seconds")),
+    /**
+     * An App's metrics over `range` as organismd sends them, or `undefined`
+     * for a 404, as an organismd from before the route answers. An answer over
+     * {@link MAX_METRICS_BYTES} fails as soon as it is.
+     */
+    metrics: (name: string, range: MetricsRange) =>
+      Effect.gen(function* () {
+        const response = yield* (yield* client).get(
+          `/apps/${encodeURIComponent(name)}/metrics?range=${range}`,
+        );
+        if (response.status === 404) return undefined;
+        const ok = yield* HttpClientResponse.filterStatusOk(response);
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+        yield* ok.stream.pipe(
+          Stream.runForEach((chunk) => {
+            size += chunk.byteLength;
+            if (size > MAX_METRICS_BYTES) return Effect.fail(new Error("Metrics answer too long"));
+            chunks.push(chunk);
+            return Effect.void;
+          }),
+        );
+        const body = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) {
+          body.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return yield* Effect.try(() => JSON.parse(new TextDecoder().decode(body)) as unknown);
+      }).pipe(Effect.scoped, Effect.timeout("20 seconds")),
     /**
      * Every Worker of an App's last Commit with its config, or `undefined`
      * when no such App exists.

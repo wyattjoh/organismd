@@ -148,6 +148,8 @@ export const sameArtifacts = (
 export const AppStatus = Schema.Struct({
   name: Schema.String,
   memoryMb: Schema.optionalKey(Schema.Number),
+  /** Whether the App's requests are recorded; absent from an older organismd. */
+  recordRequests: Schema.optionalKey(Schema.Boolean),
   deleting: Schema.Boolean,
   cleanupError: Schema.NullOr(Schema.String),
   nextCleanupRetry: Schema.NullOr(Schema.Number),

@@ -6,16 +6,22 @@ import { createFeed, type Viewer } from "./feed.ts";
 import {
   decodeSubscribe,
   decodeWatchDeploys,
+  decodeWatchMetrics,
   type Subscribe,
   type WatchDeploys,
+  type WatchMetrics,
 } from "./messages.ts";
 import { Organism } from "./organism.ts";
 
 // What a viewer's subscribe frame asks to follow, if anything.
 const target = ({ app, worker }: Subscribe) => (app === null ? null : { app, worker });
 
+// What a viewer's metrics frame asks to follow, if anything.
+const figures = ({ app, worker, range }: WatchMetrics) =>
+  app === null ? null : { app, worker, range };
+
 // What a socket asked for last of each, kept through hibernation.
-type Attachment = { logs?: Subscribe; deploys?: WatchDeploys };
+type Attachment = { logs?: Subscribe; deploys?: WatchDeploys; metrics?: WatchMetrics };
 
 const attached = (socket: Cloudflare.WebSocket) =>
   (socket.deserializeAttachment() ?? {}) as Attachment;
@@ -53,6 +59,10 @@ export default class ConsoleLive extends Cloudflare.DurableObject<ConsoleLive>()
             ),
           deploys: (app, signal) =>
             Effect.runPromise(organism.deploys(app).pipe(Effect.provide(context)), { signal }),
+          metrics: (app, range, signal) =>
+            Effect.runPromise(organism.metrics(app, range).pipe(Effect.provide(context)), {
+              signal,
+            }),
         },
         (work) => state.raw.waitUntil(work),
         (error) => console.error("Console event stream failed", error),
@@ -83,6 +93,8 @@ export default class ConsoleLive extends Cloudflare.DurableObject<ConsoleLive>()
         if (subscription !== undefined) feed.subscribe(viewer, target(subscription));
         const watch = decodeWatchDeploys(attached(socket).deploys);
         if (watch !== undefined) feed.watchDeploys(viewer, watch.app);
+        const metrics = decodeWatchMetrics(attached(socket).metrics);
+        if (metrics !== undefined) feed.watchMetrics(viewer, figures(metrics));
       }
       return {
         fetch: Effect.gen(function* () {
@@ -92,10 +104,12 @@ export default class ConsoleLive extends Cloudflare.DurableObject<ConsoleLive>()
         }),
         webSocketMessage: (socket: Cloudflare.WebSocket, message: string | ArrayBuffer) =>
           Effect.sync(() => {
-            // The only frames a viewer may send pick the App whose logs or
-            // deploys it wants; clients cannot invoke daemon operations.
+            // The only frames a viewer may send pick the App whose logs,
+            // deploys or metrics it wants; clients cannot invoke daemon
+            // operations.
             const subscription = decodeSubscribe(message);
             const watch = decodeWatchDeploys(message);
+            const metrics = decodeWatchMetrics(message);
             const viewer = viewers.get(socket.ws);
             if (viewer !== undefined && subscription !== undefined) {
               socket.serializeAttachment({ ...attached(socket), logs: subscription });
@@ -105,6 +119,11 @@ export default class ConsoleLive extends Cloudflare.DurableObject<ConsoleLive>()
             if (viewer !== undefined && watch !== undefined) {
               socket.serializeAttachment({ ...attached(socket), deploys: watch });
               feed.watchDeploys(viewer, watch.app);
+              return;
+            }
+            if (viewer !== undefined && metrics !== undefined) {
+              socket.serializeAttachment({ ...attached(socket), metrics });
+              feed.watchMetrics(viewer, figures(metrics));
               return;
             }
             socket.ws.close(1008, "Read-only feed");
