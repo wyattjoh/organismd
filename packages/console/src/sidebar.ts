@@ -8,6 +8,7 @@ import * as Stream from "effect/Stream";
 import { Component, Mount } from "effect/ui";
 import type { Html } from "effect/ui/html";
 import type { Feed } from "./data.ts";
+import { SHOWS_LOGS, SHOWS_METRICS } from "./features.ts";
 import { AppRoute, type AppPage } from "./routes.ts";
 import { appHealth, type AppStatus } from "./status.ts";
 import { Icon, type IconId } from "./ui/icon.ts";
@@ -18,6 +19,7 @@ import { HEALTH, StatusDot, Tag } from "./ui/ui.ts";
  */
 export const APP_PAGES = {
   AppOverview: { label: "Overview", icon: "overview" },
+  AppMetrics: { label: "Metrics", icon: "metrics" },
   AppLogs: { label: "Logs", icon: "logs" },
   AppInstances: { label: "Instances", icon: "instances" },
   AppStatusJson: { label: "Status", icon: "json" },
@@ -93,7 +95,8 @@ const PageLinks = <M>(h: Html.H<M>, page: AppPage, app: AppStatus | undefined) =
             .children(page.params.app),
         ),
       link("AppOverview"),
-      link("AppLogs"),
+      SHOWS_METRICS && link("AppMetrics"),
+      SHOWS_LOGS && link("AppLogs"),
       link("AppInstances", app?.instances.length ?? 0),
       Group(h, "JSON"),
       link("AppStatusJson"),

@@ -1,7 +1,15 @@
 import { expect, test } from "bun:test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { AppsTable, InstanceCard, nextSort, sidebarSlide, type AppSort } from "./console.ts";
+import {
+  AppsTable,
+  InstanceCard,
+  cpuUse,
+  memoryInUse,
+  nextSort,
+  sidebarSlide,
+  type AppSort,
+} from "./console.ts";
 import { fixtureStatus } from "./fixture.ts";
 import { renderView, sent } from "./render.test-util.ts";
 import { AppRoute } from "./routes.ts";
@@ -186,10 +194,29 @@ const apps = [
 test("the Apps table shows each App's memory as its highest Instance's percent of Ceiling", async () => {
   const shown = rows(await table(apps, null));
   expect(shown).toEqual([
-    "blog Healthy v1 2 / 2 ready 40% 512 MiB",
-    "shop Healthy v1 1 / 1 ready 90% auto",
-    "idle Healthy v1 1 / 1 ready — auto",
-    "jobs Healthy v1 1 / 1 ready 25% auto",
+    "blog Healthy v1 2 / 2 ready 40% 512 MiB —",
+    "shop Healthy v1 1 / 1 ready 90% auto —",
+    "idle Healthy v1 1 / 1 ready — auto —",
+    "jobs Healthy v1 1 / 1 ready 25% auto —",
+  ]);
+});
+
+test("CPU and memory add up over every Instance that reports them", async () => {
+  const busy = (cpuPercent: number | null, inUseMb: number | null) =>
+    instance({ cpuPercent, memoryCurrentBytes: inUseMb === null ? null : inUseMb * MiB });
+  const measured = [
+    named("blog", 512, [busy(12.5, 100), busy(30, 200)]),
+    named("shop", undefined, [busy(null, 50), instance(null)]),
+    named("idle", undefined, [busy(null, null)]),
+  ];
+  expect(cpuUse(measured)).toBe(42.5);
+  expect(memoryInUse(measured)).toBe(350 * MiB);
+  expect(cpuUse(measured.slice(1))).toBeNull();
+  expect(memoryInUse([])).toBeNull();
+  expect(rows(await table(measured, null)).map((row) => row.split(" ").at(-1))).toEqual([
+    "42.5%",
+    "—",
+    "—",
   ]);
 });
 
@@ -228,9 +255,9 @@ test("the Apps table flags an App with an OOM killed Instance", async () => {
     ),
   );
   expect(shown).toEqual([
-    "chat Healthy v1 2 / 2 ready 100% OOM auto",
-    "gone Down v1 0 / 1 ready 20% OOM auto",
-    "shop Healthy v1 1 / 1 ready 40% auto",
+    "chat Healthy v1 2 / 2 ready 100% OOM auto —",
+    "gone Down v1 0 / 1 ready 20% OOM auto —",
+    "shop Healthy v1 1 / 1 ready 40% auto —",
   ]);
 });
 

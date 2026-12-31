@@ -18,8 +18,10 @@ import {
   shareOfCeiling,
   version,
 } from "./format.ts";
+import { SHOWS_METRICS, showsPage } from "./features.ts";
 import { AppJson } from "./json-panel.ts";
 import { LogsPanel } from "./logs-panel.ts";
+import { Metrics, MetricsStrip } from "./metrics-preview.ts";
 import { AppRoute, type AppPage } from "./routes.ts";
 import { APP_PAGES, NavigationMenu, Sidebar } from "./sidebar.ts";
 import {
@@ -55,7 +57,7 @@ const SORT_ICON = {
 } satisfies Record<AppSort, IconId>;
 
 const appColumns =
-  "grid grid-cols-[minmax(180px,1.2fr)_minmax(120px,0.8fr)_minmax(120px,0.8fr)_minmax(140px,1fr)_minmax(260px,1.2fr)_minmax(100px,0.6fr)]";
+  "grid grid-cols-[minmax(180px,1.2fr)_minmax(120px,0.8fr)_minmax(120px,0.8fr)_minmax(140px,1fr)_minmax(200px,1fr)_minmax(100px,0.6fr)_minmax(100px,0.6fr)]";
 
 /**
  * An App's memory use: its fullest Instance's cgroup memory as a fraction of
@@ -67,6 +69,31 @@ export const memoryUse = (app: AppStatus): number | null =>
     if (share === null) return highest;
     return highest === null || share > highest ? share : highest;
   }, null);
+
+/**
+ * Adds up a figure over every Instance of these Apps, or `null` when none
+ * reports it.
+ */
+const sumOf = (
+  apps: readonly AppStatus[],
+  figure: (cgroup: InstanceView["cgroup"]) => number | null | undefined,
+): number | null =>
+  apps
+    .flatMap((app) => app.instances)
+    .map((instance) => figure(instance.cgroup) ?? null)
+    .reduce((sum, value) => (value === null ? sum : (sum ?? 0) + value), null);
+
+/**
+ * The CPU these Apps' Instances use together, in percent of one core.
+ */
+export const cpuUse = (apps: readonly AppStatus[]): number | null =>
+  sumOf(apps, (cgroup) => cgroup?.cpuPercent);
+
+/**
+ * The memory these Apps' Instances use together, in bytes.
+ */
+export const memoryInUse = (apps: readonly AppStatus[]): number | null =>
+  sumOf(apps, (cgroup) => cgroup?.memoryCurrentBytes);
 
 /**
  * Orders Apps by memory use in the given direction, keeping status order
@@ -107,7 +134,7 @@ export const AppsTable = <M>(
   return h.div.class("relative overflow-x-auto rounded-[12px] border border-hair").children(
     h.div
       .attrs({ role: "table", "aria-label": "Apps" })
-      .class("min-w-[900px] bg-panel")
+      .class("min-w-[960px] bg-panel")
       .children(
         h.div
           .attr("role", "row")
@@ -129,6 +156,7 @@ export const AppsTable = <M>(
                   ),
               ),
             heading().children("Limit"),
+            heading().children("CPU"),
           ),
         sortApps(apps, sort).map((app) => {
           const health = HEALTH[appHealth(app)];
@@ -158,6 +186,9 @@ export const AppsTable = <M>(
               cell()
                 .class("text-muted tabular-nums")
                 .children(app.memoryMb ? `${app.memoryMb} MiB` : "auto"),
+              cell()
+                .class("tabular-nums")
+                .children(cpu(cpuUse([app]))),
             );
         }),
       ),
@@ -183,14 +214,15 @@ const Overview = Html.component({
     const converged = apps.filter((app) => app.converged).length;
     return h.div.class("flex flex-col gap-7").children(
       h.div
-        .class(
-          "grid grid-cols-1 gap-px overflow-hidden rounded-[12px] border border-hair bg-hair sm:grid-cols-3",
-        )
+        .class("flex flex-wrap gap-px overflow-hidden rounded-[12px] border border-hair bg-hair")
         .children(
           StatCard(h, { label: "Apps", value: apps.length }),
           StatCard(h, { label: "Ready Instances", value: ready, unit: `/${instances}` }),
           StatCard(h, { label: "Converged", value: converged, unit: `/${apps.length}` }),
+          StatCard(h, { label: "Memory in use", value: bytes(memoryInUse(apps)) }),
+          StatCard(h, { label: "CPU, of one core", value: cpu(cpuUse(apps)) }),
         ),
+      SHOWS_METRICS && MetricsStrip(h, "organism"),
       AppsTable(h, {
         apps,
         sort,
@@ -333,12 +365,27 @@ const AppDetail = <M>(
   if (page._tag === "AppLogs") {
     return LogsPanel(h, { app: app.name, config, worker, onSelectWorker });
   }
+  if (SHOWS_METRICS && page._tag === "AppMetrics") {
+    return Metrics(h, { app, config, worker, onSelectWorker });
+  }
   if (page._tag === "AppInstances") return AppInstances(h, app);
   if (page._tag === "AppStatusJson") return AppJson(h, { view: "status", app, config });
   if (page._tag === "AppConfigJson") return AppJson(h, { view: "config", app, config });
   return h.div
     .class("flex min-h-0 flex-1 flex-col gap-5")
-    .children(CleanupError(h, app), WorkerOverview(h, { app, config, worker, onSelectWorker }));
+    .children(
+      CleanupError(h, app),
+      WorkerOverview(h, { app, config, worker, onSelectWorker }),
+      SHOWS_METRICS &&
+        app.workers.length > 0 &&
+        MetricsStrip(
+          h,
+          app.workers.find((candidate) => candidate.script === worker)?.script ??
+            app.workers.find((candidate) => candidate.role === "primary")?.script ??
+            app.name,
+          AppRoute.print({ ...page, _tag: "AppMetrics" }),
+        ),
+    );
 };
 
 const ConsoleMessage = UiSchema.TaggedEnum({
@@ -530,7 +577,9 @@ export const Console = Html.component({
   ],
   head: ({ model }) => [Head.title(titleOf(model.route))],
   view: (h, { route, feed }) => {
-    if (route._tag === "NotFound") return NotFound(h, "Page not found");
+    if (route._tag === "NotFound" || (route._tag !== "Apps" && !showsPage(route._tag))) {
+      return NotFound(h, "Page not found");
+    }
     if (feed.snapshot === null) {
       return feed.error === null
         ? Notice(h, "Loading Organism…", "text-muted")

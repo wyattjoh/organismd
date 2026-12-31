@@ -12,6 +12,7 @@ const ART = {
   apps: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
   overview: "M3 9h6v6H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3M15 6h-3v12h3",
   logs: "M4 6h16M4 12h16M4 18h10",
+  metrics: "M4 4v16h16M8 14l4-5 3 3 5-6",
   instances: "M4 4h16v6H4zM4 14h16v6H4zM8 7v.1M8 17v.1",
   json: "M9 4C5 4 8 11 4 12c4 1 1 8 5 8M15 4c4 0 1 7 5 8-4 1-1 8-5 8",
   config: "M6 3h8l4 4v14H6zM9 12h6M9 16h6",

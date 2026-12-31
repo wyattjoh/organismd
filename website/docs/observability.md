@@ -4,7 +4,7 @@ Organism shows whether each app is running, which version it serves and how much
 
 ## Logs
 
-**Worker output is discarded.** `console.log` lines and uncaught exceptions are not recorded anywhere. The `GET /apps/{name}/logs` endpoint and the console's log panel exist, but they stay empty. There are no traces, request metrics or per-request logs either.
+**Worker output is discarded.** `console.log` lines and uncaught exceptions are not recorded anywhere. The `GET /apps/{name}/logs` endpoint exists but stays empty, so the console hides its Logs page. There are no traces, request metrics or per-request logs either.
 
 Until then, record what you need yourself:
 
