@@ -619,8 +619,14 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        if thread::panicking() && std::env::var_os("ORGANISM_TEST_DUMP_LOGS").is_some() {
-            eprintln!("organismd logs:\n{}", self.logs());
+        // libtest shows this for a failed test alone. A refused connection, say,
+        // is explained only by why the App's Instance isn't running.
+        if thread::panicking() {
+            eprintln!(
+                "organismd logs ({}):\n{}",
+                self.data_dir.display(),
+                self.logs()
+            );
         }
         if self.exit.is_none() && !thread::panicking() {
             self.stop();
