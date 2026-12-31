@@ -59,6 +59,8 @@ const TRIGGERS = ["http", "service", "queue", "cron", "other"] as const;
 const STATUSES = ["1xx", "2xx", "3xx", "4xx", "5xx", "none"] as const;
 // The histograms' buckets per doubling: `2 ^ scale`.
 const PER_DOUBLING = 8;
+// The bucket of the longest duration organismd records, 24 h in microseconds.
+const LAST_BUCKET = Math.ceil(Math.log2(24 * HOUR * 1_000) * PER_DOUBLING) - 1;
 
 const Name = Schema.String.check(Schema.isMaxLength(NAME_KEPT));
 const Time = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 8_640_000_000_000_000 }));
@@ -282,8 +284,8 @@ const addPoint = (cell: Cell, point: typeof Point.Type) => {
   STATUSES.forEach((name, index) => (cell.statuses[index]! += point.statuses?.[name] ?? 0));
   cell.zero += point.duration?.zero ?? 0;
   for (const [index, count] of point.duration?.buckets?.slice(0, BUCKETS_READ) ?? []) {
-    // The indexes a duration of at most 24 h, or any `u64`, can have.
-    if (index >= -1 && index < 512) addBucket(cell, index, count);
+    // The indexes a duration of 1 us to 24 h has; any other is dropped.
+    if (index >= -1 && index <= LAST_BUCKET) addBucket(cell, index, count);
   }
 };
 

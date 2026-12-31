@@ -303,3 +303,17 @@ test("counts past a u32, whose sums a browser couldn't take, are refused", () =>
   const raw = answer({ series: [series("shop", "v1", [point(NEWEST, 2 ** 32)])] });
   expect(() => read(raw)).toThrow();
 });
+
+test("a bucket past a day is dropped, so no percentile is one a browser refuses", () => {
+  const duration = (index: number) =>
+    read(
+      answer({
+        series: [
+          series("shop", "v1", [{ t: NEWEST, count: 1, duration: { buckets: [[index, 1]] } }]),
+        ],
+      }),
+    ).total.p99;
+  // `read` checks the figures against the browser's schema.
+  expect(duration(290)).toBeGreaterThan(8e10);
+  for (const index of [291, 424, 511]) expect(duration(index)).toBeNull();
+});
