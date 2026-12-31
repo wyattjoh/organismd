@@ -16,8 +16,37 @@ use anyhow::{Context, bail};
 
 pub const VERSION: &str = include_str!("workerd-version").trim_ascii();
 
+/// The layout of an App's stored data that workerd `version` needs
+/// (ADR 0032), or `None` when nobody has compared that release's storage
+/// format. Every bump adds its release here after comparing it
+/// (`.claude/rules/workerd-version.md`). 1.20261202.1 to 1.20261227.1 keep a
+/// mixed layout and are never used.
+fn layout_of(version: &str) -> Option<u32> {
+    let (date, patch) = version.strip_prefix("1.")?.split_once('.')?;
+    if date.len() != 8 {
+        return None;
+    }
+    match (date.parse::<u32>().ok()?, patch.parse::<u32>().ok()?) {
+        release if release <= (20_261_201, 1) => Some(1),
+        (20_261_229, 1) => Some(2),
+        _ => None,
+    }
+}
+
+fn needed_layout(version: &str) -> anyhow::Result<u32> {
+    layout_of(version)
+        .with_context(|| format!("organismd doesn't know the storage layout of workerd {version}"))
+}
+
+/// The layout the pinned workerd needs; an App in another one is not served.
+/// [`check_version`] refuses the start of an organismd that has none.
+pub fn layout() -> u32 {
+    needed_layout(VERSION).expect("the pinned workerd release has a layout")
+}
+
 /// Refuses to start against a workerd other than the one packaged with organismd.
 pub fn check_version() -> anyhow::Result<()> {
+    needed_layout(VERSION)?;
     check_program_version("workerd", VERSION)
 }
 
@@ -81,7 +110,35 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::check_program_version;
+    use super::{VERSION, check_program_version, layout_of, needed_layout};
+
+    #[test]
+    fn the_pinned_release_has_a_known_layout() {
+        assert!(layout_of(VERSION).is_some(), "add {VERSION} to layout_of");
+    }
+
+    #[test]
+    fn only_a_listed_release_has_a_layout() {
+        for older in ["1.20261121.1", "1.20261201.0", "1.20261201.1"] {
+            assert_eq!(layout_of(older), Some(1), "{older}");
+        }
+        assert_eq!(layout_of("1.20261229.1"), Some(2));
+        for unknown in [
+            "1.20261201.2",
+            "1.20261202.1",
+            "1.20261227.1",
+            "1.20261229.0",
+            "1.20261229.2",
+            "1.20261230.1",
+            "2.20261101.1",
+            "1.202611.1",
+            "1.20261101",
+        ] {
+            assert_eq!(layout_of(unknown), None, "{unknown}");
+            let error = needed_layout(unknown).unwrap_err().to_string();
+            assert!(error.contains(unknown), "{error}");
+        }
+    }
 
     /// A freshly written script can fail to exec with ETXTBSY ("Text file
     /// busy") while another test thread forks: the child briefly holds the

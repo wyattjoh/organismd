@@ -86,6 +86,16 @@ impl Supervisor {
         name: &str,
         authority: Authority,
     ) -> Result<AppView, Error> {
+        // Refused for its layout ahead of any other reason.
+        if let Some(reason) = self
+            .apps
+            .lock()
+            .unwrap()
+            .get(name)
+            .and_then(|app| app.refusal())
+        {
+            return Err(Error::Conflict(reason));
+        }
         if !self.storage.credentials().rotates() {
             return Err(Error::Conflict(format!(
                 "App {name} has no storage credentials of its own to rotate: storageCredentials.mode is shared"

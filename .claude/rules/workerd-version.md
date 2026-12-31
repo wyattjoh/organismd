@@ -19,10 +19,13 @@ Bump workerd in one change, so `organismd` never refuses to start against its ow
 
 **Pin no release from 1.20261202.1 on until the stored data can be converted.** From that release workerd records who leads a Durable Object in `leader.json` and never reads the `own.json` records of earlier ones (`site/docs-site/content/docs/cluster.md` upstream), so it starts normally on an existing bucket and serves every Durable Object, D1 database, KV namespace, Queue and Workflow empty, with no error. **Never try a later release on a real bucket, not even once:** its first few writes go over the earlier release's log files and destroy the stored data for good, so going back finds nothing (3 of 3 runs with 1.20261229.1, ORG-249). Try one only on a scratch bucket. From 1.20261229.1 it also ignores the pending alarms under `v1/alarms/`. Seen with both releases on one bucket (Coordinate finding f57).
 
+`layout_of` (`src/workerd.rs`) names the layout of stored data each release needs (ADR 0032), and organismd refuses to start on a pinned release it doesn't name. A release that lays data out differently gets a new number, and organismd then refuses every App recorded in an earlier one until a conversion exists.
+
 ## Bump checklist
 
 - Before anything else, start the new release on a scratch bucket the pinned one wrote (Durable Object, D1, KV and a pending alarm), read it all back, write more, and start the pinned release on it again. Stop if either direction loses anything: a running Organism needs a way back.
 - Run the suites on a Landlock host with `ORGANISM_REQUIRE_SANDBOX=1`: a release may read a host path at start that `HOST_READ` in `src/sandbox.rs` doesn't grant, and nothing without the sandbox shows it.
+- `src/workerd.rs` `layout_of`: add the release, after comparing its storage format with the pinned one's. The same number as before only if stored data is read and written the same way both ways.
 - `src/workerd-version`: the single source. `src/workerd.rs` embeds it (`VERSION`) and `nix/workerd.nix` reads it, so the daemon and the package cannot disagree. Keep the `1.<yyyymmdd>.<n>` shape: the release date is derived from it.
 - `nix/workerd.nix`: replace each platform's `sha512` with the npm registry's integrity value of the matching package (`dist.integrity` of `https://registry.npmjs.org/@cloudflare/workerd-linux-64/<version>` and `workerd-darwin-arm64`), without its `sha512-` prefix.
 - `src/workerd/workerd.capnp`: replace it with the release's `src/workerd/server/workerd.capnp`, unchanged.

@@ -1,5 +1,6 @@
 //! S3 data operations and bucket lifecycle for the disposable SeaweedFS test store.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -106,6 +107,29 @@ fn try_list_as(
             .into_iter()
             .map(|object| object.location.to_string())
             .collect())
+    })
+}
+
+pub fn versions(bucket: &TestBucket, prefix: &str) -> BTreeMap<String, (Vec<u8>, String)> {
+    let client = admin_store(&bucket.name);
+    let prefix = ObjectPath::from(prefix);
+    runtime().block_on(async {
+        let objects = client
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_or_else(|error| panic!("list objects in test bucket: {error}"));
+        let mut versions = BTreeMap::new();
+        for object in objects {
+            let read = client
+                .get(&object.location)
+                .await
+                .unwrap_or_else(|error| panic!("read test bucket object: {error}"));
+            let etag = read.meta.e_tag.clone().expect("the object has an ETag");
+            let body = read.bytes().await.expect("read the object's body");
+            versions.insert(object.location.to_string(), (body.to_vec(), etag));
+        }
+        versions
     })
 }
 

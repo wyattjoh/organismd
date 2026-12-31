@@ -165,7 +165,9 @@ impl Supervisor {
             let Some(record) = snapshot else {
                 return Ok(());
             };
-            if record.created < created || record.deleting {
+            // Nothing in a refused App's secrets namespace is swept.
+            let refused = crate::supervisor::layout_refusal(name, record.layout).is_some();
+            if refused || record.created < created || record.deleting {
                 return Ok(());
             }
             if record.created == created {

@@ -32,6 +32,84 @@ pub enum Runtime {
     Workerd,
 }
 
+/// The layout of what an App has stored in the bucket (ADR 0032). A record
+/// without one is in layout 1.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Layout {
+    pub number: u32,
+    /// Set while the stored data is being converted to that layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converting_to: Option<u32>,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self::of(1)
+    }
+}
+
+/// Why an App's layout can't be served.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayoutRefusal {
+    /// A known layout older than the needed one, or a conversion left under
+    /// way.
+    Unconverted { layout: Layout, needed: u32 },
+    /// A layout newer than this organismd knows, or none at all.
+    Unknown { layout: Layout, needed: u32 },
+}
+
+impl Layout {
+    /// Layout `number`, with no conversion under way.
+    pub const fn of(number: u32) -> Self {
+        Self {
+            number,
+            converting_to: None,
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether data in this layout can be served where `needed` is needed.
+    pub fn check(self, needed: u32) -> Result<(), LayoutRefusal> {
+        let known = 1..=needed;
+        let layout = self;
+        if !known.contains(&self.number)
+            || self.converting_to.is_some_and(|to| !known.contains(&to))
+        {
+            Err(LayoutRefusal::Unknown { layout, needed })
+        } else if self.number != needed || self.converting_to.is_some() {
+            Err(LayoutRefusal::Unconverted { layout, needed })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl LayoutRefusal {
+    /// The reason, naming the App it keeps stopped.
+    pub fn reason(self, app: &str) -> String {
+        let (Self::Unconverted { layout, needed } | Self::Unknown { layout, needed }) = self;
+        let mut stored = format!("layout {}", layout.number);
+        if let Some(to) = layout.converting_to {
+            stored.push_str(&format!(", converting to layout {to}"));
+        }
+        let why = match self {
+            Self::Unconverted { .. } => format!(
+                "has not been converted to layout {needed}, which this organismd needs and cannot convert to"
+            ),
+            Self::Unknown { .. } => format!(
+                "is in a layout this organismd does not know (it needs layout {needed}); run an organismd that knows it"
+            ),
+        };
+        format!(
+            "App {app}'s stored data ({stored}) {why}; the App stays stopped and its data is left as it is"
+        )
+    }
+}
+
 /// One App's record.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -41,6 +119,9 @@ pub struct Record {
     /// that requires the explicit INFRA-459 migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<Runtime>,
+    /// The layout of the App's stored data; every rewrite keeps it.
+    #[serde(default, skip_serializing_if = "Layout::is_default")]
+    pub layout: Layout,
     /// The stack and stage that manage the App, kept beside its `owner`.
     /// Set on create, and changed only by a takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,4 +337,86 @@ fn nonce() -> anyhow::Result<String> {
 
 fn record_path(name: &str) -> Path {
     Path::from(format!("{APPS}/{name}.json"))
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn record(layout: Option<serde_json::Value>) -> serde_json::Result<Record> {
+        let mut record = serde_json::json!({
+            "app": { "name": "shop" }, "generation": 0, "port": 1
+        });
+        if let Some(layout) = layout {
+            record["layout"] = layout;
+        }
+        serde_json::from_value(record)
+    }
+
+    #[test]
+    fn a_record_without_a_layout_is_in_layout_1_and_is_written_without_one() {
+        let record = record(None).unwrap();
+        assert_eq!(record.layout, Layout::of(1));
+        let written: serde_json::Value = serde_json::from_slice(&record.encode()).unwrap();
+        assert!(written.get("layout").is_none(), "{written}");
+    }
+
+    #[test]
+    fn a_layout_survives_a_rewrite_as_it_was_read() {
+        for layout in [
+            serde_json::json!({ "number": 2 }),
+            serde_json::json!({ "number": 1, "convertingTo": 2 }),
+        ] {
+            let record = record(Some(layout.clone())).unwrap();
+            let written: serde_json::Value = serde_json::from_slice(&record.encode()).unwrap();
+            assert_eq!(written["layout"], layout);
+        }
+        assert!(record(Some(serde_json::json!({ "number": 1, "other": 1 }))).is_err());
+    }
+
+    #[test]
+    fn where_layout_2_is_needed_a_record_without_one_is_not_converted_yet() {
+        let unrecorded = record(None).unwrap().layout;
+        assert_eq!(
+            unrecorded.check(2),
+            Err(LayoutRefusal::Unconverted {
+                layout: unrecorded,
+                needed: 2
+            })
+        );
+        let reason = unrecorded.check(2).unwrap_err().reason("shop");
+        assert!(reason.contains("has not been converted"), "{reason}");
+        let recorded = record(Some(serde_json::json!({ "number": 2 }))).unwrap();
+        assert_eq!(recorded.layout.check(2), Ok(()));
+    }
+
+    #[test]
+    fn only_the_needed_layout_with_no_conversion_is_served() {
+        let converting = |number, to| Layout {
+            number,
+            converting_to: Some(to),
+        };
+        assert_eq!(Layout::of(1).check(1), Ok(()));
+        assert_eq!(Layout::of(2).check(2), Ok(()));
+        for (layout, needed) in [
+            (Layout::of(1), 2),
+            (converting(1, 2), 2),
+            (converting(1, 1), 1),
+        ] {
+            assert_eq!(
+                layout.check(needed),
+                Err(LayoutRefusal::Unconverted { layout, needed })
+            );
+        }
+        for (layout, needed) in [
+            (Layout::of(0), 1),
+            (Layout::of(2), 1),
+            (converting(1, 2), 1),
+        ] {
+            assert_eq!(
+                layout.check(needed),
+                Err(LayoutRefusal::Unknown { layout, needed })
+            );
+        }
+    }
 }

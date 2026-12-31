@@ -103,6 +103,7 @@ impl Supervisor {
             && !self.bucket.fence().is_cancelled()
             && entry.created == created
             && entry.is_workerd()
+            && entry.refusal().is_none()
             && entry.deployed.is_some()
             // An Active DELETE can be refused; serialize with it rather
             // than leaving its still-live App permanently down.

@@ -37,7 +37,7 @@ use crate::config::{BLOCK_PORTS, Budget, PortRange, SandboxMode};
 use crate::lease;
 use crate::log::AppLogs;
 use crate::public::{Public, Route};
-use crate::registry::{Deployed, Record, Registry};
+use crate::registry::{Deployed, Layout, Record, Registry};
 use crate::sandbox::{BaseRuleset, Sandbox, SandboxView};
 use crate::secrets::{self, Sealer};
 use crate::state::Authority;
@@ -154,6 +154,8 @@ enum Deletion {
 }
 
 struct Entry {
+    /// The layout of the App's stored data, as recorded.
+    layout: Layout,
     app: App,
     /// Runtime explicitly stamped on create; absent Registry values are legacy.
     runtime: Option<crate::registry::Runtime>,
@@ -592,6 +594,7 @@ impl Supervisor {
         let record = Record {
             app,
             runtime: Some(crate::registry::Runtime::Workerd),
+            layout: Layout::of(crate::workerd::layout()),
             managed_by: authority.managed_by().cloned(),
             previous_owner: None,
             class_keys: crate::app_config::ClassKeys::default(),
@@ -662,8 +665,17 @@ impl Supervisor {
         {
             let mut apps = self.apps.lock().unwrap();
             for record in &records {
-                let entry = Entry::new(record.clone());
-                self.check_deploys(record, &entry.deploys);
+                let mut entry = Entry::new(record.clone());
+                if let Some(reason) = entry.refusal() {
+                    eprintln!("organismd: {reason}");
+                    // A tombstone's cleanup waits for an organismd that
+                    // knows the layout.
+                    if record.deleting {
+                        entry.cleanup_error = Some(reason);
+                    }
+                } else {
+                    self.check_deploys(record, &entry.deploys);
+                }
                 apps.insert(record.app.name.clone(), entry);
             }
             // A budget lowered since they were created. Apps with limits
@@ -678,6 +690,9 @@ impl Supervisor {
         for record in live {
             if self.registry.fence().is_cancelled() {
                 return;
+            }
+            if layout_refusal(&record.app.name, record.layout).is_some() {
+                continue;
             }
             let name = record.app.name.clone();
             // Never guess that a legacy record was migrated, and never start
@@ -698,6 +713,9 @@ impl Supervisor {
         }
         self.publish_services();
         for record in unfinished {
+            if layout_refusal(&record.app.name, record.layout).is_some() {
+                continue;
+            }
             // The generation a restored App's entry starts at.
             self.retry_cleanup(record.app.name, record.created, 0, Instant::now());
         }
@@ -1004,6 +1022,9 @@ impl Supervisor {
             // The App checked above, not one created again under its name
             // meanwhile; once it is deleting, no other can take its name.
             check_incarnation(name, created, entry.created)?;
+            if let Some(reason) = entry.refusal() {
+                return Err(Error::Conflict(reason));
+            }
             if entry.deletion == Deletion::Active {
                 return Err(Error::Conflict(format!(
                     "App {name} is already being deleted"
@@ -1483,7 +1504,10 @@ impl Supervisor {
                 // An Active workerd DELETE can still be refused before its
                 // tombstone. Keep its recorded port even if the racing Commit
                 // reaped an unpublished child or the Instance was already down.
+                // A refused App's block stays taken even as a tombstone, whose
+                // cleanup waits.
                 let recorded = (entry.deletion == Deletion::Live
+                    || entry.refusal().is_some()
                     || (entry.deletion == Deletion::Active && entry.is_workerd()))
                 .then_some(entry.port);
                 entry
@@ -1566,9 +1590,18 @@ fn not_found(name: &str) -> Error {
     Error::NotFound(format!("App {name} does not exist"))
 }
 
-/// The App's entry, refused when the App doesn't exist or is being deleted.
+/// Why App `name`, stored in `layout`, may not be run or written, if so.
+fn layout_refusal(name: &str, layout: Layout) -> Option<String> {
+    (layout.check(crate::workerd::layout()).err()).map(|refusal| refusal.reason(name))
+}
+
+/// The App's entry, refused when the App doesn't exist, is being deleted, or
+/// is stored in a layout this organismd can't serve.
 fn live_in<'a>(apps: &'a BTreeMap<String, Entry>, name: &str) -> Result<&'a Entry, Error> {
     let entry = apps.get(name).ok_or_else(|| not_found(name))?;
+    if let Some(reason) = entry.refusal() {
+        return Err(Error::Conflict(reason));
+    }
     if entry.deletion != Deletion::Live {
         return Err(Error::Conflict(format!("App {name} is being deleted")));
     }
@@ -1645,6 +1678,12 @@ pub(crate) fn deployed_scripts<'a>(
 }
 
 impl Entry {
+    /// Why nothing may run or write this App, when its stored layout is one
+    /// this organismd can't serve.
+    fn refusal(&self) -> Option<String> {
+        layout_refusal(&self.app.name, self.layout)
+    }
+
     /// Whether workerd owns the App; see [`Record::is_workerd`].
     pub(crate) fn is_workerd(&self) -> bool {
         self.runtime == Some(crate::registry::Runtime::Workerd)
@@ -1655,6 +1694,7 @@ impl Entry {
         logs.set_scripts(deployed_scripts(&record.deployed));
         Self {
             app: record.app,
+            layout: record.layout,
             managed_by: record.managed_by,
             previous_owner: record.previous_owner,
             class_keys: record.class_keys,
@@ -1715,6 +1755,7 @@ impl Entry {
         Record {
             app: self.app.clone(),
             runtime: self.runtime,
+            layout: self.layout,
             managed_by: self.managed_by.clone(),
             previous_owner: self.previous_owner.clone(),
             class_keys: self.class_keys.clone(),
@@ -1768,7 +1809,7 @@ impl Entry {
             cleanup_error: self.cleanup_error.clone(),
             next_cleanup_retry,
             cleanup_retry_remaining_ms,
-            start_error: self.start_error.clone(),
+            start_error: self.refusal().or_else(|| self.start_error.clone()),
             rollback_error: None,
             migration_error: self.migration_error.clone(),
             version: self.version.clone(),
@@ -2235,5 +2276,30 @@ mod cleanup_tests {
         assert_eq!(second_remaining, 8_000);
         assert_eq!(first_at, Some(10_010_000));
         assert_eq!(second_at, Some(6_408_000));
+    }
+}
+
+#[cfg(test)]
+mod layout_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_keeps_its_layout_and_is_refused_every_change_when_it_is_unknown() {
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "app": { "name": "shop" },
+            "layout": { "number": 2 },
+            "created": 1,
+            "generation": 0,
+            "port": 1
+        }))
+        .unwrap();
+        let entry = Entry::new(record);
+        assert_eq!(entry.record().layout, Layout::of(2));
+        let reason = entry.view().start_error.expect("a startError");
+        let apps = BTreeMap::from([("shop".to_string(), entry)]);
+        assert!(matches!(
+            live_in(&apps, "shop"),
+            Err(Error::Conflict(refused)) if refused == reason
+        ));
     }
 }

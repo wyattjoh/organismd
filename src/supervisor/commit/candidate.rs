@@ -146,6 +146,10 @@ impl Supervisor {
         secrets: &SecretBindings,
         before_launch: impl Future<Output = Result<(), Error>>,
     ) -> Result<WorkerdCandidate<'_>, Error> {
+        // The last guard before a process starts on the App's data.
+        if let Some(reason) = crate::supervisor::layout_refusal(&record.app.name, record.layout) {
+            return Err(Error::Conflict(reason));
+        }
         if !record.is_workerd() {
             return Err(Error::Invalid(
                 "candidate requires a workerd App record".into(),

@@ -149,6 +149,11 @@ impl TestBucket {
         store::list(self, None)
     }
 
+    /// The body and ETag of every object under `prefix/`, by key.
+    pub fn versions(&self, prefix: &str) -> std::collections::BTreeMap<String, (Vec<u8>, String)> {
+        store::versions(self, prefix)
+    }
+
     /// The object at `key`, if there is one.
     pub fn get(&self, key: &str) -> Option<String> {
         store::get(self, key)

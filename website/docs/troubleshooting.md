@@ -128,6 +128,10 @@ Run `organismctl status` and read the daemon's log, `journalctl -u organism` on 
 
 **Fix:** correct the worker. If the work is legitimate, raise `unreadyRestartSeconds`, up to 60: workerd ends a blocked app after about 60 seconds itself.
 
+### An app's stored data is in a layout organismd can't serve
+
+**Fix:** `organismctl status` names the layout; run an organismd release that knows it, since this one leaves the app stopped and its data untouched.
+
 ## Every app stopped
 
 ### `…; killing every Instance`

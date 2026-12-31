@@ -48,6 +48,10 @@ _Avoid_: storage key, namespace key, class key
 The Organism's authoritative record of which Apps exist and how they are configured.
 _Avoid_: config, catalog, inventory
 
+**Layout**:
+The numbered form of an App's stored data in the bucket, recorded in the Registry. organismd runs and writes only an App whose Layout is the one its workerd needs (ADR 0032).
+_Avoid_: schema, format version
+
 **Roll**:
 Replacing an App's Instance because its Config changed. A Commit Rolls the App onto its new Config, keeping the old Instance live until the replacement is ready unless a class or Worker service rename requires stopping first.
 _Avoid_: restart, redeploy, rollout
