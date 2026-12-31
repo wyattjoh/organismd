@@ -3410,9 +3410,17 @@ fn ports_serve_is_slow_to_leave_go_to_nobody_else() {
     let (status, body) = commit_scripts(&daemon, "blog", &["blog"]);
     assert_eq!(status, 409, "{body}");
     assert!(body.to_string().contains("no free port block"), "{body}");
+    // The refusal says it is the tailnet that is behind, and why.
+    let cause = wait_until("the service's error", JOIN_TIMEOUT, || {
+        let error = service(&daemon, "shop")["error"].clone();
+        error.as_str().map(str::to_owned)
+    });
     let (status, body) = commit_scripts(&daemon, "shop", &["cart", "shop"]);
     assert_eq!(status, 409, "{body}");
-    assert!(body.to_string().contains("Serve still leads to"), "{body}");
+    let refusal = body["error"].as_str().unwrap();
+    assert!(refusal.contains("Serve still leads to"), "{refusal}");
+    assert!(refusal.contains("the tailnet node is Running"), "{refusal}");
+    assert!(refusal.contains(&cause), "{refusal}");
     assert_eq!(served_ports(data.path()), old, "Serve still leads there");
 
     // Once Serve has moved on, both can.
@@ -3431,6 +3439,123 @@ fn ports_serve_is_slow_to_leave_go_to_nobody_else() {
     });
     for script in labels {
         let answer = answer_on(ports[script], "other.test");
+        assert_eq!(answer, (200, format!("{script} other.test")));
+    }
+}
+
+/// Keeps every serve-config write of the fake in `data` from taking effect
+/// for as long as the test runs, or until the returned file is removed.
+fn stall_serve(data: &Path) -> std::path::PathBuf {
+    let delay = data.join("tailscale/fake-serve-config-delay-ms");
+    std::fs::write(&delay, "300000").unwrap();
+    delay
+}
+
+#[test]
+fn a_commit_after_a_crash_never_takes_ports_serve_leads_to_for_another_worker() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let first = harness::free_blocks(4);
+    let mut config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    config.port_range = Some((first, first + 15));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop", "cart"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let blocks = address_blocks(&bucket, "shop");
+    let labels = ["cart", "shop"];
+    let old = wait_served_ports(data.path(), &labels, |_| true);
+
+    // A Roll Serve never follows, so its services lead to the slot the next
+    // Commit takes.
+    let delay = stall_serve(data.path());
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop", "cart"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_eq!(address_blocks(&bucket, "shop"), blocks);
+
+    // The Commit has to come before the crashed Instance is back. Each crash
+    // makes that wait longer, so one that comes too late tries again.
+    let committed = (0..4).any(|_| {
+        let killed = instance_pid(&daemon, "shop");
+        signal(killed, libc::SIGKILL);
+        wait_until("the crash to be noticed", RESTART_TIMEOUT, || {
+            let (_, app) = daemon.request("GET", "/apps/shop", None);
+            app["instances"][0]["backoff"].is_object().then_some(())
+        });
+        let (status, body) = commit_scripts(&daemon, "shop", &["cart", "shop"]);
+        assert!(status == 200 || status == 409, "{body}");
+        if status == 409 {
+            wait_until("the Instance to restart", RESTART_TIMEOUT, || {
+                let (_, app) = daemon.request("GET", "/apps/shop", None);
+                (app["instances"][0]["ready"] == true).then_some(())
+            });
+        }
+        status == 200
+    });
+    assert!(committed, "{}", daemon.logs());
+
+    // Serve still leads each service where it did, and nothing there answers
+    // for another Worker.
+    assert_eq!(served_ports(data.path()), old, "Serve still leads there");
+    for script in labels {
+        let address = format!("127.0.0.1:{}", old[script]);
+        if let Ok(answer) = try_http_get(&address, "other.test", "/", Some(JOIN_TIMEOUT)) {
+            assert_eq!(answer.body, format!("{script} other.test"));
+        }
+    }
+    let replaced = address_blocks(&bucket, "shop");
+    assert_ne!(replaced, blocks);
+
+    // Once Serve moves on, each service leads to its Worker in the new block.
+    std::fs::remove_file(&delay).unwrap();
+    let ports = wait_until("Serve to move on", 2 * JOIN_TIMEOUT, || {
+        let ports = served_ports(data.path());
+        let moved = ports.get("cart") == Some(&replaced[0])
+            && ports.get("shop") == Some(&(replaced[0] + 1));
+        moved.then_some(ports)
+    });
+    for script in labels {
+        let answer = answer_on(ports[script], "other.test");
+        assert_eq!(answer, (200, format!("{script} other.test")));
+    }
+}
+
+#[test]
+fn rolls_that_keep_each_ports_worker_go_on_while_serve_is_stuck() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let commit = |scripts: &[&str]| {
+        let (status, body) = commit_scripts(&daemon, "shop", scripts);
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    };
+    commit(&["shop", "cart"]);
+    let blocks = address_blocks(&bucket, "shop");
+    let old = wait_served_ports(data.path(), &["cart", "shop"], |_| true);
+
+    // The second Roll is back in the slot Serve never left, where each
+    // Worker has the port it had.
+    let _delay = stall_serve(data.path());
+    commit(&["shop", "cart"]);
+    commit(&["shop", "cart"]);
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["instances"][0]["generation"], 2, "{app}");
+    assert_eq!(address_blocks(&bucket, "shop"), blocks);
+    assert_eq!(served_ports(data.path()), old, "Serve still leads there");
+    for script in ["cart", "shop"] {
+        let answer = answer_on(old[script], "other.test");
         assert_eq!(answer, (200, format!("{script} other.test")));
     }
 }

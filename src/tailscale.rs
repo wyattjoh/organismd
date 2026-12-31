@@ -425,10 +425,12 @@ struct Served {
     /// The port of each service, by label, as the last pass that reached the
     /// serve config left it.
     ports: BTreeMap<String, u16>,
-    /// Further ports it may proxy to: those of a write without an answer yet,
-    /// and those of an Instance that stopped before Serve was seen to leave
-    /// it. The next pass that reaches the serve config settles them.
-    doubtful: BTreeSet<u16>,
+    /// Further ports it may proxy to, each with the service that may lead
+    /// there: those of a write without an answer yet, and those of an Instance
+    /// that stopped before Serve was seen to leave it, whose public port, any
+    /// service's, comes without one. The next pass that reaches the serve
+    /// config settles them.
+    doubtful: BTreeSet<(u16, Option<String>)>,
 }
 
 impl Served {
@@ -437,7 +439,15 @@ impl Served {
     }
 
     fn all(&self) -> impl Iterator<Item = u16> {
-        self.ports.values().chain(&self.doubtful).copied()
+        self.leads().map(|(port, _)| port)
+    }
+
+    /// Each port with the service that leads there, or may, when it is known.
+    fn leads(&self) -> impl Iterator<Item = (u16, Option<&str>)> {
+        let doubtful = (self.doubtful.iter()).map(|(port, label)| (*port, label.as_deref()));
+        (self.ports.iter())
+            .map(|(label, port)| (*port, Some(label.as_str())))
+            .chain(doubtful)
     }
 }
 
@@ -556,31 +566,42 @@ impl Tailscaled {
         });
     }
 
-    /// Waits, up to `timeout`, until Serve proxies no service to any of
-    /// `ports`, an Instance's, as once a pass takes up the new Instance's
+    /// Waits, up to `timeout`, until Serve proxies no service to an
+    /// Instance's `public` port or any of its `addresses`, each the port of
+    /// the service it names, as once a pass takes up the new Instance's
     /// ports for every one of the App's services; returns whether it did. A
     /// port is one Instance's while that Instance runs, so no other App's
     /// service can hold it. After a timeout they count as `proxied` until a
     /// pass has settled them.
-    pub async fn unserved(&self, ports: &[u16], timeout: Duration) -> bool {
+    pub async fn unserved(
+        &self,
+        public: u16,
+        addresses: &[(String, u16)],
+        timeout: Duration,
+    ) -> bool {
+        let ports: Vec<u16> = (addresses.iter())
+            .map(|(_, port)| *port)
+            .chain([public])
+            .collect();
         let mut served = self.served.subscribe();
         // Before the first pass nothing is known. Only an Instance with a
         // public port alone goes without waiting: its App keeps that block.
-        let public_only = ports.len() == 1;
+        let public_only = addresses.is_empty();
         let unserved = tokio::time::timeout(timeout, async {
             // A pass may already have read the old target but not yet
             // recorded its Serve write. It holds `writes` through both.
             drop(self.writes.lock().await);
             served
-                .wait_for(|served| (served.known || public_only) && !served.any(ports))
+                .wait_for(|served| (served.known || public_only) && !served.any(&ports))
                 .await
                 .map(|_| ())
         })
         .await
         .is_ok_and(|waited| waited.is_ok());
         if !unserved {
+            let labelled = (addresses.iter()).map(|(label, port)| (*port, Some(label.clone())));
             self.served
-                .send_modify(|served| served.doubtful.extend(ports));
+                .send_modify(|served| served.doubtful.extend(labelled.chain([(public, None)])));
         }
         unserved
     }
@@ -588,6 +609,27 @@ impl Tailscaled {
     /// Every port Serve proxies to, or may.
     pub fn proxied(&self) -> BTreeSet<u16> {
         self.served.borrow().all().collect()
+    }
+
+    /// Whether Serve proxies another service than `label` to `port`, or may.
+    pub fn leads_another(&self, label: &str, port: u16) -> bool {
+        (self.served.borrow().leads()).any(|(led, by)| led == port && by != Some(label))
+    }
+
+    /// The node's state and the last error of an App's services `labels`, a
+    /// failure of the node included, for a refusal they are the cause of. Never
+    /// the node's own last error: it may name other Apps' services, and a
+    /// deploy token reads the refusal.
+    pub async fn cause(&self, labels: &[&str]) -> String {
+        let state = match self.view().await.state {
+            Some(state) => format!("the tailnet node is {state}"),
+            None => "the tailnet node doesn't answer".to_string(),
+        };
+        let error = (labels.iter()).find_map(|label| self.service(label).error);
+        match error {
+            Some(error) => format!("{state}, and the App's services last failed with: {error}"),
+            None => format!("{state}, and has reported no error for the App's services yet"),
+        }
     }
 
     /// Wakes `changed` whenever a service's state changes.
@@ -1316,8 +1358,9 @@ impl Tailscaled {
             .collect();
         if current != config {
             // Should the answer get lost, it may still have taken effect.
+            let written = (ports.iter()).map(|(label, port)| (*port, Some(label.clone())));
             self.served
-                .send_modify(|served| served.doubtful.extend(ports.values()));
+                .send_modify(|served| served.doubtful.extend(written));
             self.local
                 .set_serve_config(&config, etag.as_deref())
                 .await?;
