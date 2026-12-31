@@ -18,5 +18,6 @@ organismd starts every Instance with `--multithreaded=off`, as all releases befo
 ## Consequences
 
 - **Threads would be faster.** At a limit of 4 GiB (16 threads) a plain Worker answered about 165,000 requests a second against 18,000 on one thread, and Durable Object writes ran at about 6,300 against 2,300, in two runs each. Threads could become a setting for an App that needs that; it would have to answer the points above.
-- Correctness doesn't decide it: with and without threads, no increment or D1 write was lost, batches stayed whole and each alarm fired once (3 runs each). Calls sent without waiting reach a running object in order. They reach one that is still starting out of order, with threads or without.
+- Durable Objects and D1 stayed correct with threads and without: no increment or D1 write was lost, batches stayed whole and each alarm fired once (3 runs each).
+- **One thread doesn't keep the order of calls to an object that is still starting.** This is the update's doing, not the threads': bursts of calls sent without awaiting each one arrived out of order in about 9 of 10 cases, on one thread and on several. On 1.20261201.1 (one run) that was so for RPC calls, but `fetch` calls arrived in order in all 392 bursts. Calls to a running object, and awaited calls, arrive in order on both.
 - Releases that read layout 1 don't know the flag. Only tests run one, without it.
