@@ -86,10 +86,10 @@ export const StatusDot = <M>(h: Html.H<M>, tone: Tone) =>
  */
 export const StatCard = <M>(
   h: Html.H<M>,
-  { label, value, unit }: { label: string; value: number; unit?: string | undefined },
+  { label, value, unit }: { label: string; value: number | string; unit?: string | undefined },
 ) =>
   h.div
-    .class("flex min-w-0 flex-col gap-1 bg-panel px-6 py-5")
+    .class("flex min-w-0 flex-1 basis-[190px] flex-col gap-1 bg-panel px-6 py-5")
     .children(
       h.span.class("text-[14px] text-muted").children(label),
       h.span

@@ -65,13 +65,12 @@ test("the root's navigation lists each App with its health", async () => {
   ]);
 });
 
-test("an App's navigation leads back to the Apps and to each page, keeping the Worker", async () => {
-  expect(await navigation(page("AppLogs"))).toEqual([
+test("an App's navigation leads back to the Apps and to each page organismd can fill, keeping the Worker", async () => {
+  expect(await navigation(page("AppInstances"))).toEqual([
     { href: "/", name: "Organism", current: false },
     { href: "/", name: "Back to Apps", current: false },
     { href: "/apps/shop?worker=shop-mailer", name: "Overview", current: false },
-    { href: "/apps/shop/logs?worker=shop-mailer", name: "Logs", current: true },
-    { href: "/apps/shop/instances?worker=shop-mailer", name: "Instances 2", current: false },
+    { href: "/apps/shop/instances?worker=shop-mailer", name: "Instances 2", current: true },
     { href: "/apps/shop/json?worker=shop-mailer", name: "Status", current: false },
     { href: "/apps/shop/json/config?worker=shop-mailer", name: "Config", current: false },
   ]);
