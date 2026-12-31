@@ -61,6 +61,25 @@ const INDEX_RECORD: &[u8] = br#"{"node":"","epoch":1,"from":1}"#;
 /// Requests in flight at once.
 const CONCURRENCY: usize = 32;
 
+/// The most one conversion keeps in memory: each object and alarm it keeps
+/// counts its key's length, the listed size of what is read for it, and
+/// [`OVERHEAD`]. The App writes all of them.
+const MAX_KEPT: u64 = 256 << 20;
+
+/// What keeping one object or alarm takes beside its key and body: the maps'
+/// entries, its id a second time, its version.
+const OVERHEAD: u64 = 512;
+
+/// How many times an alarm's name is in memory while the new index is checked:
+/// in the rows, the database, its snapshot, the replay and the rows read back.
+const NAME_COPIES: u64 = 5;
+
+/// The most keys kept at once of a listing the budget does not cover.
+const MAX_KEYS: usize = 100_000;
+
+/// The most times the old alarm index is listed to delete it.
+const MAX_PASSES: usize = 100;
+
 /// How far past its lease's end an Instance still counts as live: clocks
 /// differ.
 const CLOCK_SKEW_MS: u64 = 4_000;
@@ -79,7 +98,7 @@ const LEASE_WAIT: Wait = Wait {
 #[derive(Debug)]
 pub enum Error {
     /// The stored data is not what a conversion may touch. Another run ends
-    /// the same.
+    /// the same. The reason is [`printable`].
     Refused(String),
     /// Another run may succeed.
     Retry(anyhow::Error),
@@ -91,7 +110,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(reason) => f.write_str(reason),
-            Self::Retry(error) => write!(f, "{error:#}"),
+            Self::Retry(error) => f.write_str(&printable(&format!("{error:#}"))),
         }
     }
 }
@@ -163,7 +182,8 @@ struct Record {
 /// The part of an Instance's `nodes/<node>.json` that says how long it lives.
 #[derive(Deserialize)]
 struct Node {
-    node: String,
+    #[serde(rename = "node")]
+    _node: String,
     expires_ms: u64,
 }
 
@@ -174,11 +194,44 @@ struct Listed {
     leader: Option<u64>,
 }
 
+/// What a conversion has counted against the most it may keep.
+struct Budget {
+    limit: u64,
+    used: u64,
+}
+
+impl Budget {
+    fn over(&self) -> bool {
+        self.used > self.limit
+    }
+
+    fn check(&self, store: &Store<'_>) -> Result<()> {
+        if !self.over() {
+            return Ok(());
+        }
+        let limit = self.limit;
+        refused(
+            store,
+            format!("its records and alarms take more than {limit} bytes to convert"),
+        )
+    }
+}
+
+/// `message` with its control characters escaped: it reaches a terminal.
+/// `object_store` refuses only ASCII ones in a key, and the App names its keys.
+fn printable(message: &str) -> String {
+    let escape = |c: char| match c.is_control() {
+        true => c.escape_default().to_string(),
+        false => c.to_string(),
+    };
+    message.chars().map(escape).collect()
+}
+
 fn refused<T>(app: &Store<'_>, why: impl fmt::Display) -> Result<T> {
-    Err(Error::Refused(format!(
+    Err(Error::Refused(printable(&format!(
         "App {}'s stored data can't be converted to layout 2: {why}",
         app.app()
-    )))
+    ))))
 }
 
 /// Checks that App `app`'s stored data can be converted, and writes nothing.
@@ -193,7 +246,7 @@ pub async fn inspect(
     stop: &CancellationToken,
 ) -> Result<Plan> {
     let store = Store::new(bucket.store(), app, bucket.fence(), stop);
-    inspect_in(&store, marked, &LEASE_WAIT).await
+    inspect_in(&store, marked, &LEASE_WAIT, MAX_KEPT).await
 }
 
 /// Converts App `app`'s stored data as `plan` found it, once the Registry
@@ -217,14 +270,26 @@ pub async fn delete_old_alarms(
     stop: &CancellationToken,
 ) -> Result<usize> {
     let store = Store::new(bucket.store(), app, bucket.fence(), stop);
-    delete_old_alarms_in(&store).await
+    delete_old_alarms_in(&store, MAX_KEYS).await
 }
 
-async fn inspect_in(store: &Store<'_>, marked: bool, wait: &Wait) -> Result<Plan> {
+async fn inspect_in(store: &Store<'_>, marked: bool, wait: &Wait, budget: u64) -> Result<Plan> {
     wait_for_leases(store, wait).await?;
-    let listed = list_objects(store).await?;
+    let mut budget = Budget {
+        limit: budget,
+        used: 0,
+    };
+    let (listed, without_record) = list_objects(store, &mut budget).await?;
+    budget.check(store)?;
+    // A run cut short leaves two keys, so of three one tells.
     let mut index = Vec::new();
-    (store.list(INDEX, |key, _| index.push(key.to_string()))).await?;
+    store
+        .list(INDEX, |key, _| {
+            if index.len() < 3 {
+                index.push(key.to_string());
+            }
+        })
+        .await?;
     let newer = if marked {
         foreign_index(store, index).await?
     } else {
@@ -238,13 +303,14 @@ async fn inspect_in(store: &Store<'_>, marked: bool, wait: &Wait) -> Result<Plan
             format!("{newer} shows that a newer workerd already ran on it"),
         );
     }
+    let (alarms, entries_left_out) = list_old_alarms(store, &listed, &mut budget).await?;
+    budget.check(store)?;
     // Read every record and alarm before the first write, so that one that is refused
     // leaves the App as it was.
-    let without_record = listed.values().filter(|listed| listed.is_empty()).count();
-    let recorded = listed.into_iter().filter(|(_, listed)| !listed.is_empty());
-    let objects = each(recorded.map(|(id, listed)| read_object(store, id, listed))).await?;
+    let objects = listed.into_iter();
+    let objects = each(objects.map(|(id, listed)| read_object(store, id, listed))).await?;
     let objects = objects.into_iter().collect();
-    let (alarms, entries_left_out) = read_old_alarms(store, &objects).await?;
+    let alarms = read_old_alarms(store, &objects, alarms).await?;
     Ok(Plan {
         objects,
         without_record,
@@ -275,11 +341,10 @@ async fn foreign_index(store: &Store<'_>, index: Vec<String>) -> Result<Option<S
 /// Waits until no Instance's lease is valid.
 async fn wait_for_leases(store: &Store<'_>, wait: &Wait) -> Result<()> {
     let deadline = tokio::time::Instant::now() + wait.limit;
-    while let Some(node) = live_node(store).await? {
+    while let Some(lease) = live_node(store).await? {
         if tokio::time::Instant::now() >= deadline {
             Err(anyhow::anyhow!(
-                "workerd instance {node} still holds a lease on App {}'s stored data",
-                store.app()
+                "an Instance may still run: {lease} is a lease that has not ended"
             ))?;
         }
         store.sleep(wait.interval).await?;
@@ -287,16 +352,20 @@ async fn wait_for_leases(store: &Store<'_>, wait: &Wait) -> Result<()> {
     Ok(())
 }
 
-/// An Instance whose lease is still valid.
+/// The key of a lease that is still valid. What it holds is the App's to
+/// write, so only the key is ever shown.
 async fn live_node(store: &Store<'_>) -> Result<Option<String>> {
     let mut keys = Vec::new();
     store
         .list("nodes", |key, _| {
-            if key.ends_with(".json") {
+            if key.ends_with(".json") && keys.len() <= MAX_KEYS {
                 keys.push(key.to_string());
             }
         })
         .await?;
+    if keys.len() > MAX_KEYS {
+        return refused(store, format!("nodes/ holds more than {MAX_KEYS} leases"));
+    }
     for key in keys {
         // One deleted since the listing holds no lease.
         let Some((body, _)) = store.get(&key).await? else {
@@ -306,7 +375,7 @@ async fn live_node(store: &Store<'_>) -> Result<Option<String>> {
             return refused(store, format!("{key} is no lease, so one may be valid"));
         };
         if node.expires_ms.saturating_add(CLOCK_SKEW_MS) > lease::now_ms() {
-            return Ok(Some(node.node));
+            return Ok(Some(key));
         }
     }
     Ok(None)
@@ -316,9 +385,16 @@ fn key((namespace, actor): &Id, name: &str) -> String {
     format!("do/{namespace}/{actor}/{name}")
 }
 
-/// Every object that has anything stored.
-async fn list_objects(store: &Store<'_>) -> Result<BTreeMap<Id, Listed>> {
+/// Every object with a record, and how many object directories hold none.
+/// Keeps and counts no more once `budget` is over.
+async fn list_objects(
+    store: &Store<'_>,
+    budget: &mut Budget,
+) -> Result<(BTreeMap<Id, Listed>, usize)> {
     let mut objects = BTreeMap::<Id, Listed>::new();
+    // A listing has a directory's keys together, so those without a record
+    // need no memory.
+    let (mut directories, mut last) = (0_usize, None);
     store
         .list("do", |key, size| {
             let mut parts = key.splitn(4, '/').skip(1);
@@ -328,21 +404,35 @@ async fn list_objects(store: &Store<'_>) -> Result<BTreeMap<Id, Listed>> {
                 return;
             };
             let id = (namespace.to_string(), actor.to_string());
-            let listed = objects.entry(id).or_default();
+            if last.as_ref() != Some(&id) {
+                directories += 1;
+                last = Some(id.clone());
+            }
+            if budget.over() || !matches!(name, "own.json" | "leader.json") {
+                return;
+            }
+            let listed = objects.entry(id.clone()).or_default();
+            let before = listed.cost(&id);
             match name {
                 "own.json" => listed.own = Some(size),
-                "leader.json" => listed.leader = Some(size),
-                _ => {}
+                _ => listed.leader = Some(size),
             }
+            budget.used = budget.used - before + listed.cost(&id);
         })
         .await?;
-    Ok(objects)
+    let without_record = directories.saturating_sub(objects.len());
+    Ok((objects, without_record))
 }
 
 impl Listed {
-    /// Whether neither record is there.
-    fn is_empty(&self) -> bool {
-        *self == Self::default()
+    /// What the object `id` counts against the budget, with its key and its
+    /// record. A conversion cut short leaves the record in `leader.json`, so
+    /// the next run counts the same.
+    fn cost(&self, id: &Id) -> u64 {
+        match self.leader.or(self.own) {
+            None => 0,
+            Some(size) => key(id, "own.json").len() as u64 + size + OVERHEAD,
+        }
     }
 }
 
@@ -355,14 +445,18 @@ fn epoch(record: &[u8]) -> Option<u64> {
 /// that neither layout 1 nor a run cut short leaves.
 async fn read_object(store: &Store<'_>, id: Id, listed: Listed) -> Result<(Id, Object)> {
     let (own_key, leader_key) = (key(&id, "own.json"), key(&id, "leader.json"));
-    if listed.own.is_none() {
+    let Some(own_size) = listed.own else {
         return refused(store, format!("{leader_key} has no own.json beside it"));
-    }
+    };
     let gone = |key: &str| anyhow::anyhow!("{key} was listed but is gone");
-    let (body, own) = (store.get(&own_key).await?).ok_or_else(|| gone(&own_key))?;
+    let read = async |key: &str, size: u64| -> Result<(Bytes, UpdateVersion)> {
+        let read = store.get_listed(key, size, store::MAX_RECORD).await?;
+        Ok(read.ok_or_else(|| gone(key))?)
+    };
+    let (body, own) = read(&own_key, own_size).await?;
     let leader = match listed.leader {
         None => None,
-        Some(_) => Some((store.get(&leader_key).await?).ok_or_else(|| gone(&leader_key))?),
+        Some(size) => Some(read(&leader_key, size).await?),
     };
     let leader = leader.map(|(leader, _)| leader);
     if body == RETIRED {
@@ -448,37 +542,68 @@ async fn convert_object(store: &Store<'_>, id: &Id, object: &Object) -> Result<(
     Ok(())
 }
 
-/// The alarms of `objects` in layout 1's index, each at the earliest time
-/// any of its entries has, and how many entries were left out.
-async fn read_old_alarms(
+/// What layout 1's index has of one object.
+struct Alarm {
+    due: u64,
+    /// The earliest entry that carries the object's name in its body, and its
+    /// listed size.
+    named: Option<(u64, String, u64)>,
+    /// What it counts against the budget.
+    cost: u64,
+}
+
+/// The alarms of the objects `listed` in layout 1's index, each at the earliest
+/// time any of its entries has, and how many entries were left out. Keeps no
+/// more once `budget` is over.
+async fn list_old_alarms(
     store: &Store<'_>,
-    objects: &BTreeMap<Id, Object>,
-) -> Result<(Vec<Row>, usize)> {
-    struct Alarm {
-        due: u64,
-        /// The earliest entry that carries the object's name in its body.
-        named: Option<(u64, String)>,
-    }
+    listed: &BTreeMap<Id, Listed>,
+    budget: &mut Budget,
+) -> Result<(BTreeMap<Id, Alarm>, usize)> {
     let mut alarms = BTreeMap::<Id, Alarm>::new();
     let mut left_out = 0;
     store
         .list("alarms", |key, size| {
-            let entry = alarms::parse_entry(key).filter(|(id, _)| objects.contains_key(id));
+            let entry = alarms::parse_entry(key).filter(|(id, _)| listed.contains_key(id));
             let Some((id, due)) = entry else {
                 left_out += 1;
                 return;
             };
-            let named = (size > 0).then(|| (due, key.to_string()));
-            let alarm = alarms.entry(id).or_insert(Alarm { due, named: None });
+            if budget.over() {
+                return;
+            }
+            let alarm = alarms.entry(id).or_insert(Alarm {
+                due,
+                named: None,
+                cost: 0,
+            });
             alarm.due = alarm.due.min(due);
+            let named = (size > 0).then(|| (due, key.to_string(), size));
             alarm.named = alarm.named.take().into_iter().chain(named).min();
+            let cost = match &alarm.named {
+                Some((_, key, size)) => key.len() as u64 + size * NAME_COPIES + OVERHEAD,
+                // Any of its entries: they are as long as each other, or nearly.
+                None if alarm.cost == 0 => key.len() as u64 + OVERHEAD,
+                None => alarm.cost,
+            };
+            budget.used = budget.used - alarm.cost + cost;
+            alarm.cost = cost;
         })
         .await?;
+    Ok((alarms, left_out))
+}
+
+/// Reads the names of `alarms`, and gives each its object's epoch.
+async fn read_old_alarms(
+    store: &Store<'_>,
+    objects: &BTreeMap<Id, Object>,
+    alarms: BTreeMap<Id, Alarm>,
+) -> Result<Vec<Row>> {
     let rows = alarms.into_iter().map(|(id, alarm)| async move {
         let name = match &alarm.named {
             None => None,
-            Some((_, key)) => {
-                let entry = store.get(key).await?;
+            Some((_, key, size)) => {
+                let entry = store.get_listed(key, *size, store::MAX_NAME).await?;
                 let (name, _) = entry.with_context(|| format!("{key} was listed but is gone"))?;
                 Some(name.to_vec())
             }
@@ -493,7 +618,7 @@ async fn read_old_alarms(
     });
     let mut rows = each(rows).await?;
     rows.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok((rows, left_out))
+    Ok(rows)
 }
 
 fn index_snapshot_key() -> String {
@@ -529,8 +654,16 @@ async fn check(
     rows: &[Row],
     size: u64,
 ) -> Result<()> {
-    let mut listed = list_objects(store).await?;
-    listed.retain(|_, listed| !listed.is_empty());
+    // Of objects the App has made since, the first one tells.
+    let kept = objects.iter().map(|(id, object)| {
+        let leader = Some(object.record.len() as u64);
+        Listed { own: None, leader }.cost(id)
+    });
+    let mut kept = Budget {
+        limit: kept.sum(),
+        used: 0,
+    };
+    let (mut listed, _) = list_objects(store, &mut kept).await?;
     let changed = objects.iter().find(|(id, object)| {
         let converted = Listed {
             own: Some(RETIRED.len() as u64),
@@ -551,7 +684,8 @@ async fn check(
             "{INDEX_LEADER} is not as the conversion left it"
         ))?;
     }
-    let index = store.get_up_to(&index_snapshot_key(), size).await?;
+    let snapshot = index_snapshot_key();
+    let index = store.get_up_to(&snapshot, size).await?;
     let (index, _) = index.context("the new alarm index is gone")?;
     let read = blocking(move || {
         let replay = log::Replay::snapshot(&index)?;
@@ -559,17 +693,34 @@ async fn check(
         anyhow::ensure!(replay.next == at, "it is another session's");
         alarms::rows(replay.database()?)
     });
-    if read.await.context("read the new alarm index back")? != rows {
-        Err(anyhow::anyhow!("the new alarm index reads back otherwise"))?;
+    // Its errors can quote the database, and so the object's body.
+    if read.await.ok().is_none_or(|read| read != rows) {
+        Err(anyhow::anyhow!(
+            "{snapshot} does not read back as the conversion wrote it"
+        ))?;
     }
     Ok(())
 }
 
-async fn delete_old_alarms_in(store: &Store<'_>) -> Result<usize> {
-    let mut entries = Vec::new();
-    (store.list("alarms", |key, _| entries.push(key.to_string()))).await?;
-    store.delete(&entries).await?;
-    Ok(entries.len())
+async fn delete_old_alarms_in(store: &Store<'_>, at_once: usize) -> Result<usize> {
+    let mut deleted = 0;
+    // A key the store lists but does not delete must not keep this going.
+    for _ in 0..MAX_PASSES {
+        let mut entries = Vec::new();
+        store
+            .list("alarms", |key, _| {
+                if entries.len() < at_once {
+                    entries.push(key.to_string());
+                }
+            })
+            .await?;
+        store.delete(&entries).await?;
+        deleted += entries.len();
+        if entries.len() < at_once {
+            return Ok(deleted);
+        }
+    }
+    Err(anyhow::anyhow!("alarms/ still holds entries"))?
 }
 
 /// Runs `work`, which SQLite and gzip keep busy, off the async runtime.

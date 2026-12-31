@@ -1288,6 +1288,9 @@ impl Supervisor {
         let deleted = Record {
             deleting: false,
             deleted: true,
+            // Nothing is stored under the name any more, and an organismd that
+            // knows no layout must be able to read the record to reuse it.
+            layout: Default::default(),
             ..tombstone.clone()
         };
         self.write_record(&deleted, &Authority::default(), tombstone.clone())

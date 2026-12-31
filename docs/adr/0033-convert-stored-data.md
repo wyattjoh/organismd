@@ -12,7 +12,7 @@ The layouts differ in two places of the App's Prefix. `own.json`, which says who
 
 - **organismd converts at restore, in the background.** An App in layout 1, or left converting to layout 2, is converted and then started, when workerd needs layout 2. At most four convert at once. Other Apps and the API don't wait. Until it is done the App stays refused as in ADR 0032, and `startError` says that it is converting, or why it failed.
 - **The order makes every step repeatable:**
-  1. Wait until no old Instance holds a lease, and read every record and alarm. Anything unexpected is refused before the first write. So is an object over 64 KiB where a record or a name belongs: the App itself can write there, and organismd holds these in memory.
+  1. Wait until no old Instance holds a lease, and read every record and alarm. Anything unexpected is refused before the first write. The App itself can write its Prefix and organismd holds what it reads in memory, so a record or lease over 4 KiB and a name over 64 KiB are refused too, and so is an App whose records and alarms take more than 256 MiB together (about 350,000 objects, or half as many when each has an alarm), before any of them is read.
   2. Record `{number: 1, convertingTo: 2}`.
   3. For each object create `leader.json`, then retire `own.json`, so one of them always holds the record.
   4. Write the alarm index, its `leader.json` last.
@@ -31,5 +31,6 @@ The layouts differ in two places of the App's Prefix. `own.json`, which says who
 - After step 2 an older organismd refuses the App.
 - An App is down while it converts. In a local test 10,000 objects took 12 seconds.
 - A stop waits up to 5 s for the requests under way; the next start goes on.
-- **"changed during the conversion"** means that an old workerd ran on the App meanwhile, and `own.json` is newer than the `leader.json` made from it. After a restart organismd says that the two differ. To repair it, stop organismd, make sure that no workerd runs on the App's data, and copy both files. If `own.json` does not hold `{"retired": …}`, it is the newer record: delete the `leader.json` beside it and start organismd. Repeat this for each object it names.
+- **"changed during the conversion"** means that an old workerd ran on the App meanwhile. It needs a repair by hand, described in [the operating skill](../../skills/operate-organism/references/daemon.md).
+- The end-to-end tests run `storageCredentials` `shared`, and `prefix` on SeaweedFS. They can't run `prefix` on MinIO or AWS, or `bucketPerApp` on R2, here.
 - An unfinished delete is not converted but finished, in layout 1 or half-way between the two.

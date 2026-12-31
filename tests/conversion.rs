@@ -554,6 +554,9 @@ fn every_kind_of_storage_survives_a_conversion_with_prefix_credentials() {
 
 /// The Bucket lease of the runs that are cut.
 const LEASE_TTL: Duration = Duration::from_secs(4);
+/// The Bucket lease of the runs that finish the conversion. They must outlast a
+/// store that stalls for a few seconds, which the short lease does not.
+const FINISHING_LEASE_TTL: Duration = Duration::from_secs(12);
 /// How long an Instance killed outright keeps the objects it opened.
 const OWNERSHIP_LEASE: Duration = Duration::from_secs(24);
 /// Cuts tried at once, each on an App of its own.
@@ -610,7 +613,7 @@ fn cut_and_resume(
     }
     let config = || DaemonConfig {
         port_range: Some(port_range),
-        lease_ttl_seconds: Some(LEASE_TTL.as_secs()),
+        lease_ttl_seconds: Some(FINISHING_LEASE_TTL.as_secs()),
         ..next()
     };
     let proxy = harness.proxy();
@@ -619,6 +622,7 @@ fn cut_and_resume(
         &bucket,
         DaemonConfig {
             endpoint: Some(proxy.endpoint.clone()),
+            lease_ttl_seconds: Some(LEASE_TTL.as_secs()),
             ..config()
         },
     );
@@ -634,8 +638,8 @@ fn cut_and_resume(
     if reached {
         daemon.kill();
         recorded = record(&bucket, "shop")["layout"] == json!({ "number": 2 });
-        // organismd waits a sixth of the TTL past the lease's expiry.
-        thread::sleep(LEASE_TTL + LEASE_TTL / 6 + Duration::from_millis(500));
+        // organismd waits a sixth of its own TTL past the lease's expiry.
+        thread::sleep(LEASE_TTL + FINISHING_LEASE_TTL / 6 + Duration::from_millis(500));
         daemon = harness.daemon_with(&bucket, config());
     }
 

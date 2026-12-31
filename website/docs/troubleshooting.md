@@ -130,6 +130,8 @@ Run `organismctl status` and read the daemon's log, `journalctl -u organism` on 
 
 ### An app's stored data is in a layout organismd can't serve
 
+**Cause:** another organismd release wrote or began to convert the app's data in a layout this one can't serve.
+
 **Fix:** `organismctl status` names the layout; run an organismd release that knows it, since this one leaves the app stopped and its data untouched.
 
 ### `App … is converting its stored data to layout 2`

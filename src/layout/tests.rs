@@ -43,6 +43,8 @@ struct Faulty {
     fault: Fault,
     from: usize,
     writes: Arc<AtomicUsize>,
+    /// A key that is listed one byte smaller than it is.
+    understated: Option<&'static str>,
 }
 
 fn broken() -> object_store::Error {
@@ -59,6 +61,7 @@ impl Faulty {
             fault,
             from,
             writes: Arc::default(),
+            understated: None,
         }
     }
 
@@ -169,7 +172,14 @@ impl ObjectStore for Faulty {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        let understated = self.understated;
+        let listed = self.inner.list(prefix).map_ok(move |mut object| {
+            if Some(object.location.as_ref()) == understated {
+                object.size -= 1;
+            }
+            object
+        });
+        listed.boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -270,7 +280,8 @@ fn comparable(mut dump: Dump) -> Dump {
 
 async fn inspected(store: &dyn ObjectStore, marked: bool) -> Result<Plan> {
     let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
-    inspect_in(&Store::new(store, "shop", &fence, &stop), marked, &NO_WAIT).await
+    let store = Store::new(store, "shop", &fence, &stop);
+    inspect_in(&store, marked, &NO_WAIT, MAX_KEPT).await
 }
 
 async fn converted(store: &dyn ObjectStore, plan: Plan) -> Result<Report> {
@@ -566,7 +577,7 @@ async fn a_live_lease_is_waited_for_and_then_named() {
         interval: Duration::from_millis(50),
     };
     let waited = Store::new(&store, "shop", &fence, &stop);
-    inspect_in(&waited, false, &wait).await.unwrap();
+    inspect_in(&waited, false, &wait, MAX_KEPT).await.unwrap();
     assert!(waited.requests().list > 2);
 }
 
@@ -581,12 +592,12 @@ async fn an_unreadable_lease_is_refused() {
 /// take organismd's memory.
 #[tokio::test]
 async fn an_oversized_object_is_refused_before_any_write() {
-    let padded = |body: String| body + &" ".repeat(64 << 10);
+    let padded = |body: String| body + &" ".repeat(4 << 10);
     let entry = format!("alarms/n1/{}/ns2/c/a9", log::ascending(1));
     for (key, body) in [
         ("do/ns1/b/own.json", padded(record(1, 1))),
         ("nodes/n1.json", padded(node(0))),
-        (entry.as_str(), padded("name".into())),
+        (entry.as_str(), "n".repeat((64 << 10) + 1)),
     ] {
         let store = app().await;
         put(&store, &format!("shop/v1/{key}"), body).await;
@@ -599,6 +610,130 @@ async fn an_oversized_object_is_refused_before_any_write() {
     let leader = "do/ns1/b/leader.json";
     put(&store, &format!("shop/v1/{leader}"), padded(record(1, 1))).await;
     assert_refused(&store, true, leader).await;
+}
+
+#[tokio::test]
+async fn a_name_larger_than_any_record_is_kept() {
+    let store = app().await;
+    let entry = format!("shop/v1/alarms/n1/{}/ns2/c/a9", log::ascending(1));
+    put(&store, &entry, "n".repeat(64 << 10)).await;
+    assert_eq!(run(&store, false).await.unwrap().alarms, 2);
+}
+
+/// Twenty objects, their records and their alarms' names padded to the given
+/// sizes, and what a conversion of them counts against its budget.
+async fn padded_app(record_size: usize, name_size: usize) -> (Arc<InMemory>, u64) {
+    let store = Arc::new(InMemory::new());
+    let mut counted = 0;
+    for nth in 0..20 {
+        let own = format!("do/ns1/{nth:02}/own.json");
+        let body = format!("{:record_size$}", record(1, 1));
+        counted += (own.len() + body.len()) as u64 + OVERHEAD;
+        put(&store, &format!("shop/v1/{own}"), body).await;
+        let entry = format!("alarms/n1/a5/ns1/{nth:02}/a1");
+        counted += entry.len() as u64 + name_size as u64 * NAME_COPIES + OVERHEAD;
+        put(&store, &format!("shop/v1/{entry}"), "n".repeat(name_size)).await;
+    }
+    (store, counted)
+}
+
+/// Asserts that a conversion may not keep `store`, and reads none of it.
+async fn assert_over_budget(store: &Arc<InMemory>, budget: u64) {
+    let before = dump(store).await;
+    let faulty = Faulty::sound(store);
+    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let inspecting = Store::new(&faulty, "shop", &fence, &stop);
+    let error = inspect_in(&inspecting, false, &NO_WAIT, budget).await;
+    let error = error.unwrap_err();
+    assert!(matches!(error, Error::Refused(_)), "{error:?}");
+    assert!(error.to_string().contains(&budget.to_string()), "{error}");
+    assert_eq!(inspecting.requests().get, 0);
+    assert_eq!(faulty.writes(), 0);
+    assert_eq!(dump(store).await, before);
+}
+
+#[tokio::test]
+async fn records_and_names_over_the_budget_are_refused_unread() {
+    let (records, _) = padded_app(1_000, 0).await;
+    assert_over_budget(&records, 10_000).await;
+    let (names, _) = padded_app(40, 1_000).await;
+    assert_over_budget(&names, 10_000).await;
+}
+
+#[tokio::test]
+async fn an_app_at_the_budget_is_converted_and_a_cut_run_counts_the_same() {
+    let (store, counted) = padded_app(40, 100).await;
+    assert_over_budget(&store, counted - 1).await;
+    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    for marked in [false, true] {
+        let inspecting = Store::new(&store, "shop", &fence, &stop);
+        let plan = inspect_in(&inspecting, marked, &NO_WAIT, counted).await;
+        converted(&store, plan.unwrap()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_object_larger_than_it_was_listed_is_read_again_later() {
+    let entry = format!("shop/v1/alarms/n1/{}/ns1/a/a1", log::ascending(9_000));
+    let entry: &str = entry.leak();
+    for key in ["shop/v1/do/ns1/a/own.json", entry] {
+        let store = app().await;
+        let before = dump(&store).await;
+        let mut faulty = Faulty::sound(&store);
+        faulty.understated = Some(key);
+        let error = run(&faulty, false).await.unwrap_err();
+        assert!(matches!(error, Error::Retry(_)), "{key}: {error:?}");
+        assert_eq!(dump(&store).await, before);
+    }
+}
+
+#[tokio::test]
+async fn a_live_lease_is_named_by_its_key_and_not_by_what_it_holds() {
+    let store = app().await;
+    let lease = node(lease::now_ms() + 60_000).replace("n1", "text-of-the-app");
+    put(&store, "shop/v1/nodes/n1.json", lease).await;
+    let error = run(&store, false).await.unwrap_err().to_string();
+    assert!(!error.contains("text-of-the-app"), "{error:?}");
+    let expected = "an Instance may still run: nodes/n1.json is a lease that has not ended";
+    assert!(error.contains(expected), "{error}");
+}
+
+#[tokio::test]
+async fn a_control_character_in_a_key_is_not_passed_on() {
+    let store = app().await;
+    let key = format!("shop/v1/do/ns1/{}31m/leader.json", char::from(0x9b_u8));
+    // As S3 lists it: `put` would encode the character.
+    let path = Path::parse(&key).unwrap();
+    store.put(&path, record(1, 1).into()).await.unwrap();
+    // The supervisor takes the reason itself.
+    let Err(Error::Refused(reason)) = run(&store, true).await else {
+        panic!("not refused");
+    };
+    assert!(reason.contains("has no own.json beside it"), "{reason:?}");
+    assert!(!reason.contains(char::is_control), "{reason:?}");
+}
+
+#[tokio::test]
+async fn an_old_alarm_entry_is_deleted_under_the_key_it_was_listed_with() {
+    let store = Arc::new(InMemory::new());
+    let entry = async |key: String| {
+        let path = Path::parse(key).unwrap();
+        store.put(&path, "x".into()).await.unwrap();
+    };
+    for odd in ["a%b", "a#b", "a~b", "%2525"] {
+        entry(format!("shop/v1/alarms/{odd}")).await;
+    }
+    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let old = Store::new(&store, "shop", &fence, &stop);
+    assert_eq!(delete_old_alarms_in(&old, 2).await.unwrap(), 4);
+    assert!(dump(&store).await.is_empty());
+
+    // One entry a pass: more than it goes on for.
+    for nth in 0..=MAX_PASSES {
+        entry(format!("shop/v1/alarms/{nth:04}")).await;
+    }
+    let error = delete_old_alarms_in(&old, 1).await.unwrap_err();
+    assert!(matches!(error, Error::Retry(_)), "{error:?}");
 }
 
 #[tokio::test]
@@ -639,7 +774,7 @@ async fn a_stop_and_a_lost_bucket_lease_end_a_run_before_its_next_write() {
         assert_eq!(dump(&store).await, before);
     }
     let stopped = Store::new(&store, "shop", &on, &off);
-    let error = inspect_in(&stopped, false, &NO_WAIT).await;
+    let error = inspect_in(&stopped, false, &NO_WAIT, MAX_KEPT).await;
     assert!(matches!(error, Err(Error::Retry(_))), "{error:?}");
 }
 
@@ -651,9 +786,10 @@ async fn deleting_the_old_index_deletes_nothing_else() {
     expected.retain(|key, _| !key.starts_with("shop/v1/alarms/"));
     let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
     let old = Store::new(&store, "shop", &fence, &stop);
-    assert_eq!(delete_old_alarms_in(&old).await.unwrap(), 5);
+    // Five entries, two at a time.
+    assert_eq!(delete_old_alarms_in(&old, 2).await.unwrap(), 5);
     assert_eq!(dump(&store).await, expected);
-    assert_eq!(delete_old_alarms_in(&old).await.unwrap(), 0);
+    assert_eq!(delete_old_alarms_in(&old, 2).await.unwrap(), 0);
 }
 
 #[test]
@@ -834,7 +970,9 @@ async fn timing() {
 
         let started = std::time::Instant::now();
         let inspected = Store::new(&store, &app, &fence, &stop);
-        let plan = inspect_in(&inspected, false, &NO_WAIT).await.unwrap();
+        let plan = inspect_in(&inspected, false, &NO_WAIT, MAX_KEPT)
+            .await
+            .unwrap();
         let inspect = started.elapsed();
         let requests = plan.requests;
         println!("{objects} objects: inspect {inspect:.2?}, {requests:?}");
@@ -849,7 +987,7 @@ async fn timing() {
 
         let started = std::time::Instant::now();
         let old = Store::new(&store, &app, &fence, &stop);
-        let deleted = delete_old_alarms_in(&old).await.unwrap();
+        let deleted = delete_old_alarms_in(&old, MAX_KEYS).await.unwrap();
         let requests = old.requests();
         println!(
             "{objects} objects: old index {:.2?}, {requests:?}",

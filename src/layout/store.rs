@@ -17,9 +17,12 @@ use crate::lease;
 /// How many keys S3 answers per LIST, and takes per DeleteObjects.
 const PAGE: usize = 1000;
 
-/// The largest object [`Store::get`] reads: the App's own Instance can write
-/// its Prefix, and a record or an object's name is far smaller.
-const MAX_OBJECT: u64 = 64 << 10;
+/// The largest record or lease [`Store::get`] reads: the App's own Instance
+/// can write its Prefix, and workerd writes under 200 bytes.
+pub(super) const MAX_RECORD: u64 = 4 << 10;
+
+/// The largest alarm entry that is read: it holds an object's name.
+pub(super) const MAX_NAME: u64 = 64 << 10;
 
 /// The requests made, by kind. A listing counts one LIST for each page S3
 /// answers, and a delete one for each key.
@@ -96,14 +99,16 @@ impl<'a> Store<'a> {
         }
     }
 
-    fn path(&self, key: &str) -> Path {
-        Path::from(format!("{}{key}", self.root))
+    /// The path of `key` exactly as it was listed. `Path::from` would encode
+    /// some characters, and so name another object.
+    fn path(&self, key: &str) -> anyhow::Result<Path> {
+        Path::parse(format!("{}{key}", self.root)).with_context(|| format!("name {key}"))
     }
 
     /// Hands `each` every key under `under/`, and its object's size.
     pub async fn list(&self, under: &str, mut each: impl FnMut(&str, u64)) -> Result<()> {
         self.go_on()?;
-        let mut listed = self.store.list(Some(&self.path(under)));
+        let mut listed = self.store.list(Some(&self.path(under)?));
         let mut keys: usize = 0;
         while let Some(object) = listed.next().await {
             let object = object.with_context(|| format!("list {under}/"))?;
@@ -118,17 +123,28 @@ impl<'a> Store<'a> {
     }
 
     /// The object at `key` and its version, or `None` when there is none.
-    /// Refuses one over [`MAX_OBJECT`].
+    /// Refuses one over [`MAX_RECORD`].
     pub async fn get(&self, key: &str) -> Result<Option<(Bytes, UpdateVersion)>> {
-        self.get_up_to(key, MAX_OBJECT).await
+        self.get_up_to(key, MAX_RECORD).await
     }
 
     /// [`Store::get`], refusing an object over `limit` bytes before its body
     /// is read.
     pub async fn get_up_to(&self, key: &str, limit: u64) -> Result<Option<(Bytes, UpdateVersion)>> {
+        self.get_listed(key, u64::MAX, limit).await
+    }
+
+    /// [`Store::get_up_to`] an object listed with `listed` bytes. One that has
+    /// grown since is for a later run, which counts it as it is then.
+    pub async fn get_listed(
+        &self,
+        key: &str,
+        listed: u64,
+        limit: u64,
+    ) -> Result<Option<(Bytes, UpdateVersion)>> {
         self.go_on()?;
         self.begin(|requests| requests.get += 1);
-        let result = match self.store.get(&self.path(key)).await {
+        let result = match self.store.get(&self.path(key)?).await {
             Ok(result) => result,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(error) => return Err(anyhow::Error::from(error).context(format!("read {key}")))?,
@@ -136,6 +152,9 @@ impl<'a> Store<'a> {
         let size = result.meta.size;
         if size > limit {
             return refused(self, format!("{key} is {size} bytes, over {limit}"));
+        }
+        if size > listed {
+            Err(anyhow::anyhow!("{key} grew after it was listed"))?;
         }
         let version = UpdateVersion {
             e_tag: result.meta.e_tag.clone(),
@@ -163,7 +182,7 @@ impl<'a> Store<'a> {
         self.begin(|requests| requests.put += 1);
         let written = lease::guard(self.fence, async {
             let options = PutOptions::from(mode);
-            let path = self.path(key);
+            let path = self.path(key)?;
             match self.store.put_opts(&path, body.into(), options).await {
                 Ok(_) => Ok(true),
                 Err(
@@ -181,11 +200,12 @@ impl<'a> Store<'a> {
         for batch in keys.chunks(PAGE) {
             self.go_on()?;
             self.begin(|requests| requests.delete += batch.len());
-            let paths: Vec<_> = batch.iter().map(|key| Ok(self.path(key))).collect();
+            let paths = batch.iter().map(|key| self.path(key));
+            let paths: Vec<_> = paths.collect::<anyhow::Result<_>>()?;
             let deleted = lease::guard(self.fence, async {
                 let deleted = self
                     .store
-                    .delete_stream(futures::stream::iter(paths).boxed());
+                    .delete_stream(futures::stream::iter(paths.into_iter().map(Ok)).boxed());
                 deleted
                     .filter(|deleted| {
                         let gone = matches!(deleted, Err(object_store::Error::NotFound { .. }));

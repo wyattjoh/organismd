@@ -162,7 +162,6 @@ in
     period = 1;
     timeout = 60;
   };
-  env.ORGANISM_TEST_WORKERD = "${workerd}/bin";
   env.ORGANISM_TEST_NEXT_WORKERD = "${nextWorkerd}/bin";
   env.ORGANISM_TEST_NEXT_WORKERD_VERSION = nextRelease.version;
 

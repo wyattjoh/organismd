@@ -178,6 +178,22 @@ fn an_app_is_converted_once_and_serves_what_it_stored() {
 const RECORD_DIR: &str = "_organism/apps";
 
 #[test]
+fn a_deleted_apps_record_has_no_layout_and_the_next_app_of_its_name_gets_one() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, next());
+    daemon.create_app("shop");
+    assert_eq!(record(&bucket)["layout"], json!({ "number": 2 }));
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{response}");
+    let deleted = record(&bucket);
+    assert_eq!(deleted["deleted"], true, "{deleted}");
+    assert!(deleted.get("layout").is_none(), "{deleted}");
+    daemon.create_app("shop");
+    assert_eq!(record(&bucket)["layout"], json!({ "number": 2 }));
+}
+
+#[test]
 fn a_stop_during_a_conversion_is_prompt_and_the_next_start_finishes_it() {
     let harness = Harness::start();
     let bucket = harness.bucket();
