@@ -23,6 +23,7 @@ mod storage;
 mod supervisor;
 mod tailscale;
 mod token;
+mod way_back;
 mod workerd;
 mod workerd_capnp;
 
@@ -46,6 +47,11 @@ enum Command {
         /// The daemon's JSONC config file.
         #[arg(long, env = "ORGANISM_CONFIG", default_value_os_t = config::default_config_path())]
         config: PathBuf,
+    },
+    /// Work on Apps' stored data while organismd is stopped.
+    Layout {
+        #[command(subcommand)]
+        command: way_back::Command,
     },
     /// Show every App and its Instances.
     Status {
@@ -120,6 +126,7 @@ enum Command {
 async fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Daemon { config } => daemon::run(&config).await.map(|()| 0),
+        Command::Layout { command } => way_back::run(command).await,
         Command::Status { json, socket } => client::status(&socket, json).await.map(|()| 0),
         Command::D1 {
             app,

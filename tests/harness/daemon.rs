@@ -241,9 +241,43 @@ impl Harness {
         output
     }
 
-    /// Writes a config for `bucket` into `dir` and returns the command that
-    /// starts organismd on it, with the bucket credentials in its environment.
+    /// Starts `organismctl layout back` with `args` on the config organismd
+    /// would get.
+    pub fn way_back(&self, bucket: &TestBucket, config: &DaemonConfig, args: &[&str]) -> WayBack {
+        let dir = TempDir::new().expect("create the command's temp dir");
+        let mut command = self.command(bucket, config, dir.path(), &["layout", "back"]);
+        let mut child = (command.args(args))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start organismctl layout back");
+        let output = Arc::new(Mutex::new(String::new()));
+        let readers = [
+            collect(child.stdout.take().unwrap(), output.clone(), None),
+            collect(child.stderr.take().unwrap(), output.clone(), None),
+        ];
+        WayBack {
+            child,
+            output,
+            readers: readers.into(),
+            _dir: dir,
+        }
+    }
+
+    /// The command that starts organismd on a config for `bucket` in `dir`.
     fn daemon_command(&self, bucket: &TestBucket, config: &DaemonConfig, dir: &Path) -> Command {
+        self.command(bucket, config, dir, &["daemon"])
+    }
+
+    /// Writes a config for `bucket` into `dir` and returns the command that
+    /// runs `subcommand` on it, with the bucket credentials in its environment.
+    fn command(
+        &self,
+        bucket: &TestBucket,
+        config: &DaemonConfig,
+        dir: &Path,
+        subcommand: &[&str],
+    ) -> Command {
         let socket_dir = dir.join("run");
         std::fs::create_dir(&socket_dir).expect("create the socket dir");
         std::fs::set_permissions(
@@ -328,7 +362,8 @@ impl Harness {
 
         let mut command = Command::new(ORGANISMCTL);
         command
-            .args(["daemon", "--config"])
+            .args(subcommand)
+            .arg("--config")
             .arg(&path)
             .env("AWS_ACCESS_KEY_ID", &self.store.access_key)
             .env("AWS_SECRET_ACCESS_KEY", &self.store.secret_key)
@@ -684,6 +719,62 @@ impl Drop for Daemon {
     }
 }
 
+/// A running `organismctl layout back`.
+pub struct WayBack {
+    child: Child,
+    output: Arc<Mutex<String>>,
+    readers: Vec<thread::JoinHandle<()>>,
+    _dir: TempDir,
+}
+
+impl WayBack {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// What it has printed so far, on both streams.
+    pub fn output(&self) -> String {
+        self.output.lock().unwrap().clone()
+    }
+
+    /// Its exit code once it has ended by itself.
+    pub fn ended(&mut self) -> Option<i32> {
+        let status = self.child.try_wait().unwrap()?;
+        Some(status.code().expect("an exit code"))
+    }
+
+    /// Waits for it to end, and returns its exit code and all it printed.
+    pub fn wait(mut self, timeout: Duration) -> (i32, String) {
+        let deadline = Instant::now() + timeout;
+        let code = loop {
+            if let Some(code) = self.ended() {
+                break code;
+            }
+            if Instant::now() >= deadline {
+                panic!("organismctl layout back did not end:\n{}", self.output());
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        for reader in self.readers.drain(..) {
+            reader.join().unwrap();
+        }
+        (code, self.output())
+    }
+
+    /// Kills it with SIGKILL, as a crash would, and waits for it.
+    pub fn kill(mut self) {
+        self.child.kill().expect("kill organismctl");
+        self.child.wait().expect("wait for organismctl");
+    }
+}
+
+impl Drop for WayBack {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// A stored API token.
 pub struct ApiToken {
     pub id: String,
@@ -824,7 +915,7 @@ fn collect(
     stream: impl Read + Send + 'static,
     logs: Arc<Mutex<String>>,
     mirror: Option<Arc<Mutex<std::fs::File>>>,
-) {
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         for line in BufReader::new(stream).lines().map_while(Result::ok) {
             if let Some(file) = &mirror {
@@ -834,7 +925,7 @@ fn collect(
             logs.push_str(&line);
             logs.push('\n');
         }
-    });
+    })
 }
 
 /// Sends `GET path` to `address` on a fresh connection and returns the

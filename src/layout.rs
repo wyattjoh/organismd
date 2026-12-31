@@ -16,6 +16,7 @@
 //! that starts with [`inspect`] again.
 
 mod alarms;
+pub mod back;
 mod log;
 mod store;
 #[cfg(test)]
@@ -175,8 +176,7 @@ struct Record {
     #[serde(rename = "node")]
     _node: String,
     epoch: u64,
-    #[serde(rename = "from")]
-    _from: u64,
+    from: u64,
 }
 
 /// The part of an Instance's `nodes/<node>.json` that says how long it lives.
@@ -201,6 +201,19 @@ struct Budget {
 }
 
 impl Budget {
+    /// What listing objects with these records again takes. Of objects the App
+    /// has made since, the first one tells.
+    fn of<'a>(records: impl Iterator<Item = (&'a Id, &'a Bytes)>) -> Self {
+        let cost = records.map(|(id, record)| {
+            let leader = Some(record.len() as u64);
+            Listed { own: None, leader }.cost(id)
+        });
+        Self {
+            limit: cost.sum(),
+            used: 0,
+        }
+    }
+
     fn over(&self) -> bool {
         self.used > self.limit
     }
@@ -229,8 +242,9 @@ fn printable(message: &str) -> String {
 
 fn refused<T>(app: &Store<'_>, why: impl fmt::Display) -> Result<T> {
     Err(Error::Refused(printable(&format!(
-        "App {}'s stored data can't be converted to layout 2: {why}",
-        app.app()
+        "App {}'s stored data can't be converted to layout {}: {why}",
+        app.app(),
+        app.converts_to()
     ))))
 }
 
@@ -654,16 +668,8 @@ async fn check(
     rows: &[Row],
     size: u64,
 ) -> Result<()> {
-    // Of objects the App has made since, the first one tells.
-    let kept = objects.iter().map(|(id, object)| {
-        let leader = Some(object.record.len() as u64);
-        Listed { own: None, leader }.cost(id)
-    });
-    let mut kept = Budget {
-        limit: kept.sum(),
-        used: 0,
-    };
-    let (mut listed, _) = list_objects(store, &mut kept).await?;
+    let records = objects.iter().map(|(id, object)| (id, &object.record));
+    let (mut listed, _) = list_objects(store, &mut Budget::of(records)).await?;
     let changed = objects.iter().find(|(id, object)| {
         let converted = Listed {
             own: Some(RETIRED.len() as u64),
@@ -703,13 +709,23 @@ async fn check(
 }
 
 async fn delete_old_alarms_in(store: &Store<'_>, at_once: usize) -> Result<usize> {
+    delete_entries(store, at_once, |_| false).await
+}
+
+/// Deletes the entries in `alarms/` but those to `keep`, holding at most
+/// `at_once` keys, and answers how many.
+async fn delete_entries(
+    store: &Store<'_>,
+    at_once: usize,
+    keep: impl Fn(&str) -> bool,
+) -> Result<usize> {
     let mut deleted = 0;
     // A key the store lists but does not delete must not keep this going.
     for _ in 0..MAX_PASSES {
         let mut entries = Vec::new();
         store
             .list("alarms", |key, _| {
-                if entries.len() < at_once {
+                if entries.len() < at_once && !keep(key) {
                     entries.push(key.to_string());
                 }
             })

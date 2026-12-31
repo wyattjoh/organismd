@@ -13,6 +13,7 @@ use axum::Extension;
 use tokio::net::{TcpListener, UnixListener};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use crate::access::ApiTokens;
 use crate::api;
@@ -35,11 +36,11 @@ use crate::workerd;
 /// interrupted delete finishes from its tombstone at the next start.
 const API_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub async fn run(config_path: &Path) -> anyhow::Result<()> {
-    // Before any credential is read: a non-dumpable organismd writes no core
-    // dump, and another process of its user can neither ptrace it nor read
-    // its memory or environment through /proc. children exec, which
-    // restore their own dumpability. macOS has no equivalent.
+/// Call before any credential is read: a non-dumpable organismd writes no core
+/// dump, and another process of its user can neither ptrace it nor read
+/// its memory or environment through /proc. children exec, which
+/// restore their own dumpability. macOS has no equivalent.
+pub(crate) fn forbid_dumps() -> anyhow::Result<()> {
     // SAFETY: PR_SET_DUMPABLE only changes a flag of this process.
     #[cfg(target_os = "linux")]
     unsafe {
@@ -47,6 +48,45 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
             return Err(std::io::Error::last_os_error()).context("make organismd non-dumpable");
         }
     }
+    Ok(())
+}
+
+/// The bucket credentials in the environment, the secrets identity when
+/// `config` has a `secrets` section, and the Apps' storage credentials.
+pub(crate) fn load_credentials(
+    config: &Config,
+) -> anyhow::Result<(Credentials, Option<secrets::Sealer>, AppCredentials)> {
+    let credentials = Credentials::from_env()?;
+    let sealer = config
+        .secrets
+        .as_ref()
+        .map(|settings| secrets::load_identity(settings).map(secrets::Sealer::new))
+        .transpose()?;
+    let apps = AppCredentials::new(config, &credentials, sealer.as_ref())?;
+    Ok((credentials, sealer, apps))
+}
+
+/// Takes the Bucket lease, or refuses while another process may hold it.
+/// Returns the bucket, its writes fenced by the lease, and the task that
+/// renews it.
+pub(crate) async fn take_lease(
+    config: &Config,
+    credentials: &Credentials,
+) -> anyhow::Result<(Bucket, Arc<Lease>, JoinHandle<()>)> {
+    let bucket = Bucket::new(config, credentials).context("configure the bucket client")?;
+    let lease = Lease::acquire(
+        bucket.clone(),
+        &config.bucket,
+        Duration::from_secs(config.lease.ttl_seconds),
+    )
+    .await?;
+    // From the moment the lease is taken, so a slow startup can't outlive it.
+    let renewal = lease.spawn_renewal();
+    Ok((bucket.fenced(lease.fence()), lease, renewal))
+}
+
+pub async fn run(config_path: &Path) -> anyhow::Result<()> {
+    forbid_dumps()?;
     let config = Config::load(config_path)?;
     secrets::refuse_identity_env()?;
     let workerd_path = workerd::locate()?;
@@ -82,13 +122,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
             "organismd: limits.mode is \"none\": Instances run without cgroup memory ceilings"
         ),
     }
-    let credentials = Credentials::from_env()?;
-    let sealer = config
-        .secrets
-        .as_ref()
-        .map(|settings| secrets::load_identity(settings).map(secrets::Sealer::new))
-        .transpose()?;
-    let app_credentials = AppCredentials::new(&config, &credentials, sealer.as_ref())?;
+    let (credentials, sealer, app_credentials) = load_credentials(&config)?;
     match &config.storage_credentials {
         None => eprintln!(
             "organismd: storageCredentials is unset, so every App's Instances hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state; set storageCredentials.mode to \"prefix\", or to \"shared\" to keep this"
@@ -120,17 +154,9 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         }
         None => None,
     };
-    let bucket = Bucket::new(&config, &credentials).context("configure the bucket client")?;
-    let lease = Lease::acquire(
-        bucket.clone(),
-        &config.bucket,
-        Duration::from_secs(config.lease.ttl_seconds),
-    )
-    .await?;
-    // From the moment the lease is taken, so a slow startup can't outlive it.
-    let renewal = lease.spawn_renewal();
+    let (bucket, lease, renewal) = take_lease(&config, &credentials).await?;
     // Issued credentials are kept under the lease in the App's secrets namespace.
-    let app_credentials = Arc::new(app_credentials.stored_in(bucket.clone().fenced(lease.fence())));
+    let app_credentials = Arc::new(app_credentials.stored_in(bucket.clone()));
     let storage = StorageAccess::new(&config, app_credentials.clone());
     let checked = Checked {
         cgroup_parent,
@@ -142,13 +168,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         public,
         sealer,
     };
-    let served = serve(
-        &config,
-        checked,
-        bucket.fenced(lease.fence()),
-        lease.clone(),
-    )
-    .await;
+    let served = serve(&config, checked, bucket, lease.clone()).await;
     renewal.abort();
     lease.release().await;
     served?;
@@ -581,7 +601,8 @@ pub(crate) fn check_owned_by_us(metadata: &std::fs::Metadata, what: &str) -> any
     Ok(())
 }
 
-fn shutdown_requested() -> impl Future<Output = ()> {
+/// Resolves on SIGTERM or SIGINT, which are caught from this call on.
+pub(crate) fn shutdown_requested() -> impl Future<Output = ()> {
     let mut terminate = signal(SignalKind::terminate()).expect("install the SIGTERM handler");
     let mut interrupt = signal(SignalKind::interrupt()).expect("install the SIGINT handler");
     async move {

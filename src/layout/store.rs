@@ -39,6 +39,8 @@ pub(super) struct Store<'a> {
     fence: &'a CancellationToken,
     stop: &'a CancellationToken,
     app: String,
+    /// The layout converted to, for what an operator reads.
+    to: u32,
     /// `<app>/v1/`; every key below is relative to it.
     root: String,
     requests: Mutex<Requests>,
@@ -56,6 +58,7 @@ impl<'a> Store<'a> {
             fence,
             stop,
             app: app.to_string(),
+            to: 2,
             root: format!("{app}/v1/"),
             requests: Mutex::default(),
         }
@@ -63,6 +66,15 @@ impl<'a> Store<'a> {
 
     pub fn app(&self) -> &str {
         &self.app
+    }
+
+    /// The same, for a conversion to layout `to`.
+    pub fn to(self, to: u32) -> Self {
+        Self { to, ..self }
+    }
+
+    pub fn converts_to(&self) -> u32 {
+        self.to
     }
 
     pub fn requests(&self) -> Requests {

@@ -6,7 +6,7 @@
 
 | Option | Applies to | Default |
 | --- | --- | --- |
-| `--socket <path>` | every command but `daemon` | `ORGANISM_SOCKET`, else the [default socket](/docs/configuration) |
+| `--socket <path>` | every command but `daemon` and `layout` | `ORGANISM_SOCKET`, else the [default socket](/docs/configuration) |
 | `--timeout-seconds <n>` | `app`, `token`, `d1`, `kv`, `r2` | `60` |
 | `--help`, `--version` | `organismctl` (`--help` on every command) | |
 
@@ -19,6 +19,17 @@ organismctl daemon --config /etc/organism/organism.jsonc
 ```
 
 Runs the daemon in the foreground. See [install](/docs/install) for running it as a service.
+
+## layout
+
+```sh
+organismctl layout back --config /etc/organism/organism.jsonc --all
+organismctl layout back --config /etc/organism/organism.jsonc --app shop
+```
+
+Prepares stored data for an earlier release. Stop the daemon first, and run it with the daemon's user and environment. [Go back to an earlier release](/docs/maintenance#go-back-to-an-earlier-release) has the steps.
+
+It prints a line for each app and exits with `1` if any app failed. You can run it again.
 
 ## status
 

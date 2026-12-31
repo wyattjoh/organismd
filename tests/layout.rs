@@ -123,10 +123,7 @@ fn an_app_in_an_unknown_layout_is_refused_and_left_untouched() {
 
     for (layout, expected) in [
         (json!({ "number": 2 }), "does not know"),
-        (
-            json!({ "number": 1, "convertingTo": 1 }),
-            "has not been converted",
-        ),
+        (json!({ "number": 1, "convertingTo": 1 }), "was cut short"),
     ] {
         edit_record(&bucket, |record| {
             record.insert("layout".into(), layout);

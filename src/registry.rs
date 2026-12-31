@@ -101,8 +101,8 @@ impl LayoutRefusal {
             stored.push_str(&format!(", converting to layout {to}"));
         }
         let why = match self {
-            _ if (layout.number, layout.converting_to) == (2, Some(1)) => {
-                "is only partly converted: the way back to layout 1 was cut short and must be finished with organismctl".to_string()
+            _ if matches!((layout.number, layout.converting_to), (1 | 2, Some(1))) => {
+                "is only partly converted: the way back to layout 1 was cut short; stop organismd and finish it with `organismctl layout back`".to_string()
             }
             Self::Unconverted { .. } => format!(
                 "has not been converted to layout {needed}, which this organismd needs and cannot convert to"
@@ -273,16 +273,36 @@ impl Registry {
             .with_context(|| format!("write App {name} to the Registry"))
     }
 
-    /// The App's record as stored. An unreadable record is not a vacant name.
+    /// The App's record as stored, with its version. An unreadable record is
+    /// not a vacant name.
     pub async fn get(&self, name: &str) -> anyhow::Result<Option<Record>> {
-        let body = (self.bucket.get_path(&record_path(name)).await)
+        let read = (self.bucket.get_versioned(&record_path(name)).await)
             .with_context(|| format!("read App {name} from the Registry"))?;
-        body.map(|body| {
-            serde_json::from_slice(&body).with_context(|| {
+        read.map(|(body, version)| {
+            let record: Record = serde_json::from_slice(&body).with_context(|| {
                 format!("decode App {name} in the Registry; migrate or repair the existing record")
+            })?;
+            Ok(Record {
+                stored: Some(version),
+                ..record
             })
         })
         .transpose()
+    }
+
+    /// The name of every App with a record, readable or not, sorted.
+    pub async fn names(&self) -> anyhow::Result<Vec<String>> {
+        let records: Vec<_> = (self.bucket.store())
+            .list(Some(&Path::from(APPS)))
+            .try_collect()
+            .await
+            .context("list the Registry")?;
+        let name = |path: &Path| Some(path.filename()?.strip_suffix(".json")?.to_string());
+        let mut names: Vec<_> = (records.iter())
+            .filter_map(|record| name(&record.location))
+            .collect();
+        names.sort();
+        Ok(names)
     }
 
     /// Every record in the Registry. A record that no longer reads as a valid
@@ -399,17 +419,17 @@ mod layout_tests {
 
     #[test]
     fn a_way_back_cut_short_is_told_from_a_layout_nobody_converts() {
-        let back = Layout {
-            number: 2,
-            converting_to: Some(1),
-        };
-        for needed in [1, 2] {
+        for (number, needed) in [(2, 1), (2, 2), (1, 1), (1, 2)] {
+            let back = Layout {
+                number,
+                converting_to: Some(1),
+            };
             let reason = back.check(needed).unwrap_err().reason("shop");
             assert!(
                 reason.contains("back to layout 1 was cut short"),
                 "{reason}"
             );
-            assert!(reason.contains("organismctl"), "{reason}");
+            assert!(reason.contains("organismctl layout back"), "{reason}");
         }
         let unknown = Layout {
             number: 3,

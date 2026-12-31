@@ -184,6 +184,12 @@ pub fn put(bucket: &TestBucket, key: &str, body: &str) {
     put_bytes(bucket, key, body.as_bytes());
 }
 
+pub fn delete(bucket: &TestBucket, key: &str) {
+    let access_key = require_env("ORGANISM_TEST_S3_ACCESS_KEY_ID");
+    let secret_key = require_env("ORGANISM_TEST_S3_SECRET_ACCESS_KEY");
+    assert!(delete_as(bucket, &access_key, &secret_key, key), "{key}");
+}
+
 pub fn put_bytes(bucket: &TestBucket, key: &str, body: &[u8]) {
     put_bytes_as(
         bucket,

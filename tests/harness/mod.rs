@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 mod daemon;
+pub mod layouts;
 mod ndjson;
 mod process;
 mod proxy;
@@ -21,8 +22,8 @@ mod workers;
 // Not every test binary drives a daemon.
 #[allow(unused_imports)]
 pub use daemon::{
-    ApiToken, Daemon, DaemonConfig, HeldRequest, HttpResponse, Workerd, http_get, only_worker,
-    try_http_get,
+    ApiToken, Daemon, DaemonConfig, HeldRequest, HttpResponse, WayBack, Workerd, http_get,
+    only_worker, try_http_get,
 };
 #[allow(unused_imports)]
 pub use ndjson::Ndjson;
@@ -205,6 +206,11 @@ impl TestBucket {
     /// Writes `body` to `key`, as another writer to the bucket would.
     pub fn put(&self, key: &str, body: &str) {
         store::put(self, key, body);
+    }
+
+    /// Deletes the object at `key`.
+    pub fn delete(&self, key: &str) {
+        store::delete(self, key);
     }
 
     /// [`TestBucket::put`] for a body that isn't text.

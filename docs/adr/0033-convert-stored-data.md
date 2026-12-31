@@ -23,7 +23,24 @@ The layouts differ in two places of the App's Prefix. `own.json`, which says who
 - **`own.json` is retired, not deleted.** An old workerd that finds no `own.json` starts the object empty and accepts writes that nobody sees again. It can't parse the retired body, so it closes the connection.
 - **A conversion deletes nothing before step 6.** The bucket could carry out a delete late and remove what a later run wrote. The index of a run cut short is written over in place.
 - **Traces of a newer workerd are refused for good**: a `leader.json` or an alarm index in an App not marked as converting, or an index that no conversion wrote. A failed request, or a lease still held, is tried again with the crash backoff.
-- **Only layout 1 to 2.** An App on its way back (`{number: 2, convertingTo: 1}`) is refused until `organismctl` finishes it.
+- **organismd converts only from layout 1 to 2.** An App on its way back is refused until `organismctl` finishes it.
+
+## The way back
+
+An earlier organismd refuses an App in layout 2. To return to one, an operator stops organismd and runs `organismctl layout back` of the newer release, for one App or for all.
+
+- **It holds the Bucket lease**, as organismd does: neither runs beside the other, and every write is fenced. Apps go one after another; one that fails doesn't stop the rest.
+- **The order:**
+  1. Wait until no Instance holds a lease, read every record, and replay the alarm index. Anything unexpected is refused before the first write.
+  2. Record `{number: 2, convertingTo: 1}`.
+  3. Write an entry in `alarms/` for each row of the index, and delete any others.
+  4. For each object write `own.json` with the bytes of `leader.json`, then delete `leader.json`.
+  5. Delete the alarm index, its `leader.json` first, and list everything again.
+  6. Remove `layout` from the record, so that an organismd from before ADR 0032 reads it too.
+- **A conversion to layout 2 that was cut short is undone.** The marker is then `{number: 1, convertingTo: 1}`, and `alarms/`, still whole, stays.
+- **Either marker keeps every organismd away** from an unfinished App until the command is run again. It starts over from step 1. Nothing in the Prefix changes before the marker is known to be stored; a write without an answer is settled by reading the record again.
+- **The App can write its Prefix**, so an App whose records take more than 1 GiB of memory is refused, and at most 1 GiB is read, unpacked and held of the index, which may be one database only.
+- **One risk is left.** The bucket could carry out a delete of a `leader.json` after its answer was lost, a later run finished and a newer organismd converted the App again. To make that unlikely, a run with an unfinished App lets the lease run out instead of releasing it. The client never sends a delete without an answer again; it does so only after the store answered with an error, such as 503.
 
 ## Consequences
 
