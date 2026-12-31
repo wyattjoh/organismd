@@ -174,6 +174,7 @@ The matching rule is `{ serviceToken: { tokenId: "cap-service:ci" } }`. The devi
 - On a new host, or after losing `dataDir`, Organism joins as a new device with a suffix such as `organism-1`. Services keep their addresses. Remove the old device yourself.
 <!-- agents -->
 - Changing `hostname` or `tags` has no effect on a node that has already joined.
+- `tailscaled`'s socket is in a private directory, `$XDG_RUNTIME_DIR/organism-<hash>/`, else `$XDG_STATE_HOME/organism/run/organism-<hash>/`. The daemon creates it with mode `0700`. It refuses to start if the directory has another mode or owner or is a symlink, or if another user could replace it. The error names the directory.
 <!-- /agents -->
 <!-- agents -->
 - A service can stay defined in your tailnet if the daemon restarts just after a deploy drops it, or after you remove `apiService`. Delete it in the admin console.

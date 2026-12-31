@@ -1,9 +1,10 @@
 //! organismd's own tailnet node (ADR 0009): a `tailscaled` organismd spawns
 //! and supervises in userspace networking, with its state under the data
-//! directory and its LocalAPI on a private socket in a short runtime
-//! directory. A node with no state joins with a single-use auth key minted
-//! from the OAuth client secret in [`SECRET_ENV`]; the secret itself never
-//! reaches `tailscaled`, the config, the bucket, logs, or status.
+//! directory and its LocalAPI on a socket in a private directory with a
+//! short path ([`socket_dir`]). A node with no state joins with a single-use
+//! auth key minted from the OAuth client secret in [`SECRET_ENV`]; the
+//! secret itself never reaches `tailscaled`, the config, the bucket, logs,
+//! or status.
 //!
 //! `tailscaled` runs only while organismd holds the Bucket lease: the daemon
 //! starts it after taking the lease, kills it with every Instance when the fence
@@ -40,7 +41,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,8 +60,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::TailscaleConfig;
-use crate::daemon::check_owned_by_us;
+use crate::config::{self, TailscaleConfig};
+use crate::daemon::{check_owned_by_us, ensure_private_dir};
 use crate::log::pass_through;
 use crate::process::inherited_env;
 use crate::supervisor::backoff::Backoff;
@@ -158,16 +159,65 @@ fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// The LocalAPI socket for the Organism whose data directory is `data_dir`:
-/// `organism-<hash>.sock` in `$XDG_RUNTIME_DIR`, else in `/tmp`. Never under
-/// the data directory, whose depth could overflow `sun_path`; refused when
-/// even this path would.
-pub fn socket_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
+/// The directory for the LocalAPI sockets of the Organism whose data
+/// directory is `data_dir`: `organism-<hash>` in `$XDG_RUNTIME_DIR`, else in
+/// `run` under the user's state directory. It never depends on how deep
+/// `data_dir` is, which could overflow `sun_path`. `tailscaled` lets anyone
+/// who can open its socket control the node, so call [`ensure_socket_dir`]
+/// before a socket goes there.
+pub fn socket_dir(data_dir: &Path) -> PathBuf {
     let hash = crate::token::hex(&Sha256::digest(data_dir.as_os_str().as_bytes())[..8]);
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|value| !value.is_empty())
-        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-    let path = dir.join(format!("organism-{hash}.sock"));
+    config::tailscale_runtime_dir().join(format!("organism-{hash}"))
+}
+
+/// Creates `dir`, a [`socket_dir`], if it is missing, and refuses it unless
+/// only organismd's user can enter it and no other user can put another in
+/// its place.
+pub fn ensure_socket_dir(dir: &Path) -> anyhow::Result<()> {
+    const WHAT: &str = "the tailscaled socket directory";
+    let parent = dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .with_context(|| {
+            format!(
+                "create {} for {WHAT}; set XDG_RUNTIME_DIR to a directory organismd's user can write",
+                parent.display()
+            )
+        })?;
+    let metadata =
+        std::fs::metadata(parent).with_context(|| format!("inspect {}", parent.display()))?;
+    let mode = metadata.mode() & 0o7777;
+    // Whoever may write `parent` can rename `dir` away, unless `parent` is
+    // sticky; its owner always can.
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        bail!(
+            "refusing {WHAT} {}: other users can replace it, since {} has mode {mode:04o}; set XDG_RUNTIME_DIR to a directory only organismd's user can write",
+            dir.display(),
+            parent.display()
+        );
+    }
+    if metadata.uid() != 0 {
+        check_owned_by_us(
+            &metadata,
+            &format!(
+                "{}, which would hold {WHAT} {}",
+                parent.display(),
+                dir.display()
+            ),
+        )?;
+    }
+    ensure_private_dir(WHAT, dir)
+}
+
+/// `tailscaled`'s LocalAPI socket in [`socket_dir`], refused when its path
+/// would overflow `sun_path`.
+pub fn socket_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
+    let path = socket_dir(data_dir).join("tailscaled.sock");
     // SAFETY: sockaddr_un is plain old data, valid when zeroed.
     let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     // One byte goes to the terminating NUL.
@@ -1230,6 +1280,11 @@ impl Tailscaled {
             .mode(0o700)
             .create(&self.state_dir)
             .with_context(|| format!("create {}", self.state_dir.display()))?;
+        // Again before every start: tailscaled would make a directory lost
+        // since then itself, open to everyone.
+        if let Some(dir) = self.local.socket.parent() {
+            ensure_socket_dir(dir)?;
+        }
         check_socket_owner(&self.local.socket, false)?;
         let mut command = Command::new("tailscaled");
         // None of organismd's credentials reach tailscaled. HOME is its own
@@ -1515,8 +1570,8 @@ async fn terminate(child: &mut Child, kill: &CancellationToken) {
     }
 }
 
-/// Refuses a socket path another user holds: the socket may sit in a shared
-/// directory such as `/tmp`, and organismd hands `tailscaled` auth keys.
+/// Refuses a socket path another user holds, since organismd hands
+/// `tailscaled` auth keys.
 /// With `required`, the socket must also exist.
 fn check_socket_owner(path: &Path, required: bool) -> anyhow::Result<()> {
     let metadata = match std::fs::symlink_metadata(path) {
@@ -2022,11 +2077,9 @@ mod tests {
         let a = socket_path(Path::new("/a/very/deep/data/dir")).unwrap();
         let b = socket_path(Path::new("/another/data/dir")).unwrap();
         assert_ne!(a, b);
-        let name = a.file_name().unwrap().to_str().unwrap();
-        assert!(
-            name.starts_with("organism-") && name.ends_with(".sock"),
-            "{name}"
-        );
-        assert_eq!(name.len(), "organism-.sock".len() + 16);
+        assert_eq!(a.file_name().unwrap(), "tailscaled.sock");
+        let dir = a.parent().unwrap().file_name().unwrap().to_str().unwrap();
+        assert!(dir.starts_with("organism-"), "{dir}");
+        assert_eq!(dir.len(), "organism-".len() + 16);
     }
 }

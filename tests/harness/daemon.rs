@@ -371,6 +371,8 @@ impl Harness {
             .env_remove("ORGANISM_SECRETS_IDENTITY")
             .env_remove("ORGANISM_TAILSCALE_CLIENT_SECRET")
             .env_remove("CREDENTIALS_DIRECTORY")
+            // A test that runs tailscaled says where its socket goes.
+            .env_remove("XDG_RUNTIME_DIR")
             .env_remove("ORGANISM_TEST_WORKERD_VERSION")
             .stdin(Stdio::null());
         if let Some(dir) = &config.current_dir {

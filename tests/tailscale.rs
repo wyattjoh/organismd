@@ -6,7 +6,8 @@
 mod harness;
 
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -83,6 +84,33 @@ fn refusal(harness: &Harness, bucket: &TestBucket, config: DaemonConfig) -> Stri
     )
 }
 
+/// The one directory organismd made in `base` for its tailscaled's socket.
+fn socket_dir(base: &Path) -> PathBuf {
+    let mut dirs = std::fs::read_dir(base)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with("organism-")
+        });
+    let dir = dirs.next().expect("a directory for tailscaled's socket");
+    assert_eq!(dirs.next(), None);
+    dir
+}
+
+/// The permission bits of `path` itself, special ones included.
+fn mode(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+fn chmod(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
 #[test]
 fn joins_with_a_minted_key_and_keeps_the_node_across_restarts() {
     let harness = Harness::start();
@@ -135,15 +163,10 @@ fn joins_with_a_minted_key_and_keeps_the_node_across_restarts() {
         .iter()
         .find_map(|arg| arg.strip_prefix("--socket="))
         .unwrap();
-    assert_eq!(Path::new(socket).parent(), Some(runtime.path()));
-    assert!(
-        Path::new(socket)
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("organism-")
-    );
+    // The socket's mode lets anyone connect, so its directory must not.
+    let socket_dir = socket_dir(runtime.path());
+    assert_eq!(Path::new(socket).parent(), Some(socket_dir.as_path()));
+    assert_eq!(mode(&socket_dir), 0o700);
     assert_eq!(spawn["home"], state_dir.display().to_string());
     let env: Vec<&str> = spawn["env"]
         .as_array()
@@ -434,8 +457,118 @@ fn refuses_to_start_without_what_the_node_needs() {
         output.contains(&format!("refusing the tailscaled socket {deep}/organism-")),
         "{output}"
     );
+    assert!(!Path::new(&deep).exists());
     assert!(fake.events().is_empty());
     assert!(api.keys().is_empty());
+}
+
+#[test]
+fn refuses_a_socket_directory_that_is_not_private_before_taking_the_lease() {
+    const LEASE: &str = "_organism/lease.json";
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = || tailnet(&fake, &api, runtime.path(), data.path());
+
+    // Another user could rename a directory away in a runtime directory
+    // they can write, so organismd puts none there.
+    chmod(runtime.path(), 0o777);
+    let output = refusal(&harness, &bucket, config());
+    assert!(
+        output.contains(&format!(
+            "refusing the tailscaled socket directory {}/organism-",
+            runtime.path().display()
+        )),
+        "{output}"
+    );
+    assert!(output.contains("mode 0777"), "{output}");
+    assert_eq!(std::fs::read_dir(runtime.path()).unwrap().count(), 0);
+    assert_eq!(bucket.get(LEASE), None);
+
+    // In a sticky one, such as /tmp, only its owner can.
+    chmod(runtime.path(), 0o1777);
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    let dir = socket_dir(runtime.path());
+    assert_eq!(mode(&dir), 0o700);
+    assert!(daemon.stop().success(), "{}", daemon.logs());
+    let lease = bucket.get(LEASE);
+    let spawns = fake.events_named("spawn").len();
+
+    let refuses = |why: &str| {
+        let output = refusal(&harness, &bucket, config());
+        let named = format!(
+            "refusing the tailscaled socket directory {}: {why}",
+            dir.display()
+        );
+        assert!(output.contains(&named), "{output}");
+        assert_eq!(bucket.get(LEASE), lease);
+        assert_eq!(fake.events_named("spawn").len(), spawns);
+    };
+    for (open, printed) in [(0o755, "0755"), (0o710, "0710"), (0o500, "0500")] {
+        chmod(&dir, open);
+        refuses(&format!(
+            "its mode is {printed}, but it must be private to its owner (0700)"
+        ));
+        assert_eq!(mode(&dir), open, "organismd leaves it as it is");
+    }
+    chmod(&dir, 0o700);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), &dir).unwrap();
+    refuses("it is not a directory");
+}
+
+#[test]
+fn without_a_runtime_directory_the_socket_goes_under_the_state_directory() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    // Short, so the socket's path fits on macOS too.
+    let state = TempDir::new_in("/tmp").unwrap();
+    let data = TempDir::new().unwrap();
+    let mut config = tailnet(&fake, &api, Path::new("unset"), data.path());
+    config.env.retain(|(key, _)| key != "XDG_RUNTIME_DIR");
+    config.env.push((
+        "XDG_STATE_HOME".to_string(),
+        state.path().display().to_string(),
+    ));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+
+    let dir = socket_dir(&state.path().join("organism/run"));
+    assert_eq!(mode(&dir), 0o700);
+    let spawn = &fake.events_named("spawn")[0];
+    let socket = format!("--socket={}/tailscaled.sock", dir.display());
+    assert!(
+        (spawn["args"].as_array().unwrap().iter()).any(|arg| *arg == *socket),
+        "{spawn}"
+    );
+}
+
+#[test]
+fn a_socket_directory_lost_while_running_is_made_private_again() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    let first = pid(&running(&daemon, None));
+
+    // tailscaled would make the missing directory itself, open to everyone.
+    std::fs::remove_dir_all(socket_dir(runtime.path())).unwrap();
+    signal(first, libc::SIGKILL);
+    wait_until("tailscaled to restart", RESTART_TIMEOUT, || {
+        let tailscale = tailscale_status(&daemon);
+        (tailscale["state"] == "Running" && tailscale["pid"] != first).then_some(())
+    });
+    assert_eq!(mode(&socket_dir(runtime.path())), 0o700);
 }
 
 #[test]
