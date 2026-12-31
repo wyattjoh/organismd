@@ -4,6 +4,8 @@ status: accepted
 
 # Per-App memory limits through cgroups
 
+_Amended 2026-12-31: a small Ceiling also sets two V8 flags, neither a limit (see [Amendment](#amendment-v8-collects-sooner-under-a-small-ceiling))._
+
 Open-source workerd enforces no CPU or request-body limit, and nothing in it reports memory pressure or sheds load ([ADR 0023](0023-stock-workerd-in-cluster-mode.md)). Since 1.20261229.1 it can limit each isolate's heap, which is off by default and which organismd leaves off. celld's `CELLD_MAX_RSS_MB` and its shedding, which [ADR 0002](0002-one-app-one-fleet-one-prefix.md)'s split of the host budget relied on, have no counterpart. So organismd caps each App from outside the process.
 
 ## Decision
@@ -24,7 +26,7 @@ Open-source workerd enforces no CPU or request-body limit, and nothing in it rep
 - **Read a body without a length to its end before dispatch**, so the Worker never starts on one that is too large. Rejected: the Instance holds the whole body, so one upload under the limit can pass the Ceiling and stop every Worker of the App.
 - **Answer 411 to a body without a length.** Rejected: it refuses legitimate streamed uploads.
 - **End the streamed body with an error, without aborting the request.** Rejected: workerd passes only bytes and EOF between services, so the Worker would read a cut-off body as a complete one.
-- **V8 `--max-old-space-size` in `v8Flags`.** Rejected: it is process-wide, caps only the JS heap (not SQLite pages or buffers), and still ends the process when hit.
+- **V8 `--max-old-space-size` in `v8Flags`.** Rejected: it is process-wide, caps only the JS heap (not SQLite pages or buffers), and still ends the process when hit. Measured since: it doesn't keep a busy App under its Ceiling either (see the [Amendment](#amendment-v8-collects-sooner-under-a-small-ceiling)).
 - **`RLIMIT_AS`.** Rejected: V8 reserves far more address space than it uses, so any useful limit breaks startup.
 - **`memory.high` as a soft Ceiling** (throttle and reclaim, close to celld's pressure) with `memory.max` above it. Rejected for now: two numbers to explain for little gain without shedding behind it.
 - **One cgroup per App holding both Instances of a Roll.** Rejected: the new Instance could OOM the old one mid-Roll.
@@ -38,3 +40,25 @@ Open-source workerd enforces no CPU or request-body limit, and nothing in it rep
 - **The failure reaches only the Worker the router calls (its Assets service in between or not).** When that Worker forwards a body without a declared length with `fetch`, to a Durable Object or over a service binding, a cut-off body ends there as if it were complete: workerd carries only bytes and EOF on that hop, even when the Worker passes the request on unchanged. This holds for a body over the limit and for a client that breaks off, and `enable_request_signal` and `request_signal_passthrough` don't change it. The callee can't tell, so a Worker that forwards bodies its callee stores must do one of these: require a `Content-Length` (workerd then fails a short body on every unchanged forward), pass the stream as an RPC argument (which fails when cut), or read the body to its end before it forwards it.
 - Limits are Linux-only; macOS development and the test harness run `limits.mode` `none`.
 - celld's `idleEvictSeconds`, `maxResidentCells` and `ltxRetentionSeconds` have no workerd meaning and are refused.
+
+## Amendment: V8 collects sooner under a small Ceiling
+
+Amended 2026-12-31. A trivial App with a Ceiling of 256 MB was OOM-killed after about a minute of 500 requests a second, though the same load levels off by itself under a 4 GiB Ceiling. V8 doesn't know the Ceiling: it lets garbage, and the native memory that garbage holds, pile up as if there were room.
+
+**An Instance with a Ceiling below 2048 MB starts with two V8 flags** (`heap_flags` in `src/workerd/config.rs`, through the App Config's `v8Flags`):
+
+- `--max-semi-space-size`: 1 MiB for each 128 MB of Ceiling, rounded down to a power of two and at least 1. V8 then collects the young generation more often.
+- `--initial-old-space-size`: four times that. The first full collection then comes earlier.
+
+Neither is a limit, so an App that needs more heap still gets it, up to its Ceiling. The flags follow the Ceiling, so like it they are no part of the App Config's Version. Under `limits.mode` `none` there is no Ceiling to stay under, and none are set.
+
+Measured with a 256 MB Ceiling on x86-64 Linux, two runs of each case, before and after:
+
+| Load | Before | After |
+| --- | --- | --- |
+| 500 requests a second for up to 240 s, with short, 2 KB and 8 KB URLs and 90 to 238 MiB free at the start | 10 of 10 killed, after 40 to 68 s | 0 of 10 killed |
+| As fast as 32 connections allow for 30 s, short and 8 KB URLs | 4 of 4 killed, after 6 s | 0 of 4 killed |
+
+A heap limit did not help. With `--max-old-space-size` at 128 or 64 the App was killed as before, and at 32 or 16 it lasted about 200 s (one run each). It also crashed an App that held 200 MB of objects under a limit of 128, which runs without one.
+
+An App whose live memory passes its Ceiling is still killed. The figures for other Ceilings are derived, not tuned.
