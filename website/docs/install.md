@@ -157,4 +157,4 @@ Now [create a token](/docs/api-tokens) and [deploy your first app](/docs/quick-s
 
 ## Stopping and restarting
 
-Restarting the daemon restarts every app. A clean stop can take over a minute while requests finish, and the next start is immediate. After a crash, a new daemon must wait up to 35 seconds for the [bucket lease](/docs/state-and-recovery) to expire.
+Restarting the daemon restarts every app. A clean stop can take over a minute while requests finish, and the next start is immediate. After a crash, or a stop during an unfinished [data conversion](/docs/maintenance#upgrade-the-daemon), a new daemon must wait up to 35 seconds for the [bucket lease](/docs/state-and-recovery) to expire.

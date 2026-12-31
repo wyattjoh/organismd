@@ -56,7 +56,7 @@ A deployed worker's pinned `name` cannot change.
 
 ## Process and restarts
 
-An app's JavaScript runs on one thread by default. Module-level variables are lost at every deploy and restart.
+An app's JavaScript runs on one thread. Module-level variables are lost at every deploy and restart.
 
 Every deploy replaces the process. Long downloads, streaming responses and WebSockets can be cut, so clients should reconnect. Some deploys also cause a brief outage. See [Deploys](/docs/deploys).
 

@@ -227,9 +227,11 @@ run_workerd_fixture() {
 # The tests/export.rs fixtures are `#[ignore]`d: they need the pinned celld,
 # which devenv and CI do not provide. They run too when ORGANISM_MIGRATE_TEST_CELLD
 # names a celld, or one is on PATH; otherwise CI proves the tool and its fixtures
-# build and run whatever tests do not need celld.
+# build and run whatever tests do not need celld. They read the data back with
+# the last workerd that reads layout 1, which is what the tool writes.
 run_migrate_tool() {
   local manifest=tools/organism-migrate/Cargo.toml
+  export ORGANISM_MIGRATE_TEST_WORKERD="${ORGANISM_MIGRATE_TEST_WORKERD:-$ORGANISM_TEST_PREVIOUS_WORKERD/workerd}"
   cargo test --locked --manifest-path "$manifest"
   if [[ -n "${ORGANISM_MIGRATE_TEST_CELLD:-}" ]] || command -v celld > /dev/null; then
     cargo test --locked --manifest-path "$manifest" --test export -- --ignored --test-threads=1

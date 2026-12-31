@@ -2318,14 +2318,14 @@ mod layout_refusal_tests {
     fn an_entry_keeps_its_layout_and_is_refused_every_change_when_it_is_unknown() {
         let record: Record = serde_json::from_value(serde_json::json!({
             "app": { "name": "shop" },
-            "layout": { "number": 2 },
+            "layout": { "number": 3 },
             "created": 1,
             "generation": 0,
             "port": 1
         }))
         .unwrap();
         let entry = Entry::new(record);
-        assert_eq!(entry.record().layout, Layout::of(2));
+        assert_eq!(entry.record().layout, Layout::of(3));
         let reason = entry.view().start_error.expect("a startError");
         let apps = BTreeMap::from([("shop".to_string(), entry)]);
         assert!(matches!(

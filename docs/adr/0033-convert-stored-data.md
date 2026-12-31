@@ -46,7 +46,7 @@ An earlier organismd refuses an App in layout 2. To return to one, an operator s
 
 ## Consequences
 
-- **Nothing converts yet**: the pinned workerd is still 1.20261201.1, which reads layout 1.
+- **The update to workerd 1.20261229.1 converts every App** at the first start of the organismd that pins it.
 - After step 2 an older organismd refuses the App.
 - An App is down while it converts. In a local test 10,000 objects took 12 seconds.
 - A stop waits up to 5 s for the requests under way. The next start goes on, but if an App was unfinished it first has to wait until the lease has run out, 35 s by default.

@@ -1,6 +1,6 @@
 //! organismd converts an App's stored data from layout 1 to layout 2 when it
-//! restores the App under the workerd release that needs it. The pinned release
-//! writes the data here, and the next one reads it back.
+//! restores the App under the workerd release that needs it. The previous release
+//! writes the data here, and the pinned one reads it back.
 
 mod harness;
 
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 fn every_kind_survives(config: impl Fn(Workerd) -> DaemonConfig) {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = harness.daemon_with(&bucket, config(Workerd::Pinned));
+    let daemon = harness.daemon_with(&bucket, config(Workerd::Previous));
     daemon.create_app("shop");
     daemon.commit_artifact("shop", every_kind());
     let address = serving(&daemon, "shop");
@@ -28,7 +28,7 @@ fn every_kind_survives(config: impl Fn(Workerd) -> DaemonConfig) {
     assert!(alarms.len() >= 2, "{alarms:?}");
 
     let started = now_ms();
-    let daemon = harness.daemon_with(&bucket, config(Workerd::Next));
+    let daemon = harness.daemon_with(&bucket, config(Workerd::Pinned));
     let address = serving(&daemon, "shop");
     find_every_kind(&bucket, &address, started, &before, &coming);
     assert_converted(&bucket, "shop");
@@ -67,7 +67,7 @@ fn cut_and_resume(
     let config = || DaemonConfig {
         port_range: Some(port_range),
         lease_ttl_seconds: Some(FINISHING_LEASE_TTL.as_secs()),
-        ..next()
+        ..DaemonConfig::default()
     };
     let finished = cut_conversion(harness, &bucket, app, config(), at, cut);
     let reached = finished.is_none();
@@ -95,7 +95,7 @@ fn a_conversion_cut_at_any_write_is_finished_by_the_next_organismd() {
             scope.spawn(move || {
                 let first = ports + 4 * lane;
                 let port_range = (first, first + 3);
-                let app = small_app(harness, Workerd::Pinned, port_range);
+                let app = small_app(harness, Workerd::Previous, port_range);
                 while !finished.load(Ordering::SeqCst) {
                     let run = runs.fetch_add(1, Ordering::SeqCst);
                     let cut = [Cut::BeforeStore, Cut::AfterStore][run % 2];
@@ -119,7 +119,12 @@ fn an_app_that_cannot_be_converted_holds_up_no_other_and_the_api_answers() {
     const CORRUPT: &str = "not a leader record";
     let harness = Harness::start();
     let bucket = harness.bucket();
-    counted(&harness, &bucket, Workerd::Pinned, &["bad", "blog", "shop"]);
+    counted(
+        &harness,
+        &bucket,
+        Workerd::Previous,
+        &["bad", "blog", "shop"],
+    );
     let corrupt = own_json(&bucket, "bad");
     bucket.put(&corrupt, CORRUPT);
 
@@ -131,7 +136,7 @@ fn an_app_that_cannot_be_converted_holds_up_no_other_and_the_api_answers() {
         DaemonConfig {
             endpoint: Some(proxy.endpoint.clone()),
             request_timeout: Some(Duration::from_secs(10)),
-            ..next()
+            ..DaemonConfig::default()
         },
     );
     wait_for_app(
@@ -188,7 +193,7 @@ fn an_app_a_newer_workerd_already_ran_on_is_refused_and_left_untouched() {
     const LEADER: &str = r#"{"node":"","epoch":1,"from":1}"#;
     let harness = Harness::start();
     let bucket = harness.bucket();
-    counted(&harness, &bucket, Workerd::Pinned, &["shop", "blog"]);
+    counted(&harness, &bucket, Workerd::Previous, &["shop", "blog"]);
     // An object's leader, and the alarm index's.
     let object = own_json(&bucket, "shop").replace("/own.json", "/leader.json");
     bucket.put(&object, LEADER);
@@ -202,7 +207,7 @@ fn an_app_a_newer_workerd_already_ran_on_is_refused_and_left_untouched() {
         &bucket,
         DaemonConfig {
             endpoint: Some(proxy.endpoint.clone()),
-            ..next()
+            ..DaemonConfig::default()
         },
     );
     for (name, _) in &before {
@@ -229,7 +234,7 @@ fn an_app_a_newer_workerd_already_ran_on_is_refused_and_left_untouched() {
 fn an_app_whose_old_instance_may_still_run_is_left_untouched_until_its_lease_ends() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let mut daemon = harness.daemon(&bucket);
+    let mut daemon = harness.daemon_with(&bucket, previous());
     daemon.create_app("shop");
     daemon.commit_artifact("shop", counter());
     let address = serving(&daemon, "shop");
@@ -255,7 +260,7 @@ fn an_app_whose_old_instance_may_still_run_is_left_untouched_until_its_lease_end
         &bucket,
         DaemonConfig {
             endpoint: Some(proxy.endpoint.clone()),
-            ..next()
+            ..DaemonConfig::default()
         },
     );
     let id = key.rsplit('/').next().unwrap().trim_end_matches(".json");
@@ -285,15 +290,15 @@ fn an_app_whose_old_instance_may_still_run_is_left_untouched_until_its_lease_end
 fn the_older_release_refuses_a_converted_app_and_changes_nothing() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    counted(&harness, &bucket, Workerd::Pinned, &["shop"]);
-    let mut daemon = harness.daemon_with(&bucket, next());
+    counted(&harness, &bucket, Workerd::Previous, &["shop"]);
+    let mut daemon = harness.daemon(&bucket);
     let address = serving(&daemon, "shop");
     assert_eq!(http_get(&address, "/?name=a"), (200, "3".into()));
     assert_converted(&bucket, "shop");
     daemon.stop();
 
     let before = stored(&bucket, "shop");
-    let mut daemon = harness.daemon(&bucket);
+    let mut daemon = harness.daemon_with(&bucket, previous());
     daemon.wait_restored();
     let reason = start_error(&daemon, "shop");
     assert!(reason.contains("does not know"), "{reason}");
@@ -302,7 +307,7 @@ fn the_older_release_refuses_a_converted_app_and_changes_nothing() {
     daemon.stop();
     assert_untouched(&before, &stored(&bucket, "shop"));
 
-    let daemon = harness.daemon_with(&bucket, next());
+    let daemon = harness.daemon(&bucket);
     let address = serving(&daemon, "shop");
     assert_eq!(http_get(&address, "/?name=a"), (200, "4".into()));
 }
