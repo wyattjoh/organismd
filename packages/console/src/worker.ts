@@ -16,7 +16,7 @@ export default class Console extends Cloudflare.Worker<Console>()(
     // import behind it so profile storage and provider/build tooling never
     // enter the Worker, and cold starts use only the deployed env bindings.
     if (globalThis.__ALCHEMY_RUNTIME__) return { main: import.meta.url };
-    const [{ credentials }, { default: Site }] = yield* Effect.promise(() =>
+    const [{ ApiToken, credentials }, { default: Site }] = yield* Effect.promise(() =>
       Promise.all([import("@wyattjoh/organism-alchemy"), import("./site.ts")]),
     );
     const connection = yield* credentials().pipe(Effect.orDie);
@@ -24,20 +24,24 @@ export default class Console extends Cloudflare.Worker<Console>()(
       Effect.orDie,
     );
     // The Worker never holds the credential that deploys it: it is public,
-    // and only reads.
-    const token = Option.match(
+    // and only reads. The stack keeps an observer token for it, unless the
+    // deploy brings one, as it must when it may not mint tokens.
+    const override = Option.match(
       yield* Config.option(Config.Redacted("ORGANISM_RUNTIME_TOKEN")).pipe(Effect.orDie),
       { onNone: () => "", onSome: (value) => Redacted.value(value).trim() },
     );
-    if (token === "" || token === Redacted.value(connection.token).trim()) {
+    if (override !== "" && override === Redacted.value(connection.token).trim()) {
       return yield* Effect.die(
         new Error(
-          "Console: set ORGANISM_RUNTIME_TOKEN to an observer API token " +
-            "(organismctl token create --name console --observer) " +
-            "other than the one that deploys",
+          "Console: ORGANISM_RUNTIME_TOKEN is the token that deploys; unset it, " +
+            "or set it to an observer API token",
         ),
       );
     }
+    const token =
+      override === ""
+        ? (yield* ApiToken("ConsoleToken", { role: "observer" })).value
+        : Redacted.make(override);
     // The App's name, pinned so it stays put; the stack test deploys
     // another name its Organism lets reach the API.
     const name = yield* Config.String("ORGANISM_CONSOLE_NAME").pipe(
@@ -51,7 +55,7 @@ export default class Console extends Cloudflare.Worker<Console>()(
         ...(Option.isSome(runtimeUrl)
           ? { ORGANISM_RUNTIME_URL: runtimeUrl.value }
           : { ORGANISM_URL: connection.url }),
-        ORGANISM_API_TOKEN: Redacted.make(token),
+        ORGANISM_API_TOKEN: token,
         SITE: yield* Site,
       },
       compatibility: { date: "2026-09-01" },

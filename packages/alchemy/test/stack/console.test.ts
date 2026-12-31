@@ -33,12 +33,14 @@ export default Alchemy.Stack("ConsoleStreamTest", {
 }));
 `,
 });
-// The console runs on an observer token of its own, never the deploying one.
-let observer: string | undefined;
-afterAll(async () => {
-  await site.dispose();
-  if (observer !== undefined) await api("DELETE", `/api-tokens/${observer}`);
-}, DEPLOY_TIMEOUT);
+afterAll(() => site.dispose(), DEPLOY_TIMEOUT);
+
+// The API tokens the stack minted for itself: the console runs on one, never
+// on the deploying one.
+const minted = async (): Promise<{ id: string; role: string }[]> =>
+  (await api("GET", "/api-tokens")).body.filter((token: { name: string }) =>
+    token.name.startsWith("ConsoleStreamTest-ConsoleToken-"),
+  );
 
 const connect = async () => {
   const socket = new WebSocket(`ws://${await nodeAddress(name)}/api/live`);
@@ -86,12 +88,16 @@ const connect = async () => {
 test(
   "the console serves its SPA, and its Durable Object streams public snapshots and App changes, on its Node's port",
   async () => {
-    const minted = await api("POST", "/api-tokens", { name: "console", role: "observer" });
-    expect(minted.status).toBe(201);
-    observer = minted.body.id;
-    const runtimeToken: string = minted.body.token;
-    process.env.ORGANISM_RUNTIME_TOKEN = runtimeToken;
     expectSuccess("deploy console", await site.deploy());
+    const [observer, ...others] = await minted();
+    expect(observer?.role).toBe("observer");
+    expect(others).toEqual([]);
+    const kept = await api(
+      "GET",
+      `/state/stacks/ConsoleStreamTest/stages/${site.stage}/resources/ConsoleToken`,
+    );
+    const runtimeToken: string = kept.body.attr.value.__redacted__;
+    expect(runtimeToken).toStartWith(`organism-api.${observer!.id}.`);
     // The deployed Worker holds the observer token alone.
     const deployed = await api(
       "GET",
@@ -139,6 +145,28 @@ test(
       second.socket.close();
       await api("DELETE", `/apps/${other}`);
     }
+
+    // A redeploy needs no token, keeps the first one and Commits nothing.
+    const version = (await api("GET", `/apps/${name}`)).body.version;
+    expectSuccess("redeploy console", await site.deploy());
+    expect((await minted()).map((token) => token.id)).toEqual([observer!.id]);
+    expect((await api("GET", `/apps/${name}`)).body.version).toBe(version);
+
+    // Revoking the token rotates it at the next deploy.
+    expect((await api("DELETE", `/api-tokens/${observer!.id}`)).status).toBe(204);
+    expectSuccess("rotate the console's token", await site.deploy());
+    const rotated = await minted();
+    expect(rotated).toHaveLength(1);
+    expect(rotated[0]!.id).not.toBe(observer!.id);
+    const third = await connect();
+    try {
+      await third.next((message) => message.type === "snapshot");
+    } finally {
+      third.socket.close();
+    }
+
+    expectSuccess("destroy console", await site.destroy());
+    expect(await minted()).toEqual([]);
   },
   DEPLOY_TIMEOUT,
 );

@@ -41,23 +41,41 @@ test(
       Redacted.isRedacted(value) ? [Redacted.value(value)] : [],
     );
     expect(secrets).toEqual(["runtime-observer"]);
+    expect(resources.some((resource) => resource.Type === "Organism.ApiToken")).toBe(false);
   }),
 );
 
-describe("a deploy without a separate runtime token is refused", () => {
+describe("without a runtime token, the stack keeps an observer token of its own", () => {
   for (const [title, runtime] of [
     ["unset", {}],
-    ["empty", { ORGANISM_RUNTIME_TOKEN: " " }],
-    ["the deploy credential", { ORGANISM_RUNTIME_TOKEN: "deploy-credential" }],
+    ["blank", { ORGANISM_RUNTIME_TOKEN: " " }],
   ] as const) {
     test(
       title,
       Effect.gen(function* () {
-        const exit = yield* Effect.exit(compile({ ...deploy, ...runtime }));
-        const message = Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "deployed";
-        expect(message).toContain("set ORGANISM_RUNTIME_TOKEN to an observer API token");
-        expect(message).not.toContain("deploy-credential");
+        const stack = yield* compile({ ...deploy, ...runtime });
+        const resources = Object.values(stack.resources);
+        const token = resources.find((resource) => resource.LogicalId === "ConsoleToken");
+        expect(token?.Type).toBe("Organism.ApiToken");
+        expect(token?.Props).toEqual({ role: "observer" });
+        const worker = resources.find((resource) => resource.LogicalId === "Console");
+        const env = (worker?.Props as { env?: Record<string, unknown> } | undefined)?.env ?? {};
+        expect(Object.keys(env)).toContain("ORGANISM_API_TOKEN");
+        const secrets = Object.values(env).filter((value) => Redacted.isRedacted(value));
+        expect(secrets).toEqual([]);
       }),
     );
   }
 });
+
+test(
+  "a runtime token that is the deploy credential is refused",
+  Effect.gen(function* () {
+    const exit = yield* Effect.exit(
+      compile({ ...deploy, ORGANISM_RUNTIME_TOKEN: "deploy-credential" }),
+    );
+    const message = Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "deployed";
+    expect(message).toContain("ORGANISM_RUNTIME_TOKEN is the token that deploys");
+    expect(message).not.toContain("deploy-credential");
+  }),
+);

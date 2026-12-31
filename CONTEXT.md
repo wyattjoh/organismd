@@ -170,7 +170,7 @@ _Avoid_: quota, cap, memory limit (an App's explicit one only), Pressure, Sheddi
 ### Access
 
 **API token**:
-A bearer credential for the Organism's TCP API, minted by organismd and kept only as a hash, with a role: admin (everything), observer (read-only, for the console) or deploy (one Scope). Apps hold none: an App's Workers reach organismd through no token.
+A bearer credential for the Organism's TCP API, minted by organismd and kept only as a hash, with a role: admin (everything), observer (read-only, for the console) or deploy (one Scope). Apps hold none unless their stack gives them one, as the console's does: an observer token it mints and keeps itself.
 _Avoid_: App token, deploy key, API key
 
 **Scope**:

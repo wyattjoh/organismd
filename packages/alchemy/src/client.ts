@@ -153,6 +153,11 @@ export type CommitSource = {
 };
 
 /**
+ * An API token as `GET /api-tokens` lists it, without its value.
+ */
+export type ApiTokenView = { id: string; name: string; role: string };
+
+/**
  * A client for one organismd.
  */
 export type Client = {
@@ -215,6 +220,22 @@ export type Client = {
    * Organism without a secrets identity. Read once per stack and stage.
    */
   digestKey: () => Effect.Effect<string | undefined, OrganismApiError>;
+  /**
+   * Every API token organismd keeps, which only an admin may list.
+   */
+  apiTokens: () => Effect.Effect<ApiTokenView[], OrganismApiError>;
+  /**
+   * Mints an API token, which only an admin may do. Its value is in this
+   * answer alone.
+   */
+  createApiToken: (
+    name: string,
+    role: "observer",
+  ) => Effect.Effect<{ id: string; token: Redacted.Redacted<string> }, OrganismApiError>;
+  /**
+   * Revokes an API token; one that is already gone succeeds.
+   */
+  revokeApiToken: (id: string) => Effect.Effect<void, OrganismApiError>;
   /**
    * Takes the Stack lease of `stack` and `stage`; 409 while someone else
    * holds it.
@@ -618,6 +639,18 @@ export const make = (
         Effect.tap((key) => Effect.sync(() => digestKeys.set(id, key))),
       );
     },
+    apiTokens: () =>
+      request<ApiTokenView[]>("GET", "/api-tokens", undefined).pipe(
+        Effect.map((response) => response.body),
+      ),
+    createApiToken: (name, role) =>
+      request<{ id: string; token: string }>("POST", "/api-tokens", { name, role }).pipe(
+        Effect.map(({ body }) => ({ id: body.id, token: Redacted.make(body.token) })),
+      ),
+    revokeApiToken: (id) =>
+      request("DELETE", `/api-tokens/${encodeURIComponent(id)}`, undefined, {
+        accept: (status) => status === 204 || status === 404,
+      }).pipe(Effect.asVoid),
     acquireStackLease: (stack, stage, body, timeoutMs) =>
       request<StackLease>("POST", lease(stack, stage), body, { timeoutMs }).pipe(
         Effect.map((response) => response.body),

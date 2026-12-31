@@ -9,6 +9,7 @@ import * as Provider from "alchemy/Provider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
+import { ApiToken, ApiTokenLive, ApiTokenLocal } from "./api-token.ts";
 import { OrganismAuth } from "./auth.ts";
 import { Backfill, DOMAIN_BACKFILL_MODULE, DomainProviders } from "./domain.ts";
 import { LegacyAppLive, LegacyAppLocal, LegacyAppResource } from "./legacy.ts";
@@ -130,6 +131,7 @@ const cloudflareProviders = () =>
       // The Container's resource registers through its platform, as in
       // Alchemy's own collection.
       Cloudflare.ContainerPlatform,
+      ApiToken,
       // Only for the state rows the removed `Organism.App` left.
       LegacyAppResource,
     ]),
@@ -170,6 +172,10 @@ const cloudflareProviders = () =>
         ProviderLayer.dual(Cloudflare.Container, {
           live: () => ContainerLive(),
           local: () => stockLocal(Cloudflare.Container, Cloudflare.ContainerProvider()),
+        }),
+        ProviderLayer.dual(ApiToken, {
+          live: () => ApiTokenLive(),
+          local: () => ApiTokenLocal(),
         }),
         ProviderLayer.dual(LegacyAppResource, {
           live: () => LegacyAppLive(),
