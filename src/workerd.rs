@@ -21,7 +21,7 @@ const TEST_VERSION_ENV: &str = "ORGANISM_TEST_WORKERD_VERSION";
 
 /// The workerd release organismd runs on: the pinned one. A debug build takes
 /// `ORGANISM_TEST_WORKERD_VERSION` instead, so that tests can run it on the
-/// next release. A release build ignores the variable, since it would let the
+/// previous release. A release build ignores the variable, since it would let the
 /// environment start a workerd the package was not built and tested with, and
 /// change the storage layout organismd expects of each App.
 pub fn version() -> &'static str {
@@ -141,18 +141,18 @@ mod tests {
 
     #[test]
     fn only_a_debug_build_takes_the_test_release() {
-        let next = || Some("1.20261229.1".into());
+        let previous = || Some("1.20261201.1".into());
         assert_eq!(
-            selected_release("1.20261201.1", next(), true),
-            "1.20261229.1"
-        );
-        assert_eq!(
-            selected_release("1.20261201.1", next(), false),
+            selected_release("1.20261229.1", previous(), true),
             "1.20261201.1"
         );
-        assert_eq!(selected_release("1.20261201.1", None, true), "1.20261201.1");
+        assert_eq!(
+            selected_release("1.20261229.1", previous(), false),
+            "1.20261229.1"
+        );
+        assert_eq!(selected_release("1.20261229.1", None, true), "1.20261229.1");
         // Kept as given, so that an unknown release refuses the start.
-        assert_eq!(selected_release("1.20261201.1", Some("".into()), true), "");
+        assert_eq!(selected_release("1.20261229.1", Some("".into()), true), "");
     }
 
     #[test]
@@ -209,10 +209,10 @@ mod tests {
     fn accepts_the_pinned_workerd_version() {
         let directory = tempdir().unwrap();
         let program = directory.path().join("workerd");
-        std::fs::write(&program, "#!/bin/sh\nprintf 'workerd 2026-12-01\\n'\n").unwrap();
+        std::fs::write(&program, "#!/bin/sh\nprintf 'workerd 2026-12-29\\n'\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert!(check(&program, "1.20261201.1").is_ok());
+        assert!(check(&program, "1.20261229.1").is_ok());
     }
 
     #[test]
@@ -222,12 +222,12 @@ mod tests {
         std::fs::write(&program, "#!/bin/sh\nprintf 'workerd 2026-11-30\\n'\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let error = check(&program, "1.20261201.1").unwrap_err();
+        let error = check(&program, "1.20261229.1").unwrap_err();
         assert!(error.to_string().contains("version 2026-11-30"));
         assert!(
             error
                 .to_string()
-                .contains("requires release 2026-12-01 (1.20261201.1)")
+                .contains("requires release 2026-12-29 (1.20261229.1)")
         );
     }
 }

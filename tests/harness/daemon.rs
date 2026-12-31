@@ -29,13 +29,13 @@ pub enum Workerd {
     /// The pinned one, on the test's PATH.
     #[default]
     Pinned,
-    /// The one after it (`nix/workerd-next.nix`).
-    Next,
+    /// The last one that reads layout 1 (`nix/workerd-previous.nix`).
+    Previous,
 }
 
 /// The parts of the daemon config a test can vary.
 pub struct DaemonConfig {
-    /// `Next` puts that release first on PATH, ahead of one in `env`, and
+    /// `Previous` puts that release first on PATH, ahead of one in `env`, and
     /// tells organismd to expect it.
     pub workerd: Workerd,
     /// Override the host budget for tests of a specific budget boundary.
@@ -383,7 +383,7 @@ impl Harness {
             command.env("CREDENTIALS_DIRECTORY", &credentials);
         }
         command.envs(config.env.iter().map(|(key, value)| (key, value)));
-        if config.workerd == Workerd::Next {
+        if config.workerd == Workerd::Previous {
             let devenv = |name: &str| {
                 std::env::var(name)
                     .unwrap_or_else(|_| panic!("{name} is unset; run inside `devenv shell`"))
@@ -391,10 +391,10 @@ impl Harness {
             let path = (config.env.iter().rev())
                 .find(|(key, _)| key == "PATH")
                 .map_or_else(|| devenv("PATH"), |(_, path)| path.clone());
-            let next = devenv("ORGANISM_TEST_NEXT_WORKERD");
-            command.env("PATH", format!("{next}:{path}")).env(
+            let previous = devenv("ORGANISM_TEST_PREVIOUS_WORKERD");
+            command.env("PATH", format!("{previous}:{path}")).env(
                 "ORGANISM_TEST_WORKERD_VERSION",
-                devenv("ORGANISM_TEST_NEXT_WORKERD_VERSION"),
+                devenv("ORGANISM_TEST_PREVIOUS_WORKERD_VERSION"),
             );
         }
         if let Some((soft, hard)) = config.open_files {

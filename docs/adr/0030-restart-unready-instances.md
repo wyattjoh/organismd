@@ -26,7 +26,7 @@ The migrations wait because a request for the database fails (`Network connectio
 
 ## Considered Options
 
-- **Limit CPU time in workerd.** Not possible with the pinned release (1.20261201.1). Its `LimitEnforcer` interface has the hooks, but the server always installs `NullLimitEnforcer` and `NullIsolateLimitEnforcer` (`src/workerd/server/factory/worker-factory.c++`), whose `enterJs` does nothing, and its Config has no field for a limit. Worker Loader accepts `limits: { cpuMs, subRequests }` for a loaded Worker or an entrypoint, but nothing in the open-source server enforces them, so setting `cpuMs` does not stop a loop. Enforcing it means maintaining a fork of the runtime.
+- **Limit CPU time in workerd.** Not possible with the pinned release (1.20261229.1). Its `LimitEnforcer` interface has the hooks, but the server's own enforcer (`SingleTenantLimitEnforcer`, `src/workerd/server/factory/single-tenant-policy.h`) acts only on a heap limit, and its Config has no field for CPU time. Worker Loader accepts `limits: { cpuMs, subRequests }` for a loaded Worker or an entrypoint, but nothing in the open-source server enforces them, so setting `cpuMs` does not stop a loop. Enforcing it means maintaining a fork of the runtime.
 - **`cpu.max` on the Instance's cgroup.** Rejected: it slows a hung thread but never frees it.
 - **Report only.** Rejected: one bad request takes the App down indefinitely.
 - **Go on refusing the deploy, with a clearer message.** Rejected: the data is safe, and the deploy is often the fix for the loop.
