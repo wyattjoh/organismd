@@ -409,11 +409,18 @@ pub struct TailscaleConfig {
     /// the node directly instead of through DERP.
     #[serde(default)]
     pub port: u16,
-    /// Gives each address of an App a loopback listener of its own, which
-    /// leads to that address's Worker alone; an App takes the setting up, or
-    /// drops it, at its next Commit.
+    /// Gives each new App a machine of its own on the tailnet, which serves
+    /// its Primary Worker, and each address of an App a loopback listener of
+    /// its own, which leads to that address's Worker alone. An App already
+    /// Committed keeps its Services, and takes the listeners up, or drops
+    /// them, at its next Commit. An App with a machine keeps both, whatever
+    /// the setting says later.
     #[serde(default)]
     pub app_machines: bool,
+    /// The tags of each App's machine, which its auth key carries; a tag the
+    /// OAuth client holds must own them.
+    #[serde(default = "default_tailscale_app_tags")]
+    pub app_tags: Vec<String>,
 }
 
 impl TailscaleConfig {
@@ -436,6 +443,7 @@ impl TailscaleConfig {
         }
         check_tags("tailscale.tags", &self.tags).map_err(anyhow::Error::msg)?;
         check_tags("tailscale.serviceTags", &self.service_tags).map_err(anyhow::Error::msg)?;
+        check_tags("tailscale.appTags", &self.app_tags).map_err(anyhow::Error::msg)?;
         if !(self.api_url.starts_with("https://") || self.api_url.starts_with("http://")) {
             bail!("tailscale.apiUrl: must be an http:// or https:// URL");
         }
@@ -866,6 +874,10 @@ fn default_tailscale_service_tags() -> Vec<String> {
     vec!["tag:organism-svc".to_string()]
 }
 
+fn default_tailscale_app_tags() -> Vec<String> {
+    vec!["tag:organism-app".to_string()]
+}
+
 fn default_tailscale_api_url() -> String {
     "https://api.tailscale.com".to_string()
 }
@@ -1108,6 +1120,8 @@ mod tests {
         assert_eq!(tailscale.hostname, "organism");
         assert_eq!(tailscale.tags, ["tag:organism"]);
         assert_eq!(tailscale.service_tags, ["tag:organism-svc"]);
+        assert_eq!(tailscale.app_tags, ["tag:organism-app"]);
+        assert!(!tailscale.app_machines);
         assert_eq!(tailscale.api_url, "https://api.tailscale.com");
         assert_eq!(tailscale.api_service, None);
         assert_eq!(tailscale.api_service_tags, None);
@@ -1119,6 +1133,8 @@ mod tests {
             (r#"{ "tags": ["tag:9lives"] }"#, "tags"),
             (r#"{ "serviceTags": [] }"#, "serviceTags"),
             (r#"{ "serviceTags": ["svc"] }"#, "serviceTags"),
+            (r#"{ "appTags": [] }"#, "appTags"),
+            (r#"{ "appTags": ["app"] }"#, "appTags"),
             (r#"{ "apiUrl": "api.tailscale.com" }"#, "apiUrl"),
             (
                 r#"{ "apiService": "Organism_API", "apiServiceTags": ["tag:api"] }"#,

@@ -577,7 +577,7 @@ async fn terminate(child: &mut Child, kill: &CancellationToken) {
 /// Writes `contents` to `path` so a reader sees the old file or the new one,
 /// never part of either: through a private temporary file in the same
 /// directory, flushed to disk and renamed over it.
-fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     let dir = path.parent().context("a file has a directory")?;
     let mut file = tempfile::Builder::new()
         .prefix(".organism-")

@@ -1,4 +1,5 @@
-// The Tailscale Services of an App's Workers as organismd reports them: each
+// The Tailscale Services of an App's Workers as organismd reports them, or for
+// the primary Worker of an App with a machine of its own, that machine: each
 // Worker's own, which its App's Commits set, read from the App's view after
 // a Commit, and the notice a deploy prints for one that doesn't serve.
 import * as Effect from "effect/Effect";
@@ -10,7 +11,8 @@ import type * as Client from "./client.ts";
  */
 export type AppService = {
   /**
-   * `svc:<script>`, the Worker's own script name.
+   * `svc:<script>`, the Worker's own script name, or `<script>` when the
+   * App's own machine serves it.
    */
   service: string;
   /**
@@ -54,6 +56,9 @@ export const serviceNotice = (id: string, service: AppService | undefined) => {
     return undefined;
   }
   const why = service.error === undefined ? "" : `: ${service.error}`;
+  if (service.state === "error" && !service.service.startsWith("svc:")) {
+    return `Organism: Worker ${id}'s Tailscale machine ${service.service} is in error${why}; the Worker is deployed, and organismd keeps retrying the machine`;
+  }
   switch (service.state) {
     case "awaitingApproval":
       return `Organism: Worker ${id}'s Tailscale Service ${service.service} is awaitingApproval; the Worker is deployed, but the tailnet hasn't approved this node to host the service. Check the policy's \`autoApprovers.services\` for its tags, or approve it in the admin console`;

@@ -30,6 +30,8 @@ By default a Worker can call the internet, your LAN and the tailnet, and the tai
 
 An App takes this up at its next deploy that changes something. Sockets opened with `connect()` can't use TLS then, so a database driver that needs TLS stops working.
 
+That setting also gives each new App a machine of its own, which serves its primary Worker at the same URL. Let `tag:organism` own `tag:organism-app` in the policy, and grant your members port 443 on it, before you turn it on.
+
 ## Serve Apps publicly
 
 A Worker with a `domain` is served on the internet through a Cloudflare Tunnel, with no inbound port open.

@@ -63,7 +63,7 @@ Measured on Linux 7.3.9 with stock `tailscaled` 1.104.6 and workerd 1.20261201.1
 ## Consequences
 
 - **Unconfined local processes can connect to an address's port** and choose the `Host` and identity headers, as they can at the public port today. ADR 0022's rule stands: the host is trusted, and operators fence these ports from other local users.
-- **Grant 443 only.** `tailscaled` passes a permitted connection to a port it does not serve on to the same port of the host's loopback, so a grant to a machine on every port reaches every listener there, other Apps' included. This holds for the shared node too.
+- **Grant 443 only.** `tailscaled` passes a permitted connection to a port it does not serve on to the same port of the host's loopback, so a grant to a machine on every port reaches every listener there, other Apps' included. organismd therefore has the shared node and each machine answer every other TCP port with a 404; UDP is still passed on.
 - An App with `n` addresses holds `1 + ceil(n / 2)` blocks: 33 at the limit of 64 Services, of the default range's 2,500. A range with none left refuses the Commit.
 - An organismd from before this skips a Registry record that lists address blocks: its App is neither served nor shown. To go back, turn the setting off and Commit each App first.
 - A grant to one Worker's address reaches only that Worker from outside. Workers of one App still call each other and share its data.

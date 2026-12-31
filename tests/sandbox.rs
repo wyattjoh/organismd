@@ -438,6 +438,7 @@ report("list the socket's directory", opendir(my $other, $dir));
 report("connect", IO::Socket::UNIX->new(Peer => "$dir/tailscaled.sock"));
 report("create", open(my $file, ">", "$dir/created"));
 report("remove", unlink("$dir/tailscaled.sock"));
+report("list its machine's state", opendir(my $state, "$ENV{HOME}/../../tailscale"));
 "#;
 
 /// tailscaled's LocalAPI asks no one who they are, and an Instance has
@@ -466,7 +467,9 @@ fn an_instance_cannot_reach_tailscaleds_socket() {
     let config = |read_paths| DaemonConfig {
         sandbox: Some("landlock".to_string()),
         sandbox_read_paths: read_paths,
-        tailscale: Some(json!({ "tags": ["tag:organism"], "apiUrl": api.url })),
+        tailscale: Some(json!({
+            "tags": ["tag:organism"], "apiUrl": api.url, "appMachines": true,
+        })),
         env: vec![
             (
                 "PATH".to_string(),
@@ -512,9 +515,16 @@ fn an_instance_cannot_reach_tailscaleds_socket() {
     ));
     daemon.create_app("alpha");
     daemon.commit_artifact("alpha", probe());
+    // Again, now that the App's machine has its state beside the Instance's.
+    let state = daemon.data_dir.join("apps/alpha/tailscale");
+    wait_until("the machine's state", INSTANCE_TIMEOUT, || {
+        state.exists().then_some(())
+    });
+    daemon.commit_artifact("alpha", probe());
 
     let (_, app) = daemon.request("GET", "/apps/alpha", None);
     let generation = only_instance(&app)["generation"].as_u64().unwrap();
+    assert_eq!(generation, 1);
     let tried = daemon
         .data_dir
         .join(format!("apps/alpha/nodes/{generation}/tailscaled"));
@@ -527,6 +537,7 @@ list the socket's directory: errno {refused}
 connect: errno {refused}
 create: errno {refused}
 remove: errno {refused}
+list its machine's state: errno {refused}
 "
         )
     );

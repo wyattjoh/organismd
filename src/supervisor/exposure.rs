@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use super::{Deletion, Entry, Error, Supervisor};
 use crate::app::App;
 use crate::config::{self, PublicConfig};
-use crate::registry::Deployed;
+use crate::registry::{Deployed, Machine};
 use crate::tailscale::ServiceExposure;
 
 /// An App's Tailscale Services, each with the tags it sets, and its
@@ -16,6 +16,9 @@ use crate::tailscale::ServiceExposure;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Exposure {
     pub services: Vec<ServiceExposure>,
+    /// The name of its machine, the address of its Primary Worker, which then
+    /// has no Service (ADR 0035).
+    pub machine: Option<String>,
     pub hostnames: Vec<String>,
 }
 
@@ -25,12 +28,20 @@ impl Exposure {
     /// legacy record, whose last Commit named no `defaultScript` or whose
     /// App sets the legacy exposure fields, is exposed as it was: under its
     /// own name and its Worker Services' with its tags, and at its public
-    /// hostname resolved against `public`.
-    pub fn of(app: &App, deployed: Option<&Deployed>, public: Option<&PublicConfig>) -> Self {
+    /// hostname resolved against `public`. The Primary Worker of an App with
+    /// a `machine` is exposed on that alone.
+    pub fn of(
+        app: &App,
+        deployed: Option<&Deployed>,
+        machine: Option<&Machine>,
+        public: Option<&PublicConfig>,
+    ) -> Self {
         if let Some(deployed) = deployed.filter(|deployed| deployed.default_script.is_some()) {
             let workers = deployed.workers.iter();
+            let on_machine = machine.and_then(|_| deployed.primary_address());
             return Self {
                 services: (workers.clone())
+                    .filter(|worker| on_machine.is_none() || worker.script.as_deref() != on_machine)
                     .filter_map(|worker| {
                         let service = worker.service.as_ref()?;
                         Some(ServiceExposure {
@@ -39,6 +50,7 @@ impl Exposure {
                         })
                     })
                     .collect(),
+                machine: machine.map(|machine| machine.name.clone()),
                 hostnames: (workers)
                     .filter_map(|worker| worker.public.as_ref())
                     .flat_map(|public| public.hostnames.iter().cloned())
@@ -62,6 +74,7 @@ impl Exposure {
                     tags: tags.clone(),
                 })
                 .collect(),
+            machine: None,
             hostnames: public
                 .and_then(|public| public.hostname(app))
                 .into_iter()
@@ -71,6 +84,12 @@ impl Exposure {
 
     pub fn labels(&self) -> impl Iterator<Item = &str> {
         self.services.iter().map(|service| service.label.as_str())
+    }
+
+    /// Every name it takes on the tailnet: its Services' labels and its
+    /// machine's name, which share one namespace.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.labels().chain(self.machine.as_deref())
     }
 
     /// Everything either exposes: what an App holds, so no other App takes
@@ -84,6 +103,7 @@ impl Exposure {
                 .filter(|service| !labels.contains(service.label.as_str()))
                 .cloned(),
         );
+        joined.machine = joined.machine.or_else(|| other.machine.clone());
         let held: HashSet<&String> = self.hostnames.iter().collect();
         let hostnames = other.hostnames.iter();
         (joined.hostnames).extend(
@@ -98,13 +118,14 @@ impl Exposure {
 impl Entry {
     /// Publish only the acknowledged Commit's exposure.
     pub(super) fn exposure(&self, public: Option<&PublicConfig>) -> Exposure {
-        Exposure::of(&self.app, self.deployed.as_ref(), public)
+        let machine = self.machine.as_ref();
+        Exposure::of(&self.app, self.deployed.as_ref(), machine, public)
     }
 
     /// What the App holds: how it is exposed, and what a Commit under way
     /// adds.
     pub(super) fn holds(&self, public: Option<&PublicConfig>) -> Exposure {
-        let current = Exposure::of(&self.app, self.deployed.as_ref(), public);
+        let current = self.exposure(public);
         match &self.exposing {
             Some(next) => current.joined(next),
             None => current,
@@ -146,12 +167,54 @@ pub(super) fn checked(mut commit: Deployed) -> Result<Deployed, Error> {
 }
 
 impl Supervisor {
-    /// Validate and reserve the incoming Commit's exposure without changing ingress.
-    pub(super) fn reserve_exposure(&self, name: &str, commit: &Deployed) -> Result<(), Error> {
+    /// The machine of App `name` once `commit` deploys: the `recorded` one,
+    /// or for an App's `first` Commit with `tailscale.appMachines` on a new
+    /// one, named after the Primary Worker's script, or after the App when
+    /// that Worker has no address. A machine keeps its name and the
+    /// configured App tags, so a Commit that asks for others is refused.
+    pub(super) fn commit_machine(
+        &self,
+        name: &str,
+        recorded: Option<&Machine>,
+        first: bool,
+        commit: &Deployed,
+    ) -> Result<Option<Machine>, Error> {
+        if recorded.is_none() && !(first && self.app_machines) {
+            return Ok(None);
+        }
+        let wanted = commit.primary_address().unwrap_or(name);
+        if let Some(machine) = recorded.filter(|machine| machine.name != wanted) {
+            return Err(Error::Conflict(format!(
+                "App {name}'s machine on the tailnet is named {}, and this Commit would name it {wanted}, which organismd can't do yet; keep defaultScript and whether that Worker has a service as they are, or delete the App, remove its machine from the tailnet and deploy it again",
+                machine.name
+            )));
+        }
+        let tagged = (commit.workers.iter()).position(|worker| {
+            worker.script == commit.default_script
+                && (worker.service.as_ref()).is_some_and(|service| service.tags.is_some())
+        });
+        if let Some(index) = tagged {
+            return Err(Error::Invalid(format!(
+                "workers[{index}].service.tags: this Worker is served by App {name}'s own machine, which carries the Organism's tailscale.appTags and can't take tags of its own yet; leave them out"
+            )));
+        }
+        Ok(Some(Machine {
+            name: wanted.to_string(),
+        }))
+    }
+
+    /// Validate and reserve the incoming Commit's exposure, with the
+    /// `machine` its App then has, without changing ingress.
+    pub(super) fn reserve_exposure(
+        &self,
+        name: &str,
+        commit: &Deployed,
+        machine: Option<&Machine>,
+    ) -> Result<(), Error> {
         let public = self.public.as_ref().map(|public| public.config());
         let mut apps = self.apps.lock().unwrap();
         let entry = super::live_in(&apps, name)?;
-        let next = Exposure::of(&entry.app, Some(commit), public);
+        let next = Exposure::of(&entry.app, Some(commit), machine, public);
         if next != entry.exposure(public) {
             self.check_exposure(&apps, name, commit, &next)?;
             apps.get_mut(name).expect("tracked").exposing = Some(next);
@@ -192,6 +255,25 @@ impl Supervisor {
                 )));
             }
         }
+        if let Some(machine) = &next.machine {
+            let taken = if Some(machine.as_str()) == api_service {
+                Some("this Organism's API Service")
+            } else if (self.tailscale.as_ref())
+                .is_some_and(|tailscale| tailscale.hostname().eq_ignore_ascii_case(machine))
+            {
+                Some("this Organism's Tailnet node")
+            } else if next.labels().any(|label| label == machine) {
+                Some("the Tailscale Service of another Worker of this App")
+            } else {
+                None
+            };
+            if let Some(holder) = taken {
+                return Err(Error::Conflict(format!(
+                    "{}: App {name}'s machine would be named {machine} on the tailnet, which is {holder}; choose another name",
+                    field(machine)
+                )));
+            }
+        }
         let public = self.public.as_ref().map(|public| public.config());
         if let Some(hostname) = next.hostnames.first() {
             let Some(public) = public else {
@@ -208,10 +290,17 @@ impl Supervisor {
         let others = (apps.values()).filter(|entry| entry.app.name != name);
         for other in others {
             let holds = other.holds(public);
-            let labels: HashSet<&str> = holds.labels().collect();
-            let taken =
-                (next.labels()).find(|label| *label == other.app.name || labels.contains(label));
+            let names: HashSet<&str> = holds.names().collect();
+            let taken = (next.names()).find(|name| *name == other.app.name || names.contains(name));
             if let Some(label) = taken {
+                let machine = Some(label);
+                if holds.machine.as_deref() == machine || next.machine.as_deref() == machine {
+                    return Err(Error::Conflict(format!(
+                        "{}: the tailnet name {label} is already App {}'s, so App {name} can't have it; choose another script name",
+                        field(label),
+                        other.app.name
+                    )));
+                }
                 return Err(Error::Conflict(format!(
                     "{}.service: svc:{label}, which is already App {}'s, can't be this Worker's; choose another script name",
                     field(label),
