@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, FakePublic, Harness, counter, free_port, process_no_new_privs, signal,
-    try_http_get, wait_until,
+    CLIENT_SECRET, Daemon, DaemonConfig, FakePublic, FakeTailscaleApi, FakeTailscaled, Harness,
+    counter, free_port, process_no_new_privs, signal, try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -421,6 +421,117 @@ io_uring: errno {forbidden}
     // The Worker still resolves names and reaches the outside.
     let body = probe_from(&daemon, "alpha", &format!("http://localhost:{outside}/"));
     assert_eq!(body, "reached 200", "{}", daemon.logs());
+}
+
+/// What an Instance's own process may do with the directory of tailscaled's
+/// socket, beside its own data directory: one line per attempt.
+const TAILSCALED: &str = r#"
+use strict;
+use IO::Socket::UNIX;
+my ($dir) = @ARGV;
+sub report {
+    my ($name, $ok) = @_;
+    print "$name: ", $ok ? "ok" : "errno " . ($! + 0), "\n";
+}
+report("list its own directory", opendir(my $own, $ENV{HOME}));
+report("list the socket's directory", opendir(my $other, $dir));
+report("connect", IO::Socket::UNIX->new(Peer => "$dir/tailscaled.sock"));
+report("create", open(my $file, ">", "$dir/created"));
+report("remove", unlink("$dir/tailscaled.sock"));
+"#;
+
+/// tailscaled's LocalAPI asks no one who they are, and an Instance has
+/// organismd's uid, so only the sandbox keeps it out of the directory.
+#[test]
+fn an_instance_cannot_reach_tailscaleds_socket() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !sandbox_available("an_instance_cannot_reach_tailscaleds_socket") {
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = tempfile::TempDir::new().unwrap();
+    let bin = tempfile::TempDir::new().unwrap();
+    let workerd = bin.path().join("workerd");
+    let real = on_path("workerd");
+    let write_workerd = |before: &str| {
+        let script = format!("#!/bin/sh\n{before}exec '{}' \"$@\"\n", real.display());
+        std::fs::write(&workerd, script).unwrap();
+        std::fs::set_permissions(&workerd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_workerd("");
+    let config = |read_paths| DaemonConfig {
+        sandbox: Some("landlock".to_string()),
+        sandbox_read_paths: read_paths,
+        tailscale: Some(json!({ "tags": ["tag:organism"], "apiUrl": api.url })),
+        env: vec![
+            (
+                "PATH".to_string(),
+                format!("{}:{}", bin.path().display(), fake.path()),
+            ),
+            (
+                "XDG_RUNTIME_DIR".to_string(),
+                runtime.path().display().to_string(),
+            ),
+            (
+                "ORGANISM_TAILSCALE_CLIENT_SECRET".to_string(),
+                CLIENT_SECRET.to_string(),
+            ),
+        ],
+        ..DaemonConfig::default()
+    };
+
+    // No setting opens it to every Instance.
+    let output = harness.daemon_refusal(&bucket, config(vec![runtime.path().to_path_buf()]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("which holds the tailscaled socket directory"),
+        "{stderr}"
+    );
+    assert_eq!(bucket.get("_organism/lease.json"), None);
+
+    let daemon = harness.daemon_with(&bucket, config(vec![]));
+    let socket = wait_until("tailscaled's socket", INSTANCE_TIMEOUT, || {
+        let (_, status) = daemon.request("GET", "/status", None);
+        (status["tailscale"]["state"] == "Running").then_some(())?;
+        let spawn = &fake.events_named("spawn")[0];
+        (spawn["args"].as_array().unwrap().iter())
+            .find_map(|arg| arg.as_str()?.strip_prefix("--socket="))
+            .map(std::path::PathBuf::from)
+    });
+    let dir = socket.parent().unwrap();
+    // A workerd that tries the directory, confined as it is, before it serves.
+    write_workerd(&format!(
+        "if [ \"$1\" = serve ]; then\n'{}' - '{}' >\"$HOME/tailscaled\" 2>&1 <<'EOF'\n{TAILSCALED}\nEOF\nfi\n",
+        on_path("perl").display(),
+        dir.display(),
+    ));
+    daemon.create_app("alpha");
+    daemon.commit_artifact("alpha", probe());
+
+    let (_, app) = daemon.request("GET", "/apps/alpha", None);
+    let generation = only_instance(&app)["generation"].as_u64().unwrap();
+    let tried = daemon
+        .data_dir
+        .join(format!("apps/alpha/nodes/{generation}/tailscaled"));
+    let refused = libc::EACCES;
+    assert_eq!(
+        std::fs::read_to_string(tried).unwrap(),
+        format!(
+            "list its own directory: ok
+list the socket's directory: errno {refused}
+connect: errno {refused}
+create: errno {refused}
+remove: errno {refused}
+"
+        )
+    );
+    // Outside the sandbox the same user reaches it.
+    std::os::unix::net::UnixStream::connect(&socket).unwrap();
 }
 
 #[test]

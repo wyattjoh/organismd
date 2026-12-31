@@ -886,14 +886,32 @@ pub fn default_config_path() -> PathBuf {
     xdg_dir("XDG_CONFIG_HOME", ".config").join("organism/config.jsonc")
 }
 
+/// The user's runtime directory, when `XDG_RUNTIME_DIR` names one.
+fn runtime_dir() -> Option<PathBuf> {
+    env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Where sockets go without a runtime directory: under the user's state
+/// directory. Never a shared directory such as `/tmp`, where another user
+/// could claim the path first.
+fn fallback_runtime_dir() -> PathBuf {
+    default_data_dir().join("run")
+}
+
 /// The API socket's default: under the user's runtime directory, or else
-/// under their state directory. Never under a shared directory such as
-/// `/tmp`, where another user could claim the path first.
+/// under their state directory.
 pub fn default_socket() -> PathBuf {
-    match env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
-        Some(runtime) => PathBuf::from(runtime).join("organism/organismd.sock"),
-        None => default_data_dir().join("run/organismd.sock"),
-    }
+    runtime_dir()
+        .map_or_else(fallback_runtime_dir, |dir| dir.join("organism"))
+        .join("organismd.sock")
+}
+
+/// The directory that holds the directory of `tailscaled`'s socket: the
+/// user's runtime directory, or else the API socket's default one.
+pub fn tailscale_runtime_dir() -> PathBuf {
+    runtime_dir().unwrap_or_else(fallback_runtime_dir)
 }
 
 #[cfg(test)]
