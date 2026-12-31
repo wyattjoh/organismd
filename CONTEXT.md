@@ -183,6 +183,14 @@ _Avoid_: permissions, ACL, project
 The tagged Tailscale device an Organism appears as, run by organismd's own `tailscaled` only while it holds the Bucket lease; its identity lives in the data directory, not the bucket.
 _Avoid_: sidecar, Tailscale instance, machine
 
+**App machine**:
+The tagged, ephemeral Tailscale device of one App, on an Organism that turns App machines on, run by a `tailscaled` of its own. It is the address of the App's Primary Worker and the source of the App's tailnet calls, and never hosts a Tailscale Service (ADR 0034).
+_Avoid_: App node, sidecar, tailnet App
+
+**Outbound filter**:
+The sandboxed process of one App that answers its Workers' outbound calls. It refuses tailnet destinations the App did not declare, and makes the allowed ones through the App machine (ADR 0034).
+_Avoid_: egress proxy, gateway, firewall
+
 **Client secret**:
 The Tailscale OAuth client secret organismd reads from its environment and uses only to mint Auth keys, never handing it to `tailscaled`.
 _Avoid_: API key, Tailscale token
