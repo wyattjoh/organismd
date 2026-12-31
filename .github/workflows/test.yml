@@ -250,6 +250,63 @@ jobs:
             ~/.cache/nix
           key: ${{ env.NIX_STORE_CACHE_KEY }}
 
+  # The Rust tests that lean on the sandbox, in a virtual machine whose kernel
+  # has the Landlock ABI that hosted kernels lack; see docs/ci.md. A trial:
+  # ci-complete does not need it yet.
+  sandbox-vm:
+    needs: scope
+    # rust-1 runs for any Rust change, and so does this job, always in full.
+    if: contains(needs.scope.outputs.shards, '"rust-1"')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      # Shares the Rust shards' cache, which rust-3 saves.
+      CARGO_CACHE: tests
+      SCCACHE_CACHE_SIZE: 800M
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The runner's user is not in the kvm group. Without KVM the job fails here.
+      - name: Allow KVM
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::This runner has no /dev/kvm, so the sandbox tests cannot run."
+            exit 1
+          fi
+          sudo chmod 0666 /dev/kvm
+          nproc
+          free -m
+
+      - name: Free disk space
+        run: |
+          df -h /
+          nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
+
+      - uses: ./.forgejo/actions/devenv
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .devenv/state/cargo/registry
+            .devenv/state/cargo/git
+            ~/.cache/organismctl/sccache
+          key: cargo-${{ runner.os }}-${{ env.CARGO_CACHE }}-${{ hashFiles('Cargo.lock', 'devenv.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ env.CARGO_CACHE }}-
+
+      # The script sets ORGANISM_REQUIRE_SANDBOX=1, so nothing skips the sandbox.
+      - name: Test in the virtual machine
+        env:
+          ORGANISM_VM_TIMEOUT: 40m
+          # Fail, not skip, the test that fetches a public origin.
+          ORGANISM_REQUIRE_INTERNET: "1"
+        run: |
+          trap 'df -h /; free -m' EXIT
+          devenv shell -- bash nix/tests/sandbox-vm.sh
+
   # One stable check for branch protection. It runs even when a job it needs
   # failed, since GitHub counts a skipped required check as passing. The scope
   # job must succeed; the others may be skipped, which only it decides.

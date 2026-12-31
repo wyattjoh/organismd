@@ -44,4 +44,6 @@ let daemon = harness.daemon_with(&bucket, DaemonConfig {
 });
 ```
 
+On a host without Landlock ABI 9, run them in a virtual machine: `devenv shell -- bash nix/tests/sandbox-vm.sh sandbox`.
+
 To read a denial on a Linux host, run `journalctl -k` (or the audit log) right after it: `RESTRICT_SELF_LOG_NEW_EXEC_ON` logs each denied access with the path or port.

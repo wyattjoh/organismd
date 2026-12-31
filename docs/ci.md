@@ -4,7 +4,7 @@ Forgejo and GitHub both run CI, and only GitHub releases. `.github/workflows/` m
 
 ## Tests on GitHub
 
-`test.yml` needs no secrets, so pull requests from forks run it too. Require the `ci-complete` check. Hosted runners have a kernel below Landlock ABI 9, so the sandbox tests skip; leave `ORGANISM_REQUIRE_SANDBOX` unset.
+`test.yml` needs no secrets, so pull requests from forks run it too. Require the `ci-complete` check. Hosted runners have a kernel below Landlock ABI 9, so in the `rust-` and `stacks-` shards the daemons run without the sandbox and the sandbox tests skip; leave `ORGANISM_REQUIRE_SANDBOX` unset. The `sandbox-vm` job covers the sandbox.
 
 CI runs only what a change needs. The `scope` job reads the changed files and starts the rest:
 
@@ -17,6 +17,19 @@ CI runs only what a change needs. The `scope` job reads the changed files and st
 Each job clears disk space in the background while it sets up, and prints `df` when its tests end. Only `main` saves caches, and GitHub keeps 10 GB of them per repository. The Nix store cache also holds `~/.cache/nix`, so devenv's inputs are not downloaded again. On GitHub, shards that compile the same things share one Cargo cache: `lint` (saved by `rust-1`), `tests` (saved by `rust-3`) and `stacks` (saved by `stacks-1`).
 
 GitHub splits the tests into six `rust-` and six `stacks-` shards, and Forgejo into three of each. `.forgejo/scripts/test-shard.sh` holds one list of test files for each GitHub shard; a Forgejo shard runs two of them. To rebalance, move names between the lists.
+
+### The sandbox tests
+
+The `sandbox-vm` job builds the test binaries on the runner and runs them in a virtual machine whose kernel, from the nixpkgs in `flake.lock`, has the Landlock ABI the sandbox needs. It starts for any change that starts `rust-1`, always runs in full, and prints the kernel and the Landlock ABI. `ORGANISM_REQUIRE_SANDBOX=1` is set in the machine, so a missing sandbox fails the job. So does a missing `/dev/kvm`: GitHub offers nested virtualization on its Linux runners but does not support it officially. Nothing falls back to emulation or skips.
+
+The job is on trial: `ci-complete` does not need it yet. The Alchemy stack tests do not run in the machine: on GitHub `worker-access.test.ts`, which needs the sandbox, skips its tests.
+
+Run the same tests on any x86_64 Linux host with Nix and KVM, whatever its kernel:
+
+```sh
+devenv shell -- bash nix/tests/sandbox-vm.sh          # what CI runs
+devenv shell -- bash nix/tests/sandbox-vm.sh sandbox  # one test binary
+```
 
 ## Website deploy
 

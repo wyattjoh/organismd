@@ -23,6 +23,15 @@ Lifecycle acceptance extends that same installed-service boundary:
 
 This last check proves binary/hardening compatibility and lease-bound process lifecycle, **not** successful tailnet routing. Existing `tests/tailscale.rs` uses the deterministic managed-network harness to separately cover version refusal, join/restart, lease fencing, Service restoration and drain-before-unadvertise ordering. It is preserved in the application CI lane; `nix/**` changes select that lane in full. Native implementation acceptance also runs this suite with strict Landlock and disposable test-only SeaweedFS, with no skipped tests; this does not replace the real-Instance Prefix confinement VM.
 
+## The machine for the Rust tests
+
+`sandbox-vm.nix`, exported as `nixosTests.x86_64-linux.sandbox-vm`, is no test: it is the machine `sandbox-vm.sh` runs the repository's Rust test binaries in, on a host whose kernel lacks Landlock ABI 9 (see [CI](../../docs/ci.md#the-sandbox-tests)). It installs no Organism module, and the tests start organismd themselves.
+
+- The host builds the binaries in the devenv shell. The machine mounts the host's Nix store and the checkout read-only, the checkout at its own path since the binaries hold absolute paths into it.
+- `sandbox-vm.sh` passes the machine `PATH`, the variables `ORGANISM_TEST_*` and `ORGANISM_REQUIRE_*` and what it sets itself, never the whole environment.
+- `sandbox-vm-guest.sh` runs in the machine as an unprivileged user, in a delegated cgroup, and starts the SeaweedFS that `devenv.nix` configures. It runs every binary even after one failed.
+- The result comes back through a virtio port. A machine that crashes, hangs past `ORGANISM_VM_TIMEOUT` (60m) or powers off early leaves none, and the script fails.
+
 SeaweedFS is deliberately test-only infrastructure; the service module never provisions it. Other host storage planes, UID firewall fences and real managed-network policy remain downstream acceptance gates.
 
 This lane is separate from rootless container CI: KVM and a native Nix sandbox are required acceptance facilities, not implied by a successful container package job. `nix flake check` does not execute `nixosTests`. Record the exact source revision/archive hash, native sandbox evidence and VM derivation/result with the ticket. Evaluation of the VM derivation or Python script is **not** a VM pass.
