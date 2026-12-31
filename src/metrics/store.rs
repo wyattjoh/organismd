@@ -41,7 +41,7 @@ const DELETED_MINUTES: u64 = 60;
 /// nodes and allocations.
 const APP_BYTES: usize = 256;
 const MINUTE_BYTES: usize = 128;
-const NAME_BYTES: usize = 96;
+const NAME_BYTES: usize = 128;
 const HOUR_VERSION_BYTES: usize = 32;
 const CELL_OVERHEAD_BYTES: usize = 16;
 const CELL_BYTES: usize = size_of::<Cell>() + CELL_OVERHEAD_BYTES;
