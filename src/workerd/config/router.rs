@@ -10,6 +10,18 @@ use crate::workerd_capnp::service;
 
 pub(crate) const SERVICE: &str = "__organism-router";
 
+/// The entrypoint the public socket names while spans are recorded. workerd
+/// traces no invocation of an entrypoint called `test`, so what the router
+/// calls has no parent span: that is how a request from outside is told from a
+/// service binding (ADR 0036). No App can see or choose it.
+pub(crate) const UNTRACED_ENTRYPOINT: &str = "test";
+
+macro_rules! untraced_export {
+    () => {
+        "\nexport { default as test } from \"router.js\";\n"
+    };
+}
+
 pub(crate) struct RouterPlan<'a> {
     pub app: &'a str,
     pub default_script: &'a str,
@@ -31,13 +43,22 @@ fn binding(script: &str) -> String {
 }
 
 impl RouterPlan<'_> {
-    pub(super) fn write(&self, mut service: service::Builder<'_>, workers: &[WorkerInput<'_>]) {
+    pub(super) fn write(
+        &self,
+        mut service: service::Builder<'_>,
+        workers: &[WorkerInput<'_>],
+        recorded: bool,
+    ) {
         service.set_name(SERVICE);
         let mut router = service.init_worker();
         router.set_compatibility_date("2026-09-01");
         let mut module = router.reborrow().init_modules(1).get(0);
         module.set_name("router.js");
-        module.set_es_module(include_str!("router.js"));
+        if recorded {
+            module.set_es_module(concat!(include_str!("router.js"), untraced_export!()));
+        } else {
+            module.set_es_module(include_str!("router.js"));
+        }
 
         let bind_routes = |routes: &BTreeMap<&str, &str>| {
             routes

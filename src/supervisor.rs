@@ -41,6 +41,7 @@ use crate::bucket::Bucket;
 use crate::config::{BLOCK_PORTS, Budget, PortRange, SandboxMode};
 use crate::lease;
 use crate::log::AppLogs;
+use crate::metrics::receiver::Receivers;
 use crate::public::{Public, Route};
 use crate::registry::{Deployed, Layout, Record, Registry};
 use crate::sandbox::{BaseRuleset, Sandbox, SandboxView};
@@ -148,6 +149,8 @@ pub struct Supervisor {
     cgroup_parent: Option<PathBuf>,
     /// The config's `public` section, when Apps may have public hostnames.
     public: Option<Arc<Public>>,
+    /// Receives each Instance's spans and counts its invocations.
+    receivers: Receivers,
     /// The State reseal pass and its rotation report, for status.
     reseal: Option<Arc<crate::state::Reseal>>,
 }
@@ -404,6 +407,7 @@ impl Supervisor {
         registry: Registry,
         sealer: Option<Sealer>,
     ) -> Self {
+        let metrics = Metrics::default();
         Self {
             storage,
             bucket,
@@ -424,7 +428,7 @@ impl Supervisor {
             registry,
             sealer,
             apps: Mutex::new(BTreeMap::new()),
-            metrics: Metrics::default(),
+            metrics: metrics.clone(),
             events: watch::channel(None).0,
             events_started: AtomicBool::new(false),
             changed: Arc::new(tokio::sync::Notify::new()),
@@ -445,6 +449,7 @@ impl Supervisor {
             cgroup_parent: None,
             public: None,
             reseal: None,
+            receivers: Receivers::new(Arc::new(metrics)),
         }
     }
 

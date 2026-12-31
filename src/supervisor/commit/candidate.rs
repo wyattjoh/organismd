@@ -10,6 +10,7 @@ use anyhow::{Context, anyhow};
 use super::{Error, Supervisor, change_shared, worker_access, workerd_worker_scripts};
 use crate::app_config::ClassKeys;
 use crate::artifact::{Artifact, assets};
+use crate::metrics::Source;
 use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
 use crate::supervisor::{Placement, check_incarnation, not_found};
@@ -315,6 +316,18 @@ impl Supervisor {
                 .iter()
                 .any(|worker| worker.artifact.module.is_some())
         });
+        // An App is better served unrecorded than not at all.
+        let metrics = self
+            .receivers
+            .bind()
+            .inspect_err(|error| {
+                eprintln!("organismd: {app}: this Instance's requests are not recorded: {error}");
+            })
+            .ok();
+        let scripts: Vec<String> = workers
+            .iter()
+            .map(|worker| worker.script.to_owned())
+            .collect();
         let encoded = encode_preflighted_app_config(
             &AppConfigInput {
                 workers: &workers,
@@ -335,6 +348,7 @@ impl Supervisor {
                 storage_root: data_dir.clone(),
                 r2_store: Some(r2_store),
                 console_api,
+                metrics: metrics.as_ref().map(|socket| socket.path().to_owned()),
                 // Without a cgroup there is no Ceiling to stay under.
                 v8_flags: self
                     .cgroup_parent
@@ -356,6 +370,7 @@ impl Supervisor {
                     &credentials_dir,
                     cluster.port(),
                     console_api.map(|_| app.as_str()),
+                    metrics.as_ref().map(|socket| socket.directory()),
                 )
             })
             .transpose()
@@ -373,6 +388,16 @@ impl Supervisor {
             })
             .transpose()
             .map_err(Error::Internal)?;
+        // Served before workerd starts, and until the Instance is reaped.
+        let metrics = metrics.map(|socket| {
+            socket.serve(Source {
+                app: app.clone(),
+                created: record.created,
+                generation,
+                version: encoded.version.clone(),
+                workers: scripts,
+            })
+        });
         let mut instance = Instance::launch_until(
             InstanceSpec {
                 program,
@@ -387,6 +412,7 @@ impl Supervisor {
                 socket_names,
                 sandbox,
                 cgroup,
+                metrics,
             },
             fence,
             &self.cleanup_stop,
@@ -423,13 +449,18 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::CandidateClasses;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use serde_json::json;
 
     use crate::artifact::{Artifact, assets};
     use crate::bucket::Bucket;
     use crate::config::{Config, Credentials};
+    use crate::metrics::Trigger;
+    use crate::metrics::receiver::Receivers;
+    use crate::metrics::receiver::tests::Recorded;
     use crate::registry::{Deployed, Record, Registry};
     use crate::storage::AppCredentials;
     use crate::storage::StorageAccess;
@@ -664,5 +695,224 @@ mod tests {
         );
         assert!(bindable(record.port) && bindable(record.port + 1));
         assert!(supervisor.apps.lock().unwrap().is_empty());
+    }
+
+    /// A bucket of the test store, made as the integration harness makes one.
+    fn create_bucket(name: &str) {
+        let weed = std::env::var("ORGANISM_TEST_WEED").unwrap_or_else(|_| "weed".into());
+        let master = std::env::var("ORGANISM_TEST_STORE_MASTER").expect("missing store master");
+        let mut shell = std::process::Command::new(weed)
+            .args(["shell", &format!("-master={master}")])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("run weed shell");
+        std::io::Write::write_all(
+            &mut shell.stdin.take().unwrap(),
+            format!("s3.bucket.create -name {name}\n").as_bytes(),
+        )
+        .unwrap();
+        assert!(shell.wait().unwrap().success());
+    }
+
+    const RECORDED_API: &str = r#"
+import { WorkerEntrypoint } from "cloudflare:workers";
+export default class extends WorkerEntrypoint {
+  async fetch() { return new Response("api"); }
+  add(a, b) { return a + b; }
+}
+"#;
+
+    const RECORDED_SHOP: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+export class Room extends DurableObject {
+  async fetch() {
+    await this.ctx.storage.setAlarm(Date.now() + 100);
+    return new Response("set");
+  }
+  async alarm() {}
+}
+export default {
+  async fetch(request, env) {
+    switch (new URL(request.url).pathname) {
+      case "/service": return env.API.fetch(request);
+      case "/rpc": return new Response(String(await env.API.add(1, 2)));
+      case "/queue": await env.JOBS.send("job"); return new Response("sent");
+      case "/alarm": return env.ROOM.getByName("a").fetch(request);
+      case "/broken": return new Response("broken", { status: 503 });
+      case "/throw": throw new Error("thrown");
+      default: return new Response("plain");
+    }
+  },
+  async queue(batch) { batch.ackAll(); },
+  async scheduled() {},
+};
+"#;
+
+    /// A real Instance, started as the lifecycle starts one, and every way an
+    /// invocation comes about, through to what the receiver records.
+    #[tokio::test]
+    async fn every_trigger_of_a_real_instance_is_recorded() {
+        let Ok(endpoint) = std::env::var("ORGANISM_TEST_S3_ENDPOINT") else {
+            eprintln!("SKIPPED every_trigger_of_a_real_instance_is_recorded: no test store");
+            return;
+        };
+        let env = |name| std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
+        let bucket = format!("organism-metrics-test-{}", std::process::id());
+        create_bucket(&bucket);
+        let (_dir, mut supervisor, record, _, _) = fixture(Some((
+            &bucket,
+            &endpoint,
+            &env("ORGANISM_TEST_S3_REGION"),
+            Credentials {
+                access_key_id: env("ORGANISM_TEST_S3_ACCESS_KEY_ID"),
+                secret_access_key: env("ORGANISM_TEST_S3_SECRET_ACCESS_KEY"),
+                session_token: None,
+            },
+        )));
+        let recorded = Arc::new(Recorded::default());
+        supervisor.receivers = Receivers::new(recorded.clone());
+
+        let artifact = |code: &str, config: serde_json::Value| -> Artifact {
+            let mut artifact: Artifact = serde_json::from_value(json!({
+                "module": {"name": "index.js", "content": code},
+                "config": config,
+            }))
+            .unwrap();
+            artifact
+                .config
+                .insert("compatibility_date".into(), json!("2026-09-01"));
+            artifact
+        };
+        let mut artifacts = vec![
+            artifact(RECORDED_API, json!({})),
+            artifact(
+                RECORDED_SHOP,
+                json!({
+                    "services": [{"binding": "API", "service": "api"}],
+                    "durable_objects": {"bindings": [{"name": "ROOM", "class_name": "Room"}]},
+                    "migrations": [{"tag": "v1", "new_sqlite_classes": ["Room"]}],
+                    "queues": {
+                        "producers": [{"binding": "JOBS", "queue": "jobs"}],
+                        "consumers": [{"queue": "jobs", "max_batch_timeout": 0}],
+                    },
+                    "triggers": {"crons": ["* * * * *"]},
+                }),
+            ),
+        ];
+        // With assets, a request reaches the Worker by way of the assets
+        // service, which must not give it a parent span either.
+        let asset = b"staged asset";
+        let digest = crate::token::sha256_hex(asset);
+        artifacts[1]
+            .config
+            .insert("assets".into(), json!({"binding": "ASSETS"}));
+        artifacts[1].assets.push(assets::Asset {
+            path: "hello.txt".into(),
+            sha256: digest.clone(),
+            size: asset.len() as u64,
+        });
+        supervisor
+            .bucket
+            .put(&assets::key(&digest), asset.to_vec())
+            .await
+            .unwrap();
+        let deployed = serde_json::from_value(json!({
+            "defaultScript": "shop",
+            "workers": [
+                {"artifact": artifacts[0].id(), "script": "api"},
+                {"artifact": artifacts[1].id(), "script": "shop"},
+            ],
+        }))
+        .unwrap();
+        let candidate = supervisor
+            .start_workerd_candidate(
+                &record,
+                &deployed,
+                shared(artifacts),
+                CandidateClasses::Commit,
+                &Default::default(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let get = |path: &'static str| {
+            let request = http.get(format!("http://127.0.0.1:{}{path}", candidate.port));
+            async move { request.send().await.unwrap().status().as_u16() }
+        };
+        // An asset is served without the Worker, so nothing is counted for it.
+        for (path, status) in [
+            ("/hello.txt", 200),
+            ("/", 200),
+            ("/service", 200),
+            ("/rpc", 200),
+            ("/queue", 200),
+            ("/alarm", 200),
+            ("/broken", 503),
+            ("/throw", 500),
+        ] {
+            assert_eq!(get(path).await, status, "{path}");
+        }
+
+        // (Worker, trigger, status, ok) and how many; `api` is 0, `shop` 1.
+        let counted = || {
+            let mut counted = BTreeMap::new();
+            for one in recorded.invocations.lock().unwrap().iter() {
+                let key = (one.worker, one.trigger, one.status, one.ok);
+                *counted.entry(key).or_insert(0) += 1;
+            }
+            counted
+        };
+        let cron = (1, Trigger::Cron, None, true);
+        // The cron run comes on the minute; the queue, the alarm and the last
+        // batches in their own time.
+        let _ = tokio::time::timeout(Duration::from_secs(90), async {
+            while !counted().contains_key(&cron) || recorded.invocations.lock().unwrap().len() < 13
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await;
+        let mut counted = counted();
+        assert!(counted.remove(&cron).is_some(), "no cron run: {counted:?}");
+        assert_eq!(
+            counted,
+            BTreeMap::from([
+                // From outside: `/`, `/service`, `/rpc`, `/queue` and `/alarm`.
+                ((1, Trigger::Http, Some(200), true), 5),
+                ((1, Trigger::Http, Some(503), true), 1),
+                ((1, Trigger::Http, None, false), 1),
+                // The service binding's fetch and RPC, and the object's fetch.
+                ((0, Trigger::Service, Some(200), true), 1),
+                ((0, Trigger::Service, None, true), 1),
+                ((1, Trigger::Service, Some(200), true), 1),
+                ((1, Trigger::Queue, None, true), 1),
+                // The alarm.
+                ((1, Trigger::Other, None, true), 1),
+            ])
+        );
+        assert_eq!(recorded.drops(), 0);
+        assert_eq!(
+            *recorded.versions.lock().unwrap(),
+            [candidate.version.clone()].into()
+        );
+
+        // A receiver that is gone, and then one that never answers, cost the
+        // App nothing.
+        let socket = candidate.instance.metrics_socket().unwrap().to_owned();
+        std::fs::remove_file(&socket).unwrap();
+        for _ in 0..20 {
+            assert_eq!(get("/").await, 200);
+        }
+        let _stalled = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        for _ in 0..50 {
+            assert_eq!(get("/").await, 200);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        candidate.instance.kill().await.unwrap();
     }
 }

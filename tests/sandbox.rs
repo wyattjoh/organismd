@@ -312,6 +312,28 @@ my $params = "\0" x 120;
 report("io_uring", syscall(425, 1, $params) >= 0);
 "#;
 
+/// Without the grant on its socket's directory workerd's export fails without
+/// a word, so only the count shows that it arrived.
+#[test]
+fn an_instance_exports_its_spans_from_its_sandbox() {
+    if !sandbox_available("an_instance_exports_its_spans_from_its_sandbox") {
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = sandboxed(&harness, &bucket, DaemonConfig::default());
+    daemon.create_app("alpha");
+    daemon.commit_artifact("alpha", probe());
+
+    let port = outside_listener();
+    probe_from(&daemon, "alpha", &format!("http://127.0.0.1:{port}/"));
+    wait_until("the request to be counted", INSTANCE_TIMEOUT, || {
+        let (status, body) = daemon.request("GET", "/apps/alpha/metrics", None);
+        assert_eq!(status, 200, "{body}");
+        (!body["series"].as_array().unwrap().is_empty()).then_some(())
+    });
+}
+
 /// The executable `name` on `PATH`, its symlinks resolved.
 fn on_path(name: &str) -> std::path::PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap())

@@ -28,6 +28,7 @@ use tokio::net::{TcpStream, UnixStream as TokioUnixStream};
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
+use crate::metrics::receiver::Receiver;
 use crate::sandbox::landlock::Ruleset;
 use crate::workerd::cgroup::InstanceCgroup;
 
@@ -131,6 +132,9 @@ pub struct InstanceSpec {
     pub sandbox: Option<Ruleset>,
     /// The Instance's delegated cgroup v2 child, when `limits.mode` is cgroup.
     pub cgroup: Option<InstanceCgroup>,
+    /// Where workerd posts its spans, or `None` when its Config exports none.
+    /// Held until the Instance is reaped.
+    pub metrics: Option<Receiver>,
 }
 
 /// A rename-rotated workerd AWS credentials file, in a directory only
@@ -229,6 +233,7 @@ pub struct Instance {
     tree_killed: bool,
     cgroup: Option<InstanceCgroup>,
     credentials: CredentialsFile,
+    _metrics: Option<Receiver>,
 }
 
 /// The tasks draining an Instance's stdout and stderr.
@@ -244,19 +249,16 @@ impl Output {
         stdout: impl AsyncRead + Unpin + Send + 'static,
         stderr: impl AsyncRead + Unpin + Send + 'static,
         confidential: bool,
+        watch: Option<ExporterWatch>,
     ) -> Self {
         let cut = CancellationToken::new();
         Self {
             stdout: tokio::spawn(discard_output(stdout, cut.clone())),
             stderr: tokio::spawn({
                 let cut = cut.clone();
-                async move {
-                    if confidential {
-                        discard_output(stderr, cut).await;
-                        return Vec::new();
-                    }
-                    drain_to_tail(stderr, cut).await
-                }
+                // Nothing of a confidential Config's diagnostics is kept.
+                let keep = if confidential { 0 } else { STDERR_TAIL_BYTES };
+                async move { drain_to_tail(stderr, cut, keep, watch).await }
             }),
             cut,
         }
@@ -402,11 +404,19 @@ impl Instance {
             control,
             events: Vec::new(),
             expected_sockets: [spec.socket_names.public, spec.socket_names.operator],
-            output: Some(Output::drain(stdout, stderr, spec.confidential_config)),
+            output: Some(Output::drain(
+                stdout,
+                stderr,
+                spec.confidential_config,
+                spec.metrics
+                    .as_ref()
+                    .map(|metrics| ExporterWatch::new(metrics.exporter_dropped())),
+            )),
             group,
             tree_killed: false,
             cgroup: spec.cgroup,
             credentials: spec.credentials.clone(),
+            _metrics: spec.metrics,
         };
         let written = tokio::select! {
             biased;
@@ -423,6 +433,12 @@ impl Instance {
             Ok(()) => Ok(instance),
             Err(error) => Err(instance.discard(error).await),
         }
+    }
+
+    /// The socket its spans go to.
+    #[cfg(test)]
+    pub(crate) fn metrics_socket(&self) -> Option<&Path> {
+        self._metrics.as_ref().map(Receiver::socket)
     }
 
     pub async fn wait_ready(&mut self, timeout: Duration) -> anyhow::Result<()> {
@@ -709,8 +725,59 @@ async fn discard_output(mut output: impl AsyncRead + Unpin, cut: CancellationTok
     }
 }
 
-/// Like [`discard_output`], but returns the last [`STDERR_TAIL_BYTES`] read.
-async fn drain_to_tail(mut output: impl AsyncRead + Unpin, cut: CancellationToken) -> Vec<u8> {
+/// What workerd warns when its span export queue overflows.
+const EXPORT_QUEUE_FULL: &[u8] = b"OTLP export queue is full; dropping spans";
+/// The least time between two reports of it, however often it is printed.
+const EXPORT_QUEUE_FULL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Looks for [`EXPORT_QUEUE_FULL`] in the chunks of a stream, keeping no more
+/// than one chunk and what a split warning needs.
+struct ExporterWatch {
+    report: Box<dyn Fn() + Send>,
+    seen: Vec<u8>,
+    reported: Option<tokio::time::Instant>,
+}
+
+impl ExporterWatch {
+    fn new(report: impl Fn() + Send + 'static) -> Self {
+        Self {
+            report: Box::new(report),
+            seen: Vec::new(),
+            reported: None,
+        }
+    }
+
+    fn read(&mut self, chunk: &[u8]) {
+        if self
+            .reported
+            .is_some_and(|at| at.elapsed() < EXPORT_QUEUE_FULL_INTERVAL)
+        {
+            return;
+        }
+        self.seen.extend_from_slice(chunk);
+        let warned = self
+            .seen
+            .windows(EXPORT_QUEUE_FULL.len())
+            .any(|window| window == EXPORT_QUEUE_FULL);
+        if warned {
+            (self.report)();
+            self.reported = Some(tokio::time::Instant::now());
+            self.seen.clear();
+        } else {
+            let start = self.seen.len().saturating_sub(EXPORT_QUEUE_FULL.len() - 1);
+            self.seen.drain(..start);
+        }
+    }
+}
+
+/// Like [`discard_output`], but returns the last `keep` bytes read and shows
+/// each chunk to `watch`.
+async fn drain_to_tail(
+    mut output: impl AsyncRead + Unpin,
+    cut: CancellationToken,
+    keep: usize,
+    mut watch: Option<ExporterWatch>,
+) -> Vec<u8> {
     let mut tail = VecDeque::new();
     let mut chunk = [0; 8 * 1024];
     loop {
@@ -720,8 +787,11 @@ async fn drain_to_tail(mut output: impl AsyncRead + Unpin, cut: CancellationToke
             read = output.read(&mut chunk) => read,
         };
         let Ok(read @ 1..) = read else { break };
+        if let Some(watch) = &mut watch {
+            watch.read(&chunk[..read]);
+        }
         tail.extend(&chunk[..read]);
-        tail.drain(..tail.len().saturating_sub(STDERR_TAIL_BYTES));
+        tail.drain(..tail.len().saturating_sub(keep));
     }
     tail.into()
 }
@@ -784,11 +854,42 @@ mod tests {
             drop(writer);
         };
         let (tail, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(drain_to_tail(reader, CancellationToken::new()), write)
+            tokio::join!(
+                drain_to_tail(reader, CancellationToken::new(), STDERR_TAIL_BYTES, None),
+                write
+            )
         })
         .await
         .expect("the writer must not block");
         assert_eq!(tail, output[output.len() - STDERR_TAIL_BYTES..]);
+    }
+
+    #[tokio::test]
+    async fn a_full_export_queue_is_reported_across_chunks_and_not_too_often() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reports = Arc::new(AtomicUsize::new(0));
+        let mut watch = ExporterWatch::new({
+            let reports = reports.clone();
+            move || _ = reports.fetch_add(1, Ordering::Relaxed)
+        });
+        let count = || reports.load(Ordering::Relaxed);
+        for byte in b"warning: OTLP export queue is full" {
+            watch.read(&[*byte]);
+        }
+        watch.read(&vec![b'x'; 8192]);
+        assert_eq!(count(), 0);
+        assert!(watch.seen.len() < EXPORT_QUEUE_FULL.len());
+        for byte in b"w: OTLP export queue is full; dropping spans; spanCount = 1\n" {
+            watch.read(&[*byte]);
+        }
+        assert_eq!(count(), 1);
+        watch.read(EXPORT_QUEUE_FULL);
+        assert_eq!(count(), 1);
+        watch.reported = tokio::time::Instant::now().checked_sub(EXPORT_QUEUE_FULL_INTERVAL);
+        watch.read(EXPORT_QUEUE_FULL);
+        assert_eq!(count(), 2);
     }
 
     #[tokio::test]
@@ -816,10 +917,11 @@ mod tests {
             control,
             events: Vec::new(),
             expected_sockets: [String::new(), String::new()],
-            output: Some(Output::drain(stdout, stderr, false)),
+            output: Some(Output::drain(stdout, stderr, false, None)),
             group: pid as libc::pid_t,
             tree_killed: false,
             cgroup: None,
+            _metrics: None,
             credentials: CredentialsFile::at(PathBuf::new()),
         };
 
@@ -879,6 +981,7 @@ mod tests {
                 },
                 sandbox: None,
                 cgroup: None,
+                metrics: None,
             },
             &fence,
             &closing,
@@ -1233,6 +1336,7 @@ export class MovedCounter {
                 storage_root: storage_root.into(),
                 r2_store: None,
                 console_api: None,
+                metrics: None,
                 // Real workerd refuses a V8 flag it doesn't know, so every fixture carries them.
                 v8_flags: crate::workerd::config::heap_flags(256),
             },
@@ -1403,6 +1507,7 @@ export class MovedCounter {
             },
             sandbox: None,
             cgroup: None,
+            metrics: None,
         })
         .await
         .unwrap();
@@ -1511,6 +1616,7 @@ export class MovedCounter {
             },
             sandbox: None,
             cgroup: None,
+            metrics: None,
         })
         .await
         .unwrap();
