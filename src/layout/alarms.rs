@@ -7,10 +7,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
+use rusqlite::config::DbConfig;
 
 use super::log;
 
-/// workerd's own statements, copied by hand (`alarm_system.rs`, 1.20261229.1).
+/// workerd's own statements, copied by hand to the letter, since
+/// [`check_schema`] compares them (`alarm_system.rs`, 1.20261229.1).
 pub const SCHEMA: [&str; 3] = [
     "CREATE TABLE IF NOT EXISTS cluster_alarms (
         namespace TEXT NOT NULL,
@@ -127,26 +129,80 @@ pub fn sound_rows(database: &[u8]) -> anyhow::Result<Vec<Row>> {
 }
 
 /// The longest that SQLite may be at work on an index: one of 1 GiB takes far
-/// less, but its schema can hold expressions that take forever.
+/// less.
 const TIME_LIMIT: Duration = Duration::from_secs(300);
 
-/// Opens a database that the App may have made: no value of it, computed ones
-/// included, may take more than 1 MiB, and SQLite gives up after `limit`.
+/// Opens a database that the App may have made: no value of it may take more
+/// than 1 MiB, no statement of its schema more than 4 KiB, and SQLite gives up
+/// after `limit`. It looks at the time only between two of its steps, and one
+/// can compute for minutes, so [`open_copy`] lets no schema but workerd's run.
 pub fn open(path: &Path, limit: Duration) -> rusqlite::Result<Connection> {
     let connection = Connection::open(path)?;
     let deadline = Instant::now() + limit;
     connection.progress_handler(100_000, Some(move || Instant::now() > deadline));
     connection.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1 << 20);
+    connection.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_SQL_LENGTH, 4096);
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
     Ok(connection)
 }
 
+const OTHER_SCHEMA: &str = "its schema is not workerd's";
+
+/// Whether a database file's schema has no more entries than workerd's, seen
+/// without SQLite, which reads all of any schema before its first statement.
+/// workerd's fits on the first page: a leaf (13) with a cell for each entry,
+/// after the file's header of 100 bytes.
+fn has_few_schema_entries(database: &[u8]) -> bool {
+    match database.get(100..105) {
+        Some(&[kind, _, _, high, low]) => {
+            kind == 13 && usize::from(u16::from_be_bytes([high, low])) <= SCHEMA.len()
+        }
+        _ => false,
+    }
+}
+
+/// Refuses any schema that holds more than workerd's own statements make. One
+/// with less is of a workerd that died between two of them.
+fn check_schema(connection: &Connection) -> anyhow::Result<()> {
+    type Item = (String, String, String, String);
+    let schema_of = |connection: &Connection| -> rusqlite::Result<Vec<Item>> {
+        connection
+            .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema")?
+            .query_map((), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect()
+    };
+    let model = Connection::open_in_memory()?;
+    model.execute_batch(&SCHEMA.concat())?;
+    let expected = schema_of(&model)?;
+    let found = schema_of(connection).map_err(|error| {
+        let error = anyhow::Error::from(error);
+        // SQLite's words can quote the schema, which the App can write.
+        if is_local(&error) {
+            error
+        } else {
+            anyhow::anyhow!(OTHER_SCHEMA)
+        }
+    })?;
+    anyhow::ensure!(
+        found.iter().all(|item| expected.contains(item)),
+        OTHER_SCHEMA
+    );
+    Ok(())
+}
+
 /// [`open`]s `database` as a file in a directory of its own, which has to
-/// outlive the connection.
-fn open_copy(database: &[u8]) -> anyhow::Result<(tempfile::TempDir, Connection)> {
+/// outlive the connection, once its schema is found to be workerd's.
+pub fn open_copy(database: &[u8]) -> anyhow::Result<(tempfile::TempDir, Connection)> {
+    anyhow::ensure!(has_few_schema_entries(database), OTHER_SCHEMA);
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("alarms.sqlite");
     std::fs::write(&path, database)?;
     let connection = open(&path, TIME_LIMIT)?;
+    check_schema(&connection)?;
+    // The file can ask for a cache of any size, here 64 MiB.
+    connection.pragma_update(None, "cache_size", -65_536)?;
     Ok((dir, connection))
 }
 
@@ -168,8 +224,7 @@ pub fn rows(database: &[u8]) -> anyhow::Result<Vec<Row>> {
     rows_within(database, log::LIMIT)
 }
 
-/// [`rows`], refusing them once they take more than `limit` bytes: a computed
-/// column can be far larger than the database.
+/// [`rows`], refusing them once they take more than `limit` bytes.
 pub fn rows_within(database: &[u8], limit: u64) -> anyhow::Result<Vec<Row>> {
     let (_dir, connection) = open_copy(database)?;
     read_rows(&connection, limit)
