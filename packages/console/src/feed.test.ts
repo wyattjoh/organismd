@@ -1092,7 +1092,14 @@ test("at most MAX_METRICS_FOLLOWS Apps and ranges are read at once", async () =>
   });
   try {
     expect(h.measures).toHaveLength(MAX_METRICS_FOLLOWS);
-    expect(metricsFrames(viewers.at(-1)!.messages)[0]?.state).toBe("failed");
+    const refused = viewers.at(-1)!;
+    expect(metricsFrames(refused.messages)[0]?.state).toBe("failed");
+    // A read that ends makes room for it.
+    h.feed.remove(viewers[0]!);
+    expect(h.measures).toHaveLength(MAX_METRICS_FOLLOWS + 1);
+    h.measures.at(-1)!.answer(measured(fixtureStatus.apps[MAX_METRICS_FOLLOWS]!.name));
+    await Bun.sleep(10);
+    expect(metricsFrames(refused.messages).at(-1)?.state).toBe("ready");
   } finally {
     for (const viewer of viewers) h.feed.remove(viewer);
     await h.stop();
