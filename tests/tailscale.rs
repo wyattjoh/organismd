@@ -156,12 +156,15 @@ fn joins_with_a_minted_key_and_keeps_the_node_across_restarts() {
             .any(|key| key.starts_with("ORGANISM_") || key.starts_with("AWS_")),
         "{env:?}"
     );
+    wait_until("the node to let peers in", JOIN_TIMEOUT, || {
+        (!fake.events_named("shields").is_empty()).then_some(())
+    });
     let calls: Vec<Value> = fake
         .events()
         .into_iter()
         .filter(|event| event["event"] != "spawn")
         .collect();
-    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
     assert_eq!(calls[0]["event"], "start");
     assert_eq!(calls[0]["authKey"], "tskey-auth-fake1-secret");
     assert_eq!(
@@ -170,9 +173,18 @@ fn joins_with_a_minted_key_and_keeps_the_node_across_restarts() {
             "WantRunning": true,
             "Hostname": "organism-test",
             "AdvertiseTags": ["tag:organism", "tag:extra"],
+            "ShieldsUp": true,
         })
     );
     assert_eq!(calls[1]["event"], "login-interactive");
+    // It joined refusing every connection, and let peers in only once no
+    // port of the node led to the host's loopback.
+    assert_eq!(calls[2]["event"], "serve-config");
+    assert_eq!(calls[2]["config"], json!({}));
+    assert_eq!(calls[2]["closed"], true);
+    assert_eq!(calls[3]["event"], "shields");
+    assert_eq!(calls[3]["up"], false);
+    assert_eq!(calls[3]["closed"], true);
 
     let output = daemon.organismctl(&["status"]);
     let printed = String::from_utf8_lossy(&output.stdout);
@@ -262,9 +274,52 @@ fn a_failed_key_mint_is_retried_and_reported() {
     let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
 
     daemon.wait_for_log("fake outage", JOIN_TIMEOUT);
-    let tailscale = running(&daemon, None);
-    assert_eq!(tailscale["error"], Value::Null, "{tailscale}");
+    // The error clears once the node, now running, has its ports closed.
+    wait_until("the join to succeed", JOIN_TIMEOUT, || {
+        let tailscale = tailscale_status(&daemon);
+        (tailscale["state"] == "Running" && tailscale["error"].is_null()).then_some(())
+    });
     assert_eq!(api.keys().len(), 1);
+}
+
+#[test]
+fn a_joined_node_with_open_ports_refuses_peers_until_they_are_closed() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = || tailnet(&fake, &api, runtime.path(), data.path());
+    let mut daemon = harness.daemon_with(&bucket, config());
+    wait_until("the node to let peers in", JOIN_TIMEOUT, || {
+        (!fake.events_named("shields").is_empty()).then_some(())
+    });
+    daemon.stop();
+
+    // As a release before this one left it, already on the tailnet, and
+    // with Serve refusing to close the ports.
+    let open = json!({ "config": {}, "advertise": [] });
+    std::fs::write(serving_file(data.path()), open.to_string()).unwrap();
+    let outage = data.path().join("tailscale/fake-serve-config-outage");
+    std::fs::write(&outage, "").unwrap();
+    let before = fake.events_named("shields").len();
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.wait_for_log("fake serve-config outage", JOIN_TIMEOUT);
+    assert_eq!(serving(data.path())["shieldsUp"], true);
+    let tailscale = tailscale_status(&daemon);
+    let error = tailscale["error"].as_str().unwrap_or_default();
+    assert!(error.contains("close the node's ports"), "{tailscale}");
+
+    std::fs::remove_file(&outage).unwrap();
+    wait_until("the node to let peers in again", JOIN_TIMEOUT, || {
+        (serving(data.path())["shieldsUp"] == false).then_some(())
+    });
+    let shields = fake.events_named("shields").split_off(before);
+    assert_eq!(shields[0]["up"], true, "{shields:?}");
+    let lowered = shields.last().unwrap();
+    assert_eq!(lowered["up"], false, "{shields:?}");
+    assert_eq!(lowered["closed"], true, "{shields:?}");
 }
 
 #[test]
@@ -593,6 +648,11 @@ fn serving_file(data: &Path) -> std::path::PathBuf {
     data.join("tailscale").join("fake-serving.json")
 }
 
+/// What the node whose state is in `data` serves and advertises now.
+fn serving(data: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(serving_file(data)).unwrap()).unwrap()
+}
+
 /// Waits until the node whose state is in `data` advertises `services`,
 /// returning what it serves.
 fn wait_serving(data: &Path, services: &[&str]) -> Value {
@@ -707,7 +767,7 @@ fn every_start_serves_the_live_apps_and_nothing_else() {
     // else the node served or advertised meanwhile, without a new key.
     let stray = json!({
         "config": {
-            "TCP": { "80": { "HTTP": true } },
+            "TCP": { "80": { "HTTP": true }, "443": { "HTTPS": true } },
             "Services": { "svc:stray": { "TCP": { "443": { "HTTPS": true } } } },
         },
         "advertise": ["svc:stray"],
@@ -717,6 +777,7 @@ fn every_start_serves_the_live_apps_and_nothing_else() {
         harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
     let config = wait_serving(data.path(), &["svc:shop"]);
     assert_eq!(config, serve_config(&daemon, &["shop"]));
+    assert_eq!(serving(data.path())["closed"], true);
     assert_eq!(api.keys().len(), 1);
     daemon.stop();
 
@@ -1775,10 +1836,12 @@ fn a_clean_stop_drains_the_services_and_keeps_their_definitions() {
     let (shop, cart) = (addrs("svc:shop"), addrs("svc:cart"));
     daemon.stop();
 
-    // Nothing served or advertised, every definition kept.
-    let serving: Value =
-        serde_json::from_str(&std::fs::read_to_string(serving_file(data.path())).unwrap()).unwrap();
-    assert_eq!(serving, json!({ "config": {}, "advertise": [] }));
+    // Nothing served or advertised, every definition kept, and the node's
+    // ports still closed for the next start.
+    assert_eq!(
+        serving(data.path()),
+        json!({ "config": {}, "closed": true, "shieldsUp": false, "advertise": [] })
+    );
     assert!(api.deletes().is_empty());
     let pid = fake.events_named("spawn").last().unwrap()["pid"].clone();
     let drained = fake
@@ -1937,9 +2000,10 @@ fn a_clean_stop_finishes_requests_in_flight_before_clearing_the_serve_config() {
         answered < unadvertised && unadvertised <= cleared,
         "answered at {answered}, unadvertised at {unadvertised}, cleared at {cleared}"
     );
-    let serving: Value =
-        serde_json::from_str(&std::fs::read_to_string(serving_file(data.path())).unwrap()).unwrap();
-    assert_eq!(serving, json!({ "config": {}, "advertise": [] }));
+    assert_eq!(
+        serving(data.path()),
+        json!({ "config": {}, "closed": true, "shieldsUp": false, "advertise": [] })
+    );
     assert!(api.deletes().is_empty());
 }
 

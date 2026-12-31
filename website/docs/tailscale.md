@@ -166,7 +166,7 @@ The matching rule is `{ serviceToken: { tokenId: "cap-service:ci" } }`. The devi
 - Service bindings are not checked. Another worker in the same app can call a gated worker and expose it.
 - A deploy with a policy is refused unless the [sandbox](/docs/security) is on.
 <!-- agents -->
-- The identity headers are not signed. Any process on the host that can reach the app's port can forge them.
+- The identity headers are not signed. Any process on the host that can reach the app's port can forge them. A tailnet device cannot: the Organism node answers every TCP port of its own addresses with a 404, whatever your policy grants. UDP is still passed on to the host's loopback, so grant TCP 443 only.
 <!-- /agents -->
 
 ## Limits
