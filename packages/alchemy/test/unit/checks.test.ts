@@ -71,6 +71,15 @@ const sweep = async (
   return Exit.isSuccess(exit) ? undefined : String(Exit.isFailure(exit) && exit.cause);
 };
 
+test("skips an env value that waits on another resource, and still checks the rest", async () => {
+  const worker: Declared = { Type: "Cloudflare.Worker", id: "Api", Props: { main: "./api.ts" } };
+  // `null` is how State records one a deploy was still waiting on.
+  const waiting = { sid: "TOKEN", data: { bindings: [pending, null] } };
+  expect(await sweep([worker], { Api: [waiting] })).toBeUndefined();
+  const browser = { sid: "B", data: { bindings: [{ type: "browser", name: "B" }] } };
+  expect(await sweep([worker], { Api: [waiting, browser] })).toContain("type `browser`");
+});
+
 const bucket = (Props: Record<string, unknown>): Declared => ({
   Type: "Cloudflare.R2.Bucket",
   id: "Files",

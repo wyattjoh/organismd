@@ -1,6 +1,6 @@
 // organismd's authenticated TCP API. The bearer token is the Worker's
-// `ORGANISM_API_TOKEN` binding, which the deploy fills with its observer token
-// (`ORGANISM_RUNTIME_TOKEN`): a native secret binding, never in the Artifact.
+// `ORGANISM_API_TOKEN` binding, which the deploy fills with the stack's observer
+// token: a native secret binding, never in the Artifact.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";

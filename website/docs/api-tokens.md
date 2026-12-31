@@ -40,6 +40,21 @@ An observer cannot read encrypted [secrets](/docs/secrets), but it can read plai
 
 You can also set `ORGANISM_API_TOKEN` in the daemon's environment as a recovery admin token.<!-- agents --> It does not appear in `token list`, and removing it requires a restart. Leave it unset if you do not need it.<!-- /agents -->
 
+## Let a stack create its own token
+
+A worker that reads the Organism API needs an observer token. Declare one in the stack, and you never have to create or store it yourself:
+
+```ts
+import * as Organism from "@wyattjoh/organism-alchemy";
+
+const token = yield* Organism.ApiToken("Token", { role: "observer" });
+// In the worker's env: { ORGANISM_API_TOKEN: token.value }
+```
+
+The first deploy creates the token, so it needs an admin token, and an Organism with a [secrets identity](/docs/secrets#the-secrets-identity). Later deploys reuse it, and a deploy token is enough for them. Destroying the stack revokes it, which needs an admin token again.
+
+To replace the token, revoke it with `organismctl token revoke` and deploy with an admin token.<!-- agents --> A deploy with a deploy token cannot see that it was revoked, and keeps the old one.<!-- /agents -->
+
 ## Deploy token scopes
 
 A deploy token belongs to one stack and one or more stages. A stage is an exact name or a prefix ending in `*`:

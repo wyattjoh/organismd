@@ -376,7 +376,7 @@ describe("Organism profiles", () => {
       const fixture = path.join(import.meta.dirname, "fixtures/profile-stack.ts");
       await invoke("plan", "--config", fixture, "--profile", "organism", "--stage", "profile-test");
       const consoleConfig = path.resolve(cwd, "alchemy.run.ts");
-      // Unlike discovery, planning the console needs the token it runs on.
+      // With a token to run on, planning the console mints none.
       const fallback = await invokeWith(
         { ORGANISM_RUNTIME_TOKEN: runtimeToken },
         "plan",

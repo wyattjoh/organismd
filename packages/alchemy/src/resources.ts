@@ -15,7 +15,7 @@ import { defaultProviderMode } from "alchemy/ProviderMode";
 import { CurrentStack, Stack } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
-import type { BindingRow } from "./bindings.ts";
+import { type BindingRow, itemsOf } from "./bindings.ts";
 import {
   D1_CHECK,
   type DataCheck,
@@ -80,11 +80,7 @@ const warnShared = Effect.fn(function* (id: string, kind: string, binding: strin
     Object.entries(stack.bindings)
       .filter(([, rows]) =>
         (rows as BindingRow[]).some(
-          (row) =>
-            row.sid === id &&
-            ((row.data?.bindings as { type?: unknown }[] | undefined) ?? []).some(
-              (item) => item.type === binding,
-            ),
+          (row) => row.sid === id && itemsOf([row]).some((item) => item.type === binding),
         ),
       )
       .map(([fqn]) => fqn),

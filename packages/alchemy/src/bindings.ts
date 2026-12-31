@@ -171,13 +171,19 @@ export const crossWorkerWorkflowRefusal = (name: string, className: string, host
   `Workflow binding ${name} reaches Workflow class ${className} on another Worker (${host}), which an Organism does not support; an Organism runs a Workflow only in the Worker that declares it, so expose RPC methods on ${host} that use it and call them through \`bindWorker\``;
 
 /**
- * Every binding the Worker's binding data records, in row order.
+ * Every binding the Worker's binding data records, in row order. An `env`
+ * value that is another resource's output, such as an API token's, is no
+ * binding until it resolves: Alchemy picks its type from the value. It is
+ * left out until then, and reconcile sees it. State records one a deploy was
+ * still waiting on as `null`.
  *
  * @param rows - The Worker's binding data.
  * @returns The bindings, duplicates included.
  */
 export const itemsOf = (rows: readonly BindingRow[]) =>
-  rows.flatMap((row) => (row.data?.bindings as Item[] | undefined) ?? []);
+  rows
+    .flatMap((row) => (row.data?.bindings as unknown[] | undefined) ?? [])
+    .filter((item): item is Item => item != null && item !== UNRESOLVED && !isExpr(item));
 
 /**
  * Whether a Durable Object binding reaches a class this Worker hosts. A
