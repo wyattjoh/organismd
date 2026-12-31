@@ -469,6 +469,20 @@ const TopBar = <M>(
 };
 
 /**
+ * Which way the sidebar slides between two routes: `sidebar-in` from the Apps
+ * into an App's pages, `sidebar-out` back to them, or not at all.
+ */
+export const sidebarSlide = (
+  from: AppRoute,
+  to: AppRoute,
+): "sidebar-in" | "sidebar-out" | undefined => {
+  if (from._tag === "NotFound" || to._tag === "NotFound") return undefined;
+  if (from._tag === "Apps" && to._tag !== "Apps") return "sidebar-in";
+  if (from._tag !== "Apps" && to._tag === "Apps") return "sidebar-out";
+  return undefined;
+};
+
+/**
  * The console: the live feed, and the App and Worker the URL selects.
  */
 export const Console = Html.component({
@@ -482,11 +496,14 @@ export const Console = Html.component({
     feed: { snapshot: null, error: null, connected: false, updatedAt: 0 },
   }),
   update: {
-    ChangedRoute: ($, { route }) =>
+    ChangedRoute: ($, { route }) => {
+      const next = $.evolve({ route: () => route });
       // The Worker's bindings unfold from it.
-      selectsWorker($.model.route, route)
-        ? $.evolve({ route: () => route }).viewTransition(["worker"])
-        : { ...$.model, route },
+      if (selectsWorker($.model.route, route)) return next.viewTransition(["worker"]);
+      // The sidebar slides on into an App's pages, and back to the Apps.
+      const slide = sidebarSlide($.model.route, route);
+      return slide === undefined ? next : next.viewTransition([slide]);
+    },
     ReceivedFeed: ($, { feed }) => ({ ...$.model, feed }),
     SelectedWorker: ($, { worker }) => {
       const { route } = $.model;

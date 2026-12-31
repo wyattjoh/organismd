@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { AppsTable, InstanceCard, nextSort, type AppSort } from "./console.ts";
+import { AppsTable, InstanceCard, nextSort, sidebarSlide, type AppSort } from "./console.ts";
 import { fixtureStatus } from "./fixture.ts";
 import { renderView, sent } from "./render.test-util.ts";
+import { AppRoute } from "./routes.ts";
 import { Status, type AppStatus, type InstanceView } from "./status.ts";
 
 const MiB = 1024 * 1024;
@@ -245,4 +247,15 @@ test("the status Schema keeps each Instance's cgroup figures and no celld state"
   expect(chat?.instanceHealth).toEqual({ ready: 1, total: 2 });
   expect(chat?.instances[0]).not.toHaveProperty("celld");
   expect(chat).not.toHaveProperty("placementWeight");
+});
+
+test("the sidebar slides into an App and back, and stays put within one", () => {
+  const slide = (from: string, to: string) => {
+    const route = (path: string) => Option.getOrThrow(AppRoute.parse(path));
+    return sidebarSlide(route(from), route(to));
+  };
+  expect(slide("/", "/apps/shop/logs")).toBe("sidebar-in");
+  expect(slide("/apps/shop/logs", "/")).toBe("sidebar-out");
+  expect(slide("/apps/shop", "/apps/shop/logs")).toBeUndefined();
+  expect(slide("/apps/shop", "/apps/shop?worker=shop-mailer")).toBeUndefined();
 });
