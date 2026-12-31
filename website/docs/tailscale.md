@@ -170,7 +170,35 @@ The matching rule is `{ serviceToken: { tokenId: "cap-service:ci" } }`. The devi
 - Service bindings are not checked. Another worker in the same app can call a gated worker and expose it.
 - A deploy with a policy is refused unless the [sandbox](/docs/security) is on.
 <!-- agents -->
-- The identity headers are not signed. Any process on the host that can reach the app's port can forge them. A tailnet device cannot: the Organism node answers every TCP port of its own addresses with a 404, whatever your policy grants. UDP is still passed on to the host's loopback, so grant TCP 443 only.
+- The identity headers are not signed. Any process on the host that can reach the app's port can forge them. A tailnet device cannot: the Organism node and each app's machine answer every other TCP port of their own addresses with a 404, whatever your policy grants. UDP is still passed on to the host's loopback, so grant TCP 443 only.
+<!-- /agents -->
+
+## App machines
+
+With [`tailscale.appMachines`](/docs/configuration#tailscale) on, each new app joins your tailnet as its own machine. The machine serves the app's primary worker at the same address as before, `https://<worker>.<tailnet>.ts.net`. The app's other workers keep their services.
+
+Before you turn it on, add the machines' tag to your policy:
+
+```jsonc
+"tagOwners": {
+  "tag:organism-app": ["tag:organism"]
+},
+"grants": [
+  { "src": ["autogroup:member"], "dst": ["tag:organism-app"], "ip": ["tcp:443"] }
+]
+```
+
+A machine needs no approval. `organismctl status` lists each one with its state. If another device already has the name, the app's machine serves nothing and its state is `error`: free the name, then remove the app's machine from your tailnet, and it joins again.
+
+Apps you deployed before keep their services. An app with a machine keeps it when you turn the setting off.
+<!-- agents -->
+
+- The machine is named after the primary worker's script. An app whose primary worker has `workersDev` off gets a machine named after the app, which serves nothing.
+- A deploy does not fail when the machine cannot join. It waits up to 30 seconds, then prints a notice.
+- A deploy that would rename the machine is refused with 409: one that changes which worker is primary, renames its script, or turns its `workersDev` on or off. To rename it, delete the app, remove its machine from your tailnet, then deploy it again.
+- A primary worker with `organism.tailscale.tags` is refused with 400 while its app has a machine.
+- A capability grant for a primary worker's [access policy](#what-policies-do-not-do) has `tag:organism-app` as its `dst`.
+- Deleting an app stops its machine. The device stays in your tailnet's list until Tailscale removes it, since it is ephemeral.
 <!-- /agents -->
 
 ## Limits

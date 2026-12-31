@@ -21,12 +21,17 @@
 // and while it holds `fake-serve-config-delay-ms`, every serve-config write
 // waits that many milliseconds before it applies and answers. While it holds
 // `fake-serve-config-outage`, every serve-config write fails with 500.
+// Every fake of one FakeTailscaled shares a tailnet: FAKE_TAILNET_DEVICES
+// maps each device's name to its state directory, and a node that joins under
+// a name another holds gets it with a `-1` suffix, as the real one does.
+// Every logged event names its `statedir`, which tells the nodes apart.
 // It also stands in for Serve: a plain HTTP listener on a loopback port,
 // written to `--statedir`'s `fake-proxy.json` (`{"port": ...}`), proxies a
-// request to the `Proxy` target of the service whose `<host>:443` matches
+// request to the `Proxy` target of the service, or of the node itself, whose `<host>:443` matches
 // its Host, read from the current serve config, so a target swaps before the
 // write's answer. It names the target it used in `Fake-Serve-Proxy` and
-// answers 502 when no service matches or the target fails.
+// answers 502 when no service matches or the target fails, and 503 to
+// everything while the node's `ShieldsUp` pref is set.
 
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -38,6 +43,7 @@ type Node = {
   hostname: string;
   tags: string[];
   authKey: string;
+  name: string;
 };
 
 const SUFFIX = "fake-tailnet.ts.net";
@@ -63,8 +69,26 @@ const logFile = process.env.FAKE_TAILSCALED_LOG ?? "";
 
 const log = (event: Record<string, unknown>): void => {
   if (logFile !== "") {
-    appendFileSync(logFile, `${JSON.stringify({ ...event, pid: process.pid })}\n`);
+    appendFileSync(logFile, `${JSON.stringify({ ...event, pid: process.pid, statedir: flag("statedir") })}\n`);
   }
+};
+
+const devicesFile = process.env.FAKE_TAILNET_DEVICES ?? "";
+const devices = (): Record<string, string> =>
+  existsSync(devicesFile)
+    ? (JSON.parse(readFileSync(devicesFile, "utf8")) as Record<string, string>)
+    : {};
+/**
+ * The name the tailnet gives a node that asks for `hostname`.
+ */
+const register = (hostname: string): string => {
+  const held = devices();
+  let name = hostname;
+  for (let n = 1; held[name] !== undefined && held[name] !== flag("statedir"); n += 1) {
+    name = `${hostname}-${n}`;
+  }
+  writeFileSync(devicesFile, JSON.stringify({ ...held, [name]: flag("statedir") }));
+  return name;
 };
 
 let node: Node | undefined = existsSync(stateFile)
@@ -91,24 +115,29 @@ const CLOSED: Ports = Object.fromEntries(
 const CLOSED_JSON = JSON.stringify(CLOSED);
 
 /**
- * Splits the closed node ports off a serve config, as `closed`.
+ * Splits the closed node ports off a serve config, as `closed`. A port 443
+ * that serves HTTPS, as an App machine's does, stays in it.
  */
 const compact = (
   full: Record<string, unknown>,
 ): { config: Record<string, unknown>; closed: boolean } => {
   const { TCP, ...config } = full;
   const ports = (TCP ?? {}) as Ports;
+  const own = ports["443"]?.HTTPS === true;
   // Integer keys always stringify in ascending order.
-  return JSON.stringify(ports) === CLOSED_JSON
-    ? { config, closed: true }
-    : { config: full, closed: false };
+  if (JSON.stringify(own ? { ...ports, "443": CLOSED["443"] } : ports) !== CLOSED_JSON) {
+    return { config: full, closed: false };
+  }
+  return { config: own ? { TCP: { "443": ports["443"] }, ...config } : config, closed: true };
 };
 
 /**
  * The node ports the current serve config serves.
  */
 const nodePorts = (): Ports =>
-  serving.closed === true ? CLOSED : ((serving.config.TCP ?? {}) as Ports);
+  serving.closed === true
+    ? { ...CLOSED, ...((serving.config.TCP ?? {}) as Ports) }
+    : ((serving.config.TCP ?? {}) as Ports);
 
 const servingFile = join(flag("statedir"), "fake-serving.json");
 let serving: Serving = existsSync(servingFile)
@@ -144,7 +173,7 @@ const status = (): Record<string, unknown> => ({
     node === undefined
       ? { DNSName: "", HostName: "" }
       : {
-          DNSName: `${node.hostname}.${SUFFIX}.`,
+          DNSName: `${node.name}.${SUFFIX}.`,
           HostName: node.hostname,
           Tags: node.tags,
           CapMap:
@@ -196,22 +225,32 @@ Bun.serve({
     if (request.method === "POST" && path === "/localapi/v0/login-interactive") {
       log({ event: "login-interactive" });
       if (pending?.authKey.startsWith("tskey-auth-")) {
-        node = pending;
+        node = { ...pending, name: register(pending.hostname) };
         writeFileSync(stateFile, JSON.stringify(node));
       }
       return new Response(null, { status: 204 });
     }
     if (request.method === "POST" && path === "/localapi/v0/logout") {
       log({ event: "logout" });
+      const { [node?.name ?? ""]: _, ...rest } = devices();
+      writeFileSync(devicesFile, JSON.stringify(rest));
       node = undefined;
       rmSync(stateFile, { force: true });
       return new Response(null, { status: 204 });
     }
     if (request.method === "GET" && path === "/localapi/v0/serve-config") {
-      const full = serving.closed === true ? { ...serving.config, TCP: CLOSED } : serving.config;
+      if (node === undefined) {
+        // As the real one, which has no serve config without a login.
+        return Response.json(null, { headers: { Etag: etag() } });
+      }
+      const full =
+        serving.closed === true ? { ...serving.config, TCP: nodePorts() } : serving.config;
       return Response.json(full, { headers: { Etag: etag() } });
     }
     if (request.method === "POST" && path === "/localapi/v0/serve-config") {
+      if (node === undefined) {
+        return new Response("netMap is nil", { status: 500 });
+      }
       if (request.headers.get("if-match") !== etag()) {
         return new Response("etag mismatch", { status: 412 });
       }
@@ -219,8 +258,9 @@ Bun.serve({
       if (existsSync(join(flag("statedir"), "fake-serve-config-outage"))) {
         return new Response("fake serve-config outage", { status: 500 });
       }
-      const { config, closed } = compact((await request.json()) as Record<string, unknown>);
-      const incoming = closed ? CLOSED : ((config.TCP ?? {}) as Ports);
+      const full = (await request.json()) as Record<string, unknown>;
+      const { config, closed } = compact(full);
+      const incoming = (full.TCP ?? {}) as Ports;
       const changed = Object.entries(nodePorts()).find(
         ([port, handler]) =>
           incoming[port] !== undefined &&
@@ -237,7 +277,9 @@ Bun.serve({
       serving.config = config;
       serving.closed = closed;
       saveServing();
-      log({ event: "serve-config", config, closed, at: now() });
+      const ports = Object.keys(config.TCP ?? {}).length;
+      const logged = ports > 100 ? { ...config, TCP: `${ports} ports` } : config;
+      log({ event: "serve-config", config: logged, closed, at: now() });
       return new Response(null, { status: 200 });
     }
     if (request.method === "GET" && path === "/localapi/v0/prefs") {
@@ -275,15 +317,17 @@ Bun.serve({
 });
 
 /**
- * The `Proxy` target of the service the serve config serves on `host`'s
+ * What a serve config serves by `<host>:<port>`.
+ */
+type Web = Record<string, { Handlers?: Record<string, { Proxy?: string }> }>;
+
+/**
+ * The `Proxy` target of the service or node the serve config serves on `host`'s
  * port 443.
  */
 const target = (host: string): string | undefined => {
-  const services = (serving.config.Services ?? {}) as Record<
-    string,
-    { Web?: Record<string, { Handlers?: Record<string, { Proxy?: string }> }> }
-  >;
-  return Object.values(services)
+  const services = (serving.config.Services ?? {}) as Record<string, { Web?: Web }>;
+  return [...Object.values(services), serving.config as { Web?: Web }]
     .map((service) => service.Web?.[`${host}:443`]?.Handlers?.["/"]?.Proxy)
     .find((proxy) => proxy !== undefined);
 };
@@ -292,6 +336,9 @@ const proxy = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   async fetch(request) {
+    if (serving.shieldsUp) {
+      return new Response("shields up", { status: 503 });
+    }
     const proxied = target(request.headers.get("host") ?? "");
     if (proxied === undefined) {
       return new Response("no service serves this host", { status: 502 });

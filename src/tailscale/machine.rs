@@ -1,0 +1,534 @@
+//! App machines (ADR 0035): one `tailscaled` for each App whose Registry
+//! record gives it a machine, joined under the name recorded there with an
+//! ephemeral key and the App tags. It serves the App's Primary Worker over
+//! HTTPS 443 from that Worker's own listener, and never advertises or serves
+//! a Tailscale Service. A machine the tailnet gave any other name serves
+//! nothing.
+//!
+//! Every serve config a machine gets closes its other ports, as the shared
+//! node's does (`closed_ports`). While it serves nothing its shields are up
+//! too, which let no connection in.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, bail};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use super::{
+    DRAIN_TIMEOUT, Join, Keeper, Node, ProxyTarget, RECHECK_INTERVAL, Repeats, Served,
+    ServiceState, ServiceView, Tailscaled, machine_config, machine_socket_path, serve_config,
+};
+use crate::public::write_atomic;
+use crate::supervisor::backoff::Backoff;
+
+/// The file in a machine's state directory that lists the ports its serve
+/// config may lead to, which `tailscaled` tells only once it has joined.
+const PORTS_FILE: &str = "organismd-ports.json";
+
+/// Every App that has a machine, by name.
+pub type AppMachines = BTreeMap<String, AppMachine>;
+
+/// An App's machine as the supervisor hands it over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppMachine {
+    /// Its name on the tailnet, as the Registry record holds it.
+    pub name: String,
+    pub target: MachineTarget,
+    /// The App is being deleted: a machine that runs goes on, so the Instance
+    /// finishes the requests it accepted, but none is started.
+    pub draining: bool,
+}
+
+/// What an App's machine serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MachineTarget {
+    /// Whatever it serves now: the App has no Instance yet that says where
+    /// its Primary Worker listens.
+    Unchanged,
+    /// Nothing: the Primary Worker has no address.
+    Nothing,
+    /// The Primary Worker's listener on this loopback port.
+    Listener { port: u16, accept_access_cap: bool },
+}
+
+/// Where an App's machine stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MachineState {
+    /// Not on the tailnet yet, or not yet told what to serve.
+    Joining,
+    /// On the tailnet under its name, with nothing to serve.
+    Joined,
+    /// On the tailnet under its name, serving the Primary Worker.
+    Serving,
+    /// Its latest step failed, and is retried.
+    Error,
+}
+
+/// An App's machine as its view reports it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineView {
+    pub name: String,
+    pub state: MachineState,
+    /// `https://<name>.<MagicDNS suffix>` once a node knows the suffix;
+    /// `null` while the Primary Worker has no address.
+    pub url: Option<String>,
+    /// The tags the tailnet gave it.
+    pub tags: Vec<String>,
+    /// Its running `tailscaled`'s process id.
+    pub pid: Option<u32>,
+    /// How often its `tailscaled` exited on its own and was started again.
+    pub restarts: u32,
+    pub error: Option<String>,
+}
+
+impl MachineView {
+    /// The machine `name` before anything is known of it.
+    pub fn unknown(name: String) -> Self {
+        Self {
+            name,
+            state: MachineState::Joining,
+            url: None,
+            tags: Vec::new(),
+            pid: None,
+            restarts: 0,
+            error: None,
+        }
+    }
+
+    /// The machine as the address of its App's Primary Worker, in the form
+    /// a Worker's Tailscale Service takes there.
+    pub fn as_service(&self) -> ServiceView {
+        ServiceView {
+            service: self.name.clone(),
+            url: self.url.clone(),
+            state: match self.state {
+                MachineState::Joining | MachineState::Joined => ServiceState::Defining,
+                MachineState::Serving => ServiceState::Serving,
+                MachineState::Error => ServiceState::Error,
+            },
+            error: self.error.clone(),
+        }
+    }
+}
+
+/// The machines that run, by App.
+#[derive(Default)]
+pub(super) struct Machines {
+    /// Set once organismd stops or loses the bucket: none starts after it.
+    closed: bool,
+    pub(super) running: BTreeMap<String, Arc<Machine>>,
+}
+
+/// One App's machine.
+pub(super) struct Machine {
+    pub(super) node: Node,
+    /// What to serve; `None` leaves what it serves as it is.
+    target: watch::Sender<Option<Option<ProxyTarget>>>,
+    /// How its last good pass left it, and the tags it had.
+    settled: Mutex<(MachineState, Vec<String>)>,
+}
+
+impl Machine {
+    fn name(&self) -> &str {
+        &self.node.join.hostname
+    }
+
+    fn set_target(&self, target: MachineTarget) {
+        let target = match target {
+            MachineTarget::Unchanged => return,
+            MachineTarget::Nothing => None,
+            MachineTarget::Listener {
+                port,
+                accept_access_cap,
+            } => Some(ProxyTarget {
+                address: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                accept_access_cap,
+            }),
+        };
+        self.target.send_if_modified(|current| {
+            let changed = *current != Some(target);
+            *current = Some(target);
+            changed
+        });
+    }
+
+    /// Records how a pass left the machine, waking status's subscribers.
+    fn settle(&self, state: MachineState, tags: Vec<String>) {
+        let settled = (state, tags);
+        let previous = std::mem::replace(&mut *self.settled.lock().unwrap(), settled.clone());
+        if previous != settled {
+            self.node.notify();
+        }
+        if previous.0 != state && state == MachineState::Serving {
+            println!(
+                "organismd: {}its machine {} is serving",
+                self.node.who,
+                self.name()
+            );
+        }
+    }
+
+    /// Empties the serve config an organismd that didn't stop cleanly, or a
+    /// deleted App of this name, left: its port may be another Worker's by
+    /// now. Nothing once this process knows what the machine serves. Hold
+    /// `writes`.
+    async fn clear_leftover(&self) -> anyhow::Result<()> {
+        if self.node.served.borrow().known {
+            return Ok(());
+        }
+        self.node.serve_nothing().await?;
+        self.node.served.send_replace(Served {
+            known: true,
+            ..Served::default()
+        });
+        self.remember_ports(&BTreeSet::new())
+    }
+
+    /// Records the ports Serve may lead to for the next organismd.
+    fn remember_ports(&self, ports: &BTreeSet<u16>) -> anyhow::Result<()> {
+        let path = self.node.state_dir.join(PORTS_FILE);
+        let ports = json!(ports).to_string();
+        if std::fs::read_to_string(&path).is_ok_and(|recorded| recorded == ports) {
+            return Ok(());
+        }
+        write_atomic(&path, ports.as_bytes())
+    }
+
+    /// The ports an earlier organismd recorded.
+    fn recorded_ports(state_dir: &Path) -> anyhow::Result<Vec<u16>> {
+        let path = state_dir.join(PORTS_FILE);
+        let ports = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        serde_json::from_slice(&ports).with_context(|| format!("parse {}", path.display()))
+    }
+
+    /// Serves `config`, which leads to `port`, or nothing without one. The
+    /// shields are down only while it serves. Only starting or stopping to
+    /// serve changes what port 443 does, which raises them meanwhile: another
+    /// `port` is one write. Hold `writes`.
+    async fn serve(&self, config: Value, port: Option<u16>) -> anyhow::Result<()> {
+        if port.is_none() {
+            self.node.local.set_shields(true).await?;
+        }
+        let current = self.node.close_ports(port.is_some()).await?;
+        let mut possible = self.node.proxied();
+        possible.extend(port);
+        self.remember_ports(&possible)?;
+        let ports = port.map(|port| (self.name().to_string(), port));
+        (self.node)
+            .serve(current, config, ports.into_iter().collect())
+            .await?;
+        self.remember_ports(&self.node.proxied())?;
+        if port.is_some() {
+            self.node.local.set_shields(false).await?;
+        }
+        Ok(())
+    }
+
+    /// One pass: checks that the tailnet gave the machine its own name, then
+    /// serves `target` and nothing else. Returns `false` when it needs to
+    /// join the tailnet again. Under any other name it serves nothing. Hold
+    /// `writes`.
+    async fn pass(&self, target: Option<Option<ProxyTarget>>) -> anyhow::Result<bool> {
+        let node = &self.node;
+        let status = node.local.status().await?;
+        match status.backend_state.as_str() {
+            "Running" => {}
+            "NeedsLogin" | "Stopped" => return Ok(false),
+            other => bail!("tailscaled is {other}"),
+        }
+        // First, whatever the target. Only now does tailscaled show and change
+        // the config its state holds; until now the shields kept it unused.
+        self.clear_leftover().await?;
+        let suffix = status.magic_dns_suffix;
+        if suffix.is_empty() {
+            bail!("the machine has no MagicDNS suffix yet");
+        }
+        node.diagnostics.lock().unwrap().magic_dns_suffix = Some(suffix.clone());
+        let (dns_name, tags) = (status.self_node)
+            .map(|node| (node.dns_name, node.tags.unwrap_or_default()))
+            .unwrap_or_default();
+        let nothing = || serve_config(&BTreeMap::new(), "");
+        let given = dns_name.trim_end_matches('.');
+        if given != format!("{}.{suffix}", self.name()) {
+            self.serve(nothing(), None).await?;
+            bail!(
+                "the tailnet named the machine {given:?}, not {name}, so it serves nothing; another device or Tailscale Service has the name {name}, or this machine was a deleted App's: free the name, then remove this machine from the tailnet, and organismd joins it again",
+                name = self.name()
+            );
+        }
+        let Some(target) = target else {
+            self.settle(MachineState::Joining, tags);
+            return Ok(true);
+        };
+        let config = target.map_or_else(nothing, |proxy| {
+            machine_config(self.name(), &suffix, &proxy)
+        });
+        let port = target.map(|proxy| proxy.address.port());
+        self.serve(config, port).await?;
+        let state = match target {
+            Some(_) => MachineState::Serving,
+            None => MachineState::Joined,
+        };
+        self.settle(state, tags);
+        Ok(true)
+    }
+
+    /// Stops serving, then stops `tailscaled`, keeping the machine's state.
+    pub(super) async fn stop(&self) {
+        let drain = async {
+            if let Err(error) = self.drain().await {
+                eprintln!("organismd: {}{error:#}", self.node.who);
+            }
+        };
+        self.node.stop(drain).await;
+    }
+
+    /// Lets no connection in any more and serves nothing.
+    async fn drain(&self) -> anyhow::Result<()> {
+        // First, so no pass that starts after a running one serves again.
+        self.node.draining.store(true, Ordering::SeqCst);
+        tokio::time::timeout(DRAIN_TIMEOUT, async {
+            let _writing = self.node.writes.lock().await;
+            self.node.local.set_shields(true).await?;
+            // Empty, it serves nothing. Without a login it always reads so,
+            // and can't be written.
+            if self.node.local.serve_config().await?.1 != json!({}) {
+                self.node.serve_nothing().await?;
+            }
+            // Unknown, the config may only be hidden until the next login.
+            if self.node.served.borrow().known {
+                self.remember_ports(&BTreeSet::new())?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {DRAIN_TIMEOUT:?}")))
+        .context("empty its machine's serve config")
+    }
+}
+
+impl Keeper for Machine {
+    /// Raises the shields until the first pass has cleared what an earlier
+    /// organismd left. A config this one wrote may go on.
+    async fn prepare(&self) -> anyhow::Result<()> {
+        let _writing = self.node.writes.lock().await;
+        if self.node.served.borrow().known {
+            return Ok(());
+        }
+        self.node.local.set_shields(true).await
+    }
+
+    /// The first pass closes the ports; until then the shields stay up.
+    async fn joined(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Runs a pass whenever the target changes, retrying a failed one with
+    /// backoff and checking a good one again now and then.
+    async fn keep(&self) {
+        let mut targets = self.target.subscribe();
+        let mut backoff = Backoff::default();
+        let mut repeats = Repeats::default();
+        loop {
+            let passed = {
+                let _writing = self.node.writes.lock().await;
+                if self.node.draining.load(Ordering::SeqCst) {
+                    None
+                } else {
+                    let target = *targets.borrow_and_update();
+                    Some(self.pass(target).await)
+                }
+            };
+            let delay = match passed {
+                // The stop that drained it ends tailscaled.
+                None => return std::future::pending().await,
+                Some(Ok(false)) => return,
+                Some(Ok(true)) => {
+                    backoff = Backoff::default();
+                    repeats = Repeats::default();
+                    self.node.record_error(None);
+                    RECHECK_INTERVAL
+                }
+                Some(Err(error)) => self.node.retry(
+                    &mut backoff,
+                    &mut repeats,
+                    "serve the App on its machine",
+                    &format!("{error:#}"),
+                ),
+            };
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                changed = targets.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The node's own error already says so.
+    fn off_tailnet(&self, _error: &str) {}
+}
+
+impl Tailscaled {
+    /// Sets the Apps with a machine: starts each that doesn't run yet, and
+    /// has each serve its App's Primary Worker. One no longer listed, whose
+    /// App's Instance has stopped, serves nothing until
+    /// [`Self::stop_machine`].
+    pub fn set_machines(&self, apps: AppMachines) {
+        let mut machines = self.machines.lock().unwrap();
+        if machines.closed {
+            return;
+        }
+        for (app, machine) in &machines.running {
+            if !apps.contains_key(app) {
+                machine.set_target(MachineTarget::Nothing);
+            }
+        }
+        for (app, wanted) in apps {
+            if let Some(machine) = machines.running.get(&app) {
+                machine.set_target(wanted.target);
+                continue;
+            }
+            if wanted.draining {
+                continue;
+            }
+            let machine = self.new_machine(&app, wanted.name);
+            machine.set_target(wanted.target);
+            let keeper = machine.clone();
+            let task = tokio::spawn(async move { keeper.node.supervise(&*keeper).await });
+            *machine.node.task.lock().unwrap() = Some(task);
+            machines.running.insert(app, machine);
+        }
+    }
+
+    fn new_machine(&self, app: &str, name: String) -> Arc<Machine> {
+        let state_dir = machine_state_dir(&self.data_dir.join("apps").join(app));
+        // A machine without state never served anything.
+        let known = matches!(state_dir.try_exists(), Ok(false));
+        let left = match known {
+            true => Ok(Vec::new()),
+            false => Machine::recorded_ports(&state_dir),
+        };
+        let unlisted = left.is_err();
+        if let Err(error) = &left {
+            eprintln!(
+                "organismd: App {app}: no App gets a new port until its machine's serve config is emptied, since the ports it may lead to are unknown: {error:#}"
+            );
+        }
+        let doubtful = (left.unwrap_or_default().into_iter())
+            .map(|port| (port, Some(name.clone())))
+            .collect();
+        let node = Node::new(
+            Some(app),
+            Join {
+                hostname: name,
+                tags: self.config.app_tags.clone(),
+                ephemeral: true,
+                port: 0,
+            },
+            state_dir,
+            machine_socket_path(&self.data_dir, app),
+            self.node.api.clone(),
+        );
+        node.served.send_replace(Served {
+            known,
+            doubtful,
+            unlisted,
+            ..Served::default()
+        });
+        if let Some(changed) = self.node.changed.get() {
+            let _ = node.changed.set(changed.clone());
+        }
+        let machine = Machine {
+            node,
+            target: watch::channel(None).0,
+            settled: Mutex::new((MachineState::Joining, Vec::new())),
+        };
+        if known {
+            // So an organismd that finds the state can tell it served nothing.
+            let recorded = (machine.node.create_state_dir())
+                .and_then(|()| machine.remember_ports(&BTreeSet::new()));
+            if let Err(error) = recorded {
+                eprintln!("organismd: {}{error:#}", machine.node.who);
+            }
+        }
+        Arc::new(machine)
+    }
+
+    pub(super) fn machine(&self, app: &str) -> Option<Arc<Machine>> {
+        self.machines.lock().unwrap().running.get(app).cloned()
+    }
+
+    /// Stops the machine of `app`, whose Instance has stopped, keeping its
+    /// state. Nothing starts it again while the App is deleted. One that
+    /// can't be made to serve nothing goes on, holding its ports.
+    pub async fn stop_machine(&self, app: &str) -> anyhow::Result<()> {
+        let Some(machine) = self.machine(app) else {
+            return Ok(());
+        };
+        machine.drain().await?;
+        // Listed until it has stopped, so a fence meanwhile kills it.
+        machine.node.stop(async {}).await;
+        self.machines.lock().unwrap().running.remove(app);
+        Ok(())
+    }
+
+    /// Lets no machine start any more and returns those that run.
+    pub(super) fn close_machines(&self) -> Vec<Arc<Machine>> {
+        let mut machines = self.machines.lock().unwrap();
+        machines.closed = true;
+        machines.running.values().cloned().collect()
+    }
+
+    /// The machine `name` of `app` as the App's view reports it.
+    pub fn machine_view(&self, app: &str, name: &str) -> MachineView {
+        let url = |suffix: Option<String>| {
+            let suffix = suffix
+                .or_else(|| (self.node.diagnostics.lock().unwrap().magic_dns_suffix).clone())?;
+            Some(format!("https://{name}.{suffix}"))
+        };
+        let unknown = MachineView::unknown(name.to_string());
+        let Some(machine) = self.machine(app) else {
+            return MachineView {
+                url: url(None),
+                error: Some("waiting for organismd to restore the App".to_string()),
+                ..unknown
+            };
+        };
+        let (state, tags) = machine.settled.lock().unwrap().clone();
+        let (pid, restarts, error, suffix) = {
+            let node = machine.node.diagnostics.lock().unwrap();
+            let suffix = node.magic_dns_suffix.clone();
+            (node.pid, node.restarts, node.error.clone(), suffix)
+        };
+        MachineView {
+            state: match error {
+                Some(_) => MachineState::Error,
+                None => state,
+            },
+            url: url(suffix),
+            tags,
+            pid,
+            restarts,
+            error,
+            ..unknown
+        }
+    }
+}
+
+/// The directory in `app_dir`, an App's data directory, that holds its
+/// machine's state. No Instance is granted it, and removing an Instance's
+/// directories leaves it.
+pub fn machine_state_dir(app_dir: &Path) -> std::path::PathBuf {
+    app_dir.join("tailscale")
+}

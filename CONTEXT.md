@@ -204,7 +204,7 @@ A single-use, pre-authorized key carrying the node's tags, minted from the Clien
 _Avoid_: join token, login key
 
 **Tailscale Service**:
-The Tailscale Service of one Worker Service, `svc:<script>`. organismd defines each, serves it from the Tailnet node by proxying directly to the App's one Instance (its public port, or with `tailscale.appMachines` on the Worker's own listener), and advertises it, in that order; its comment is organismd's ownership marker naming the Organism and App, and the Worker Service unless its script is the App's name. Its state, kept in memory only, is `defining`, `awaitingApproval` (not yet in the node's `Self.CapMap["service-host"]`), `serving`, `conflict` (a service of its name without organismd's marker) or `error`. Deleting the App deletes all of them; a clean stop only drains them.
+The Tailscale Service of one Worker Service, `svc:<script>`. organismd defines each, serves it from the Tailnet node by proxying directly to the App's one Instance (its public port, or with `tailscale.appMachines` on the Worker's own listener), and advertises it, in that order; the Primary Worker of an App with an App machine has none; its comment is organismd's ownership marker naming the Organism and App, and the Worker Service unless its script is the App's name. Its state, kept in memory only, is `defining`, `awaitingApproval` (not yet in the node's `Self.CapMap["service-host"]`), `serving`, `conflict` (a service of its name without organismd's marker) or `error`. Deleting the App deletes all of them; a clean stop only drains them.
 _Avoid_: Service (bare), VIP service, tailnet App, endpoint
 
 **Worker Service**:

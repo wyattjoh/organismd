@@ -2710,23 +2710,47 @@ fn app_machines(mut config: DaemonConfig) -> DaemonConfig {
     config
 }
 
-/// The loopback port Serve proxies each Service to, by label, in the serve
-/// config the fake in `data` holds.
+/// What stands for the data directory of the `tailscaled` of App `app`'s
+/// machine: its state is in `tailscale` below it, as the shared node's is
+/// below organismd's.
+fn machine_data(data: &Path, app: &str) -> PathBuf {
+    data.join("apps").join(app)
+}
+
+/// The `/` handler Serve has for each name, a Service's label or a
+/// machine's name, in the serve configs of every fake below `data`.
+fn handlers(data: &Path) -> BTreeMap<String, Value> {
+    let apps = std::fs::read_dir(data.join("apps")).into_iter().flatten();
+    let nodes = (apps.map(|app| app.unwrap().path())).chain([data.to_path_buf()]);
+    let mut handlers = BTreeMap::new();
+    for node in nodes {
+        let serving = std::fs::read_to_string(serving_file(&node)).unwrap_or_default();
+        let serving: Value = serde_json::from_str(&serving).unwrap_or_default();
+        let services = serving["config"]["Services"].as_object();
+        let configs =
+            (services.into_iter().flatten().map(|(_, config)| config)).chain([&serving["config"]]);
+        for (host, web) in
+            configs.flat_map(|config| config["Web"].as_object().into_iter().flatten())
+        {
+            let name = host.strip_suffix(&format!(".{SUFFIX}:443")).unwrap();
+            handlers.insert(name.to_string(), web["Handlers"]["/"].clone());
+        }
+    }
+    handlers
+}
+
+/// The loopback port Serve proxies each name in [`handlers`] to.
 fn served_ports(data: &Path) -> BTreeMap<String, u16> {
-    let serving = std::fs::read_to_string(serving_file(data)).unwrap_or_default();
-    let serving: Value = serde_json::from_str(&serving).unwrap_or_default();
-    let services = serving["config"]["Services"].as_object();
-    (services.into_iter().flatten())
-        .map(|(service, config)| {
-            let label = service.strip_prefix("svc:").unwrap().to_string();
-            let web = &config["Web"][format!("{label}.{SUFFIX}:443")];
-            let proxy = web["Handlers"]["/"]["Proxy"].as_str().unwrap();
-            (label, proxy.rsplit_once(':').unwrap().1.parse().unwrap())
+    (handlers(data).into_iter())
+        .map(|(name, handler)| {
+            let proxy = handler["Proxy"].as_str().unwrap();
+            let port = proxy.rsplit_once(':').unwrap().1.parse().unwrap();
+            (name, port)
         })
         .collect()
 }
 
-/// Waits until Serve proxies exactly the Services `labels`, to ports of
+/// Waits until Serve proxies exactly the names `labels`, to ports of
 /// which `holds` is true.
 fn wait_served_ports(
     data: &Path,
@@ -2760,15 +2784,20 @@ fn answer_on(port: u16, host: &str) -> (u16, String) {
 /// Commits App `name` a `worker(script)` with a Service for each of
 /// `scripts`, the first its `defaultScript`, and returns organismd's answer.
 fn commit_scripts(daemon: &Daemon, name: &str, scripts: &[&str]) -> (u16, Value) {
+    commit_in_order(daemon, name, scripts, scripts[0])
+}
+
+/// `commit_scripts` with `default` as the `defaultScript`.
+fn commit_in_order(daemon: &Daemon, name: &str, scripts: &[&str], default: &str) -> (u16, Value) {
     let workers: Vec<Value> = (scripts.iter())
         .map(|script| exposed(&daemon.stage(worker(script)), script, json!({})))
         .collect();
-    let request = json!({ "workers": workers, "defaultScript": scripts[0] });
+    let request = json!({ "workers": workers, "defaultScript": default });
     daemon.request("POST", &format!("/apps/{name}/commit"), Some(request))
 }
 
 #[test]
-fn each_workers_service_leads_to_a_listener_of_its_own() {
+fn each_workers_address_leads_to_a_listener_of_its_own() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let api = FakeTailscaleApi::start();
@@ -2814,7 +2843,11 @@ fn each_workers_service_leads_to_a_listener_of_its_own() {
             answer.contains(&format!("{script} {script}.{SUFFIX}")),
             "{answer}"
         );
-        assert_eq!(through_serve(serve_port(data.path()), script).0, 200);
+        let node = match script {
+            "shop" => machine_data(data.path(), "shop"),
+            _ => data.path().to_path_buf(),
+        };
+        assert_eq!(through_serve(serve_port(&node), script).0, 200);
     }
     // The public port keeps the Router, which picks the Worker by Host.
     for (host, script) in [("cart", "cart"), ("admin", "admin"), ("other", "shop")] {
@@ -2875,9 +2908,10 @@ fn a_gated_worker_keeps_its_gate_at_its_own_listener() {
     running(&daemon, None);
     daemon.create_app("shop");
     let mut gated = exposed(&daemon.stage(worker("admin")), "admin", json!({}));
-    gated["access"] = json!({ "version": 1, "policyCount": 1, "requiresCaps": true,
+    let access = json!({ "version": 1, "policyCount": 1, "requiresCaps": true,
         "digest": "b90ebe90b5390498c3d38554b7e1d795f4467aa75571d7878ae535f3234aeb7e",
         "policy": r#"{"version":1,"policies":[{"include":[{"kind":"everyone"}],"require":[],"exclude":[]}]}"# });
+    gated["access"] = access.clone();
     let open = exposed(&daemon.stage(worker("shop")), "shop", json!({}));
     let request = json!({ "workers": [open, gated], "defaultScript": "shop" });
     let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
@@ -2885,18 +2919,10 @@ fn a_gated_worker_keeps_its_gate_at_its_own_listener() {
 
     // Serve is asked for grant evidence only where it leads to the gate.
     let ports = wait_served_ports(data.path(), &["admin", "shop"], |_| true);
-    let serving: Value =
-        serde_json::from_str(&std::fs::read_to_string(serving_file(data.path())).unwrap()).unwrap();
-    let handler = |label: &str| {
-        serving["config"]["Services"][format!("svc:{label}")]["Web"]
-            [format!("{label}.{SUFFIX}:443")]["Handlers"]["/"]
-            .clone()
-    };
-    assert_eq!(
-        handler("admin")["AcceptAppCaps"],
-        json!(["organism.dev/cap/access"])
-    );
-    assert!(handler("shop").get("AcceptAppCaps").is_none(), "{serving}");
+    let serving = handlers(data.path());
+    let caps = json!(["organism.dev/cap/access"]);
+    assert_eq!(serving["admin"]["AcceptAppCaps"], caps);
+    assert!(serving["shop"].get("AcceptAppCaps").is_none());
 
     let ask = |port: u16, host: &str, headers: &str| {
         let host = format!("Host: {host}.{SUFFIX}\r\nConnection: close\r\n");
@@ -2927,6 +2953,23 @@ fn a_gated_worker_keeps_its_gate_at_its_own_listener() {
     // Through the public port the Router gates it as before.
     let public = port(&daemon, "shop") as u16;
     assert_eq!(ask(public, "admin", "").0, 403);
+
+    // A gated Primary Worker has its machine ask for the evidence, and its
+    // Service beside it doesn't.
+    daemon.create_app("vault");
+    let mut gated = exposed(&daemon.stage(worker("vault")), "vault", json!({}));
+    gated["access"] = access;
+    let open = exposed(&daemon.stage(worker("lobby")), "lobby", json!({}));
+    let request = json!({ "workers": [gated, open], "defaultScript": "vault" });
+    let (status, body) = daemon.request("POST", "/apps/vault/commit", Some(request));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let labels = ["admin", "lobby", "shop", "vault"];
+    let ports = wait_served_ports(data.path(), &labels, |_| true);
+    let serving = handlers(data.path());
+    assert_eq!(serving["vault"]["AcceptAppCaps"], caps);
+    assert!(serving["lobby"].get("AcceptAppCaps").is_none());
+    assert_eq!(ask(ports["vault"], "lobby", "").0, 403);
+    assert_eq!(ask(ports["lobby"], "vault", "").0, 200);
 }
 
 #[test]
@@ -3055,19 +3098,25 @@ fn rolls_that_change_the_addresses_fail_no_request() {
     };
     commit(&["shop", "cart", "admin"]);
     let first = address_blocks(&bucket, "shop");
-    wait_advertised(&fake, &["svc:admin", "svc:cart", "svc:shop"]);
+    wait_advertised(&fake, &["svc:admin", "svc:cart"]);
     wait_served_ports(data.path(), &["admin", "cart", "shop"], |_| true);
-    let serve = serve_port(data.path());
+    let node = machine_data(data.path(), "shop");
+    let (machine, shared) = (serve_port(&node), serve_port(data.path()));
+    let joined = machine_view(&daemon, "shop");
+    let keys = api.keys().len();
     // Holds Serve on the old listeners for a while after the new Instance
-    // serves, which the Roll must wait out.
-    let delay = data.path().join("tailscale/fake-serve-config-delay-ms");
-    std::fs::write(&delay, "1500").unwrap();
+    // serves, which the Roll must wait out: longest on the machine, which
+    // the Roll waits for as it does for the shared node.
+    for (node, delay) in [(node.as_path(), "3000"), (data.path(), "1500")] {
+        let file = node.join("tailscale/fake-serve-config-delay-ms");
+        std::fs::write(file, delay).unwrap();
+    }
 
     let done = AtomicBool::new(false);
     // Every Roll keeps the first two, so none of their requests may fail.
     let answers: Vec<(&str, (u16, String, String))> = thread::scope(|scope| {
-        let requests: Vec<_> = (["shop", "cart"].into_iter())
-            .map(|script| {
+        let requests: Vec<_> = ([("shop", machine), ("cart", shared)].into_iter())
+            .map(|(script, serve)| {
                 let done = &done;
                 scope.spawn(move || {
                     let mut answers = Vec::new();
@@ -3144,6 +3193,26 @@ fn rolls_that_change_the_addresses_fail_no_request() {
         targets.dedup();
         assert_eq!(targets.len(), 4, "one listener per generation: {targets:?}");
     }
+    // A machine that serves lets connections in through every Roll.
+    let shields = machine_events_named(&fake, data.path(), "shop", "shields");
+    assert!(
+        shields.iter().all(|event| event["up"] == false),
+        "{shields:?}"
+    );
+    // Each Roll is one write, which leaves what every port does as it was.
+    let writes = machine_events_named(&fake, data.path(), "shop", "serve-config");
+    assert_eq!(writes.len(), 5, "{writes:?}");
+    let https = json!({ "443": { "HTTPS": true } });
+    for write in &writes {
+        assert_eq!(
+            (&write["config"]["TCP"], &write["closed"]),
+            (&https, &json!(true))
+        );
+    }
+    // The machine itself is the one that joined first.
+    let now = machine_view(&daemon, "shop");
+    assert_eq!((&now["pid"], &now["restarts"]), (&joined["pid"], &json!(0)));
+    assert_eq!(api.keys().len(), keys);
     println!("{} requests, none failed", answers.len());
 }
 
@@ -3289,7 +3358,9 @@ fn a_restart_brings_the_listeners_back_on_their_ports() {
     let squatter = std::net::TcpListener::bind(("127.0.0.1", ports["cart"])).unwrap();
     let daemon = harness.daemon_with(&bucket, config());
     running(&daemon, None);
-    let moved = wait_served_ports(data.path(), &labels, |moved| moved["cart"] != ports["cart"]);
+    let moved = wait_served_ports(data.path(), &labels, |moved| {
+        moved["cart"] != ports["cart"] && moved["shop"] != ports["shop"]
+    });
     let replaced = address_blocks(&bucket, "shop");
     assert_ne!(replaced[0], blocks[0]);
     assert_eq!(replaced[1], blocks[1]);
@@ -3398,15 +3469,18 @@ fn ports_serve_is_slow_to_leave_go_to_nobody_else() {
 
     // Serve takes longer than the Roll waits, and than organismd waits for
     // the write's answer.
-    let delay = data.path().join("tailscale/fake-serve-config-delay-ms");
-    std::fs::write(&delay, "20000").unwrap();
-    let (status, body) = commit_scripts(&daemon, "shop", &["cart", "shop"]);
+    let nodes = [data.path().to_path_buf(), machine_data(data.path(), "shop")];
+    let delays = nodes.map(|node| node.join("tailscale/fake-serve-config-delay-ms"));
+    for delay in &delays {
+        std::fs::write(delay, "20000").unwrap();
+    }
+    let (status, body) = commit_in_order(&daemon, "shop", &["cart", "shop"], "shop");
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     assert_eq!(address_blocks(&bucket, "shop"), blocks[..1]);
     assert_eq!(served_ports(data.path()), old, "Serve still leads there");
 
     // blog can't have the dropped block, nor shop go back to the ports its
-    // two services would now be the other way round on.
+    // two addresses would now be the other way round on.
     let (status, body) = commit_scripts(&daemon, "blog", &["blog"]);
     assert_eq!(status, 409, "{body}");
     assert!(body.to_string().contains("no free port block"), "{body}");
@@ -3415,7 +3489,7 @@ fn ports_serve_is_slow_to_leave_go_to_nobody_else() {
         let error = service(&daemon, "shop")["error"].clone();
         error.as_str().map(str::to_owned)
     });
-    let (status, body) = commit_scripts(&daemon, "shop", &["cart", "shop"]);
+    let (status, body) = commit_in_order(&daemon, "shop", &["cart", "shop"], "shop");
     assert_eq!(status, 409, "{body}");
     let refusal = body["error"].as_str().unwrap();
     assert!(refusal.contains("Serve still leads to"), "{refusal}");
@@ -3424,10 +3498,12 @@ fn ports_serve_is_slow_to_leave_go_to_nobody_else() {
     assert_eq!(served_ports(data.path()), old, "Serve still leads there");
 
     // Once Serve has moved on, both can.
-    std::fs::remove_file(&delay).unwrap();
+    for delay in &delays {
+        std::fs::remove_file(delay).unwrap();
+    }
     for (app, scripts) in [("blog", &["blog"][..]), ("shop", &["cart", "shop"][..])] {
         wait_until("Serve to leave the old ports", 2 * JOIN_TIMEOUT, || {
-            let (status, body) = commit_scripts(&daemon, app, scripts);
+            let (status, body) = commit_in_order(&daemon, app, scripts, app);
             assert!(status == 200 || status == 409, "{body}");
             (status == 200).then_some(())
         });
@@ -3452,7 +3528,18 @@ fn stall_serve(data: &Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn a_commit_after_a_crash_never_takes_ports_serve_leads_to_for_another_worker() {
+fn a_commit_after_a_crash_never_takes_ports_a_service_leads_to_for_another_worker() {
+    a_commit_after_a_crash_takes_no_port_led_to("cart");
+}
+
+#[test]
+fn a_commit_after_a_crash_never_takes_a_port_the_machine_leads_to_for_another_worker() {
+    a_commit_after_a_crash_takes_no_port_led_to("shop");
+}
+
+/// Commits after a crash while Serve is stuck for `stuck` alone: shop, which
+/// its App's machine serves, or cart, a Service of the shared node.
+fn a_commit_after_a_crash_takes_no_port_led_to(stuck: &str) {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let api = FakeTailscaleApi::start();
@@ -3471,9 +3558,12 @@ fn a_commit_after_a_crash_never_takes_ports_serve_leads_to_for_another_worker() 
     let labels = ["cart", "shop"];
     let old = wait_served_ports(data.path(), &labels, |_| true);
 
-    // A Roll Serve never follows, so its services lead to the slot the next
-    // Commit takes.
-    let delay = stall_serve(data.path());
+    // A Roll that Serve never follows for `stuck`, which so leads to the slot
+    // the next Commit takes.
+    let delay = stall_serve(&match stuck {
+        "shop" => machine_data(data.path(), "shop"),
+        _ => data.path().to_path_buf(),
+    });
     let (status, body) = commit_scripts(&daemon, "shop", &["shop", "cart"]);
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     assert_eq!(address_blocks(&bucket, "shop"), blocks);
@@ -3487,7 +3577,7 @@ fn a_commit_after_a_crash_never_takes_ports_serve_leads_to_for_another_worker() 
             let (_, app) = daemon.request("GET", "/apps/shop", None);
             app["instances"][0]["backoff"].is_object().then_some(())
         });
-        let (status, body) = commit_scripts(&daemon, "shop", &["cart", "shop"]);
+        let (status, body) = commit_in_order(&daemon, "shop", &["cart", "shop"], "shop");
         assert!(status == 200 || status == 409, "{body}");
         if status == 409 {
             wait_until("the Instance to restart", RESTART_TIMEOUT, || {
@@ -3499,14 +3589,11 @@ fn a_commit_after_a_crash_never_takes_ports_serve_leads_to_for_another_worker() 
     });
     assert!(committed, "{}", daemon.logs());
 
-    // Serve still leads each service where it did, and nothing there answers
-    // for another Worker.
-    assert_eq!(served_ports(data.path()), old, "Serve still leads there");
-    for script in labels {
-        let address = format!("127.0.0.1:{}", old[script]);
-        if let Ok(answer) = try_http_get(&address, "other.test", "/", Some(JOIN_TIMEOUT)) {
-            assert_eq!(answer.body, format!("{script} other.test"));
-        }
+    // Serve still leads there, and nothing there answers for another Worker.
+    assert_eq!(served_ports(data.path())[stuck], old[stuck]);
+    let address = format!("127.0.0.1:{}", old[stuck]);
+    if let Ok(answer) = try_http_get(&address, "other.test", "/", Some(JOIN_TIMEOUT)) {
+        assert_eq!(answer.body, format!("{stuck} other.test"));
     }
     let replaced = address_blocks(&bucket, "shop");
     assert_ne!(replaced, blocks);
@@ -3547,7 +3634,9 @@ fn rolls_that_keep_each_ports_worker_go_on_while_serve_is_stuck() {
 
     // The second Roll is back in the slot Serve never left, where each
     // Worker has the port it had.
-    let _delay = stall_serve(data.path());
+    for node in [data.path().to_path_buf(), machine_data(data.path(), "shop")] {
+        stall_serve(&node);
+    }
     commit(&["shop", "cart"]);
     commit(&["shop", "cart"]);
     let (_, app) = daemon.request("GET", "/apps/shop", None);
@@ -3558,4 +3647,756 @@ fn rolls_that_keep_each_ports_worker_go_on_while_serve_is_stuck() {
         let answer = answer_on(old[script], "other.test");
         assert_eq!(answer, (200, format!("{script} other.test")));
     }
+}
+
+/// App `name`'s machine as its view reports it.
+fn machine_view(daemon: &Daemon, name: &str) -> Value {
+    app_view(daemon, name)["machine"].clone()
+}
+
+fn app_view(daemon: &Daemon, name: &str) -> Value {
+    let (status, app) = daemon.request("GET", &format!("/apps/{name}"), None);
+    assert_eq!(status, 200, "{app}");
+    app
+}
+
+/// Waits until App `name`'s machine is in `state`, returning its view.
+fn wait_machine(daemon: &Daemon, name: &str, state: &str) -> Value {
+    let what = format!("{name}'s machine to be {state}");
+    wait_until(&what, RESTART_TIMEOUT, || {
+        let machine = machine_view(daemon, name);
+        (machine["state"] == state).then_some(machine)
+    })
+}
+
+/// The events of the `tailscaled` that is App `name`'s machine, oldest
+/// first.
+fn machine_events(fake: &FakeTailscaled, data: &Path, name: &str) -> Vec<Value> {
+    let state_dir = machine_data(data, name).join("tailscale");
+    let mut events = fake.events();
+    events.retain(|event| event["statedir"] == state_dir.display().to_string());
+    events
+}
+
+/// Those of [`machine_events`] called `event`.
+fn machine_events_named(fake: &FakeTailscaled, data: &Path, name: &str, event: &str) -> Vec<Value> {
+    let mut events = machine_events(fake, data, name);
+    events.retain(|logged| logged["event"] == event);
+    events
+}
+
+/// Asserts that shop's machine was only ever told to close its ports.
+fn assert_closed_once(fake: &FakeTailscaled, data: &Path) {
+    let writes = machine_events_named(fake, data, "shop", "serve-config");
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        (&writes[0]["config"], &writes[0]["closed"]),
+        (&json!({}), &json!(true))
+    );
+}
+
+/// Whether App `name`'s machine lets no connection in.
+fn shields_up(data: &Path, name: &str) -> bool {
+    let serving = std::fs::read_to_string(serving_file(&machine_data(data, name))).unwrap();
+    let serving: Value = serde_json::from_str(&serving).unwrap();
+    serving["shieldsUp"] == true
+}
+
+/// The machine App `name`'s Registry record gives it.
+fn recorded_machine(bucket: &TestBucket, name: &str) -> Value {
+    let record = bucket.get(&format!("_organism/apps/{name}.json")).unwrap();
+    let record: Value = serde_json::from_str(&record).unwrap();
+    record["machine"].clone()
+}
+
+#[test]
+fn a_new_app_joins_as_its_own_machine_which_serves_its_primary_worker() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let mut daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    daemon.create_app("shop");
+    assert_eq!(machine_view(&daemon, "shop"), Value::Null);
+    assert_eq!(fake.events_named("spawn").len(), 1);
+
+    // The Commit doesn't wait for the machine, whose join is retried.
+    api.fail_keys(1);
+    let (status, body) = commit_scripts(&daemon, "shop", &["site", "cart"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let machine = wait_machine(&daemon, "shop", "serving");
+    wait_advertised(&fake, &["svc:cart"]);
+    assert!(daemon.logs().contains("App shop: "), "{}", daemon.logs());
+
+    // One single-use, pre-authorized, ephemeral key with the App tags.
+    let keys = api.keys();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert_eq!(
+        keys[1]["capabilities"]["devices"]["create"],
+        json!({
+            "reusable": false,
+            "ephemeral": true,
+            "preauthorized": true,
+            "tags": ["tag:organism-app"],
+        })
+    );
+
+    // Its tailscaled runs as the shared one does, with a state directory and
+    // a socket of its own, and never sees the client secret.
+    let events = machine_events(&fake, data.path(), "shop");
+    let state_dir = data.path().join("apps/shop/tailscale");
+    let args: Vec<&str> = (events[0]["args"].as_array().unwrap().iter())
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    for arg in [
+        "--no-logs-no-support",
+        "--tun=userspace-networking",
+        "--port=0",
+    ] {
+        assert!(args.contains(&arg), "{args:?}");
+    }
+    let socket = (args.iter())
+        .find_map(|arg| arg.strip_prefix("--socket="))
+        .unwrap();
+    assert_eq!(
+        Path::new(socket).parent(),
+        Some(socket_dir(runtime.path()).as_path())
+    );
+    assert_eq!(mode(&socket_dir(runtime.path())), 0o700);
+    assert_eq!(events[0]["home"], state_dir.display().to_string());
+    let env = events[0]["env"].to_string();
+    assert!(!env.contains("ORGANISM_") && !env.contains("AWS_"), "{env}");
+    assert!(!json!(events).to_string().contains(CLIENT_SECRET));
+    let starts = machine_events_named(&fake, data.path(), "shop", "start");
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert_eq!(starts[0]["authKey"], "tskey-auth-fake2-secret");
+    assert_eq!(
+        starts[0]["prefs"],
+        json!({
+            "WantRunning": true,
+            "Hostname": "site",
+            "AdvertiseTags": ["tag:organism-app"],
+            "ShieldsUp": true,
+        })
+    );
+
+    // It serves the Primary Worker over HTTPS 443, and no Service, ever.
+    let ports = wait_served_ports(data.path(), &["cart", "site"], |_| true);
+    let config = |port: u16| {
+        json!({
+            "TCP": { "443": { "HTTPS": true } },
+            "Web": { (format!("site.{SUFFIX}:443")): {
+                "Handlers": { "/": { "Proxy": format!("http://127.0.0.1:{port}") } },
+            } },
+        })
+    };
+    let writes = machine_events_named(&fake, data.path(), "shop", "serve-config");
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    assert_eq!(
+        writes[0]["config"],
+        json!({ "TCP": { "443": { "HTTPS": true } } })
+    );
+    assert_eq!(writes[1]["config"], config(ports["site"]));
+    // With every other port closed, which it lets in only then.
+    assert!(
+        writes.iter().all(|write| write["closed"] == true),
+        "{writes:?}"
+    );
+    let events = machine_events(&fake, data.path(), "shop");
+    let last: Vec<_> = (events.iter().rev().take(2))
+        .map(|event| event["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(last, ["shields", "serve-config"], "{events:?}");
+    assert!(!shields_up(data.path(), "shop"));
+    assert!(machine_events_named(&fake, data.path(), "shop", "advertise").is_empty());
+    assert!(api.service("svc:site").is_none());
+    let node = machine_data(data.path(), "shop");
+    let (status, body, _) = through_serve(serve_port(&node), "site");
+    assert_eq!((status, body), (200, format!("site site.{SUFFIX}")));
+
+    // The record, the App's view, status and organismctl show it.
+    assert_eq!(recorded_machine(&bucket, "shop"), json!({ "name": "site" }));
+    let url = format!("https://site.{SUFFIX}");
+    assert_eq!(
+        machine,
+        json!({
+            "name": "site",
+            "state": "serving",
+            "url": url,
+            "tags": ["tag:organism-app"],
+            "pid": events[0]["pid"],
+            "restarts": 0,
+            "error": null,
+        })
+    );
+    let (_, status) = daemon.request("GET", "/status", None);
+    assert_eq!(status["apps"][0]["machine"], machine);
+    assert_eq!(
+        status["tailscale"]["dnsName"],
+        format!("organism-test.{SUFFIX}")
+    );
+    // The Primary Worker's address is the URL its Service would have.
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    let primary = (app["workers"].as_array().unwrap().iter())
+        .find(|worker| worker["script"] == "site")
+        .unwrap();
+    assert_eq!(primary["service"]["url"], url);
+    assert_eq!(primary["service"]["state"], "serving");
+    let output = daemon.organismctl(&["status"]);
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(printed.contains("MACHINE"), "{printed}");
+    assert!(printed.contains("tag:organism-app"), "{printed}");
+    let output = daemon.organismctl(&["app", "show", "shop"]);
+    let printed = String::from_utf8_lossy(&output.stdout);
+    for shown in ["MACHINE", "MACHINE STATE", "MACHINE TAGS", url.as_str()] {
+        assert!(printed.contains(shown), "{printed}");
+    }
+
+    // A clean stop empties its serve config and stops it.
+    let tailscaled = pid(&machine);
+    daemon.stop();
+    assert!(!process_alive(tailscaled));
+    assert_eq!(served_ports(data.path()), BTreeMap::new());
+}
+
+#[test]
+fn an_app_whose_primary_worker_has_no_address_gets_a_machine_that_serves_nothing() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let jobs = exposed(&daemon.stage(worker("jobs")), "jobs", Value::Null);
+    let cart = exposed(&daemon.stage(worker("cart")), "cart", json!({}));
+    for workers in [json!([jobs, cart]), json!([jobs])] {
+        let request = json!({ "workers": workers, "defaultScript": "jobs" });
+        let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+        let machine = wait_machine(&daemon, "shop", "joined");
+        assert_eq!(machine["name"], "shop");
+        assert_eq!(machine["url"], Value::Null);
+        assert_eq!(machine["error"], Value::Null);
+    }
+    assert_closed_once(&fake, data.path());
+    assert!(machine_events_named(&fake, data.path(), "shop", "advertise").is_empty());
+    assert!(shields_up(data.path(), "shop"));
+}
+
+#[test]
+fn a_machine_given_another_name_serves_nothing_until_it_has_its_own() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    fake.hold_name("shop", true);
+    daemon.create_app("shop");
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop", "cart"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let machine = wait_machine(&daemon, "shop", "error");
+    let error = machine["error"].as_str().unwrap();
+    assert!(error.contains(&format!("shop-1.{SUFFIX}")), "{error}");
+    wait_served_ports(data.path(), &["cart"], |_| true);
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["workers"][0]["service"]["state"], "error", "{app}");
+    assert_closed_once(&fake, data.path());
+    assert!(shields_up(data.path(), "shop"));
+    let output = daemon.organismctl(&["status"]);
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(printed.contains("shop: machine shop: "), "{printed}");
+
+    // With the name free and the machine removed from the tailnet, it joins
+    // again under its own.
+    fake.hold_name("shop", false);
+    let spawn = &machine_events_named(&fake, data.path(), "shop", "spawn")[0];
+    let socket = (spawn["args"].as_array().unwrap().iter())
+        .find_map(|arg| arg.as_str().unwrap().strip_prefix("--socket="))
+        .unwrap();
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    write!(
+        stream,
+        "POST /localapi/v0/logout HTTP/1.1\r\nHost: local-tailscaled.sock\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    // At its next retry, whose backoff has grown meanwhile.
+    wait_until("the machine to have its name", 2 * RESTART_TIMEOUT, || {
+        (machine_view(&daemon, "shop")["state"] == "serving").then_some(())
+    });
+    wait_served_ports(data.path(), &["cart", "shop"], |_| true);
+}
+
+#[test]
+fn machine_names_conflict_with_every_other_name_on_the_tailnet() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = api_tailnet(&fake, &api, runtime.path(), data.path(), true);
+    let daemon = harness.daemon_with(&bucket, app_machines(config));
+    running(&daemon, None);
+    for app in ["shop", "blog", "news"] {
+        daemon.create_app(app);
+    }
+    let (status, body) = commit_scripts(&daemon, "shop", &["site", "cart"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_machine(&daemon, "shop", "serving");
+
+    // Another App takes neither the machine's name nor, for its own machine,
+    // a Service's, an App's, the API Service's or the shared node's.
+    let refused = |(status, body): (u16, Value), why: &str| {
+        assert_eq!(status, 409, "{body}");
+        assert!(body.to_string().contains(why), "{why}: {body}");
+    };
+    refused(
+        commit_scripts(&daemon, "blog", &["blog", "site"]),
+        "App shop's",
+    );
+    refused(commit_scripts(&daemon, "blog", &["site"]), "App shop's");
+    refused(commit_scripts(&daemon, "blog", &["cart"]), "App shop's");
+    refused(commit_scripts(&daemon, "blog", &["news"]), "App news's");
+    refused(
+        commit_scripts(&daemon, "blog", &[API_SERVICE]),
+        "API Service",
+    );
+    refused(
+        commit_scripts(&daemon, "blog", &["organism-test"]),
+        "Tailnet node",
+    );
+    let create = Some(json!({ "name": "site" }));
+    refused(
+        daemon.request("POST", "/apps", create),
+        "the machine of App shop",
+    );
+    // Nor the name of its own App's Service, when it goes by the App's.
+    let jobs = exposed(&daemon.stage(worker("jobs")), "jobs", Value::Null);
+    let blog = exposed(&daemon.stage(worker("blog")), "blog", json!({}));
+    let request = json!({ "workers": [jobs, blog], "defaultScript": "jobs" });
+    refused(
+        daemon.request("POST", "/apps/blog/commit", Some(request)),
+        "another Worker of this App",
+    );
+    assert_eq!(recorded_machine(&bucket, "blog"), Value::Null);
+    assert!(machine_events(&fake, data.path(), "blog").is_empty());
+
+    // A machine keeps its name and the App tags.
+    let site = exposed(&daemon.stage(worker("site")), "site", json!({}));
+    refused(
+        commit_in_order(&daemon, "shop", &["site", "cart"], "cart"),
+        "is named site",
+    );
+    let mut tagged = site.clone();
+    tagged["service"] = json!({ "tags": ["tag:shop"] });
+    let request = json!({ "workers": [tagged], "defaultScript": "site" });
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains("workers[0].service.tags"),
+        "{body}"
+    );
+
+    // The name is free again once the App is gone.
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    let (status, body) = commit_scripts(&daemon, "blog", &["cart"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_machine(&daemon, "blog", "serving");
+}
+
+/// Has App `app`'s stopped machine, named as the App, still serve `port`, as
+/// after an unclean stop.
+fn leave_serving(data: &Path, app: &str, port: u16) {
+    let path = serving_file(&machine_data(data, app));
+    let mut serving: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    serving["config"] = json!({
+        "TCP": { "443": { "HTTPS": true } },
+        "Web": { (format!("{app}.{SUFFIX}:443")): {
+            "Handlers": { "/": { "Proxy": format!("http://127.0.0.1:{port}") } },
+        } },
+    });
+    serving["shieldsUp"] = json!(false);
+    std::fs::write(&path, serving.to_string()).unwrap();
+    let ports = machine_data(data, app).join("tailscale/organismd-ports.json");
+    std::fs::write(ports, json!([port]).to_string()).unwrap();
+}
+
+#[test]
+fn a_machine_lets_nothing_in_until_what_it_served_before_is_cleared() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    // shop's Port block and address block, and one more.
+    let first = harness::free_blocks(3);
+    let config = || {
+        let mut config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        config.port_range = Some((first, first + 11));
+        config
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_machine(&daemon, "shop", "serving");
+    let block = |port: u16| first + (port - first) / 4 * 4;
+    let held = [
+        block(port(&daemon, "shop") as u16),
+        address_blocks(&bucket, "shop")[0],
+    ];
+    let spare = (0..3)
+        .map(|block| first + 4 * block)
+        .find(|block| !held.contains(block))
+        .unwrap();
+    daemon.stop();
+    assert!(shields_up(data.path(), "shop"));
+
+    // An unclean stop left it serving the spare block, and the tailnet has
+    // dropped the device since, so it has to log in, which fails at first.
+    leave_serving(data.path(), "shop", spare);
+    let node = machine_data(data.path(), "shop").join("tailscale/fake-node.json");
+    std::fs::remove_file(node).unwrap();
+    let before = machine_events(&fake, data.path(), "shop").len();
+    api.fail_keys(usize::MAX);
+    let daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    wait_machine(&daemon, "shop", "error");
+    assert!(shields_up(data.path(), "shop"));
+    let create = || daemon.request("POST", "/apps", Some(json!({ "name": "blog" })));
+    let (status, body) = create();
+    assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains("no free port block"), "{body}");
+
+    api.fail_keys(0);
+    wait_until("the machine to serve", 2 * RESTART_TIMEOUT, || {
+        (machine_view(&daemon, "shop")["state"] == "serving").then_some(())
+    });
+    let events = machine_events(&fake, data.path(), "shop").split_off(before);
+    let steps: Vec<_> = (events.iter())
+        .map(|event| event["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "spawn",
+            "shields",
+            "start",
+            "login-interactive",
+            "serve-config",
+            "serve-config",
+            "serve-config",
+            "serve-config",
+            "serve-config",
+            "shields",
+        ]
+    );
+    assert_eq!(events[1]["up"], true);
+    assert_eq!(events[2]["prefs"]["ShieldsUp"], true);
+    // Port 443 stops serving, then answers nothing, before it serves again.
+    assert_eq!(events[4]["config"], json!({ "TCP": "65534 ports" }));
+    assert_eq!(events[5]["config"], json!({}));
+    assert_eq!(events[5]["closed"], true);
+    assert_eq!(events[8]["closed"], true);
+    assert_eq!(events[9]["up"], false);
+    let (status, body) = create();
+    assert_eq!(status, 201, "{body}");
+}
+
+#[test]
+fn no_app_gets_a_new_port_while_a_machine_has_lost_the_list_of_its_own() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = || app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    for app in ["shop", "docs"] {
+        daemon.create_app(app);
+        let (status, body) = commit_scripts(&daemon, app, &[app]);
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+        wait_machine(&daemon, app, "serving");
+    }
+    let docs = address_blocks(&bucket, "docs");
+    let list = machine_data(data.path(), "shop").join("tailscale/organismd-ports.json");
+    let node = machine_data(data.path(), "shop").join("tailscale/fake-node.json");
+    let create = |daemon: &Daemon, name: &str| {
+        daemon.request("POST", "/apps", Some(json!({ "name": name })))
+    };
+
+    for (lost, name) in [(Some("[2000"), "blog"), (None, "wiki")] {
+        let held = port(&daemon, "docs") as u16;
+        daemon.stop();
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "[]");
+        // docs, restored before shop, can't go back to its slot.
+        let squatter = std::net::TcpListener::bind(("127.0.0.1", held)).unwrap();
+        match lost {
+            Some(torn) => std::fs::write(&list, torn).unwrap(),
+            None => std::fs::remove_file(&list).unwrap(),
+        }
+        // It has to log in before it shows what it serves, and can't yet.
+        std::fs::remove_file(&node).unwrap();
+        api.fail_keys(usize::MAX);
+        daemon = harness.daemon_with(&bucket, config());
+        running(&daemon, None);
+        wait_machine(&daemon, "shop", "error");
+        let refused = wait_until("docs to be refused a new block", RESTART_TIMEOUT, || {
+            app_view(&daemon, "docs")["startError"]
+                .as_str()
+                .map(str::to_string)
+        });
+        assert!(
+            refused.contains("whose last ports are unknown"),
+            "{refused}"
+        );
+        drop(squatter);
+        wait_until("docs to start in its slot", RESTART_TIMEOUT, || {
+            let docs = app_view(&daemon, "docs");
+            (docs["startError"].is_null() && docs["instances"][0]["publicPort"] == held)
+                .then_some(())
+        });
+        let (status, body) = create(&daemon, name);
+        assert_eq!(status, 409, "{body}");
+        let refused = body.to_string();
+        assert!(
+            refused.contains("whose last ports are unknown"),
+            "{refused}"
+        );
+        assert!(!refused.contains("shop"), "{refused}");
+
+        // An App that keeps its ports still Rolls, the stuck one too.
+        for app in ["docs", "shop"] {
+            let (status, body) = commit_scripts(&daemon, app, &[app]);
+            assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+        }
+        assert_eq!(address_blocks(&bucket, "docs"), docs);
+
+        api.fail_keys(0);
+        wait_until("the machine to serve", 2 * RESTART_TIMEOUT, || {
+            (machine_view(&daemon, "shop")["state"] == "serving").then_some(())
+        });
+        let (status, body) = create(&daemon, name);
+        assert_eq!(status, 201, "{body}");
+    }
+}
+
+#[test]
+fn a_delete_waits_until_its_machine_serves_nothing() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let tailscaled = pid(&wait_machine(&daemon, "shop", "serving"));
+    let outage = machine_data(data.path(), "shop").join("tailscale/fake-prefs-outage");
+    std::fs::write(&outage, "").unwrap();
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{body}");
+    assert!(body.to_string().contains("serve config"), "{body}");
+    assert!(process_alive(tailscaled));
+
+    std::fs::remove_file(&outage).unwrap();
+    wait_until("the delete to finish", RESTART_TIMEOUT, || {
+        (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(())
+    });
+    assert!(!process_alive(tailscaled));
+    assert!(shields_up(data.path(), "shop"));
+    assert_eq!(served_ports(data.path()), BTreeMap::new());
+}
+
+#[test]
+fn a_machine_outlives_crashes_restarts_and_the_setting() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let off = || tailnet(&fake, &api, runtime.path(), data.path());
+    let mut daemon = harness.daemon_with(&bucket, app_machines(off()));
+    let shared = pid(&running(&daemon, None));
+    for app in ["shop", "blog"] {
+        daemon.create_app(app);
+        let (status, body) = commit_scripts(&daemon, app, &[app]);
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+        wait_machine(&daemon, app, "serving");
+    }
+    let labels = ["blog", "shop"];
+    let ports = wait_served_ports(data.path(), &labels, |_| true);
+    let blog = machine_view(&daemon, "blog");
+    let instance = instance_pid(&daemon, "shop");
+
+    // One App's tailscaled crashing leaves everything else alone.
+    let killed = pid(&machine_view(&daemon, "shop"));
+    signal(killed, libc::SIGKILL);
+    wait_until("the machine to start again", RESTART_TIMEOUT, || {
+        let machine = machine_view(&daemon, "shop");
+        (machine["restarts"] == 1 && machine["state"] == "serving").then_some(())
+    });
+    assert_ne!(pid(&machine_view(&daemon, "shop")), killed);
+    assert_eq!(machine_view(&daemon, "blog"), blog);
+    assert_eq!(pid(&running(&daemon, None)), shared);
+    assert_eq!(instance_pid(&daemon, "shop"), instance);
+    assert_eq!(served_ports(data.path()), ports);
+
+    // A restarted organismd brings each back as the same node, without a
+    // key, though the setting is off by then: the record decides. What an
+    // unclean stop left its machine serving goes before it serves again.
+    daemon.stop();
+    leave_serving(data.path(), "shop", 1);
+    let writes = || machine_events_named(&fake, data.path(), "shop", "serve-config");
+    let before = writes().len();
+    let daemon = harness.daemon_with(&bucket, off());
+    running(&daemon, None);
+    for app in labels {
+        assert_eq!(wait_machine(&daemon, app, "serving")["name"], app);
+    }
+    assert_eq!(wait_served_ports(data.path(), &labels, |_| true), ports);
+    assert_eq!(writes()[before]["config"], json!({ "TCP": "65534 ports" }));
+    assert_eq!(writes()[before + 1]["config"], json!({}));
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop", "cart"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let labels = ["blog", "cart", "shop"];
+    let moved = wait_served_ports(data.path(), &labels, |moved| moved["shop"] != ports["shop"]);
+    for script in ["shop", "cart"] {
+        let answer = answer_on(moved[script], "other.test");
+        assert_eq!(answer, (200, format!("{script} other.test")));
+    }
+    assert_eq!(recorded_machine(&bucket, "shop"), json!({ "name": "shop" }));
+    assert_eq!(api.keys().len(), 3);
+    for app in ["shop", "blog"] {
+        let starts = machine_events_named(&fake, data.path(), app, "start");
+        assert_eq!(starts.len(), 1, "{starts:?}");
+    }
+
+    // An App first Committed with the setting off gets a Service.
+    deploy(&daemon, "news");
+    wait_advertised(&fake, &["svc:cart", "svc:news"]);
+    assert_eq!(recorded_machine(&bucket, "news"), Value::Null);
+}
+
+#[test]
+fn losing_the_lease_kills_every_machine() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            lease_ttl_seconds: Some(LEASE_TTL.as_secs()),
+            ..app_machines(tailnet(&fake, &api, runtime.path(), data.path()))
+        },
+    );
+    let mut tailscaleds = vec![pid(&running(&daemon, None))];
+    for app in ["shop", "blog"] {
+        daemon.create_app(app);
+        let (status, body) = commit_scripts(&daemon, app, &[app]);
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+        tailscaleds.push(pid(&wait_machine(&daemon, app, "serving")));
+    }
+    bucket.put(
+        "_organism/lease.json",
+        r#"{"holder":"another daemon","expiresAt":99999999999999}"#,
+    );
+    assert!(!daemon.wait(LEASE_TTL).success());
+    for tailscaled in tailscaleds {
+        assert!(!process_alive(tailscaled), "{tailscaled} survived");
+    }
+    // Killed as they were, serving.
+    let served = served_ports(data.path());
+    assert!(served.keys().eq(["blog", "shop"]), "{served:?}");
+}
+
+#[test]
+fn a_delete_and_a_clean_stop_drain_the_instance_before_its_machine() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let proxy = harness.proxy();
+    let config = DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        ..app_machines(tailnet(&fake, &api, runtime.path(), data.path()))
+    };
+    let mut daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    let mut tailscaleds = Vec::new();
+    for app in ["shop", "blog"] {
+        daemon.create_app(app);
+        commit_served(&daemon, app, gated_worker());
+        tailscaleds.push(pid(&wait_machine(&daemon, app, "serving")));
+    }
+    let drained = |app: &str, (status, body, answered): (u16, String, f64)| {
+        assert_eq!((status, body.as_str()), (200, "finished"));
+        let writes = machine_events_named(&fake, data.path(), app, "serve-config");
+        let last = writes.last().unwrap();
+        assert_eq!(
+            (&last["config"], &last["closed"]),
+            (&json!({}), &json!(true))
+        );
+        assert!(answered < last["at"].as_f64().unwrap(), "{writes:?}");
+    };
+
+    proxy.hold_matching("_organism/apps/shop.json");
+    let answer = thread::scope(|scope| {
+        let delete = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
+        wait_until(
+            "the delete's Registry write to be held",
+            JOIN_TIMEOUT,
+            || proxy.holding().then_some(()),
+        );
+        let request = request_in_flight(&daemon, "shop");
+        proxy.forward_held();
+        let (status, body) = delete.join().unwrap();
+        assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+        request.join().unwrap()
+    });
+    drained("shop", answer);
+    assert!(!process_alive(tailscaleds[0]));
+    // The machine's state is all the delete leaves on disk.
+    let left: Vec<_> = (std::fs::read_dir(machine_data(data.path(), "shop")).unwrap())
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["tailscale"]);
+    assert_eq!(recorded_machine(&bucket, "shop"), Value::Null);
+    assert_eq!(wait_machine(&daemon, "blog", "serving")["restarts"], 0);
+
+    let request = request_in_flight(&daemon, "blog");
+    daemon.stop();
+    drained("blog", request.join().unwrap());
+    assert!(!process_alive(tailscaleds[1]));
 }

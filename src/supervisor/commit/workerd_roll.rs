@@ -106,6 +106,9 @@ impl Supervisor {
             next.app.tailscale = None;
             next.app.public = None;
             next.app.worker_services.clear();
+            // An App already Committed keeps its Services.
+            let first = fallback.deployed.is_none() && fallback.version.is_none();
+            next.machine = self.commit_machine(name, fallback.machine.as_ref(), first, &commit)?;
         }
         if fallback.deployed.is_some() {
             next.generation = fallback.generation.checked_add(1).ok_or_else(|| {
@@ -148,7 +151,7 @@ impl Supervisor {
             ),
             RollChange::Settings(_) => (None, None),
         };
-        self.reserve_exposure(name, &commit)?;
+        self.reserve_exposure(name, &commit, next.machine.as_ref())?;
         let candidate_generation = next.generation;
         let mut acknowledged = false;
         let mut staged = None;
@@ -307,6 +310,7 @@ impl Supervisor {
                 entry.port = record.port;
                 entry.address_blocks.clone_from(&record.address_blocks);
                 entry.outbound_filter = record.outbound_filter;
+                entry.machine.clone_from(&record.machine);
                 entry.generation = record.generation;
                 entry.version.clone_from(&record.version);
                 entry.artifact.clone_from(&record.artifact);
@@ -329,7 +333,7 @@ impl Supervisor {
                 } else if let Some(tailscale) = &self.tailscale {
                     // Nothing to wait for, but a pass still running may yet
                     // lead Serve to its ports.
-                    tailscale.unserved(old.port, &old.addresses, Duration::ZERO).await;
+                    tailscale.unserved(name, old.port, &old.addresses, Duration::ZERO).await;
                 }
                 old.stop().await;
                 instance.inherit_leases(old);
@@ -409,8 +413,8 @@ impl Supervisor {
             .map_err(|error| Error::Conflict(format!("App {}: {error}", app.name)))
     }
 
-    /// Waits until no Service leads to any port of `old`, and no public
-    /// route to its public one.
+    /// Waits until neither a Service nor the App's machine leads to any port
+    /// of `old`, and no public route to its public one.
     async fn await_workerd_ingress(&self, name: &str, old: &WorkerdInstance) {
         const SWAP_TIMEOUT: Duration = Duration::from_secs(10);
         let ports = old.ingress_ports();
@@ -420,7 +424,7 @@ impl Supervisor {
             _ = async {
                 let (tailscale, public) = tokio::join!(
                     async { match &self.tailscale {
-                        Some(tailscale) => tailscale.unserved(old.port, &old.addresses, SWAP_TIMEOUT).await,
+                        Some(tailscale) => tailscale.unserved(name, old.port, &old.addresses, SWAP_TIMEOUT).await,
                         None => true,
                     } },
                     async { match &self.public {

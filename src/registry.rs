@@ -185,6 +185,10 @@ pub struct Record {
     /// 0035), as its last Commit left it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outbound_filter: bool,
+    /// The App's machine on the tailnet (ADR 0035), from its first Commit
+    /// until its delete; absent for an App whose Workers all have Services.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<Machine>,
     /// A tombstone: the App's delete began, so a restarted daemon finishes
     /// it instead of starting the App's Instances against a half-deleted Prefix.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -203,6 +207,14 @@ pub struct Record {
     /// never stored.
     #[serde(skip)]
     pub stored: Option<UpdateVersion>,
+}
+
+/// An App's machine, as its record holds it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Machine {
+    /// Its name on the tailnet.
+    pub name: String,
 }
 
 /// What one Commit deployed: its Workers in deploy order, a router last,
@@ -226,6 +238,13 @@ pub struct Deployed {
 }
 
 impl Deployed {
+    /// The Primary Worker's script, when that Worker has an address of its
+    /// own on the tailnet.
+    pub fn primary_address(&self) -> Option<&str> {
+        self.addresses()
+            .find(|script| Some(*script) == self.default_script.as_deref())
+    }
+
     /// The script of each Worker with an address of its own on the tailnet,
     /// in the Commit's Worker order, which numbers the addresses. None for a
     /// legacy record, whose Services belong to the App.
