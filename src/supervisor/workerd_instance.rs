@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::{BackoffView, Deletion, Entry, InstanceHealth, InstanceView, Supervisor};
+use crate::metrics::{Metrics, Source};
 use crate::workerd::cgroup::CgroupStats;
 use crate::workerd::launcher::{CredentialsFile, Instance, ready};
 
@@ -81,7 +82,7 @@ impl Supervisor {
         mut instance: Instance,
         port: u16,
         ceiling_mb: u64,
-        version: String,
+        source: Source,
         restarts: u32,
         tracked: watch::Receiver<()>,
     ) -> WorkerdInstance {
@@ -105,7 +106,7 @@ impl Supervisor {
             exit,
             cgroup: instance.cgroup().map(|group| group.path().to_path_buf()),
             ceiling_mb,
-            version,
+            version: source.version.clone(),
             sampled: Arc::default(),
         };
         tokio::spawn(sample(
@@ -113,7 +114,12 @@ impl Supervisor {
             handle.sampled.clone(),
             handle.published.clone(),
             instance.cluster_addr(),
-            handle.cgroup.clone(),
+            (
+                handle.cgroup.clone(),
+                self.metrics.clone(),
+                source,
+                ceiling_mb,
+            ),
             handle.exit.clone(),
             (self.unready_restart, handle.unready.clone()),
         ));
@@ -351,6 +357,7 @@ impl WorkerdInstance {
 
 /// Probes the Instance's `GET /ready` every second and its cgroup CPU time
 /// every five, until it exits. A change in readiness wakes the status feed.
+/// Each CPU sample is kept in `metrics` with the memory the cgroup takes then.
 /// A published Instance that fails every probe for `unready_after` is
 /// hung: cancel `unready` so its owner kills it and supervision restarts it.
 async fn sample(
@@ -358,7 +365,7 @@ async fn sample(
     sampled: Arc<Sampled>,
     published: Arc<AtomicBool>,
     cluster: SocketAddr,
-    cgroup: Option<PathBuf>,
+    (cgroup, metrics, source, ceiling_mb): (Option<PathBuf>, Metrics, Source, u64),
     mut exit: watch::Receiver<Option<InstanceExit>>,
     (unready_after, unready): (Duration, CancellationToken),
 ) {
@@ -401,8 +408,12 @@ async fn sample(
                     && elapsed > 0.0
                 {
                     let percent = usec.saturating_sub(before) as f64 / elapsed * 100.0;
-                    sampled.cpu_milli_percent.store((percent * 1000.0) as u64, Ordering::Release);
+                    let milli = (percent * 1000.0) as u64;
+                    sampled.cpu_milli_percent.store(milli, Ordering::Release);
                     sampled.cpu_sampled.store(true, Ordering::Release);
+                    if let Some(memory) = cgroup.as_deref().and_then(CgroupStats::memory_current) {
+                        metrics.sample(&source, ceiling_mb, milli, memory);
+                    }
                 }
                 last = Some((at, usec));
             }

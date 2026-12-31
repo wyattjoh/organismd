@@ -226,6 +226,15 @@ impl CgroupStats {
             .ok()
     }
 
+    /// The memory the cgroup takes now, in bytes.
+    pub fn memory_current(path: &Path) -> Option<u64> {
+        fs::read_to_string(path.join("memory.current"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
     pub fn read(path: &Path) -> Self {
         let read_number = |name| {
             fs::read_to_string(path.join(name))

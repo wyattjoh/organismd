@@ -5,7 +5,7 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{Daemon, Harness, greeter, now_ms, wait_until};
+use harness::{Daemon, DaemonConfig, Harness, greeter, now_ms, wait_until};
 use serde_json::{Value, json};
 
 #[test]
@@ -129,6 +129,83 @@ fn an_app_can_turn_recording_off_and_on() {
     assert_eq!(metrics(&daemon)["recording"], true);
     assert_eq!(daemon.app_get("shop", "/").0, 200);
     wait_counted(&daemon, 1);
+}
+
+/// Without a cgroup nothing is sampled: no entry, rather than zeros.
+#[test]
+fn an_instance_without_a_cgroup_has_no_entry() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            limits_mode: Some("none".into()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
+    // Past the sampler's first 5 s window.
+    std::thread::sleep(Duration::from_secs(7));
+    let (status, body) = daemon.request("GET", "/apps/shop/metrics", None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["instances"], json!([]), "{body}");
+}
+
+/// Needs a delegated cgroup v2 subtree, so it runs only where an operator
+/// provides one (`ORGANISM_TEST_CGROUP=1`).
+#[test]
+fn an_instances_cpu_and_memory_are_kept_by_the_minute() {
+    if std::env::var("ORGANISM_TEST_CGROUP").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: set ORGANISM_TEST_CGROUP=1 with a delegated cgroup v2 subtree");
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            limits_mode: Some("cgroup".into()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    // Holds 64 MiB and burns CPU for a moment on every request.
+    // The clock stands still while a Worker computes, so it counts to burn.
+    let version = daemon.commit_artifact(
+        "shop",
+        json!({
+            "module": {
+                "name": "worker.js",
+                "content": r#"
+                    let held;
+                    export default { fetch() {
+                        held ??= new Uint8Array(64 * 1024 * 1024).fill(1);
+                        for (let i = 0; i < 1e8; i++) held[i % 4096]++;
+                        return new Response("ok");
+                    } };
+                "#,
+            },
+            "config": { "compatibility_date": "2026-09-01" },
+        }),
+    );
+
+    let instances = wait_until("a busy sample", Duration::from_secs(40), || {
+        assert_eq!(daemon.app_get("shop", "/").0, 200);
+        let (status, body) = daemon.request("GET", "/apps/shop/metrics", None);
+        assert_eq!(status, 200, "{body}");
+        let instances = body["instances"].as_array().unwrap().clone();
+        let busy = instances.iter().any(|instance| {
+            (instance["points"].as_array().unwrap().iter()).any(|point| {
+                point["cpu"]["max"].as_f64().unwrap() > 10.0
+                    && point["memory"]["max"].as_u64().unwrap() > 64 * 1024 * 1024
+            })
+        });
+        busy.then_some(instances)
+    });
+    assert_eq!(instances.len(), 1, "{instances:?}");
+    assert_eq!(instances[0]["version"], version.as_str(), "{instances:?}");
+    assert_eq!(instances[0]["ceilingMb"], Harness::memory_budget_mb());
 }
 
 /// The whole way: workerd's export, the Instance's receiver, the counts and

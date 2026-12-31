@@ -216,7 +216,7 @@ impl Supervisor {
             candidate.instance,
             candidate.port,
             candidate.ceiling_mb,
-            candidate.version.clone(),
+            candidate.sampled_as,
             restarts,
             tracked.clone(),
         ));
