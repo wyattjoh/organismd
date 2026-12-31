@@ -137,6 +137,11 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
             let secret = tailscale::secret_from_env()?;
             tailscale::check_version()?;
             let socket = tailscale::socket_path(&config.data_dir)?;
+            let socket_dir = tailscale::socket_dir(&config.data_dir);
+            tailscale::ensure_socket_dir(&socket_dir)?;
+            if let Some((sandbox, _)) = &sandbox {
+                sandbox.check_private("the tailscaled socket directory", &socket_dir)?;
+            }
             Some(Arc::new(Tailscaled::new(
                 settings.clone(),
                 &config.data_dir,
@@ -554,7 +559,7 @@ fn bind_socket(path: &Path) -> anyhow::Result<UnixListener> {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    ensure_private_dir(dir)?;
+    ensure_private_dir("the API socket directory", dir)?;
     if path.exists() {
         if std::os::unix::net::UnixStream::connect(path).is_ok() {
             bail!("another organismd is already serving on {}", path.display());
@@ -570,11 +575,11 @@ fn bind_socket(path: &Path) -> anyhow::Result<UnixListener> {
     Ok(listener)
 }
 
-/// Anyone who can write the socket's directory can swap the socket for their
-/// own, so it must be a directory only this user controls. Missing
-/// directories are created with mode 0700; an existing one must already be
-/// owned by this user and closed to everyone else.
-fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
+/// Anyone who can write a socket's directory can swap the socket for their
+/// own, so `dir`, which `what` names, must be a directory only this user
+/// controls. Missing directories are created with mode 0700; an existing one
+/// must already be owned by this user and closed to everyone else.
+pub(crate) fn ensure_private_dir(what: &str, dir: &Path) -> anyhow::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -584,18 +589,12 @@ fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
         std::fs::symlink_metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
     let mode = metadata.mode() & 0o777;
     if !metadata.is_dir() {
-        bail!(
-            "refusing the API socket directory {}: it is not a directory",
-            dir.display()
-        );
+        bail!("refusing {what} {}: it is not a directory", dir.display());
     }
-    check_owned_by_us(
-        &metadata,
-        &format!("the API socket directory {}", dir.display()),
-    )?;
-    if mode & 0o077 != 0 {
+    check_owned_by_us(&metadata, &format!("{what} {}", dir.display()))?;
+    if mode != 0o700 {
         bail!(
-            "refusing the API socket directory {}: its mode is {mode:04o}, but it must be private to its owner (0700)",
+            "refusing {what} {}: its mode is {mode:04o}, but it must be private to its owner (0700)",
             dir.display()
         );
     }
