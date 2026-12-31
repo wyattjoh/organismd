@@ -141,11 +141,12 @@ impl Supervisor {
         // One that already died may still hold its databases' leases.
         let needs_handoff = old.is_some() && !migrations.is_empty();
         let mut leases_lapse = None;
-        let repeat = match &change {
-            RollChange::Commit(secrets, _) => {
-                Some(self.deploy_repeat(&fallback, &next.app, &commit, secrets))
-            }
-            RollChange::Settings(_) => None,
+        let (repeat, source) = match &change {
+            RollChange::Commit(secrets, source) => (
+                Some(self.deploy_repeat(&fallback, &next.app, &commit, secrets)),
+                source.clone(),
+            ),
+            RollChange::Settings(_) => (None, None),
         };
         self.reserve_exposure(name, &commit)?;
         let candidate_generation = next.generation;
@@ -157,10 +158,8 @@ impl Supervisor {
                 entry.logs.set_scripts(deployed_scripts(entry.deployed.iter().chain([&commit])));
             })?;
             let restored_secrets;
-            let mut source = None;
             let secrets = match change {
-                RollChange::Commit(secrets, from) => {
-                    source = from;
+                RollChange::Commit(secrets, _) => {
                     staged = self.stage_workerd_secrets(&fallback, secrets).await?;
                     secrets
                 }

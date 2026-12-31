@@ -9,7 +9,7 @@ Organism keeps its durable state in one S3-compatible bucket. If the host is los
 | Location | Contents |
 | --- | --- |
 | `<app>/` | The app's own data: Durable Objects, KV, D1, R2, queues and workflows |
-| `_organism/` | Organism's records: app settings and current commits, built code and static assets, encrypted secrets, Alchemy state, API token hashes and leases |
+| `_organism/` | Organism's records: app settings, current commits and deploy history, built code and static assets, encrypted secrets, Alchemy state, API token hashes and leases |
 
 <!-- agents -->
 If you give each app its own bucket, the app's data is in that bucket and the `_organism/` records stay in the main one.

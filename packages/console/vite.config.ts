@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import { defineConfig, type Plugin } from "vite";
 import { WebSocketServer } from "ws";
 import { publicAppWorkers, publicStatus, snapshotFrame } from "./src/api.ts";
-import { publicDeploys, type Deploys } from "./src/deploys.ts";
+import { publicDeploys } from "./src/deploys.ts";
 import {
   fixtureCommittedWorkers,
   fixtureDeploys,
@@ -12,7 +12,7 @@ import {
   fixtureNextDeploy,
   fixtureStatus,
 } from "./src/fixture.ts";
-import type { LogTarget } from "./src/feed.ts";
+import { deploysFrame, type LogTarget } from "./src/feed.ts";
 import { decodeSubscribe, decodeWatchDeploys, shownFor, type Snapshot } from "./src/messages.ts";
 import { appHealth } from "./src/status.ts";
 
@@ -87,12 +87,9 @@ const fixtureFeed = (): Plugin => ({
       });
     };
     const deploys = (app: string, raw: unknown) =>
-      JSON.stringify({
-        type: "deploys",
-        app,
-        state: raw === undefined ? "unsupported" : "ready",
-        deploys: raw === undefined ? [] : Effect.runSync(publicDeploys(app, raw)),
-      } satisfies Deploys);
+      raw === undefined
+        ? deploysFrame(app, "unsupported")
+        : deploysFrame(app, "ready", Effect.runSync(publicDeploys(app, raw)));
     // The timer each socket's next sample deploy waits on.
     const arriving = new Map<import("ws").WebSocket, ReturnType<typeof setTimeout>>();
     const watch = (socket: import("ws").WebSocket, app: string | null) => {

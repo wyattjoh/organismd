@@ -37,6 +37,14 @@ pub(super) enum Repeat {
     Secrets(JoinHandle<bool>),
 }
 
+/// Why an entry is written.
+enum Cause {
+    /// A Commit, over what it replaced.
+    Commit { before: Option<Artifacts> },
+    /// A restart, in case the Commit it found has no entry.
+    Recovery,
+}
+
 enum Pending {
     Commit {
         deploy: Box<Deploy>,
@@ -127,7 +135,7 @@ async fn drain(track: &Track, writer: &Writer) {
             };
             pending
         };
-        let (deploy, before) = match pending {
+        let (deploy, cause) = match pending {
             Pending::Commit {
                 deploy,
                 before,
@@ -141,12 +149,12 @@ async fn drain(track: &Track, writer: &Writer) {
                 if repeated {
                     continue;
                 }
-                (deploy, Some(before))
+                (deploy, Cause::Commit { before })
             }
-            Pending::Recovery(deploy) => (deploy, None),
+            Pending::Recovery(deploy) => (deploy, Cause::Recovery),
         };
         loop {
-            let attempt = attempt(writer, &deploy, before.as_ref());
+            let attempt = attempt(writer, &deploy, &cause);
             let failure = match tokio::time::timeout(ATTEMPT_TIMEOUT, attempt).await {
                 Ok(Ok(newest)) => {
                     let mut written = track.written.lock().unwrap();
@@ -193,14 +201,9 @@ enum Failure {
     Store(anyhow::Error),
 }
 
-/// Reads the history, adds `deploy` and writes it back if it changed. A
-/// Commit comes with `before`, a recovery without. The newest generation the
-/// history then holds.
-async fn attempt(
-    writer: &Writer,
-    deploy: &Deploy,
-    before: Option<&Option<Artifacts>>,
-) -> Result<Option<u64>, Failure> {
+/// Reads the history, adds `deploy` as its `cause` has it and writes it back if
+/// it changed. The newest generation the history then holds.
+async fn attempt(writer: &Writer, deploy: &Deploy, cause: &Cause) -> Result<Option<u64>, Failure> {
     let path = deploys::path(&writer.app);
     let stored = writer
         .bucket
@@ -219,9 +222,9 @@ async fn attempt(
         }
         None => (Document::new(writer.created), PutMode::Create),
     };
-    let added = match before {
-        Some(before) => document.add(deploy.clone(), before.as_ref()),
-        None => document.recover(deploy.clone()),
+    let added = match cause {
+        Cause::Commit { before } => document.add(deploy.clone(), before.as_ref()),
+        Cause::Recovery => document.recover(deploy.clone()),
     };
     if added {
         writer

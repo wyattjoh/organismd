@@ -67,10 +67,10 @@ export const createConnection = (open: () => WebSocket) => {
     target.send(JSON.stringify(subscription));
   };
 
-  let wanted: string | undefined;
+  let followedDeploys: string | undefined;
   const watchDeploys = (target: WebSocket) => {
     if (target.readyState !== WebSocket.OPEN) return;
-    const watch: WatchDeploys = { type: "deploys", app: wanted ?? null };
+    const watch: WatchDeploys = { type: "deploys", app: followedDeploys ?? null };
     target.send(JSON.stringify(watch));
   };
 
@@ -111,7 +111,7 @@ export const createConnection = (open: () => WebSocket) => {
     current.onopen = () => {
       if (socket !== current) return;
       if (followed !== undefined) subscribeLogs(current);
-      if (wanted !== undefined) watchDeploys(current);
+      if (followedDeploys !== undefined) watchDeploys(current);
     };
     current.onmessage = (event) => {
       if (socket !== current) return;
@@ -124,7 +124,7 @@ export const createConnection = (open: () => WebSocket) => {
         }
         if (message.type === "deploys") {
           const { app, state: read, deploys } = message;
-          if (app !== wanted) return;
+          if (app !== followedDeploys) return;
           update({ ...state, deploys: { app, state: read, deploys } });
           return;
         }
@@ -190,14 +190,14 @@ export const createConnection = (open: () => WebSocket) => {
      * function stops, unless another App is followed by then.
      */
     followDeploys(app: string) {
-      if (wanted !== app) {
-        wanted = app;
+      if (followedDeploys !== app) {
+        followedDeploys = app;
         update({ ...state, deploys: undefined });
         if (socket !== undefined) watchDeploys(socket);
       }
       return () => {
-        if (wanted !== app) return;
-        wanted = undefined;
+        if (followedDeploys !== app) return;
+        followedDeploys = undefined;
         update({ ...state, deploys: undefined });
         if (socket !== undefined) watchDeploys(socket);
       };

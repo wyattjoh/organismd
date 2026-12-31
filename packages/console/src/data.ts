@@ -154,11 +154,10 @@ export class Live extends Context.Service<
           Stream.unwrap(Effect.as(followDeploys(app), states)).pipe(
             Stream.map(({ deploys }) => deploys),
             Stream.changesWith((a, b) => a === b),
-            Stream.filter((history) => history !== undefined && history.app === app),
-            Stream.map((history) => ({
-              state: history!.state,
-              deploys: history!.deploys,
-            })),
+            Stream.filter(
+              (history): history is NonNullable<typeof history> => history?.app === app,
+            ),
+            Stream.map(({ state, deploys }) => ({ state, deploys })),
           ),
       }),
     );

@@ -316,12 +316,14 @@ fn a_deploy_lost_with_organismd_is_recovered() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
-    let short = |endpoint: Option<String>| DaemonConfig {
-        endpoint,
-        lease_ttl_seconds: Some(LEASE_TTL_SECONDS),
-        ..DaemonConfig::default()
-    };
-    let mut daemon = harness.daemon_with(&bucket, short(Some(proxy.endpoint.clone())));
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            lease_ttl_seconds: Some(LEASE_TTL_SECONDS),
+            ..DaemonConfig::default()
+        },
+    );
     daemon.create_app("shop");
     let v1 = daemon.stage(greeter("v1"));
     let v2 = daemon.stage(greeter("v2"));
@@ -337,11 +339,13 @@ fn a_deploy_lost_with_organismd_is_recovered() {
     wait_until("the held write", TIMEOUT, || proxy.holding().then_some(()));
     daemon.kill();
     proxy.release_held();
-    // The killed daemon's Bucket lease must lapse.
-    thread::sleep(Duration::from_secs(LEASE_TTL_SECONDS + 3));
+    // The killed daemon's Bucket lease must lapse, and with it the clock-skew
+    // margin, a sixth of the next daemon's own TTL: 5 s by default.
+    thread::sleep(Duration::from_secs(LEASE_TTL_SECONDS + 5 + 1));
 
     let before = now_ms();
-    let mut daemon = harness.daemon_with(&bucket, short(None));
+    // On the default TTL, so that no renewal is in flight when it stops.
+    let mut daemon = harness.daemon(&bucket);
     daemon.wait_restored();
     let deploys = recorded(&daemon, "shop", second);
     assert_eq!(deploys.len(), 2);
@@ -352,7 +356,7 @@ fn a_deploy_lost_with_organismd_is_recovered() {
     assert!(deploys[0]["time"].as_u64().unwrap() >= before);
 
     daemon.stop();
-    let daemon = harness.daemon_with(&bucket, short(None));
+    let daemon = harness.daemon(&bucket);
     daemon.wait_restored();
     let plain = only_worker("shop", &v1);
     assert_eq!(sentinel(&daemon, "shop", &plain).len(), 3);

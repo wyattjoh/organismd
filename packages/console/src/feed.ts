@@ -80,8 +80,11 @@ type DeployFollow = {
   controller: AbortController;
 };
 
-const deploysFrame = (app: string, state: Deploys["state"], deploys: Deploys["deploys"] = []) =>
-  JSON.stringify({ type: "deploys", app, state, deploys } satisfies Deploys);
+export const deploysFrame = (
+  app: string,
+  state: Deploys["state"],
+  deploys: Deploys["deploys"] = [],
+) => JSON.stringify({ type: "deploys", app, state, deploys } satisfies Deploys);
 
 // The one status figure no viewer sees, read only to know when to read a
 // history again.
