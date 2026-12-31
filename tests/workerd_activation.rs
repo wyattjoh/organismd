@@ -2568,6 +2568,8 @@ fn class_rename_stops_before_launch_restores_on_failure_and_preserves_sql() {
     assert!(daemon.stop().success());
     let restored = harness.daemon(&bucket);
     assert_ne!(restored.data_dir, daemon.data_dir);
+    // No API request comes first here, and those alone wait for the restore.
+    restored.wait_restored();
     assert_eq!(http_get(&new_addr, "/count?name=a"), (200, "4".into()));
     let mut commit = only_worker("shop", &renamed);
     let member =
