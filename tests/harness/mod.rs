@@ -28,7 +28,7 @@ pub use ndjson::Ndjson;
 #[allow(unused_imports)]
 pub use process::{
     child_pids, process_alive, process_args, process_cgroup, process_environ, process_no_new_privs,
-    process_peak_memory, process_state, signal,
+    process_open_files, process_peak_memory, process_state, signal,
 };
 #[allow(unused_imports)]
 pub use proxy::Proxy;

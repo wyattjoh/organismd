@@ -388,7 +388,12 @@ impl Supervisor {
             biased;
             _ = fence.cancelled() => Err(anyhow!("organismd no longer holds the Bucket lease")),
             _ = self.cleanup_stop.cancelled() => Err(anyhow!("organismd is stopping")),
-            ready = instance.wait_ready(self.roll_timeout) => ready.context("wait for workerd candidate readiness"),
+            ready = instance.wait_ready(self.roll_timeout) => ready
+                .context("wait for workerd candidate readiness")
+                .map_err(|error| match crate::process::open_files_hint() {
+                    Some(hint) => error.context(hint),
+                    None => error,
+                }),
         };
         if let Err(error) = ready {
             return Err(Error::Internal(instance.discard(error).await));

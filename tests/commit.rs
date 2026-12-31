@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use harness::{
     Daemon, DaemonConfig, Harness, TestBucket, counter, greeter, http_get, only_worker,
-    process_peak_memory, signal, try_http_get, wait_until,
+    process_open_files, process_peak_memory, signal, try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -1224,6 +1224,57 @@ fn an_artifact_over_the_limits_restores_and_rolls() {
     // Its next deploy stages an Artifact, which is held to them.
     let (status, body) = daemon.request("POST", "/artifacts", Some(over));
     assert_eq!(status, 400, "{body}");
+    daemon.commit_artifact("shop", greeter("smaller"));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "smaller".to_string()));
+}
+
+/// workerd holds about five files for each Durable Object class while it
+/// starts, so an App at the class limit needs more than the usual soft limit.
+#[test]
+fn an_app_at_the_class_limit_starts_under_a_low_soft_limit_on_open_files() {
+    const HARD: u64 = 4096;
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            open_files: Some((1024, HARD)),
+            ..DaemonConfig::default()
+        },
+    );
+    if cfg!(target_os = "linux") {
+        assert_eq!(process_open_files(daemon.pid()), Some((1024, HARD)));
+    }
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", sized(0, 0, 0, 256));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "sized".to_string()));
+
+    if cfg!(target_os = "linux") {
+        let (_, app) = daemon.request("GET", "/apps/shop", None);
+        let pid = app["instances"][0]["pid"].as_u64().expect("the pid") as u32;
+        assert_eq!(process_open_files(pid), Some((HARD, HARD)));
+        assert_eq!(process_open_files(daemon.pid()), Some((1024, HARD)));
+    }
+}
+
+#[test]
+fn a_failed_start_names_a_low_hard_limit_on_open_files() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            open_files: Some((1024, 1024)),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let id = daemon.stage(sized(0, 0, 0, 256));
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(repeated(&id, 1)));
+    assert_eq!(status, 500, "{body}\n{}", daemon.logs());
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("only 1024 open files"), "{body}");
+    // A smaller App still starts.
     daemon.commit_artifact("shop", greeter("smaller"));
     assert_eq!(daemon.app_get("shop", "/"), (200, "smaller".to_string()));
 }

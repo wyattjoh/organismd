@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -74,6 +75,9 @@ pub struct DaemonConfig {
     pub sandbox_read_paths: Vec<PathBuf>,
     /// `sandbox.apiApps`.
     pub sandbox_api_apps: Vec<String>,
+    /// organismd's soft and hard limits on open files; unset takes the test's,
+    /// which `devenv shell` raises.
+    pub open_files: Option<(u64, u64)>,
     /// The data directory; unset gives each daemon a fresh one. Pin it
     /// across a restart to keep Instance and tailnet state.
     pub data_dir: Option<PathBuf>,
@@ -111,6 +115,7 @@ impl Default for DaemonConfig {
             sandbox: None,
             sandbox_read_paths: Vec::new(),
             sandbox_api_apps: Vec::new(),
+            open_files: None,
             data_dir: None,
             current_dir: None,
             storage_credentials: Some(json!({ "mode": "shared" })),
@@ -328,6 +333,19 @@ impl Harness {
             command.env("CREDENTIALS_DIRECTORY", &credentials);
         }
         command.envs(config.env.iter().map(|(key, value)| (key, value)));
+        if let Some((soft, hard)) = config.open_files {
+            let limit = libc::rlimit {
+                rlim_cur: soft,
+                rlim_max: hard,
+            };
+            // SAFETY: the closure makes one async-signal-safe syscall.
+            unsafe {
+                command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                });
+            }
+        }
         command
     }
 }

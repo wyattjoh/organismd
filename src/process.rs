@@ -19,8 +19,49 @@ pub(crate) const INHERITED_ENV: &[&str] = &[
     "NIX_SSL_CERT_FILE",
 ];
 
+/// macOS's `OPEN_MAX`: it refuses a higher soft limit when the hard one is
+/// unlimited.
+const MACOS_OPEN_MAX: libc::rlim_t = 10_240;
+
+/// Below this, an App at the limit of 256 Durable Object classes may not
+/// start: workerd holds about five files for each while it opens them.
+const ENOUGH_OPEN_FILES: libc::rlim_t = 2048;
+
+/// The limits on open files a child gets: organismd's own, with the soft limit
+/// raised to the hard one, which organismd never raises.
+fn open_files() -> std::io::Result<libc::rlimit> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid rlimit to write to.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let raised = if cfg!(target_os = "macos") {
+        limit.rlim_max.min(MACOS_OPEN_MAX)
+    } else {
+        limit.rlim_max
+    };
+    limit.rlim_cur = limit.rlim_cur.max(raised);
+    Ok(limit)
+}
+
+/// What to add to a failed start when the limit on open files may explain it.
+/// workerd reports that limit in several ways, one of them the same as for a
+/// lost lease, so this goes by the limit and not by what workerd printed.
+pub(crate) fn open_files_hint() -> Option<String> {
+    let limit = open_files().ok()?.rlim_cur;
+    (limit < ENOUGH_OPEN_FILES).then(|| {
+        format!(
+            "an Instance can hold only {limit} open files, organismd's hard limit, and needs about 5 for each Durable Object class to start; raise that limit (LimitNOFILE under systemd, ulimit -Hn in a shell) if the App has many"
+        )
+    })
+}
+
 /// Makes the child die with organismd and live in its own process group, so
-/// only organismd decides when it stops.
+/// only organismd decides when it stops, and raises its soft limit on open
+/// files to the hard one.
 pub(crate) fn supervise(command: &mut Command, sandbox: Option<Ruleset>) {
     // A terminal's Ctrl-C reaches its whole foreground process group. A
     // child in its own group is stopped only by organismd, which picks the
@@ -44,6 +85,18 @@ pub(crate) fn supervise(command: &mut Command, sandbox: Option<Ruleset>) {
             }
             Ok(())
         });
+    }
+    // The usual soft limit of 1024 is too low for an App with many Durable
+    // Object classes, and for Pingap under load. Best effort: most children
+    // need no more than they inherit.
+    if let Ok(limit) = open_files() {
+        // SAFETY: the closure makes one async-signal-safe syscall.
+        unsafe {
+            command.pre_exec(move || {
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+                Ok(())
+            });
+        }
     }
     // After the parent-death signal, so a child organismd lost dies however
     // it was confined. Never reached off Linux: organismd refuses to start

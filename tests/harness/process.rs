@@ -71,6 +71,24 @@ pub fn process_no_new_privs(pid: u32) -> Option<bool> {
     }
 }
 
+/// The process's soft and hard limits on open files, which only Linux tells.
+pub fn process_open_files(pid: u32) -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).ok()?;
+        let mut values = limits
+            .lines()
+            .find_map(|line| line.strip_prefix("Max open files"))?
+            .split_whitespace();
+        Some((values.next()?.parse().ok()?, values.next()?.parse().ok()?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// The cgroup v2 directory the process runs in, which only Linux has.
 pub fn process_cgroup(pid: u32) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
