@@ -601,19 +601,22 @@ impl Tailscaled {
                     .advertise(&advertised.difference(&names).cloned().collect())
                     .await?;
             }
-            let (etag, mut config) = self.local.serve_config().await?;
-            let services = config.get_mut("Services").and_then(Value::as_object_mut);
-            if let Some(services) = services {
-                let before = services.len();
-                services.retain(|name, _| !names.contains(name));
-                if services.len() != before {
-                    if services.is_empty() {
-                        config = json!({});
+            let (_, current) = self.local.serve_config().await?;
+            let served = (current.get("Services").and_then(Value::as_object))
+                .is_some_and(|services| services.keys().any(|name| names.contains(name)));
+            if served {
+                let (etag, mut config) = self.closed_serve_config().await?;
+                if let Some(services) = config.get_mut("Services").and_then(Value::as_object_mut) {
+                    services.retain(|name, _| !names.contains(name));
+                    if services.is_empty()
+                        && let Some(config) = config.as_object_mut()
+                    {
+                        config.remove("Services");
                     }
-                    self.local
-                        .set_serve_config(&config, etag.as_deref())
-                        .await?;
                 }
+                self.local
+                    .set_serve_config(&config, etag.as_deref())
+                    .await?;
             }
         }
         for label in labels {
@@ -667,10 +670,12 @@ impl Tailscaled {
             // Unadvertised first, so the tailnet stops sending requests
             // before Serve stops proxying them.
             self.unadvertise_all().await?;
-            let (etag, config) = self.local.serve_config().await?;
-            if config != json!({}) {
+            let (etag, current) = self.closed_serve_config().await?;
+            // The node's ports stay closed for its next start.
+            let config = serve_config(&BTreeMap::new(), "");
+            if current != config {
                 self.local
-                    .set_serve_config(&json!({}), etag.as_deref())
+                    .set_serve_config(&config, etag.as_deref())
                     .await?;
             }
             anyhow::Ok(())
@@ -1180,7 +1185,7 @@ impl Tailscaled {
         if kept != advertised {
             self.local.advertise(&kept).await?;
         }
-        let (etag, current) = self.local.serve_config().await?;
+        let (etag, current) = self.closed_serve_config().await?;
         let served = |label: &str| {
             (current.get("Services"))
                 .and_then(|services| services.get(service_name(label)))
@@ -1287,12 +1292,60 @@ impl Tailscaled {
         }
     }
 
+    /// Puts the node on the tailnet and closes its ports to it.
     async fn try_join(&self) -> anyhow::Result<()> {
+        self.bring_up().await?;
+        let _writing = self.writes.lock().await;
+        self.closed_serve_config()
+            .await
+            .context("close the node's ports to the tailnet")?;
+        Ok(())
+    }
+
+    /// The serve config and its `Etag`, once it closes every port of the node
+    /// ([`closed_ports`]) and otherwise as it was. The node refuses every
+    /// connection until its ports are closed, its services' too, so a failure
+    /// leaves none of them leading to the host's loopback. Hold `writes`.
+    async fn closed_serve_config(&self) -> anyhow::Result<(Option<String>, Value)> {
+        let closed = closed_ports();
+        let (mut etag, mut config) = self.local.serve_config().await?;
+        let mut shields_up = self.local.prefs().await?.shields_up;
+        if config.get("TCP") != Some(&closed) {
+            if !shields_up {
+                self.local.set_shields(true).await?;
+                shields_up = true;
+            }
+            // tailscaled refuses to change what a port serves in one write,
+            // so whatever else a port serves goes first.
+            if let Some(ports) = config.get_mut("TCP").and_then(Value::as_object_mut) {
+                let before = ports.len();
+                ports.retain(|port, handler| closed.get(port) == Some(handler));
+                if ports.len() != before {
+                    self.local
+                        .set_serve_config(&config, etag.as_deref())
+                        .await?;
+                    etag = self.local.serve_config().await?.0;
+                }
+            }
+            config["TCP"] = closed;
+            self.local
+                .set_serve_config(&config, etag.as_deref())
+                .await?;
+            (etag, config) = self.local.serve_config().await?;
+        }
+        if shields_up {
+            self.local.set_shields(false).await?;
+        }
+        Ok((etag, config))
+    }
+
+    async fn bring_up(&self) -> anyhow::Result<()> {
         let status = self.settled_status().await?;
         let prefs = json!({
             "WantRunning": true,
             "Hostname": self.config.hostname,
             "AdvertiseTags": self.config.tags,
+            "ShieldsUp": true,
         });
         match status.backend_state.as_str() {
             "Running" => return Ok(()),
@@ -1392,11 +1445,25 @@ fn api_ownership_marker(organism_id: &str) -> String {
     format!("organismd: Organism {organism_id}, API")
 }
 
+/// The serve config's `TCP` that answers every TCP port of the node's own
+/// addresses with an HTTP handler that serves nothing (404). In userspace
+/// networking `tailscaled` passes a permitted connection to a port it doesn't
+/// serve on to the same port of the host's loopback, where a peer could skip
+/// Serve and forge the identity headers an App trusts; no setting turns that
+/// off. UDP has no such handler, so it is still passed on.
+fn closed_ports() -> Value {
+    let ports: serde_json::Map<String, Value> = (1..=u16::MAX)
+        .map(|port| (port.to_string(), json!({ "HTTP": true })))
+        .collect();
+    Value::Object(ports)
+}
+
 /// The serve config that serves each service over HTTPS on 443, proxying to
-/// its address in `proxies`, and nothing else.
+/// its address in `proxies`, and nothing else, with the node's own ports
+/// closed.
 fn serve_config(proxies: &BTreeMap<String, ProxyTarget>, suffix: &str) -> Value {
     if proxies.is_empty() {
-        return json!({});
+        return json!({ "TCP": closed_ports() });
     }
     let services: serde_json::Map<String, Value> = proxies
         .iter()
@@ -1412,7 +1479,7 @@ fn serve_config(proxies: &BTreeMap<String, ProxyTarget>, suffix: &str) -> Value 
             )
         })
         .collect();
-    json!({ "Services": services })
+    json!({ "TCP": closed_ports(), "Services": services })
 }
 
 /// `address` with an unspecified IP replaced by loopback, so `tailscaled`
@@ -1526,6 +1593,9 @@ impl LocalStatus {
 struct LocalPrefs {
     #[serde(default)]
     advertise_services: Option<Vec<String>>,
+    /// Whether the node refuses every connection from the tailnet.
+    #[serde(default)]
+    shields_up: bool,
 }
 
 impl LocalApi {
@@ -1541,14 +1611,25 @@ impl LocalApi {
         Ok(body)
     }
 
-    /// The services the node advertises.
-    async fn advertised(&self) -> anyhow::Result<BTreeSet<String>> {
+    async fn prefs(&self) -> anyhow::Result<LocalPrefs> {
         let (_, body) = self
             .request(Method::GET, "/localapi/v0/prefs", &[], None)
             .await?;
-        let prefs: LocalPrefs =
-            serde_json::from_slice(&body).context("decode tailscaled's prefs")?;
-        Ok(prefs
+        serde_json::from_slice(&body).context("decode tailscaled's prefs")
+    }
+
+    /// Has the node refuse every connection from the tailnet, or, with `up`
+    /// false, leave them to the tailnet policy.
+    async fn set_shields(&self, up: bool) -> anyhow::Result<()> {
+        let body = json!({ "ShieldsUp": up, "ShieldsUpSet": true });
+        self.request(Method::PATCH, "/localapi/v0/prefs", &[], Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    /// The services the node advertises.
+    async fn advertised(&self) -> anyhow::Result<BTreeSet<String>> {
+        Ok((self.prefs().await?)
             .advertise_services
             .unwrap_or_default()
             .into_iter()

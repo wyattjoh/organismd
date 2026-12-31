@@ -9,14 +9,18 @@
 // `tskey-client-` secret is refused the way the real daemon refuses it.
 // The serve config (guarded by its `Etag`) and the advertised services
 // persist in `--statedir` too; each write is logged with a wall-clock time
-// in milliseconds, `at`, to order it against the fake Tailscale API.
+// in milliseconds, `at`, to order it against the fake Tailscale API. As the
+// real daemon does, it refuses to change what a node port serves in one write.
+// Its log and state keep `closed`, whether every TCP port of the node answers
+// with an empty HTTP handler, in place of those 65,535 entries.
 // Approval works as the real node's does: only an `AdvertiseServices` PATCH
 // checks the policy, read then from `--statedir`'s `fake-policy.json`
 // (`{"approve": [...]}`; without it every service is approved), and the
 // approved services are listed in `Self.CapMap["service-host"]`. While
 // `--statedir` holds `fake-prefs-outage`, every prefs PATCH fails with 500,
 // and while it holds `fake-serve-config-delay-ms`, every serve-config write
-// waits that many milliseconds before it applies and answers.
+// waits that many milliseconds before it applies and answers. While it holds
+// `fake-serve-config-outage`, every serve-config write fails with 500.
 // It also stands in for Serve: a plain HTTP listener on a loopback port,
 // written to `--statedir`'s `fake-proxy.json` (`{"port": ...}`), proxies a
 // request to the `Proxy` target of the service whose `<host>:443` matches
@@ -74,8 +78,37 @@ let pending: { authKey: string; hostname: string; tags: string[] } | undefined;
  */
 type Serving = {
   config: Record<string, unknown>;
+  closed?: boolean;
+  shieldsUp?: boolean;
   advertise: string[];
 };
+
+type Ports = Record<string, Record<string, unknown>>;
+
+const CLOSED: Ports = Object.fromEntries(
+  Array.from({ length: 65535 }, (_, index) => [String(index + 1), { HTTP: true }]),
+);
+const CLOSED_JSON = JSON.stringify(CLOSED);
+
+/**
+ * Splits the closed node ports off a serve config, as `closed`.
+ */
+const compact = (
+  full: Record<string, unknown>,
+): { config: Record<string, unknown>; closed: boolean } => {
+  const { TCP, ...config } = full;
+  const ports = (TCP ?? {}) as Ports;
+  // Integer keys always stringify in ascending order.
+  return JSON.stringify(ports) === CLOSED_JSON
+    ? { config, closed: true }
+    : { config: full, closed: false };
+};
+
+/**
+ * The node ports the current serve config serves.
+ */
+const nodePorts = (): Ports =>
+  serving.closed === true ? CLOSED : ((serving.config.TCP ?? {}) as Ports);
 
 const servingFile = join(flag("statedir"), "fake-serving.json");
 let serving: Serving = existsSync(servingFile)
@@ -99,7 +132,7 @@ const approve = (): void => {
 };
 approve();
 const etag = (): string =>
-  `"${new Bun.CryptoHasher("sha256").update(JSON.stringify(serving.config)).digest("hex")}"`;
+  `"${new Bun.CryptoHasher("sha256").update(JSON.stringify([serving.config, serving.closed ?? false])).digest("hex")}"`;
 const now = (): number => performance.timeOrigin + performance.now();
 
 log({ event: "spawn", args, home: process.env.HOME, env: Object.keys(process.env) });
@@ -139,13 +172,20 @@ Bun.serve({
     if (request.method === "POST" && path === "/localapi/v0/start") {
       const body = (await request.json()) as {
         AuthKey: string | undefined;
-        UpdatePrefs: { WantRunning: boolean; Hostname: string; AdvertiseTags: string[] };
+        UpdatePrefs: {
+          WantRunning: boolean;
+          Hostname: string;
+          AdvertiseTags: string[];
+          ShieldsUp?: boolean;
+        };
       };
       log({ event: "start", authKey: body.AuthKey, prefs: body.UpdatePrefs });
       const authKey = body.AuthKey ?? "";
       if (authKey.startsWith("tskey-client-")) {
         return new Response("unable to validate API key", { status: 500 });
       }
+      serving.shieldsUp = body.UpdatePrefs.ShieldsUp ?? false;
+      saveServing();
       pending = {
         authKey,
         hostname: body.UpdatePrefs.Hostname,
@@ -168,26 +208,44 @@ Bun.serve({
       return new Response(null, { status: 204 });
     }
     if (request.method === "GET" && path === "/localapi/v0/serve-config") {
-      return Response.json(serving.config, { headers: { Etag: etag() } });
+      const full = serving.closed === true ? { ...serving.config, TCP: CLOSED } : serving.config;
+      return Response.json(full, { headers: { Etag: etag() } });
     }
     if (request.method === "POST" && path === "/localapi/v0/serve-config") {
       if (request.headers.get("if-match") !== etag()) {
         return new Response("etag mismatch", { status: 412 });
       }
       const delay = join(flag("statedir"), "fake-serve-config-delay-ms");
-      const config = (await request.json()) as Record<string, unknown>;
+      if (existsSync(join(flag("statedir"), "fake-serve-config-outage"))) {
+        return new Response("fake serve-config outage", { status: 500 });
+      }
+      const { config, closed } = compact((await request.json()) as Record<string, unknown>);
+      const incoming = closed ? CLOSED : ((config.TCP ?? {}) as Ports);
+      const changed = Object.entries(nodePorts()).find(
+        ([port, handler]) =>
+          incoming[port] !== undefined &&
+          JSON.stringify(Object.keys(incoming[port])) !== JSON.stringify(Object.keys(handler)),
+      );
+      if (changed !== undefined) {
+        return new Response(`port ${changed[0]} is already serving something else`, { status: 500 });
+      }
       if (existsSync(delay)) {
         const ms = Number(readFileSync(delay, "utf8"));
         log({ event: "serve-config-pending", config, at: now() });
         await Bun.sleep(ms);
       }
       serving.config = config;
+      serving.closed = closed;
       saveServing();
-      log({ event: "serve-config", config: serving.config, at: now() });
+      log({ event: "serve-config", config, closed, at: now() });
       return new Response(null, { status: 200 });
     }
     if (request.method === "GET" && path === "/localapi/v0/prefs") {
-      return Response.json({ WantRunning: node !== undefined, AdvertiseServices: serving.advertise });
+      return Response.json({
+        WantRunning: node !== undefined,
+        AdvertiseServices: serving.advertise,
+        ShieldsUp: serving.shieldsUp ?? false,
+      });
     }
     if (request.method === "PATCH" && path === "/localapi/v0/prefs") {
       if (existsSync(join(flag("statedir"), "fake-prefs-outage"))) {
@@ -195,14 +253,21 @@ Bun.serve({
       }
       const body = (await request.json()) as {
         AdvertiseServices: string[] | null;
-        AdvertiseServicesSet: boolean;
+        AdvertiseServicesSet?: boolean;
+        ShieldsUp?: boolean;
+        ShieldsUpSet?: boolean;
       };
+      if (body.ShieldsUpSet) {
+        serving.shieldsUp = body.ShieldsUp ?? false;
+        saveServing();
+        log({ event: "shields", up: serving.shieldsUp, closed: serving.closed ?? false });
+      }
       if (body.AdvertiseServicesSet) {
         serving.advertise = body.AdvertiseServices ?? [];
         saveServing();
         approve();
+        log({ event: "advertise", services: serving.advertise, at: now() });
       }
-      log({ event: "advertise", services: serving.advertise, at: now() });
       return Response.json({ AdvertiseServices: serving.advertise });
     }
     return new Response("not found", { status: 404 });
