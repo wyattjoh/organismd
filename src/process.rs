@@ -109,6 +109,25 @@ pub(crate) fn supervise(command: &mut Command, sandbox: Option<Ruleset>) {
     }
 }
 
+/// Keeps every descriptor but the standard three from the program the child
+/// runs. organismd opens its own close-on-exec, but may have inherited others.
+pub(crate) fn close_inherited(command: &mut Command) {
+    // Off Linux nothing confines the child anyway.
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
+    // SAFETY: the closure makes one async-signal-safe syscall.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        command.pre_exec(|| {
+            let flags = libc::CLOSE_RANGE_CLOEXEC;
+            match libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, flags) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+}
+
 /// The [`INHERITED_ENV`] variables set in organismd's own environment, with
 /// their values.
 pub(crate) fn inherited_env() -> impl Iterator<Item = (&'static str, OsString)> {

@@ -14,6 +14,7 @@ mod layout;
 mod lease;
 mod log;
 mod metrics;
+mod outbound;
 mod process;
 mod public;
 mod registry;
@@ -85,6 +86,9 @@ enum Command {
         #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_seconds: u64,
     },
+    /// Make one App's outbound calls; only organismd runs this.
+    #[command(hide = true)]
+    OutboundFilter(outbound::Args),
     /// Query a D1 database or list its applied migrations.
     D1 {
         app: String,
@@ -123,9 +127,17 @@ enum Command {
     },
 }
 
+fn main() -> ExitCode {
+    match Cli::parse().command {
+        Command::OutboundFilter(args) => outbound::main(&args.socket),
+        command => run(command),
+    }
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
-    let result = match Cli::parse().command {
+async fn run(command: Command) -> ExitCode {
+    let result = match command {
+        Command::OutboundFilter(_) => unreachable!("main runs it on a runtime of its own"),
         Command::Daemon { config } => daemon::run(&config).await.map(|()| 0),
         Command::Layout { command } => way_back::run(command).await,
         Command::Status { json, socket } => client::status(&socket, json).await.map(|()| 0),

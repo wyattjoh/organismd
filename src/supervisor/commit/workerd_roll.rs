@@ -188,7 +188,7 @@ impl Supervisor {
                     Ok(())
                 },
             ).await?;
-            let instance = Arc::new(self.own_workerd(candidate.instance, InstancePorts { public: candidate.port, addresses: candidate.addresses }, candidate.ceiling_mb, candidate.sampled_as, 0, tracked.clone()));
+            let instance = Arc::new(self.own_workerd(candidate.instance, InstancePorts { public: candidate.port, addresses: candidate.addresses }, candidate.ceiling_mb, candidate.sampled_as, 0, tracked.clone()).with_filter(candidate.filter.clone()));
             if let Some(old) = &old {
                 if let Err(error) = self.live_entry(name, |entry| {
                     entry.workerd_roll = Some((candidate_generation, old.clone(), instance.clone()));
@@ -202,6 +202,7 @@ impl Supervisor {
             let mut record = Record {
                 port: candidate.port,
                 address_blocks: candidate.address_blocks,
+                outbound_filter: candidate.filter.is_some(),
                 version: Some(candidate.version.clone()),
                 artifact: Some(artifact.clone()),
                 deployed: Some(commit),
@@ -305,6 +306,7 @@ impl Supervisor {
                 entry.app.clone_from(&record.app);
                 entry.port = record.port;
                 entry.address_blocks.clone_from(&record.address_blocks);
+                entry.outbound_filter = record.outbound_filter;
                 entry.generation = record.generation;
                 entry.version.clone_from(&record.version);
                 entry.artifact.clone_from(&record.artifact);

@@ -68,6 +68,7 @@ Measured on Linux 7.3.9 with stock `tailscaled` 1.104.6 and workerd 1.20261201.1
 - An organismd from before this skips a Registry record that lists address blocks: its App is neither served nor shown. To go back, turn the setting off and Commit each App first.
 - A grant to one Worker's address reaches only that Worker from outside. Workers of one App still call each other and share its data.
 - An App whose machine was offline long enough, 30 to 60 minutes by Tailscale's documentation, comes back under its name with new addresses.
+- **`connect()` loses TLS.** workerd starts TLS only on sockets it opens itself, so behind the filter `secureTransport` `on` and `starttls` fail, and with them database drivers that need TLS. `fetch` over https is unaffected: the filter makes that connection.
 - Each machine is one more `tailscaled` to run and one more tagged device in the tailnet.
 
 ## Not proven
