@@ -41,7 +41,6 @@ export const INSTANCES_KEPT = 32;
 // What is read of an answer: names longer than this, and entries past these
 // counts, don't reach viewers.
 const NAME_KEPT = 128;
-const SERIES_READ = 16_384;
 const POINTS_READ = 1_500;
 const BUCKETS_READ = 600;
 const INSTANCE_ENTRIES_READ = 1_024;
@@ -64,7 +63,12 @@ const PER_DOUBLING = 8;
 const Name = Schema.String.check(Schema.isMaxLength(NAME_KEPT));
 const Time = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 8_640_000_000_000_000 }));
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
-const Figure = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+const Figure = Schema.Finite.check(
+  Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+);
+// organismd counts in `u32`, so no sum of an answer's counts stops being a
+// safe integer.
+const Counted32 = Count.check(Schema.isLessThanOrEqualTo(0xffff_ffff));
 
 /**
  * A figure for each bin, `null` where nothing is known.
@@ -187,17 +191,17 @@ export type MetricsTarget = { app: string; worker: string | null; range: Metrics
 
 // What organismd answers, as far as it is read. Decoding drops every other
 // field.
-const Tally = Schema.optionalKey(Schema.Record(Schema.String, Count));
+const Tally = Schema.optionalKey(Schema.Record(Schema.String, Counted32));
 const Point = Schema.Struct({
   t: Time,
-  count: Schema.optionalKey(Count),
-  errors: Schema.optionalKey(Count),
+  count: Schema.optionalKey(Counted32),
+  errors: Schema.optionalKey(Counted32),
   triggers: Tally,
   statuses: Tally,
   duration: Schema.optionalKey(
     Schema.Struct({
-      zero: Schema.optionalKey(Count),
-      buckets: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.Int, Count]))),
+      zero: Schema.optionalKey(Counted32),
+      buckets: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.Int, Counted32]))),
     }),
   ),
 });
@@ -325,7 +329,10 @@ const seriesOf = (answer: Answer, window: Window): Series[] => {
     }
     return series;
   };
-  for (const entry of answer.series.slice(0, SERIES_READ)) {
+  // The most recently counted first, so that names past the limits are those of
+  // Workers and Versions since gone. The answer's size bounds how many.
+  const latest = ({ points }: Answer["series"][number]) => points.at(-1)?.t ?? 0;
+  for (const entry of answer.series.toSorted((a, b) => latest(b) - latest(a))) {
     if (entry.worker === ROUTER) continue;
     let worker = entry.worker.length > NAME_KEPT ? UNNAMED : entry.worker;
     if (!workers.has(worker)) {

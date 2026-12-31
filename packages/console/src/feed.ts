@@ -166,6 +166,7 @@ const decodeLine = Schema.decodeUnknownOption(LogLine);
 // Waits `ms`, or less once `signal` aborts.
 const pause = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
     const done = () => {
       clearTimeout(timer);
       signal.removeEventListener("abort", done);
@@ -254,6 +255,8 @@ export const createFeed = (
   const measuring = new Map<Viewer, MetricsTarget>();
   // Figures asked for before the first snapshot.
   const pendingMetrics = new Map<Viewer, MetricsTarget>();
+  // Figures refused at MAX_METRICS_FOLLOWS, followed once there is room.
+  const refused = new Map<Viewer, MetricsTarget>();
 
   const unmeasure = (viewer: Viewer) => {
     const target = measuring.get(viewer);
@@ -299,7 +302,9 @@ export const createFeed = (
     pendingDeploys.delete(viewer);
     unmeasure(viewer);
     pendingMetrics.delete(viewer);
+    refused.delete(viewer);
     viewers.delete(viewer);
+    admitRefused();
     if (viewers.size !== 0) return;
     controller?.abort();
     controller = undefined;
@@ -556,34 +561,47 @@ export const createFeed = (
   // Has a connected viewer receive the figures of `target`, in place of any
   // before, or none with `null`. As with logs it waits for the first snapshot,
   // which must hold the App. Past MAX_METRICS_FOLLOWS it is told the read
-  // failed.
+  // failed, until another read ends.
   const watchMetrics = (viewer: Viewer, target: MetricsTarget | null) => {
     if (!viewers.has(viewer)) return;
     pendingMetrics.delete(viewer);
+    refused.delete(viewer);
     const before = measuring.get(viewer);
     // Another Worker of the same App and range keeps the read going.
     if (before !== undefined && (target === null || metricsKey(before) !== metricsKey(target))) {
       unmeasure(viewer);
     }
-    if (target === null) return;
-    if (known === undefined) {
-      pendingMetrics.set(viewer, target);
-      return;
+    if (target !== null) {
+      if (known === undefined) pendingMetrics.set(viewer, target);
+      else if (!known.has(target.app)) unmeasure(viewer);
+      else if (hasRoom(target)) measure(viewer, target);
+      else {
+        refused.set(viewer, target);
+        send(viewer, metricsFrame(target, { state: "failed" }));
+      }
     }
-    if (!known.has(target.app)) {
-      unmeasure(viewer);
-      return;
+    admitRefused();
+  };
+
+  const hasRoom = (target: MetricsTarget) =>
+    metricsFollows.has(metricsKey(target)) || metricsFollows.size < MAX_METRICS_FOLLOWS;
+
+  const admitRefused = () => {
+    for (const [viewer, target] of refused) {
+      if (!hasRoom(target)) continue;
+      refused.delete(viewer);
+      measure(viewer, target);
     }
+  };
+
+  // Joins `viewer` to the read of `target`'s figures, starting it if none runs.
+  const measure = (viewer: Viewer, target: MetricsTarget) => {
     const key = metricsKey(target);
     const existing = metricsFollows.get(key);
     if (existing !== undefined) {
       measuring.set(viewer, target);
       existing.viewers.add(viewer);
       if (existing.read !== undefined) send(viewer, metricsFrame(target, existing.read));
-      return;
-    }
-    if (metricsFollows.size >= MAX_METRICS_FOLLOWS) {
-      send(viewer, metricsFrame(target, { state: "failed" }));
       return;
     }
     measuring.set(viewer, target);
@@ -600,10 +618,14 @@ export const createFeed = (
 
   // Stops reading the figures of Apps that went.
   const dropMetrics = () => {
+    for (const [viewer, { app }] of refused) {
+      if (!known?.has(app)) refused.delete(viewer);
+    }
     for (const follow of metricsFollows.values()) {
       if (known?.has(follow.app)) continue;
       for (const viewer of follow.viewers) unmeasure(viewer);
     }
+    admitRefused();
   };
 
   const run = async (active: AbortController) => {

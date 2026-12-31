@@ -289,3 +289,17 @@ test("each fixture App stands for its state", () => {
   expect(fixtureMetrics("legacy-3310", "24h", now)).toBeUndefined();
   expect(() => figures("metrics-55d0")).toThrow();
 });
+
+test("past the limits, the names kept are those counted last", () => {
+  const retired = Array.from({ length: 20_000 }, (_, n) =>
+    series(`a${n}`, "v1", [point(NEWEST - STEP, 1)]),
+  );
+  const raw = answer({ series: [...retired, series("live", "v2", [point(NEWEST, 7)])] });
+  expect(read(raw).total.count).toBe(20_007);
+  expect(read(raw, "live").total.count).toBe(7);
+});
+
+test("counts past a u32, whose sums a browser couldn't take, are refused", () => {
+  const raw = answer({ series: [series("shop", "v1", [point(NEWEST, 2 ** 32)])] });
+  expect(() => read(raw)).toThrow();
+});
