@@ -199,9 +199,18 @@ pkgs.testers.runNixOSTest {
         return new Response(env.LIFECYCLE === "fixture-native-retained" ? "present" : "missing");
       }
       if (new URL(request.url).pathname === "/slow") {
-        console.log("installed slow request accepted");
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        return new Response("finished in flight");
+        // The first line tells the test that the Worker holds the request.
+        const { readable, writable } = new TransformStream();
+        const writer = writable.getWriter();
+        const encoder = new TextEncoder();
+        const finish = async () => {
+          await writer.write(encoder.encode("accepted\\n"));
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          await writer.write(encoder.encode("finished in flight\\n"));
+          await writer.close();
+        };
+        finish();
+        return new Response(readable);
       }
       const url = new URL(request.url).searchParams.get("url");
       if (!url) return new Response("confined Worker");
@@ -223,8 +232,8 @@ pkgs.testers.runNixOSTest {
                 "secrets": {name: {"LIFECYCLE": {"type": "secret_text", "text": "fixture-native-retained"}}}})
             app = api("GET", "/apps/" + name)
             assert app["storageCredentials"]["state"] == "issued", app
-            assert len(app["nodes"]) == 1, app
-            node = app["nodes"][0]
+            assert len(app["instances"]) == 1, app
+            node = app["instances"][0]
             assert node["sandboxed"] and node["running"], app
             pid = str(node["pid"])
             machine.succeed("grep -q '^NoNewPrivs:[[:space:]]*1' /proc/" + pid + "/status")
@@ -236,8 +245,19 @@ pkgs.testers.runNixOSTest {
             assert "ORGANISM_VM_PRIVATE_SENTINEL" not in env_names
             assert "CREDENTIALS_DIRECTORY" not in env_names
             assert "AWS_SESSION_TOKEN" not in env_names
+            assert "AWS_ACCESS_KEY_ID" not in env_names
+            assert "AWS_SECRET_ACCESS_KEY" not in env_names
             # Compare in the guest without returning any credential values.
-            credential_check = "from pathlib import Path; import json; node = dict(x.split(b'=', 1) for x in Path('/proc/" + pid + "/environ').read_bytes().split(b'\\0') if x); admin = json.loads(Path('/run/fixtures/s3.json').read_text())['identities'][0]['credentials'][0]; assert node.get(b'AWS_ACCESS_KEY_ID') and node[b'AWS_ACCESS_KEY_ID'] != admin['accessKey'].encode(); assert node.get(b'AWS_SECRET_ACCESS_KEY') and node[b'AWS_SECRET_ACCESS_KEY'] != admin['secretKey'].encode()"
+            credential_check = "\n".join([
+                "import json",
+                "from pathlib import Path",
+                "environ = Path('/proc/" + pid + "/environ').read_text().split('\\0')",
+                "path = next(x.split('=', 1)[1] for x in environ if x.startswith('AWS_CREDENTIALS_FILE='))",
+                "held = dict(x.split('=', 1) for x in Path(path).read_text().splitlines() if x)",
+                "admin = json.loads(Path('/run/fixtures/s3.json').read_text())['identities'][0]['credentials'][0]",
+                "assert held['AWS_ACCESS_KEY_ID'] and held['AWS_ACCESS_KEY_ID'] != admin['accessKey']",
+                "assert held['AWS_SECRET_ACCESS_KEY'] and held['AWS_SECRET_ACCESS_KEY'] != admin['secretKey']",
+            ])
             machine.succeed("python3 -c " + shlex.quote(credential_check))
             machine.wait_until_succeeds("curl --fail --silent --max-time 10 http://127.0.0.1:" + str(app["port"]) + "/ | grep -qx 'confined Worker'", timeout=60)
             apps[name] = app
@@ -285,7 +305,7 @@ pkgs.testers.runNixOSTest {
     def retained():
         for name in apps:
             app = api("GET", "/apps/" + name)
-            assert app["nodes"][0]["sandboxed"], app
+            assert app["instances"][0]["sandboxed"], app
             assert app["artifact"] == original[name]["artifact"], app
             assert app["workers"] == original[name]["workers"], app
             assert app["version"] == original[name]["version"], app
@@ -295,10 +315,12 @@ pkgs.testers.runNixOSTest {
         assert api("GET", stage + "/resources/Api") == resource
 
     with subtest("clean stop finishes real in-flight Node traffic before cgroup cleanup"):
-        pids = [original[name]["nodes"][0]["pid"] for name in apps] + [network_pid]
+        pids = [original[name]["instances"][0]["pid"] for name in apps] + [network_pid]
         # The request is accepted before the stop, not merely launched nearby.
-        machine.succeed("curl --fail --silent --max-time 15 http://127.0.0.1:" + str(apps["alpha"]["port"]) + "/slow >/run/slow-response &")
-        machine.wait_until_succeeds("journalctl -u organism.service --no-pager | grep -q 'installed slow request accepted'", timeout=10)
+        machine.succeed("curl --fail --silent --no-buffer --max-time 15 http://127.0.0.1:" + str(apps["alpha"]["port"]) + "/slow >/run/slow-response &")
+        # Polled in the guest, since the request lasts only a second.
+        machine.succeed("timeout 10 sh -c 'until grep -qx accepted /run/slow-response; do sleep 0.05; done'")
+        machine.fail("grep -q finished /run/slow-response")
         started = time.monotonic()
         machine.succeed("systemctl stop organism.service", timeout=195)
         assert time.monotonic() - started < 180
@@ -325,7 +347,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("abrupt parent failure cleans every Node and managed network child then waits for lease"):
         network_pid = managed_network()
-        pids = [api("GET", "/apps/" + name)["nodes"][0]["pid"] for name in apps] + [network_pid]
+        pids = [api("GET", "/apps/" + name)["instances"][0]["pid"] for name in apps] + [network_pid]
         parent = int(machine.succeed("systemctl show -p MainPID --value organism.service"))
         # Capture the current cgroup before killing only its parent.
         for pid in [parent] + pids:
