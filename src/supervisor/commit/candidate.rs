@@ -335,7 +335,7 @@ impl Supervisor {
                 storage_root: data_dir.clone(),
                 r2_store: Some(r2_store),
                 console_api,
-                // Without a cgroup there is no kill line to stay under.
+                // Without a cgroup there is no Ceiling to stay under.
                 v8_flags: self
                     .cgroup_parent
                     .as_ref()

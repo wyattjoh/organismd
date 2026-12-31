@@ -59,6 +59,19 @@ Measured with a 256 MB Ceiling on x86-64 Linux, two runs of each case, before an
 | 500 requests a second for up to 240 s, with short, 2 KB and 8 KB URLs and 90 to 238 MiB free at the start | 10 of 10 killed, after 40 to 68 s | 0 of 10 killed |
 | As fast as 32 connections allow for 30 s, short and 8 KB URLs | 4 of 4 killed, after 6 s | 0 of 4 killed |
 
-A heap limit did not help. With `--max-old-space-size` at 128 or 64 the App was killed as before, and at 32 or 16 it lasted about 200 s (one run each). It also crashed an App that held 200 MB of objects under a limit of 128, which runs without one.
+The same steady load with 8 KB URLs under other Ceilings, with nothing held at the start:
 
-An App whose live memory passes its Ceiling is still killed. The figures for other Ceilings are derived, not tuned.
+| Ceiling | Before | After |
+| --- | --- | --- |
+| 128 MB | 2 of 2 killed, after 28 s | 0 of 2 killed, peak 81 MiB |
+| 512 MB | 0 of 2 killed, peak 416 MiB | 0 of 2 killed, peak 185 MiB |
+| 1024 MB (one run each) | not killed, peak 411 MiB | not killed, peak 348 MiB |
+
+The load levels off near 400 MiB without the flags, under 4 GiB too, so Ceilings from 2048 MB up have room for it and get none.
+
+- **Both flags are needed.** With `--max-semi-space-size` alone, the case with 90 MiB free was still killed, after 45 s (2 of 2).
+- **An App that needs more heap fares as before.** Holding 100 or 200 MB of objects under 256 MB works with and without the flags, and 300 MB is OOM-killed either way and serves again after about 1.2 s (one run each).
+- **A heap limit did not help.** With `--max-old-space-size` at 128 or 64 the App was killed as before, and at 32 or 16 it lasted about 200 s (one run each). A limit of 128 also crashed the App that held 200 MB.
+- **The cost is small**, at the flags for 256 MB (four runs each, medians). An App that makes 50 service binding calls a request uses 5% more CPU (2.46 to 2.59 ms) and serves 7% fewer requests flat out (571 to 532 a second). One that computes for 1 ms a request has a p99 of 4.3 instead of 2.6 ms at 400 requests a second. Throughput and CPU of the other cases moved by 3% or less. The second flag makes workerd compile its bootstrap scripts from source, about 2.5 ms of CPU per start.
+
+An App whose live memory passes its Ceiling is still killed.
