@@ -1,5 +1,6 @@
-//! What was counted: a cell per App, Worker, Version and minute, for the last
-//! 24 hours, within [`LIMIT`] bytes for every App together.
+//! What was counted and sampled: a cell per App, Worker, Version and minute,
+//! and each Instance's CPU and memory per minute, for the last 24 hours, within
+//! [`LIMIT`] bytes for every App together.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -18,6 +19,10 @@ const RETAINED_MINUTES: u64 = 24 * 60;
 /// counted together as [`OTHER`].
 const VERSIONS_PER_HOUR: usize = 8;
 const OTHER: &str = "other";
+
+/// How many Instances of an App are kept in one hour; a further one isn't, as
+/// folding two together would give a figure neither had.
+const INSTANCES_PER_HOUR: usize = 16;
 
 /// How many Worker and Version names an App's cells can tell apart at once,
 /// as many as an id can name.
@@ -45,6 +50,9 @@ const NAME_BYTES: usize = 128;
 const HOUR_VERSION_BYTES: usize = 32;
 const CELL_OVERHEAD_BYTES: usize = 16;
 const CELL_BYTES: usize = size_of::<Cell>() + CELL_OVERHEAD_BYTES;
+const HOUR_INSTANCE_BYTES: usize = 32;
+const INSTANCE_MINUTE_BYTES: usize =
+    size_of::<((u64, u64), InstanceMinute)>() + CELL_OVERHEAD_BYTES;
 
 fn name_bytes(name: &str) -> usize {
     name.len() + NAME_BYTES
@@ -88,6 +96,36 @@ impl Counts {
 
 fn duration(invocation: &Invocation) -> u64 {
     invocation.duration_us.min(MAX_DURATION_US)
+}
+
+/// An Instance's cgroup samples of one minute. Sums and their number, so
+/// minutes merge into hours exactly.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Usage {
+    pub samples: u32,
+    /// CPU is in thousandths of a percent of one core.
+    pub cpu_sum: u64,
+    pub cpu_max: u32,
+    /// Memory is in bytes.
+    pub memory_sum: u64,
+    pub memory_max: u64,
+}
+
+impl Usage {
+    pub fn merge(&mut self, other: &Self) {
+        self.samples = self.samples.saturating_add(other.samples);
+        self.cpu_sum = self.cpu_sum.saturating_add(other.cpu_sum);
+        self.cpu_max = self.cpu_max.max(other.cpu_max);
+        self.memory_sum = self.memory_sum.saturating_add(other.memory_sum);
+        self.memory_max = self.memory_max.max(other.memory_max);
+    }
+}
+
+/// One Instance's minute, naming its Version by its id in the App's [`Names`].
+struct InstanceMinute {
+    usage: Usage,
+    version: u16,
+    ceiling_mb: u32,
 }
 
 /// A Worker's and a Version's figures for one minute, naming both by their ids
@@ -201,6 +239,10 @@ struct App {
     /// By hour since the Unix epoch, the ids of the Versions counted apart in
     /// it.
     versions: BTreeMap<u64, Vec<u16>>,
+    /// By minute and the Instance's generation.
+    instances: BTreeMap<(u64, u64), InstanceMinute>,
+    /// By hour since the Unix epoch, the generations kept in it.
+    generations: BTreeMap<u64, Vec<u64>>,
     names: Names,
 }
 
@@ -210,6 +252,8 @@ impl App {
             + name.len()
             + self.minutes.values().map(Minute::bytes).sum::<usize>()
             + self.versions.values().map(Vec::len).sum::<usize>() * HOUR_VERSION_BYTES
+            + self.instances.len() * INSTANCE_MINUTE_BYTES
+            + self.generations.values().map(Vec::len).sum::<usize>() * HOUR_INSTANCE_BYTES
             + self.names.bytes()
     }
 
@@ -233,6 +277,70 @@ impl App {
                 *bytes -= HOUR_VERSION_BYTES + self.names.release(version);
             }
         }
+        while let Some(entry) = self.instances.first_entry()
+            && entry.key().0 < oldest
+        {
+            *bytes -= INSTANCE_MINUTE_BYTES + self.names.release(entry.remove().version);
+        }
+        while let Some(hour) = self.generations.first_entry()
+            && (*hour.key() + 1) * 60 <= oldest
+        {
+            *bytes -= hour.remove().len() * HOUR_INSTANCE_BYTES;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.minutes.is_empty() && self.instances.is_empty()
+    }
+
+    /// Folds `usage` into the Instance `generation`'s minute `at`, unless it
+    /// would take memory past `limit`, names past `max_names` or the hour past
+    /// its Instances.
+    fn sample(
+        &mut self,
+        at: u64,
+        (generation, version): (u64, &str),
+        ceiling_mb: u32,
+        usage: &Usage,
+        bytes: &mut usize,
+        (limit, max_names): (usize, usize),
+    ) {
+        if let Some(minute) = self.instances.get_mut(&(at, generation)) {
+            minute.usage.merge(usage);
+            return;
+        }
+        let hour = at / 60;
+        let kept = self.generations.get(&hour).map_or(&[][..], Vec::as_slice);
+        let new_instance = !kept.contains(&generation);
+        if new_instance && kept.len() >= INSTANCES_PER_HOUR {
+            return;
+        }
+        let new_name = self.names.id(version).is_none();
+        let mut cost = INSTANCE_MINUTE_BYTES;
+        if new_instance {
+            cost += HOUR_INSTANCE_BYTES;
+        }
+        if new_name {
+            cost += name_bytes(version);
+        }
+        if (new_name && self.names.len() >= max_names) || *bytes + cost > limit {
+            return;
+        }
+        *bytes += cost;
+
+        let version = self.names.intern(version);
+        self.names.hold(version);
+        if new_instance {
+            let kept = self.generations.entry(hour).or_default();
+            kept.reserve_exact(1);
+            kept.push(generation);
+        }
+        let minute = InstanceMinute {
+            usage: *usage,
+            version,
+            ceiling_mb,
+        };
+        self.instances.insert((at, generation), minute);
     }
 
     /// The minute `at`, made if need be, whatever the limit: there are at
@@ -349,7 +457,7 @@ impl Store {
         let bytes = &mut self.bytes;
         self.apps.retain(|name, app| {
             app.expire(oldest, bytes);
-            let kept = !app.minutes.is_empty();
+            let kept = !app.is_empty();
             if !kept {
                 *bytes -= app.bytes(name);
             }
@@ -377,6 +485,8 @@ impl Store {
                 created: source.created,
                 minutes: BTreeMap::new(),
                 versions: BTreeMap::new(),
+                instances: BTreeMap::new(),
+                generations: BTreeMap::new(),
                 names: Names::default(),
             };
             self.bytes += app.bytes(&source.app);
@@ -396,11 +506,22 @@ impl Store {
 /// A Worker and a Version of it.
 type SeriesKey = (Arc<str>, Arc<str>);
 
+/// An Instance as it was sampled; one restarted as another Version or with
+/// another Ceiling is told apart.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InstanceKey {
+    pub generation: u64,
+    pub version: Arc<str>,
+    pub ceiling_mb: u32,
+}
+
 /// One incarnation's figures over a range.
 #[derive(Default)]
 pub struct Read {
     /// By Worker and Version, each minute counted, in order.
     pub series: BTreeMap<SeriesKey, Vec<(u64, Counts)>>,
+    /// Each minute sampled, in order, whichever Worker was asked for.
+    pub instances: BTreeMap<InstanceKey, Vec<(u64, Usage)>>,
     pub dropped: u64,
     pub exporter: bool,
 }
@@ -466,6 +587,41 @@ impl Metrics {
         }
         if refused {
             app.minute(now / 60_000, bytes).drop_batch();
+        }
+    }
+
+    /// One cgroup sample of the Instance `source` names, whose Ceiling is
+    /// `ceiling_mb`: CPU in thousandths of a percent of one core since the
+    /// sample before, and the memory it takes now.
+    pub fn sample(&self, source: &Source, ceiling_mb: u64, cpu_milli_percent: u64, memory: u64) {
+        self.sample_at(now_ms(), source, ceiling_mb, cpu_milli_percent, memory);
+    }
+
+    fn sample_at(
+        &self,
+        now: u64,
+        source: &Source,
+        ceiling_mb: u64,
+        cpu_milli_percent: u64,
+        memory: u64,
+    ) {
+        let cpu = u32::try_from(cpu_milli_percent).unwrap_or(u32::MAX);
+        let usage = Usage {
+            samples: 1,
+            cpu_sum: u64::from(cpu),
+            cpu_max: cpu,
+            memory_sum: memory,
+            memory_max: memory,
+        };
+        if let Some((app, bytes, limits)) = self.lock(now).app(source) {
+            app.sample(
+                now / 60_000,
+                (source.generation, &source.version),
+                u32::try_from(ceiling_mb).unwrap_or(u32::MAX),
+                &usage,
+                bytes,
+                limits,
+            );
         }
     }
 
@@ -539,6 +695,7 @@ impl Metrics {
         let gone = (name.to_owned(), created);
         let mut read = Read::default();
         let mut piece = Vec::new();
+        let mut sampled = Vec::new();
         let mut store = self.lock(now);
         while next <= last {
             if store.deleted.contains_key(&gone) {
@@ -553,10 +710,12 @@ impl Metrics {
             }
             // A name's id may change between pieces, so look it up in each.
             let wanted = worker.map(|worker| app.names.id(worker));
-            let mut more = false;
-            for (minutes, (&at, minute)) in app.minutes.range(next..=last).enumerate() {
+            // A piece ends before the minute of its last Instance samples.
+            let many = app.instances.range((next, 0)..).nth(PIECE_CELLS);
+            let mut end = many.map_or(last + 1, |(&(at, _), _)| at.clamp(next + 1, last + 1));
+            for (minutes, (&at, minute)) in app.minutes.range(next..end).enumerate() {
                 if minutes == PIECE_MINUTES || piece.len() >= PIECE_CELLS {
-                    (next, more) = (at, true);
+                    end = at;
                     break;
                 }
                 read.dropped += u64::from(minute.dropped);
@@ -570,11 +729,23 @@ impl Metrics {
                     piece.push((at, (worker, version), cell.counts.clone()));
                 }
             }
+            for (&(at, generation), minute) in app.instances.range((next, 0)..(end, 0)) {
+                let key = InstanceKey {
+                    generation,
+                    version: app.names.name(minute.version).clone(),
+                    ceiling_mb: minute.ceiling_mb,
+                };
+                sampled.push((at, key, minute.usage));
+            }
+            next = end;
             drop(store);
             for (at, key, counts) in piece.drain(..) {
                 read.series.entry(key).or_default().push((at, counts));
             }
-            if !more {
+            for (at, key, usage) in sampled.drain(..) {
+                read.instances.entry(key).or_default().push((at, usage));
+            }
+            if next > last {
                 break;
             }
             between();
@@ -844,6 +1015,132 @@ mod tests {
         assert_eq!(names(&metrics), 3);
         let (estimated, actual) = bytes(&metrics);
         assert_eq!(estimated, actual);
+    }
+
+    fn instance(generation: u64, version: &str) -> Source {
+        Source {
+            generation,
+            ..source(1, version)
+        }
+    }
+
+    #[test]
+    fn samples_merge_into_a_minute_of_each_instance() {
+        let metrics = Metrics::default();
+        let (old, new) = (instance(1, "v1"), instance(2, "v2"));
+        metrics.sample_at(NOW, &old, 256, 3_000, 90);
+        metrics.sample_at(NOW + 5_000, &old, 256, 12_000, 70);
+        metrics.sample_at(NOW + 5_000, &new, 512, 1_000, 10);
+        metrics.sample_at(NOW + 60_000, &old, 256, 0, 40);
+
+        let read = metrics.read(NOW + 60_000, "shop", 1, 0, Some("api"));
+        let series: Vec<_> = read.instances.iter().collect();
+        assert_eq!(series.len(), 2);
+        let (key, points) = series[0];
+        assert_eq!(
+            (key.generation, &*key.version, key.ceiling_mb),
+            (1, "v1", 256)
+        );
+        let first = Usage {
+            samples: 2,
+            cpu_sum: 15_000,
+            cpu_max: 12_000,
+            memory_sum: 160,
+            memory_max: 90,
+        };
+        assert_eq!(points[0], (MINUTE, first));
+        assert_eq!((points[1].0, points[1].1.samples), (MINUTE + 1, 1));
+        assert_eq!(series[1].0.generation, 2);
+        assert_eq!(series[1].1[0].1.memory_max, 10);
+        let (estimated, actual) = bytes(&metrics);
+        assert_eq!(estimated, actual);
+    }
+
+    /// A crash restart goes on under its generation, maybe as another Version.
+    #[test]
+    fn a_restarted_instance_goes_on_in_its_series_unless_it_changed() {
+        let metrics = Metrics::default();
+        metrics.sample_at(NOW, &instance(1, "v1"), 256, 5_000, 90);
+        metrics.sample_at(NOW + 60_000, &instance(1, "v1"), 256, 5_000, 20);
+        metrics.sample_at(NOW + 120_000, &instance(1, "v2"), 256, 5_000, 20);
+        let read = metrics.read(NOW + 120_000, "shop", 1, 0, None);
+        let points = read.instances.values().map(Vec::len);
+        assert_eq!(points.collect::<Vec<_>>(), [2, 1]);
+    }
+
+    #[test]
+    fn an_hour_keeps_sixteen_instances() {
+        let metrics = Metrics::default();
+        for generation in 0..20 {
+            metrics.sample_at(NOW, &instance(generation, "v1"), 256, 1, 1);
+        }
+        let read = read(&metrics, 1);
+        assert_eq!(read.instances.len(), INSTANCES_PER_HOUR);
+        let later = NOW + 3_600_000;
+        metrics.sample_at(later, &instance(19, "v1"), 256, 1, 1);
+        let read = metrics.read(later, "shop", 1, 0, None);
+        assert_eq!(read.instances.len(), INSTANCES_PER_HOUR + 1);
+    }
+
+    #[test]
+    fn past_the_limit_no_sample_takes_more_memory() {
+        let metrics = Metrics::with_limit(1024);
+        for minute in 0..100 {
+            metrics.sample_at(NOW + minute * 60_000, &instance(1, "v1"), 256, 1, 1);
+        }
+        let (estimated, actual) = bytes(&metrics);
+        assert_eq!(estimated, actual);
+        assert!(estimated <= 1024, "{estimated}");
+        // What needs no more memory is still kept.
+        metrics.sample_at(NOW, &instance(1, "v1"), 256, 1, 1);
+        let read = metrics.read(NOW + 100 * 60_000, "shop", 1, 0, None);
+        assert_eq!(read.instances.values().next().unwrap()[0].1.samples, 2);
+        assert_eq!(read.dropped, 0);
+    }
+
+    #[test]
+    fn samples_go_with_their_day_and_their_incarnation() {
+        let metrics = Metrics::default();
+        metrics.sample_at(NOW, &instance(1, "v1"), 256, 1, 1);
+        let later = NOW + (RETAINED_MINUTES + 60) * 60_000;
+        assert!(metrics.read(later, "shop", 1, 0, None).instances.is_empty());
+        assert_eq!(bytes(&metrics), (0, 0));
+
+        metrics.sample_at(later, &instance(1, "v1"), 256, 1, 1);
+        metrics.remove_at(later, "shop", 1);
+        metrics.sample_at(later, &instance(1, "v1"), 256, 1, 1);
+        assert_eq!(bytes(&metrics), (0, 0));
+    }
+
+    /// Far under the 100 bytes a minute of one Instance is allowed.
+    #[test]
+    fn an_instances_minute_is_small() {
+        const {
+            assert!(INSTANCE_MINUTE_BYTES < 100);
+        }
+    }
+
+    #[test]
+    fn a_read_of_samples_taken_in_pieces_misses_nothing() {
+        let metrics = Metrics::default();
+        let count = PIECE_CELLS as u64 / 2 + 100;
+        for ago in (0..count.min(RETAINED_MINUTES)).rev() {
+            let at = NOW - ago * 60_000;
+            for generation in [1, 2] {
+                metrics.sample_at(at, &instance(generation, "v1"), 256, 1, 1);
+            }
+            if ago % 7 == 0 {
+                metrics.record_at(at, &source(1, "v1"), &[invocation(at)]);
+            }
+        }
+        let mut pauses = 0;
+        let read = metrics.read_between(NOW, "shop", 1, 0, None, || pauses += 1);
+        assert!(pauses > 0);
+        assert_eq!(total(&read), count.div_ceil(7));
+        for points in read.instances.values() {
+            assert_eq!(points.len() as u64, count);
+            assert!(points.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        }
     }
 
     #[test]

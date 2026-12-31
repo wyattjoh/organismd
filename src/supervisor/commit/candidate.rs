@@ -41,6 +41,8 @@ pub(in crate::supervisor) struct WorkerdCandidate<'a> {
     pub(in crate::supervisor) port: u16,
     pub(in crate::supervisor) ceiling_mb: u64,
     pub(in crate::supervisor) version: String,
+    /// What the Instance's CPU and memory samples are kept as.
+    pub(in crate::supervisor) sampled_as: Source,
     pub(in crate::supervisor) class_keys: ClassKeys,
     pub(in crate::supervisor) sqlite_class_keys: BTreeSet<String>,
     // Held until the caller publishes the slot or kills and reaps the child.
@@ -439,6 +441,13 @@ impl Supervisor {
             instance,
             port: public.port(),
             ceiling_mb: ceiling,
+            sampled_as: Source {
+                app: app.clone(),
+                created: record.created,
+                generation,
+                version: encoded.version.clone(),
+                workers: Vec::new(),
+            },
             version: encoded.version,
             class_keys: encoded.class_keys,
             sqlite_class_keys,

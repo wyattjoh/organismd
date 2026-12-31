@@ -8,10 +8,6 @@
     expect(dead_code, reason = "stored metrics will merge and read percentiles")
 )]
 mod histogram;
-#[expect(
-    dead_code,
-    reason = "nothing counts by the generation a batch came from"
-)]
 mod invocation;
 mod otlp;
 pub mod receiver;
@@ -19,4 +15,4 @@ mod store;
 
 pub use histogram::SCALE;
 pub use invocation::{Invocation, Source, Trigger};
-pub use store::{Counts, Metrics, Read};
+pub use store::{Counts, InstanceKey, Metrics, Read, Usage};

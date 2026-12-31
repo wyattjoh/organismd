@@ -9,7 +9,7 @@ use serde::{Serialize, Serializer};
 use super::{Error, Supervisor, not_found};
 use crate::access::{self, Scope};
 use crate::log::AppLogs;
-use crate::metrics::{Counts, Metrics, Read, SCALE};
+use crate::metrics::{Counts, InstanceKey, Metrics, Read, SCALE, Usage};
 
 /// One App's metrics, for a principal that may read them.
 pub struct AppMetrics {
@@ -52,8 +52,32 @@ pub struct Answer {
     histogram: Edges,
     dropped: Dropped,
     series: Vec<Series>,
-    /// CPU and memory per Instance, which organismd doesn't keep yet.
-    instances: [(); 0],
+    /// CPU and memory per Instance; none without a cgroup to sample.
+    instances: Vec<InstanceSeries>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstanceSeries {
+    /// The App and the Instance's generation, as the status names it.
+    instance: String,
+    version: Arc<str>,
+    ceiling_mb: u32,
+    points: Vec<InstancePoint>,
+}
+
+#[derive(Serialize)]
+struct InstancePoint {
+    t: u64,
+    cpu: Figure<f64>,
+    memory: Figure<u64>,
+}
+
+/// A minute's samples of one figure.
+#[derive(Serialize)]
+struct Figure<T> {
+    mean: T,
+    max: T,
 }
 
 /// What the histograms' bucket indexes mean.
@@ -123,6 +147,22 @@ fn point((minute, counts): &(u64, Counts)) -> Point {
     }
 }
 
+fn instance_point((minute, usage): (u64, Usage)) -> InstancePoint {
+    let samples = u64::from(usage.samples.max(1));
+    let percent = |milli: f64| milli / 1000.0;
+    InstancePoint {
+        t: minute * 60_000,
+        cpu: Figure {
+            mean: percent(usage.cpu_sum as f64 / samples as f64),
+            max: percent(f64::from(usage.cpu_max)),
+        },
+        memory: Figure {
+            mean: usage.memory_sum / samples,
+            max: usage.memory_max,
+        },
+    }
+}
+
 impl AppMetrics {
     /// Whether `script` is one of the App's Workers.
     pub fn knows(&self, script: &str) -> bool {
@@ -156,9 +196,25 @@ impl AppMetrics {
             series,
             dropped,
             exporter,
+            instances,
         } = self
             .metrics
             .read(end, &self.app, self.created, start, worker);
+        let instances = (instances.into_iter())
+            .map(|(key, points)| {
+                let InstanceKey {
+                    generation,
+                    version,
+                    ceiling_mb,
+                } = key;
+                InstanceSeries {
+                    instance: format!("{}.{generation}", self.app),
+                    version,
+                    ceiling_mb,
+                    points: points.into_iter().map(instance_point).collect(),
+                }
+            })
+            .collect();
         Answer {
             app: self.app,
             range: range.name,
@@ -181,7 +237,7 @@ impl AppMetrics {
                     points,
                 })
                 .collect(),
-            instances: [],
+            instances,
         }
     }
 }
