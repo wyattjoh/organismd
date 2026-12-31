@@ -107,7 +107,7 @@ The workerd Config organismd generates for an App from every member's staged Art
 _Avoid_: deployment, manifest, release
 
 **Version**:
-The content hash of an App Config, secret values excluded. A Commit can Roll onto different assets without changing its Version.
+The content hash of an App Config, excluding secret values and the V8 flags that follow the Ceiling. A Commit can Roll onto different assets without changing its Version.
 _Avoid_: revision, tag, build number
 
 **Commit**:
