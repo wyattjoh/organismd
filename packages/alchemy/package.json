@@ -1,6 +1,6 @@
 {
   "name": "@wyattjoh/organism-alchemy",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Alchemy provider that deploys Cloudflare Workers to your own Organism",
   "homepage": "https://organismd.dev",
   "license": "MIT",
