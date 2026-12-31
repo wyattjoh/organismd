@@ -39,8 +39,9 @@ struct Sampled {
 pub(super) struct WorkerdInstance {
     pid: u32,
     pub(super) port: u16,
-    /// The ports of its address listeners, in address order.
-    address_ports: Vec<u16>,
+    /// Its address listeners' ports, each with its Worker's script, in address
+    /// order.
+    pub(super) addresses: Vec<(String, u16)>,
     pub(super) operator_path: PathBuf,
     /// The Instance's `aws_credentials_file`, rotated in place by rename.
     pub(super) credentials: CredentialsFile,
@@ -73,8 +74,9 @@ pub(super) struct WorkerdInstance {
 #[derive(Clone, Debug)]
 pub(super) struct InstancePorts {
     pub public: u16,
-    /// Its address listeners', in address order.
-    pub addresses: Vec<u16>,
+    /// Its address listeners', each with its Worker's script, in address
+    /// order.
+    pub addresses: Vec<(String, u16)>,
 }
 
 struct InstanceExit {
@@ -103,7 +105,7 @@ impl Supervisor {
         let handle = WorkerdInstance {
             pid: instance.pid().expect("the ready Instance has a pid"),
             port: ports.public,
-            address_ports: ports.addresses,
+            addresses: ports.addresses,
             operator_path: instance.operator_path().to_owned(),
             credentials: instance.credentials().clone(),
             cluster: instance.cluster_addr(),
@@ -237,7 +239,7 @@ impl WorkerdInstance {
     pub(super) fn ingress_ports(&self) -> Vec<u16> {
         [self.port]
             .into_iter()
-            .chain(self.address_ports.iter().copied())
+            .chain(self.addresses.iter().map(|(_, port)| *port))
             .collect()
     }
 
@@ -487,7 +489,7 @@ mod tests {
             recorded: true,
             pid: 1,
             port: 1,
-            address_ports: Vec::new(),
+            addresses: Vec::new(),
             operator_path: PathBuf::new(),
             credentials: CredentialsFile::at(PathBuf::new()),
             cluster: SocketAddr::from(([127, 0, 0, 1], 0)),

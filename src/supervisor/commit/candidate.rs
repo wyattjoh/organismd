@@ -40,7 +40,7 @@ pub(in crate::supervisor) struct WorkerdCandidate<'a> {
     pub(in crate::supervisor) instance: Instance,
     pub(in crate::supervisor) port: u16,
     pub(in crate::supervisor) address_blocks: Vec<u16>,
-    pub(in crate::supervisor) address_ports: Vec<u16>,
+    pub(in crate::supervisor) addresses: Vec<(String, u16)>,
     pub(in crate::supervisor) ceiling_mb: u64,
     pub(in crate::supervisor) version: String,
     /// What the Instance's CPU and memory samples are kept as.
@@ -85,66 +85,72 @@ impl Supervisor {
         &self,
         record: &Record,
         same_block: bool,
-        addresses: usize,
+        addresses: &[&str],
     ) -> Result<ReservedSlot<'_>, Error> {
         // A CREATE holds `app_settings` from slot selection until its Entry is
         // visible. Only the slot selection/reservation, not child I/O, needs
         // to wait on that lock; other allocations then see the pending slot.
-        let _settings = tokio::select! {
+        let settings = tokio::select! {
             biased;
             _ = self.cleanup_stop.cancelled() => return Err(Error::Conflict("organismd is stopping".into())),
             _ = self.bucket.fence().cancelled() => return Err(Error::Conflict("organismd no longer holds the Bucket lease".into())),
             settings = self.app_settings.lock() => settings,
         };
-        let mut apps = self.apps.lock().unwrap();
-        self.refuse_while_closing()?;
         let app = &record.app.name;
-        let entry = crate::supervisor::live_in(&apps, app)?;
-        check_incarnation(app, record.created, entry.created)?;
-        let placement = if same_block {
-            Placement::Stay(record.port)
-        } else {
-            Placement::Keep(record.port)
-        };
-        let (public, cluster) = self
-            .instance_ports(&apps, app, record.generation, placement)
-            .map_err(|error| crate::supervisor::start_failed(app, error))?;
-        let address_blocks = self
-            .address_blocks(
+        let refused = 'reserving: {
+            let mut apps = self.apps.lock().unwrap();
+            self.refuse_while_closing()?;
+            let entry = crate::supervisor::live_in(&apps, app)?;
+            check_incarnation(app, record.created, entry.created)?;
+            let placement = if same_block {
+                Placement::Stay(record.port)
+            } else {
+                Placement::Keep(record.port)
+            };
+            let (public, cluster) = self
+                .instance_ports(&apps, app, record.generation, placement)
+                .map_err(|error| crate::supervisor::start_failed(app, error))?;
+            let address_blocks = match self.address_blocks(
                 &apps,
                 app,
                 record.generation,
                 public.port(),
                 addresses,
                 (&record.address_blocks, same_block),
-            )
-            .map_err(|error| crate::supervisor::start_failed(app, error))?;
-        let budgeted: Vec<_> = crate::supervisor::live(&apps).collect();
-        let ceiling =
-            crate::supervisor::resources::ceiling_mb(&self.budget, &budgeted, &record.app)
-                .map_err(Error::Conflict)?;
-        let entry = apps.get_mut(app).ok_or_else(|| not_found(app))?;
-        if entry.workerd_peer_key.is_none() {
-            entry.workerd_peer_key =
-                Some(token::hex(&token::random::<32>().map_err(Error::Internal)?));
-        }
-        entry.workerd_pending_port = Some(public.port());
-        entry.workerd_pending_blocks.clone_from(&address_blocks);
-        Ok(ReservedSlot {
-            public,
-            cluster,
-            address_blocks,
-            key: entry
-                .workerd_peer_key
-                .clone()
-                .expect("cluster key initialized"),
-            ceiling,
-            reservation: PortReservation {
-                supervisor: self,
-                app: app.clone(),
-                created: record.created,
-            },
-        })
+            ) {
+                Ok(blocks) => blocks,
+                Err(error) => break 'reserving error,
+            };
+            let budgeted: Vec<_> = crate::supervisor::live(&apps).collect();
+            let ceiling =
+                crate::supervisor::resources::ceiling_mb(&self.budget, &budgeted, &record.app)
+                    .map_err(Error::Conflict)?;
+            let entry = apps.get_mut(app).ok_or_else(|| not_found(app))?;
+            if entry.workerd_peer_key.is_none() {
+                entry.workerd_peer_key =
+                    Some(token::hex(&token::random::<32>().map_err(Error::Internal)?));
+            }
+            entry.workerd_pending_port = Some(public.port());
+            entry.workerd_pending_blocks.clone_from(&address_blocks);
+            return Ok(ReservedSlot {
+                public,
+                cluster,
+                address_blocks,
+                key: entry
+                    .workerd_peer_key
+                    .clone()
+                    .expect("cluster key initialized"),
+                ceiling,
+                reservation: PortReservation {
+                    supervisor: self,
+                    app: app.clone(),
+                    created: record.created,
+                },
+            });
+        };
+        // Explaining it may ask the tailnet node, so hold no lock meanwhile.
+        drop(settings);
+        Err(self.addresses_refused(app, addresses, refused).await)
     }
 
     /// Start an unpublished Instance from Artifacts already validated and loaded in Commit order.
@@ -284,10 +290,14 @@ impl Supervisor {
             ceiling,
             reservation,
         } = self
-            .reserve_workerd_slot(record, same_block, router.addresses.len())
+            .reserve_workerd_slot(record, same_block, &router.addresses)
             .await?;
-        let address_ports: Vec<u16> = crate::supervisor::address_ports(&address_blocks, generation)
-            .take(router.addresses.len())
+        let addresses: Vec<(String, u16)> = (router.addresses.iter())
+            .map(|script| script.to_string())
+            .zip(crate::supervisor::address_ports(
+                &address_blocks,
+                generation,
+            ))
             .collect();
         // An earlier Instance of this generation could write anywhere in its
         // data directory, symlinks included, so organismd follows nothing it
@@ -430,7 +440,7 @@ impl Supervisor {
         let sockets = InstanceSockets::bind_private(
             public,
             cluster,
-            (router.addresses.iter().zip(&address_ports))
+            (addresses.iter())
                 .map(|(script, port)| {
                     let socket = workerd::config::address_socket(script);
                     (socket, SocketAddr::new(public.ip(), *port))
@@ -501,7 +511,7 @@ impl Supervisor {
             instance,
             port: public.port(),
             address_blocks,
-            address_ports,
+            addresses,
             ceiling_mb: ceiling,
             sampled_as: source,
             version: encoded.version,

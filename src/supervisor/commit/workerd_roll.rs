@@ -188,7 +188,7 @@ impl Supervisor {
                     Ok(())
                 },
             ).await?;
-            let instance = Arc::new(self.own_workerd(candidate.instance, InstancePorts { public: candidate.port, addresses: candidate.address_ports }, candidate.ceiling_mb, candidate.sampled_as, 0, tracked.clone()));
+            let instance = Arc::new(self.own_workerd(candidate.instance, InstancePorts { public: candidate.port, addresses: candidate.addresses }, candidate.ceiling_mb, candidate.sampled_as, 0, tracked.clone()));
             if let Some(old) = &old {
                 if let Err(error) = self.live_entry(name, |entry| {
                     entry.workerd_roll = Some((candidate_generation, old.clone(), instance.clone()));
@@ -324,6 +324,10 @@ impl Supervisor {
             if let Some(old) = &old {
                 if installed && old.running() {
                     self.await_workerd_ingress(name, old).await;
+                } else if let Some(tailscale) = &self.tailscale {
+                    // Nothing to wait for, but a pass still running may yet
+                    // lead Serve to its ports.
+                    tailscale.unserved(old.port, &old.addresses, Duration::ZERO).await;
                 }
                 old.stop().await;
                 instance.inherit_leases(old);
@@ -414,7 +418,7 @@ impl Supervisor {
             _ = async {
                 let (tailscale, public) = tokio::join!(
                     async { match &self.tailscale {
-                        Some(tailscale) => tailscale.unserved(&ports, SWAP_TIMEOUT).await,
+                        Some(tailscale) => tailscale.unserved(old.port, &old.addresses, SWAP_TIMEOUT).await,
                         None => true,
                     } },
                     async { match &self.public {
