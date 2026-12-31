@@ -8,13 +8,23 @@ pub const SCALE: u32 = 3;
 const PER_DOUBLING: f64 = (1 << SCALE) as f64;
 
 /// The memory one bucket takes.
-pub const BUCKET_BYTES: usize = size_of::<(i16, u64)>();
+pub const BUCKET_BYTES: usize = size_of::<Bucket>();
 
+/// Packed to six bytes: most of a cell is its buckets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C, packed(2))]
+struct Bucket {
+    index: i16,
+    count: u32,
+}
+
+/// Its counts stop at `u32::MAX` rather than wrap.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Histogram {
-    zero: u64,
-    /// The buckets holding anything, as (index, count), by index.
-    buckets: Vec<(i16, u64)>,
+    zero: u32,
+    /// The buckets holding anything, by index; no spare capacity, so the
+    /// memory estimate holds.
+    buckets: Box<[Bucket]>,
 }
 
 /// The bucket holding `value`; zero has none. 1 lies in bucket -1, the upper
@@ -26,18 +36,22 @@ fn index(value: u64) -> Option<i16> {
 impl Histogram {
     pub fn record(&mut self, value: u64) {
         match index(value) {
-            None => self.zero += 1,
+            None => self.zero = self.zero.saturating_add(1),
             Some(index) => self.add(index, 1),
         }
     }
 
-    fn add(&mut self, index: i16, count: u64) {
-        match self.buckets.binary_search_by_key(&index, |bucket| bucket.0) {
-            Ok(at) => self.buckets[at].1 += count,
+    fn add(&mut self, index: i16, count: u32) {
+        match self
+            .buckets
+            .binary_search_by_key(&index, |bucket| bucket.index)
+        {
+            Ok(at) => self.buckets[at].count = { self.buckets[at].count }.saturating_add(count),
             Err(at) => {
-                // No spare capacity, so the memory estimate holds.
-                self.buckets.reserve_exact(1);
-                self.buckets.insert(at, (index, count));
+                let mut buckets = std::mem::take(&mut self.buckets).into_vec();
+                buckets.reserve_exact(1);
+                buckets.insert(at, Bucket { index, count });
+                self.buckets = buckets.into_boxed_slice();
             }
         }
     }
@@ -46,7 +60,7 @@ impl Histogram {
     pub fn grows(&self, value: u64) -> bool {
         index(value).is_some_and(|index| {
             self.buckets
-                .binary_search_by_key(&index, |bucket| bucket.0)
+                .binary_search_by_key(&index, |bucket| bucket.index)
                 .is_err()
         })
     }
@@ -55,17 +69,20 @@ impl Histogram {
         self.buckets.len()
     }
 
-    pub fn zero(&self) -> u64 {
+    pub fn zero(&self) -> u32 {
         self.zero
     }
 
-    pub fn buckets(&self) -> &[(i16, u64)] {
-        &self.buckets
+    /// The buckets holding anything, as (index, count), by index.
+    pub fn buckets(&self) -> impl Iterator<Item = (i16, u32)> + '_ {
+        self.buckets
+            .iter()
+            .map(|bucket| (bucket.index, bucket.count))
     }
 
     pub fn merge(&mut self, other: &Self) {
-        self.zero += other.zero;
-        for &(index, count) in &other.buckets {
+        self.zero = self.zero.saturating_add(other.zero);
+        for (index, count) in other.buckets() {
             self.add(index, count);
         }
     }
@@ -74,21 +91,26 @@ impl Histogram {
     /// one: the middle, geometrically, of the bucket holding it. `None` when
     /// nothing was recorded.
     pub fn percentile(&self, percentile: f64) -> Option<f64> {
-        let count = self.zero + self.buckets.iter().map(|bucket| bucket.1).sum::<u64>();
+        let zero = u64::from(self.zero);
+        let count = zero
+            + self
+                .buckets()
+                .map(|(_, count)| u64::from(count))
+                .sum::<u64>();
         if count == 0 {
             return None;
         }
         let rank = ((percentile / 100.0 * count as f64).ceil() as u64).clamp(1, count);
-        let mut seen = self.zero;
+        let mut seen = zero;
         if rank <= seen {
             return Some(0.0);
         }
-        (self.buckets.iter())
-            .find(|bucket| {
-                seen += bucket.1;
+        self.buckets()
+            .find(|&(_, count)| {
+                seen += u64::from(count);
                 rank <= seen
             })
-            .map(|&(index, _)| ((f64::from(index) + 0.5) / PER_DOUBLING).exp2())
+            .map(|(index, _)| ((f64::from(index) + 0.5) / PER_DOUBLING).exp2())
     }
 }
 
@@ -138,6 +160,24 @@ mod tests {
         merged.merge(&of([0, 3, 100, 1 << 30]));
         assert_eq!(merged, of([0, 1, 100, 100, 5000, 0, 3, 100, 1 << 30]));
         assert_eq!(merged.zero(), 2);
+    }
+
+    #[test]
+    fn counts_stop_at_the_largest_rather_than_wrap() {
+        let mut full = Histogram {
+            zero: u32::MAX,
+            buckets: Box::new([Bucket {
+                index: index(100).unwrap(),
+                count: u32::MAX,
+            }]),
+        };
+        let before = full.clone();
+        full.record(0);
+        full.record(100);
+        full.merge(&before);
+        assert_eq!(full, before);
+        assert!(full.percentile(99.0).unwrap() > 0.0);
+        assert_eq!(BUCKET_BYTES, 6);
     }
 
     #[test]
