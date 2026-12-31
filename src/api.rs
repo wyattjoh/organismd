@@ -568,7 +568,8 @@ async fn app_metrics(
         let why = format!("App {name} has no Worker {worker}");
         return supervisor::Error::NotFound(why).into_response();
     }
-    Json(metrics.answer(range, worker.as_deref())).into_response()
+    let body = metrics.body(range, worker).await;
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
 /// `GET /apps/{name}/workers`'s body.

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use super::{Error, Supervisor, not_found};
 use crate::access::{self, Scope};
@@ -69,38 +69,45 @@ struct Dropped {
 
 #[derive(Serialize)]
 struct Series {
-    worker: String,
-    version: String,
-    points: Vec<Point>,
+    worker: Arc<str>,
+    version: Arc<str>,
+    /// Each made a [`Point`] only as it is encoded, so a body costs no second
+    /// copy of its figures.
+    #[serde(serialize_with = "points")]
+    points: Vec<(u64, Counts)>,
 }
 
 #[derive(Serialize)]
 struct Point {
     t: u64,
-    count: u64,
-    errors: u64,
-    triggers: BTreeMap<&'static str, u64>,
-    statuses: BTreeMap<&'static str, u64>,
+    count: u32,
+    errors: u32,
+    triggers: BTreeMap<&'static str, u32>,
+    statuses: BTreeMap<&'static str, u32>,
     duration: Duration,
 }
 
 #[derive(Serialize)]
 struct Duration {
-    zero: u64,
-    buckets: Vec<(i16, u64)>,
+    zero: u32,
+    buckets: Vec<(i16, u32)>,
 }
 
 /// The names of [`Counts::triggers`] and [`Counts::statuses`], in order.
 const TRIGGERS: [&str; 5] = ["http", "service", "queue", "cron", "other"];
 const STATUSES: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "5xx", "none"];
 
-fn named(names: &[&'static str], counts: &[u64]) -> BTreeMap<&'static str, u64> {
+fn named(names: &[&'static str], counts: &[u32]) -> BTreeMap<&'static str, u32> {
     (names.iter().copied().zip(counts.iter().copied()))
         .filter(|&(_, count)| count > 0)
         .collect()
 }
 
-fn point((minute, counts): (u64, Counts)) -> Point {
+fn points<S: Serializer>(points: &[(u64, Counts)], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(points.iter().map(point))
+}
+
+fn point((minute, counts): &(u64, Counts)) -> Point {
     Point {
         t: minute * 60_000,
         count: counts.count,
@@ -109,7 +116,7 @@ fn point((minute, counts): (u64, Counts)) -> Point {
         statuses: named(&STATUSES, &counts.statuses),
         duration: Duration {
             zero: counts.duration.zero(),
-            buckets: counts.duration.buckets().to_vec(),
+            buckets: counts.duration.buckets().collect(),
         },
     }
 }
@@ -120,9 +127,23 @@ impl AppMetrics {
         self.logs.knows(script)
     }
 
-    /// The figures over `range` ending now, of `worker` alone when one is
-    /// named. The metrics lock is held only to copy them out.
-    pub fn answer(self, range: Range, worker: Option<&str>) -> Answer {
+    /// The JSON body of the figures over `range` ending now, of `worker` alone
+    /// when one is named. A few are made at a time, the rest waiting their
+    /// turn: each holds a copy of its figures and a body. Off the async
+    /// threads, as a full App's takes long to copy and encode.
+    pub async fn body(self, range: Range, worker: Option<String>) -> Vec<u8> {
+        let place = self.metrics.reading().await;
+        let encode = move || {
+            // Held until the body is made, even if the caller has left.
+            let _place = place;
+            let answer = self.answer(range, worker.as_deref());
+            serde_json::to_vec(&answer).expect("an answer is JSON")
+        };
+        let body = tokio::task::spawn_blocking(encode).await;
+        body.expect("encoding the metrics doesn't panic")
+    }
+
+    fn answer(self, range: Range, worker: Option<&str>) -> Answer {
         let end = crate::lease::now_ms();
         let start = end.saturating_sub(range.millis);
         let Read {
@@ -151,7 +172,7 @@ impl AppMetrics {
                 .map(|((worker, version), points)| Series {
                     worker,
                     version,
-                    points: points.into_iter().map(point).collect(),
+                    points,
                 })
                 .collect(),
             instances: [],
