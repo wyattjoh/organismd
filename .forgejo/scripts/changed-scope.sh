@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Decides which parts of one CI shard, or whether the nix-package job, a pull
-# request needs, from the files it changes. Prints run= and narrowed= and, when narrowed, rust_tests=,
+# Decides which parts of one CI shard, or whether the nix-package job, a change
+# needs, from the files it changes. Prints run= and narrowed= and, when narrowed, rust_tests=,
 # stack_files= and checks_only= as $GITHUB_OUTPUT lines; reasons go to stderr.
+# `changed-scope.sh jobs` prints which of those jobs run at all, as shards= (a
+# JSON list) and nix_package=, so that GitHub starts only them.
 # A path that no narrower rule places widens its shard back to the full run,
-# so a shard only skips what is proven out of scope. Only pull_request events
-# narrow; a push always runs everything.
+# so a shard only skips what is proven out of scope. A pull request narrows to
+# its files. A push narrows only when it changes nothing but documentation,
+# the website and repository settings; any other push runs everything.
 set -euo pipefail
 
 # shellcheck source=.forgejo/scripts/test-shard.sh
@@ -35,6 +38,13 @@ merge_base() {
   return 1
 }
 
+# Prints the commit a push moved the branch from, which BASE_SHA names. It must
+# be an ancestor: a new or rewritten branch has no such base.
+push_base() {
+  [[ -n "${BASE_SHA:-}" ]] && git merge-base --is-ancestor "$BASE_SHA" HEAD 2>/dev/null || return 1
+  echo "$BASE_SHA"
+}
+
 # Prints the changed paths: the ORGANISM_SCOPE_CHANGED_FILES override when set,
 # else the diff from the merge base. --no-renames lists both sides of a rename.
 changed_files() {
@@ -62,7 +72,7 @@ package_json_scope() {
   fi
 }
 
-# Prints the scope one changed path needs: full, checks, alchemy, alchemy-lint
+# Prints the scope one changed path needs: docs (no shard), full, checks, alchemy, alchemy-lint
 # (tests/alchemy_stacks.rs, which rust-1 still lints), console, stack (an Alchemy
 # stack test file) or rust (a tests/<name>.rs binary). The order matters: the
 # first matching rule wins.
@@ -72,6 +82,8 @@ classify() {
       echo full ;;
     # The release-please changelog joins its trio as checks-only.
     packages/alchemy/CHANGELOG.md) echo checks ;;
+    # The packages' format check covers their README files.
+    packages/alchemy/README.md | packages/console/README.md) echo checks ;;
     packages/alchemy/test/stack/*/* | packages/alchemy/test/stack/harness.ts) echo alchemy ;;
     packages/alchemy/test/stack/*.test.ts) echo stack ;;
     tests/alchemy_stacks.rs) echo alchemy-lint ;;
@@ -79,11 +91,13 @@ classify() {
     packages/alchemy/package.json) package_json_scope ;;
     packages/alchemy/*) echo alchemy ;;
     packages/console/*) echo console ;;
-    # website.yml checks and deploys the website.
-    website/*) echo checks ;;
+    # No shard reads these. website.yml checks and deploys the website, and
+    # test.yml scans every tracked file for real host names in a job of its own.
+    website/* | docs/* | .claude/* | skills/*) echo docs ;;
     # The rest of .github configures GitHub, not a test.
     .github/*) echo checks ;;
-    *.md | docs/* | .claude/* | skills/* | LICENSE | .gitignore | .editorconfig | lefthook.yml | .release-please-manifest.json | release-please-config.json)
+    *.md | LICENSE) echo docs ;;
+    .gitignore | .editorconfig | lefthook.yml | .release-please-manifest.json | release-please-config.json)
       echo checks ;;
     *) echo full ;;
   esac
@@ -106,7 +120,36 @@ nix_package() {
   narrow false "" "" false
 }
 
-main() {
+# Succeeds when every path changed is documentation or a repository setting.
+only_docs_or_checks() {
+  local path
+  while IFS= read -r path; do
+    case "$(classify "$path")" in
+      docs | checks) ;;
+      *)
+        log "$path needs the full run on a push"
+        return 1
+        ;;
+    esac
+  done <<< "$1"
+}
+
+# Prints which jobs run at all.
+jobs() {
+  local kind n shard decision shards="" nix
+  for kind in rust stacks; do
+    for ((n = 1; n <= SHARDS_PER_KIND; n++)); do
+      shard=$kind-$n
+      decision=$(decide "$shard")
+      if [[ "$decision" == run=true* ]]; then shards="$shards,\"$shard\""; fi
+    done
+  done
+  decision=$(decide nix-package)
+  if [[ "$decision" == run=true* ]]; then nix=true; else nix=false; fi
+  printf 'shards=[%s]\nnix_package=%s\n' "${shards#,}" "$nix"
+}
+
+decide() {
   local shard=$1 changed path scope name file owner n
   local alchemy=0 checks=0 console=0 lint=0
   local stack_changed="" rust_changed="" stack_files="" rust_tests=""
@@ -116,14 +159,16 @@ main() {
     return 2
   fi
   n=${shard#*-}
-  if [[ "${GITHUB_EVENT_NAME:-}" != pull_request ]]; then
-    full "event is ${GITHUB_EVENT_NAME:-unset}, not pull_request"
-    return 0
-  fi
-
-  base=$(merge_base) || base=""
+  case "${GITHUB_EVENT_NAME:-}" in
+    pull_request) base=$(merge_base) || base="" ;;
+    push) base=$(push_base) || base="" ;;
+    *)
+      full "event is ${GITHUB_EVENT_NAME:-unset}, not pull_request or push"
+      return 0
+      ;;
+  esac
   if [[ -z ${ORGANISM_SCOPE_CHANGED_FILES+x} && -z "$base" ]]; then
-    full "the base of this pull request is unknown"
+    full "the base of this change is unknown"
     return 0
   fi
   changed=$(changed_files) || {
@@ -131,7 +176,11 @@ main() {
     return 0
   }
   if [[ -z "$changed" ]]; then
-    full "the pull request changes no files"
+    full "no files changed"
+    return 0
+  fi
+  if [[ "$GITHUB_EVENT_NAME" == push ]] && ! only_docs_or_checks "$changed"; then
+    full "a push that changes more than documentation runs everything"
     return 0
   fi
 
@@ -160,6 +209,7 @@ main() {
         alchemy=1
         lint=1
         ;;
+      docs) ;;
       checks) checks=1 ;;
       console) console=1 ;;
       stack) stack_changed="$stack_changed ${path#packages/alchemy/}" ;;
@@ -224,4 +274,4 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${1:-}" == jobs ]]; then jobs; else decide "$@"; fi

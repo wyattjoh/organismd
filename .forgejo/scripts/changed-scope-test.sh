@@ -90,8 +90,24 @@ check console-src pull_request 'packages/console/src/x.ts' '' \
   'run=true narrowed=true rust_tests= stack_files=test/stack/console.test.ts checks_only=false' \
   "$skip" "$skip"
 
-check docs-only pull_request $'docs/guide.md\nREADME.md' '' \
+docs=$'docs/guide.md\nREADME.md\nskills/organismd/SKILL.md\nskills/organismd/agents/openai.yaml\nwebsite/src/Docs.ts\n.claude/rules/tooling.md\nLICENSE'
+for event in pull_request push; do
+  check "docs-only $event" "$event" "$docs" '' \
+    "$skip" "$skip" "$skip" "$skip" "$skip" "$skip"
+  check "settings $event" "$event" $'README.md\nlefthook.yml' '' \
+    "$skip" "$skip" "$skip" "$checks_only" "$skip" "$skip"
+done
+
+check package-readme pull_request 'packages/alchemy/README.md' '' \
   "$skip" "$skip" "$skip" "$checks_only" "$skip" "$skip"
+
+check nested-readme pull_request 'tools/organism-migrate/README.md' '' \
+  "$skip" "$skip" "$skip" "$skip" "$skip" "$skip"
+
+check docs-and-src pull_request $'docs/guide.md\ntests/commit.rs' '' \
+  "$lint" "$skip" \
+  'run=true narrowed=true rust_tests=--test commit stack_files= checks_only=false' \
+  "$skip" "$skip" "$skip"
 
 check release-please-version pull_request "$release_please" "$version_diff" \
   "$skip" "$skip" "$skip" "$checks_only" "$skip" "$skip"
@@ -111,7 +127,11 @@ check github-config pull_request '.github/dependabot.yml' '' \
 check empty-list pull_request '' '' \
   "$full" "$full" "$full" "$full" "$full" "$full"
 
-check push-docs-only push $'docs/guide.md\nREADME.md' '' \
+# A push narrows for documentation alone: one test file runs everything.
+check push-test-file push $'docs/guide.md\ntests/commit.rs' '' \
+  "$full" "$full" "$full" "$full" "$full" "$full"
+
+check dispatch workflow_dispatch 'docs/guide.md' '' \
   "$full" "$full" "$full" "$full" "$full" "$full"
 
 check alchemy-harness pull_request 'packages/alchemy/test/stack/harness.ts' '' \
@@ -199,7 +219,8 @@ for input in Cargo.toml Cargo.lock build.rs src/main.rs nix/workerd.nix flake.ni
 done
 check_nix no-input pull_request $'docs/nix.md\ntests/commit.rs\npackages/alchemy/src/x.ts\ndevenv.nix\nMakefile' "$skip"
 check_nix empty-list pull_request '' "$full"
-check_nix push push 'docs/guide.md' "$full"
+check_nix push-docs push 'docs/guide.md' "$skip"
+check_nix push-tests push 'tests/commit.rs' "$full"
 nix_unknown_base=$(env -u BASE_SHA -u GITHUB_BASE_REF -u ORGANISM_SCOPE_CHANGED_FILES \
   GITHUB_EVENT_NAME=pull_request ORGANISM_SCOPE_BASE=no-such-ref-for-scope \
   bash "$scope" nix-package 2>/dev/null | paste -sd' ' -)
@@ -207,6 +228,35 @@ if [[ "$nix_unknown_base" != "$full" ]]; then
   echo "unknown base: nix-package: expected [$full], got [$nix_unknown_base]" >&2
   exit 1
 fi
+
+# check_jobs <name> <event> <files> <the jobs that start, in GitHub's layout>
+check_jobs() {
+  local got
+  got=$(SHARDS=6 decide jobs "$2" "$3" '')
+  if [[ "$got" != "$4" ]]; then
+    echo "$1: jobs: expected [$4], got [$got]" >&2
+    exit 1
+  fi
+}
+
+every='shards=["rust-1","rust-2","rust-3","rust-4","rust-5","rust-6","stacks-1","stacks-2","stacks-3","stacks-4","stacks-5","stacks-6"] nix_package=true'
+check_jobs docs pull_request "$docs" 'shards=[] nix_package=false'
+check_jobs push-docs push "$docs" 'shards=[] nix_package=false'
+check_jobs one-test pull_request 'tests/commit.rs' 'shards=["rust-1","rust-6"] nix_package=false'
+check_jobs src pull_request 'src/main.rs' "$every"
+check_jobs push-test push 'tests/commit.rs' "$every"
+check_jobs dispatch workflow_dispatch 'docs/guide.md' "$every"
+
+# A push whose base is missing, all zeros (a new branch) or not an ancestor
+# runs everything.
+for before in '' 0000000000000000000000000000000000000000 no-such-commit; do
+  got=$(env -u GITHUB_BASE_REF -u ORGANISM_SCOPE_CHANGED_FILES GITHUB_EVENT_NAME=push \
+    BASE_SHA="$before" bash "$scope" stacks-1 2>/dev/null | paste -sd' ' -)
+  if [[ "$got" != "$full" ]]; then
+    echo "push from [$before]: expected [$full], got [$got]" >&2
+    exit 1
+  fi
+done
 
 # An unknown base must widen the run rather than skip it.
 unknown_base=$(env -u BASE_SHA -u GITHUB_BASE_REF -u ORGANISM_SCOPE_CHANGED_FILES \

@@ -6,7 +6,15 @@ Forgejo and GitHub both run CI, and only GitHub releases. `.github/workflows/` m
 
 `test.yml` needs no secrets, so pull requests from forks run it too. Require the `ci-complete` check. Hosted runners have a kernel below Landlock ABI 9, so the sandbox tests skip; leave `ORGANISM_REQUIRE_SANDBOX` unset.
 
-Each job clears disk space in the background while it sets up, and prints `df` when its tests end. A pull request that changes no input of `nix-package` skips that job's steps, so the job passes; a push always runs it. Only `main` saves caches, and GitHub keeps 10 GB of them per repository. The Nix store cache also holds `~/.cache/nix`, so devenv's inputs are not downloaded again. On GitHub, shards that compile the same things share one Cargo cache: `lint` (saved by `rust-1`), `tests` (saved by `rust-3`) and `stacks` (saved by `stacks-1`).
+CI runs only what a change needs. The `scope` job reads the changed files and starts the rest:
+
+- **Docs, skills or the website only:** no tests, on a pull request or on `main`. `scope` still checks that no real host name slipped in, and `website.yml` builds the site when `website/` or `skills/` changed.
+- **Anything else in a pull request:** the shards that cover the changed files.
+- **Anything else on `main`:** everything.
+
+`.forgejo/scripts/changed-scope.sh` holds the rules. A file that no rule covers runs everything. Forgejo starts every job and skips the steps instead. CodeQL is set up in GitHub's settings, not here, so these rules don't apply to it.
+
+Each job clears disk space in the background while it sets up, and prints `df` when its tests end. Only `main` saves caches, and GitHub keeps 10 GB of them per repository. The Nix store cache also holds `~/.cache/nix`, so devenv's inputs are not downloaded again. On GitHub, shards that compile the same things share one Cargo cache: `lint` (saved by `rust-1`), `tests` (saved by `rust-3`) and `stacks` (saved by `stacks-1`).
 
 GitHub splits the tests into six `rust-` and six `stacks-` shards, and Forgejo into three of each. `.forgejo/scripts/test-shard.sh` holds one list of test files for each GitHub shard; a Forgejo shard runs two of them. To rebalance, move names between the lists.
 
