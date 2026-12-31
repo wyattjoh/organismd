@@ -230,6 +230,72 @@ fn a_daemon_that_loses_its_lease_kills_every_node_and_stops() {
     assert!(!logs.contains("stopping every Instance"), "{logs}");
 }
 
+/// Long enough that the renewal a test holds is still waiting for its answer
+/// when organismd has stopped serving: renewals give up after a third of it.
+const HELD_RENEWAL_TTL: Duration = Duration::from_secs(15);
+
+/// Starts organismd and returns once its first renewal has reached the store
+/// but not been answered, so organismd doesn't know the lease's version.
+fn renewal_without_an_answer(harness: &Harness, bucket: &TestBucket) -> (harness::Proxy, Daemon) {
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            lease_ttl_seconds: Some(HELD_RENEWAL_TTL.as_secs()),
+            ..DaemonConfig::default()
+        },
+    );
+    let taken = bucket.get("_organism/lease.json").expect("the lease");
+    proxy.hold_first_response_matching("_organism/lease.json");
+    wait_until("a renewal to wait for its answer", HELD_RENEWAL_TTL, || {
+        proxy.holding_response().then_some(())
+    });
+    let renewed = bucket.get("_organism/lease.json").expect("the lease");
+    assert_ne!(renewed, taken, "the renewal has not landed");
+    (proxy, daemon)
+}
+
+#[test]
+fn a_stop_during_a_renewal_releases_the_lease() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let (proxy, mut daemon) = renewal_without_an_answer(&harness, &bucket);
+
+    let status = daemon.stop();
+    proxy.drop_held_response();
+
+    assert!(status.success(), "{}", daemon.logs());
+    let lease = bucket.get("_organism/lease.json").expect("the lease");
+    let lease: Value = serde_json::from_str(&lease).unwrap();
+    assert_eq!(lease["expiresAt"], 0, "{lease}\n{}", daemon.logs());
+    // So the next organismd starts at once.
+    harness.daemon(&bucket);
+}
+
+#[test]
+fn a_stop_leaves_a_lease_another_daemon_took_and_says_so() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let (proxy, mut daemon) = renewal_without_an_answer(&harness, &bucket);
+    // The other one even has the same name: process ids are reused.
+    let lease = bucket.get("_organism/lease.json").expect("the lease");
+    let lease: Value = serde_json::from_str(&lease).unwrap();
+    let other =
+        json!({ "holder": lease["holder"], "expiresAt": 99_999_999_999_999_u64 }).to_string();
+    bucket.put("_organism/lease.json", &other);
+
+    daemon.stop();
+    proxy.drop_held_response();
+
+    assert_eq!(bucket.get("_organism/lease.json"), Some(other));
+    let logs = daemon.logs();
+    assert!(
+        logs.contains("the Bucket lease was not released: another organismd took it"),
+        "{logs}"
+    );
+}
+
 #[test]
 fn deleting_a_large_prefix_removes_only_that_apps_objects() {
     let harness = Harness::start();
