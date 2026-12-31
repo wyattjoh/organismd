@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.0.1](https://github.com/wyattjoh/organismd/compare/organism-alchemy-v1.0.0...organism-alchemy-v1.0.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **alchemy:** bind an App to its stack only under a Stack lease ([3bccf7a](https://github.com/wyattjoh/organismd/commit/3bccf7ab69eb3b862d00abe8991c5ba4680d9233))
+* **alchemy:** Commit an App whenever its members change ([5d16224](https://github.com/wyattjoh/organismd/commit/5d16224f36d41eaa7dd1fdc559679d1688c264a0))
+* **alchemy:** count only waits through Workers and refuse waits in a cycle ([7cb59ab](https://github.com/wyattjoh/organismd/commit/7cb59ab6754c5d37bd28e3a497a15d3a6d02595b))
+* **alchemy:** let a callee read a root when another root waits on it ([252fb02](https://github.com/wyattjoh/organismd/commit/252fb027ebdc46f6a986b3a7ab28509e894007db))
+* **alchemy:** let callees bind each other by name ([62c8797](https://github.com/wyattjoh/organismd/commit/62c8797d0e459da317c2a702310dfa9f581cec25))
+* **alchemy:** order a callee bound by any expression naming it ([fe3ec4a](https://github.com/wyattjoh/organismd/commit/fe3ec4abe662845f872fa22a0223fc55ff8eea23))
+* **alchemy:** publish the provider to public npm from GitHub ([cb2391c](https://github.com/wyattjoh/organismd/commit/cb2391c24cda77a5ed0ef1199fab1b5248193fcd))
+* **alchemy:** refuse a queue sent to from one App and consumed in another ([26347e2](https://github.com/wyattjoh/organismd/commit/26347e257e003b9ce074b009a6f896fa8ae3affa))
+* **console:** run the console on its own observer token ([74f74f7](https://github.com/wyattjoh/organismd/commit/74f74f7fc4527f38b07f6f46ff39fc8dbfcd59a3))
+* refuse a leased change to an App no stack manages ([3c75678](https://github.com/wyattjoh/organismd/commit/3c75678a8c4b04b53b31bc1d98f4782e16962a70))
+* **state:** bound State writes and check the Stack lease before sealing ([98b42f4](https://github.com/wyattjoh/organismd/commit/98b42f40147aaae73770bc820490735bf791f336))
+
 ## [1.0.0](https://github.com/wyattjoh/organismd/compare/organism-alchemy-v0.12.0...organism-alchemy-v1.0.0) (2026-12-15)
 
 
