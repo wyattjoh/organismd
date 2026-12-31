@@ -448,7 +448,14 @@ pub fn leave_every_kind(bucket: &TestBucket, mut daemon: Daemon, address: &str) 
     ask(address, "/write?room=overdue&text=kept");
     ask(address, &format!("/arm?room=overdue&at={overdue}"));
     assert_eq!(ask(address, "/kv-get?key=brief")["value"], "v");
-    daemon.stop();
+    let status = daemon.stop();
+    // A stop that keeps the Bucket lease refuses the next run; say why.
+    let lease = lease_end(bucket);
+    assert!(
+        status.success() && lease == 0,
+        "organismd stopped with {status:?}, its lease until {lease}:\n{}",
+        daemon.logs()
+    );
     let coming = [
         "alarm/overdue",
         "alarm/pending",
