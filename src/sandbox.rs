@@ -281,7 +281,9 @@ impl BaseRuleset {
     /// rotation replaces the file by rename), binding that cluster port
     /// and connecting to the other slot's cluster port. An App with a private
     /// API binding may also connect to the authenticated API's bound port.
-    /// The child still adds
+    /// Connecting to the one socket in `metrics_dir` is how it exports its
+    /// spans; the grant is on the directory, since one on a socket file ends
+    /// when the socket is made again. The child still adds
     /// `/proc/self` and restricts itself.
     #[allow(
         dead_code,
@@ -294,6 +296,7 @@ impl BaseRuleset {
         credentials_dir: &Path,
         cluster: u16,
         api_app: Option<&str>,
+        metrics_dir: Option<&Path>,
     ) -> anyhow::Result<Ruleset> {
         let program = program
             .canonicalize()
@@ -307,6 +310,9 @@ impl BaseRuleset {
             .with_context(|| format!("sandbox: creating {}", tmp.display()))?;
         allow(&self.ruleset, &Grant::new(instance_dir, INSTANCE_DIR))?;
         allow(&self.ruleset, &Grant::new(credentials_dir, READ))?;
+        if let Some(dir) = metrics_dir {
+            allow(&self.ruleset, &Grant::new(dir, ACCESS_FS_RESOLVE_UNIX))?;
+        }
         self.ruleset
             .add_net_port(bind, ACCESS_NET_BIND_TCP)
             .with_context(|| format!("sandbox: allowing cluster bind port {bind}"))?;
@@ -764,7 +770,7 @@ mod tests {
             .prepare()
             .await
             .unwrap()
-            .for_workerd(&workerd, &instance, &own, RANGE.first + 1, None)
+            .for_workerd(&workerd, &instance, &own, RANGE.first + 1, None, None)
             .unwrap();
         let mut command = tokio::process::Command::new("sh");
         command

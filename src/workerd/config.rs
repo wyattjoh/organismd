@@ -17,6 +17,9 @@ mod secret_bindings;
 pub(crate) use self::r2::R2Store;
 
 const CONSOLE_API_SERVICE: &str = "__organism-console-api";
+const METRICS_SERVICE: &str = "__organism-metrics";
+/// How long a span waits for later ones to share its request.
+const METRICS_BATCH_DELAY_MS: u32 = 100;
 const CONSOLE_API_BINDING: &str = "__ORGANISM_CONSOLE_API";
 /// The explicit network service every App Worker uses as its `globalOutbound`.
 const NETWORK_SERVICE: &str = "__organism-network";
@@ -80,6 +83,9 @@ pub struct ClusterSettings {
     pub(crate) console_api: Option<SocketAddr>,
     /// V8 flags for the Instance's Ceiling (`heap_flags`). They never change the Version.
     pub(crate) v8_flags: Vec<String>,
+    /// The socket organismd receives this Instance's spans on, or `None` to
+    /// export none. It never changes the Version.
+    pub(crate) metrics: Option<PathBuf>,
 }
 
 impl Default for ClusterSettings {
@@ -92,6 +98,7 @@ impl Default for ClusterSettings {
             r2_store: None,
             console_api: None,
             v8_flags: Vec::new(),
+            metrics: None,
         }
     }
 }
@@ -244,6 +251,11 @@ fn encode_config(
         .filter(|worker| worker.artifact.module.is_some())
         .count();
     let console_api = cluster.console_api.filter(|_| worker_service_count != 0);
+    // Where organismd listens is no part of the App Config's Version.
+    let metrics = cluster
+        .metrics
+        .as_deref()
+        .filter(|_| !redact_secrets && worker_service_count != 0);
     let asset_service_count = workers
         .iter()
         .filter(|worker| worker.artifact.config.contains_key("assets"))
@@ -268,6 +280,12 @@ fn encode_config(
     {
         return Err("Console API infrastructure cannot be a socket target".into());
     }
+    if [&sockets.public_service, &sockets.operator_service]
+        .iter()
+        .any(|name| *name == METRICS_SERVICE)
+    {
+        return Err("Metrics infrastructure cannot be a socket target".into());
+    }
     let durable_object_storage_count = usize::from(workers.iter().any(|worker| {
         worker.artifact.module.is_some()
             && durable_object_bindings(worker.artifact).is_ok_and(|bindings| {
@@ -282,6 +300,7 @@ fn encode_config(
         + durable_object_storage_count
         + r2_service_count
         + usize::from(console_api.is_some())
+        + usize::from(metrics.is_some())
         + usize::from(sockets.router.is_some())
         + usize::from(operator_bindings.is_some())
         + usize::from(worker_service_count != 0);
@@ -460,6 +479,11 @@ fn encode_config(
             }
             if r2::private_service(service_name) {
                 return Err("R2 infrastructure cannot be an App service binding target".into());
+            }
+            if service_name.split('\0').next() == Some(METRICS_SERVICE) {
+                return Err(
+                    "Metrics infrastructure cannot be an App service binding target".into(),
+                );
             }
             if service_name.split('\0').next() == Some(CONSOLE_API_SERVICE) {
                 return Err(
@@ -673,10 +697,22 @@ fn encode_config(
         external.init_http();
         infrastructure_index += 1;
     }
+    if let Some(socket) = metrics {
+        let socket = socket
+            .to_str()
+            .ok_or("the metrics socket path is not UTF-8")?;
+        let mut service = config_services.reborrow().get(infrastructure_index as u32);
+        service.set_name(METRICS_SERVICE);
+        let mut external = service.init_external();
+        external.set_address(format!("unix:{socket}"));
+        external.init_http();
+        infrastructure_index += 1;
+    }
     if let Some(router) = sockets.router {
         router.write(
             config_services.reborrow().get(infrastructure_index as u32),
             workers,
+            metrics.is_some(),
         );
         infrastructure_index += 1;
     }
@@ -718,7 +754,10 @@ fn encode_config(
         // explicit Network without TLS options can't make any https:// fetch.
         network.init_tls_options().set_trust_browser_cas(true);
     }
-    write_sockets(&mut config, sockets);
+    if metrics.is_some() {
+        write_tracing(&mut config);
+    }
+    write_sockets(&mut config, sockets, metrics.is_some());
     write_cluster(&mut config, cluster, redact_secrets);
     Ok(capnp::serialize::write_message_to_words(&message))
 }
@@ -1448,12 +1487,29 @@ fn workflow_duration_ms(value: &Value) -> Option<f64> {
     Some(number.parse::<f64>().ok()? * factor)
 }
 
-fn write_sockets(config: &mut crate::workerd_capnp::config::Builder<'_>, sockets: &SocketBindings) {
+/// Has workerd export a span for every invocation to organismd, over the
+/// private external service the App holds no binding to (ADR 0036).
+fn write_tracing(config: &mut crate::workerd_capnp::config::Builder<'_>) {
+    let mut tracing = config.reborrow().init_tracing();
+    tracing.reborrow().init_otlp().set_name(METRICS_SERVICE);
+    tracing.set_export_logs(false);
+    tracing.set_batch_delay(METRICS_BATCH_DELAY_MS);
+}
+
+fn write_sockets(
+    config: &mut crate::workerd_capnp::config::Builder<'_>,
+    sockets: &SocketBindings,
+    recorded: bool,
+) {
     let mut list = config.reborrow().init_sockets(2);
     let mut public = list.reborrow().get(0);
     public.set_name(&sockets.public_name);
     public.reborrow().init_http();
-    public.init_service().set_name(&sockets.public_service);
+    let mut service = public.init_service();
+    service.set_name(&sockets.public_service);
+    if recorded && sockets.router.is_some() && sockets.public_service == router::SERVICE {
+        service.set_entrypoint(router::UNTRACED_ENTRYPOINT);
+    }
     let mut operator = list.get(1);
     operator.set_name(&sockets.operator_name);
     operator.reborrow().init_http();
@@ -2307,6 +2363,148 @@ mod tests {
     }
 
     #[test]
+    fn span_export_reaches_the_config_without_changing_version() {
+        let artifact = artifact();
+        let workers = [WorkerInput {
+            script: "shop",
+            artifact: &artifact,
+        }];
+        let input = AppConfigInput {
+            workers: &workers,
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+        };
+        let plan = router::RouterPlan {
+            app: "shop",
+            default_script: "shop",
+            services: BTreeMap::new(),
+            hostnames: BTreeMap::new(),
+            policies: BTreeMap::from([("shop", None)]),
+            max_request_body_bytes: 1024,
+        };
+        let sockets = SocketBindings {
+            public_service: router::SERVICE.into(),
+            router: Some(&plan),
+            ..SocketBindings::default()
+        };
+        let recorded = ClusterSettings {
+            metrics: Some("/tmp/organism-otlp-x/otlp.sock".into()),
+            ..ClusterSettings::default()
+        };
+        let encode = |cluster: &ClusterSettings| {
+            encode_app_config_with_runtime(&input, &sockets, cluster).unwrap()
+        };
+        // Whether the Config exports spans, the public socket's entrypoint,
+        // the router's module and the export's address.
+        let read = |bytes: &[u8]| {
+            let message = capnp::serialize::read_message(bytes, ReaderOptions::new()).unwrap();
+            let config = message
+                .get_root::<crate::workerd_capnp::config::Reader<'_>>()
+                .unwrap();
+            let public = config.get_sockets().unwrap().get(0);
+            let crate::workerd_capnp::socket::Which::Http(_) = public.which().unwrap() else {
+                panic!("the public socket is HTTP");
+            };
+            let entrypoint = public.get_service().unwrap().get_entrypoint().unwrap();
+            let (mut module, mut address) = (String::new(), None);
+            for service in config.get_services().unwrap() {
+                let name = service.get_name().unwrap().to_str().unwrap();
+                match service.which().unwrap() {
+                    crate::workerd_capnp::service::Which::Worker(worker)
+                        if name == router::SERVICE =>
+                    {
+                        let crate::workerd_capnp::worker::Which::Modules(modules) =
+                            worker.unwrap().which().unwrap()
+                        else {
+                            panic!("the router has modules");
+                        };
+                        let crate::workerd_capnp::worker::module::Which::EsModule(text) =
+                            modules.unwrap().get(0).which().unwrap()
+                        else {
+                            panic!("the router is an ES module");
+                        };
+                        module = text.unwrap().to_string().unwrap();
+                    }
+                    crate::workerd_capnp::service::Which::External(external)
+                        if name == METRICS_SERVICE =>
+                    {
+                        let external = external.unwrap();
+                        address = Some(external.get_address().unwrap().to_string().unwrap());
+                    }
+                    _ => {}
+                }
+            }
+            let tracing = config.has_tracing().then(|| {
+                let tracing = config.get_tracing().unwrap();
+                let otlp = tracing.get_otlp().unwrap().get_name().unwrap();
+                assert_eq!(otlp.to_str().unwrap(), METRICS_SERVICE);
+                assert!(!tracing.get_export_logs());
+                assert_eq!(tracing.get_batch_delay(), 100);
+                assert_eq!(tracing.get_sample_ratio(), 1.0);
+            });
+            (
+                tracing.is_some(),
+                entrypoint.to_string().unwrap(),
+                module,
+                address,
+            )
+        };
+
+        let plain = encode(&ClusterSettings::default());
+        let traced = encode(&recorded);
+        assert_eq!(plain.version, traced.version);
+        let (tracing, entrypoint, module, address) = read(&plain.bytes);
+        assert_eq!((tracing, entrypoint.as_str(), address), (false, "", None));
+        assert!(!module.contains("as test"));
+        let (tracing, entrypoint, module, address) = read(&traced.bytes);
+        assert_eq!((tracing, entrypoint.as_str()), (true, "test"));
+        assert_eq!(
+            address.as_deref(),
+            Some("unix:/tmp/organism-otlp-x/otlp.sock")
+        );
+        assert!(module.ends_with("\nexport { default as test } from \"router.js\";\n"));
+    }
+
+    #[test]
+    fn the_span_receiver_is_no_target_of_an_app() {
+        for target in [METRICS_SERVICE, "__organism-metrics\u{0}x"] {
+            let mut artifact = artifact();
+            artifact.config.insert(
+                "services".into(),
+                json!([{"binding": "SPANS", "service": target}]),
+            );
+            let workers = [WorkerInput {
+                script: "shop",
+                artifact: &artifact,
+            }];
+            let error = encode_app_config(&AppConfigInput {
+                workers: &workers,
+                assets_root: Path::new("/assets"),
+                secret_vars: &BTreeSet::new(),
+            })
+            .expect_err("refused");
+            assert!(error.contains("Metrics infrastructure"), "{error}");
+        }
+        let artifact = artifact();
+        let workers = [WorkerInput {
+            script: "shop",
+            artifact: &artifact,
+        }];
+        let input = AppConfigInput {
+            workers: &workers,
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+        };
+        let sockets = SocketBindings {
+            public_service: METRICS_SERVICE.into(),
+            ..SocketBindings::default()
+        };
+        let error = encode_app_config_with_runtime(&input, &sockets, &ClusterSettings::default())
+            .expect_err("refused");
+        assert!(error.contains("Metrics infrastructure"), "{error}");
+    }
+
+    #[test]
     fn refuses_workflow_names_duplicated_across_app_workers() {
         let mut first = artifact();
         first.config.insert(
@@ -2604,6 +2802,7 @@ mod tests {
             key: "first-secret-cluster-key-long-enough".into(),
             r2_store: None,
             console_api: None,
+            metrics: None,
             v8_flags: Vec::new(),
         };
         let two_cluster = ClusterSettings {
@@ -2616,6 +2815,7 @@ mod tests {
             key: "second-secret-cluster-key-long-enough".into(),
             r2_store: None,
             console_api: None,
+            metrics: None,
             v8_flags: Vec::new(),
         };
         let one = encode_app_config_with_runtime(&input, &sockets, &one_cluster).unwrap();

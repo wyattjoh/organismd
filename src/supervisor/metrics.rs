@@ -160,12 +160,6 @@ impl AppMetrics {
 }
 
 impl Supervisor {
-    /// Every App's metrics, which the receivers record into.
-    #[expect(dead_code, reason = "no receiver records yet")]
-    pub fn metrics(&self) -> &Metrics {
-        &self.metrics
-    }
-
     /// App `name`'s metrics, refused to a deploy token whose `scope` doesn't
     /// reach the App.
     pub fn metrics_for(&self, name: &str, scope: Option<&Scope>) -> Result<AppMetrics, Error> {
