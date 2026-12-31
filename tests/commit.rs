@@ -55,7 +55,7 @@ fn a_committed_artifact_serves_on_its_node_port() {
 }
 
 /// A member answering fetches with its `GREETING` var, with a named
-/// entrypoint for RPC, and a `CALLER` binding back to the anchor's script
+/// entrypoint for RPC, and a `CALLER` binding back to the primary Worker's script
 /// name `api`.
 fn member_greeter(greeting: &str) -> Value {
     json!({
@@ -84,7 +84,7 @@ export default {
     })
 }
 
-/// An anchor reaching the member `greeter` by fetch, by RPC on its
+/// A primary Worker reaching the member `greeter` by fetch, by RPC on its
 /// `Named` entrypoint, and back to itself through it.
 fn caller() -> Value {
     json!({
@@ -114,7 +114,7 @@ export default {
 }
 
 #[test]
-fn an_anchor_reaches_its_member() {
+fn a_primary_reaches_its_member() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
@@ -156,7 +156,7 @@ fn an_anchor_reaches_its_member() {
 }
 
 /// A router sending a request whose Host starts with `greeter.` to the
-/// Worker `greeter`, and every other request to `api`, the anchor.
+/// Worker `greeter`, and every other request to `api`, the primary Worker.
 fn router() -> Value {
     json!({
         "module": {
@@ -571,7 +571,7 @@ fn an_apps_workers_are_its_committed_artifacts() {
                     "config": staged_config(&greeter_artifact),
                 },
                 {
-                    "role": "anchor",
+                    "role": "primary",
                     "script": "api",
                     "artifact": api,
                     "config": staged_config(&api_artifact),
@@ -583,7 +583,7 @@ fn an_apps_workers_are_its_committed_artifacts() {
     // The App's view lists them, without configs.
     let listed = json!([
         { "role": "member", "script": "greeter", "artifact": greeter },
-        { "role": "anchor", "script": "api", "artifact": api },
+        { "role": "primary", "script": "api", "artifact": api },
     ]);
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["workers"], listed, "{app}");
@@ -638,7 +638,7 @@ fn an_apps_workers_follow_its_last_commit() {
         )
     );
 
-    // Without a router, the anchor is last.
+    // Without a router, the primary Worker is last.
     let greeter_artifact = member_greeter("hello");
     let api_artifact = caller();
     let member = first.stage(greeter_artifact.clone());
@@ -673,7 +673,7 @@ fn an_apps_workers_follow_its_last_commit() {
                         "config": staged_config(&greeter_artifact),
                     },
                     {
-                        "role": "anchor",
+                        "role": "primary",
                         "script": "api",
                         "artifact": api,
                         "config": staged_config(&api_artifact),
@@ -682,12 +682,12 @@ fn an_apps_workers_follow_its_last_commit() {
             }),
             json!([
                 { "role": "member", "script": "greeter", "artifact": member },
-                { "role": "anchor", "script": "api", "artifact": api },
+                { "role": "primary", "script": "api", "artifact": api },
             ])
         )
     );
 
-    // A single Worker is the anchor.
+    // A single Worker is the primary Worker.
     let single_artifact = greeter("single");
     let single = first.stage(single_artifact.clone());
     let version = commit(&first, "shop", &single);
@@ -701,13 +701,13 @@ fn an_apps_workers_follow_its_last_commit() {
                 "owner": null,
                 "version": version,
                 "workers": [{
-                    "role": "anchor",
+                    "role": "primary",
                     "script": "shop",
                     "artifact": single,
                     "config": staged_config(&single_artifact),
                 }],
             }),
-            json!([{ "role": "anchor", "script": "shop", "artifact": single }])
+            json!([{ "role": "primary", "script": "shop", "artifact": single }])
         )
     );
     first.stop();

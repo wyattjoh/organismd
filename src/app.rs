@@ -6,7 +6,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// organismd's script-name limit; the App name doubles as its Prefix and its
-/// anchor Worker's script name.
+/// primary Worker's script name.
 const MAX_NAME_BYTES: usize = 63;
 const MAX_OWNER_BYTES: usize = 512;
 

@@ -19,9 +19,9 @@ const LEASE_TTL: Duration = Duration::from_secs(6);
 /// over waits past the expiry it reads.
 const SKEW_MARGIN: Duration = Duration::from_secs(1);
 
-/// The App's anchor: `anchor <version>` at `/`, and its other member's
+/// The App's primary Worker: `primary <version>` at `/`, and its other member's
 /// answer at `/greeter`.
-fn anchor(version: &str) -> Value {
+fn primary(version: &str) -> Value {
     json!({
         "module": {
             "name": "worker.js",
@@ -31,7 +31,7 @@ export default {
     if (new URL(request.url).pathname === "/greeter") {
       return env.GREETER.fetch("http://greeter/");
     }
-    return new Response(`anchor ${env.VERSION}`);
+    return new Response(`primary ${env.VERSION}`);
   },
 };
 "#,
@@ -66,7 +66,7 @@ fn commit(daemon: &Daemon, version: &str) -> (u16, Value) {
 
 fn workers(daemon: &Daemon, version: &str) -> Value {
     let greeter = daemon.stage(member(version));
-    let api = daemon.stage(anchor(version));
+    let api = daemon.stage(primary(version));
     json!([
         { "artifact": greeter, "script": "greeter" },
         { "artifact": api, "script": "shop" },
@@ -74,7 +74,7 @@ fn workers(daemon: &Daemon, version: &str) -> Value {
 }
 
 /// Sends the Commit of `artifacts` over the daemon's socket, so a test can
-/// send it from another thread. The anchor deploys under the App's
+/// send it from another thread. The primary Worker deploys under the App's
 /// name, `shop`, and serves the Hosts naming no Worker.
 fn commit_workers(socket: &Path, artifacts: &Value) -> (u16, Value) {
     let body = json!({ "workers": artifacts, "defaultScript": "shop" }).to_string();
@@ -154,7 +154,7 @@ fn a_commit_whose_registry_write_is_refused_leaves_the_last_good_one_serving() {
     proxy.refuse_first_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
     let (status, body) = commit(&daemon, "v2");
     assert!(status >= 400, "{status}: {body}");
-    serves(&daemon, "/", "anchor v1");
+    serves(&daemon, "/", "primary v1");
     serves(&daemon, "/greeter", "member v1");
     let kept = app(&daemon);
     assert_eq!(kept["version"], version, "{kept}");
@@ -165,7 +165,7 @@ fn a_commit_whose_registry_write_is_refused_leaves_the_last_good_one_serving() {
     wait_until("the Instance to restart", INSTANCE_TIMEOUT, || {
         (instance_pid(&daemon) != pid).then_some(())
     });
-    serves(&daemon, "/", "anchor v1");
+    serves(&daemon, "/", "primary v1");
     serves(&daemon, "/greeter", "member v1");
 }
 
@@ -213,7 +213,7 @@ fn a_restored_app_serves_the_commit_before_the_one_its_daemon_died_in() {
     // The crashed daemon's lease runs out before another may take over.
     thread::sleep(LEASE_TTL * 2 + SKEW_MARGIN);
     let restored = harness.daemon(&bucket);
-    serves(&restored, "/", "anchor v1");
+    serves(&restored, "/", "primary v1");
     serves(&restored, "/greeter", "member v1");
     assert_ne!(instance_pid(&restored), old_pid);
 }

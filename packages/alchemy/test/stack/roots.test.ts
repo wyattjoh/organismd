@@ -106,7 +106,7 @@ describe("two roots sharing a callee", () => {
   };
 
   test(
-    "deploys both roots and the callee as one App with one Commit, anchored on the first root",
+    "deploys both roots and the callee as one App with one Commit, named after the first root",
     async () => {
       const { run, commits } = await deployCounting();
       expectSuccess("alchemy deploy", run);

@@ -1,7 +1,7 @@
 // Workers joined by service bindings are one App, as Workers binding each
 // other share one account on Cloudflare: the root Commits every Worker
 // together, each Worker with `workersDev` on gets its own Service, and the
-// anchor answers Hosts naming no Worker.
+// primary Worker answers Hosts naming no Worker.
 import { afterAll, describe, expect, test } from "bun:test";
 import { request } from "node:http";
 import {
@@ -99,7 +99,7 @@ describe("a Worker binding another", () => {
   let committed = "";
   /**
    * The callee's own URL: its Service's with Tailscale, none without, since
-   * the Node's loopback URL serves the anchor.
+   * the Node's loopback URL serves the primary Worker.
    */
   const expectGreeterUrl = async () => {
     const attrs = await attributes(shop.stage, "Greeter");
@@ -112,7 +112,7 @@ describe("a Worker binding another", () => {
     )?.artifact;
 
   test(
-    "deploys both as one App anchored on the caller, each on its own Service",
+    "deploys both as one App named after the caller, each on its own Service",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       name = (await attributes(shop.stage, "Api")).workerName;
@@ -135,7 +135,7 @@ describe("a Worker binding another", () => {
       expect(await fetchAs(name, `${name}.fake-tailnet.ts.net`)).toBe(
         `api ${name}.fake-tailnet.ts.net`,
       );
-      // A Host naming no Worker reaches the anchor.
+      // A Host naming no Worker reaches the primary Worker.
       expect(await fetchAs(name, "elsewhere.example")).toBe("api elsewhere.example");
       expect(await fetchAs(name, "elsewhere.example", "/greet")).toBe(
         "api: hello elsewhere.example",
@@ -197,7 +197,7 @@ describe("a Worker binding another", () => {
       const front = (await attributes(shop.stage, "Front")).workerName;
       expect((await api("GET", `/apps/${front}`)).status).toBe(404);
       const view = (await api("GET", `/apps/${name}`)).body;
-      // The anchor stays the anchor, though Front is the root now.
+      // The primary Worker stays the primary Worker, though Front is the root now.
       expect(view.defaultScript).toBe(name);
       expect(view.workers.map((worker: any) => worker.script)).toEqual([greeter, name, front]);
       expect(await fetchAs(name, `${front}.fake-tailnet.ts.net`)).toBe(
@@ -375,7 +375,7 @@ export default Alchemy.Stack(
   );
 
   test(
-    "keeps the App's name and Prefix when its anchor is removed, passing it the default Host",
+    "keeps the App's name and Prefix when its primary Worker is removed, passing it the default Host",
     async () => {
       shop.write("alchemy.run.ts", source({ api: false, leaf: false }));
       expectSuccess("alchemy deploy", await shop.deploy());

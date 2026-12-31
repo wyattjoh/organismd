@@ -117,8 +117,8 @@ fn logs_follow_to_whoever_may_read_the_app_and_end_with_it() {
     );
 }
 
-/// The anchor `shop` calls its member `shop-api`.
-fn anchor() -> Value {
+/// The primary Worker `shop` calls its member `shop-api`.
+fn primary() -> Value {
     json!({
         "module": {
             "name": "worker.js",
@@ -151,14 +151,14 @@ fn a_workers_log_view_checks_its_query() {
     );
     daemon.create_app("shop");
     let api = daemon.stage(logger());
-    let anchor = daemon.stage(anchor());
+    let primary = daemon.stage(primary());
     let (status, body) = daemon.request(
         "POST",
         "/apps/shop/commit",
         Some(json!({
             "workers": [
                 { "artifact": api, "script": "shop-api", "service": null, "public": null },
-                { "artifact": anchor, "script": "shop", "service": null, "public": null },
+                { "artifact": primary, "script": "shop", "service": null, "public": null },
             ],
             "defaultScript": "shop",
         })),

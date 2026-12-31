@@ -66,7 +66,7 @@ A Worker can be served on the public internet (its `domain`) only when the daemo
 When working in the organismd checkout, consult:
 
 - `skills/operate-organism/`: operator detail. `docs/deploying.md`: the short deployment example.
-- `CONTEXT.md`: App, member, anchor Worker, Prefix, Artifact, Commit, and lease vocabulary.
+- `CONTEXT.md`: App, member, primary Worker, Prefix, Artifact, Commit, and lease vocabulary.
 - `packages/alchemy/src/component.ts`, `settings.ts`, `url.ts`, `providers.ts`, and `state.ts`: how Workers group into Apps and Commit, `organism` settings, URLs, provider mode, and Stack lease behavior.
 - `docs/adr/0002-one-app-one-fleet-one-prefix.md`, `0007-destroy-deletes-prefix.md`, `0011-landlock-node-sandbox-and-public-endpoint.md`, and `0013-worker-is-the-deploy-unit.md`: isolation, data lifecycle, the Instance sandbox and public endpoint, and the deployment boundary.
 

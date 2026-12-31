@@ -139,7 +139,7 @@ export default Alchemy.Stack(
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
 
   test(
-    "serves that member, not the anchor, at its hostname",
+    "serves that member, not the primary Worker, at its hostname",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       const name = (await attributes(shop.stage, "Api")).workerName;

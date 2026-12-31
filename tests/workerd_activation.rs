@@ -2619,15 +2619,15 @@ fn class_transfer_keeps_data_through_lost_ack_replay_and_restart() {
         );
     };
     let mut moved = counter();
-    // Resolve the counter through a remote DO binding on the same App's Anchor.
-    let mut anchor = moved.clone();
-    anchor["config"]
+    // Resolve the counter through a remote DO binding on the same App's Primary Worker.
+    let mut primary = moved.clone();
+    primary["config"]
         .as_object_mut()
         .unwrap()
         .remove("migrations");
-    anchor["config"]["durable_objects"]["bindings"][0]["script_name"] = json!("jobs");
-    anchor["config"]["services"] = json!([{"binding":"OTHER", "service":"other"}]);
-    anchor["module"]["content"] = json!(anchor["module"]["content"].as_str().unwrap().replace(
+    primary["config"]["durable_objects"]["bindings"][0]["script_name"] = json!("jobs");
+    primary["config"]["services"] = json!([{"binding":"OTHER", "service":"other"}]);
+    primary["module"]["content"] = json!(primary["module"]["content"].as_str().unwrap().replace(
         "const name = new URL(request.url).searchParams.get(\"name\");",
         "const url = new URL(request.url); if (url.pathname === '/other') return env.OTHER.fetch(request); const name = url.searchParams.get('name');",
     ));
@@ -2650,7 +2650,7 @@ fn class_transfer_keeps_data_through_lost_ack_replay_and_restart() {
     moved["config"]["migrations"] = json!([{"transferred_classes": [
         {"from_script":"shop", "from":"Counter", "to":"Counter"},
     ]}]);
-    commit["workers"][0]["artifact"] = json!(daemon.stage(anchor));
+    commit["workers"][0]["artifact"] = json!(daemon.stage(primary));
     commit["workers"][1]["artifact"] = json!(daemon.stage(moved.clone()));
     proxy.hold_first_response_matching(&put);
     thread::scope(|scope| {

@@ -179,7 +179,7 @@ describe("the sweep over Workflows", () => {
           downstream: [],
           bindings: [],
           props: {},
-          attr: { workerName: "api", organism: { app: "api", anchor: true } },
+          attr: { workerName: "api", organism: { app: "api", primary: true } },
         },
         Orders: {
           resourceType: "Cloudflare.Workflow",
