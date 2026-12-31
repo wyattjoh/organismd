@@ -86,11 +86,13 @@ jobs:
           cat "$decision" >> "$GITHUB_OUTPUT"
 
       # /nix, target/ and SeaweedFS need more than a hosted runner leaves free.
+      # Deleting takes minutes, so it runs on beside the steps that follow;
+      # nothing they use is deleted.
       - name: Free disk space
         if: ${{ steps.scope.outputs.run != 'false' }}
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
+          nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
 
       # devenv-agents is public, so no token is passed.
       - uses: ./.forgejo/actions/devenv
@@ -149,7 +151,7 @@ jobs:
           # timeout on starting SeaweedFS.
           devenv shell -- true
           timeout 2m devenv up -d
-          trap 'timeout 2m devenv down || echo "SeaweedFS cleanup failed" >&2' EXIT
+          trap 'df -h /; timeout 2m devenv down || echo "SeaweedFS cleanup failed" >&2' EXIT
           devenv shell -- bash .forgejo/scripts/test-shard.sh ${{ matrix.shard }}
 
       - name: Save Cargo cache
@@ -177,6 +179,7 @@ jobs:
             /nix
             ~/.nix-profile
             ~/.local/state/nix
+            ~/.cache/nix
           key: ${{ env.NIX_STORE_CACHE_KEY }}
 
   # One stable check for branch protection. It runs even when a job it needs

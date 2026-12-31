@@ -6,6 +6,8 @@ Forgejo and GitHub both run CI, and only GitHub releases. `.github/workflows/` m
 
 `test.yml` needs no secrets, so pull requests from forks run it too. Require the `ci-complete` check. Hosted runners have a kernel below Landlock ABI 9, so the sandbox tests skip; leave `ORGANISM_REQUIRE_SANDBOX` unset.
 
+Each job clears disk space in the background while it sets up, and prints `df` when its tests end. Only `main` saves caches, and GitHub keeps 10 GB of them per repository. The Nix store cache also holds `~/.cache/nix`, so devenv's inputs are not downloaded again.
+
 ## Website deploy
 
 `website.yml` runs on a push to `main` that changes `website/` or `skills/`, and on every release, which changes `.release-please-manifest.json`. It deploys `organismd.dev` from Forgejo when `DEPLOY_WEBSITE` is `true` there, and from GitHub only when `DEPLOY_WEBSITE` is `true` and `DEPLOY_WEBSITE_FORGE` is `github`, with the secrets `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`. Nothing locks across forges, so unset `DEPLOY_WEBSITE` on Forgejo first.

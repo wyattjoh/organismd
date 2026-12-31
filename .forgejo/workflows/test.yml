@@ -156,6 +156,7 @@ jobs:
             /nix
             ~/.nix-profile
             ~/.local/state/nix
+            ~/.cache/nix
           key: ${{ env.NIX_STORE_CACHE_KEY }}
 
   # One stable check only passes when every shard and distribution check passes.

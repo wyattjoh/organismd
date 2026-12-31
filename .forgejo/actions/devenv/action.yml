@@ -29,6 +29,8 @@ runs:
 
     # Restore the whole store with Nix and devenv installed before evaluating
     # the shell, so shards can reuse its dependencies and the SeaweedFS package.
+    # ~/.cache/nix records what devenv downloaded (nixpkgs and its other
+    # inputs), so a job evaluates the shell without fetching them again.
     # Only one test shard saves it, once its shell is built (see test.yml): a
     # post-job save would also run for a cancelled job and store a cache without
     # the shell.
@@ -40,8 +42,9 @@ runs:
           /nix
           ~/.nix-profile
           ~/.local/state/nix
-        key: nix-v2-${{ runner.os }}-${{ hashFiles('flake.lock', 'devenv.lock', 'devenv.yaml', 'devenv.nix', 'nix/**', '.forgejo/actions/devenv/action.yml') }}
-        restore-keys: nix-v2-${{ runner.os }}-
+          ~/.cache/nix
+        key: nix-v3-${{ runner.os }}-${{ hashFiles('flake.lock', 'devenv.lock', 'devenv.yaml', 'devenv.nix', 'nix/**', '.forgejo/actions/devenv/action.yml') }}
+        restore-keys: nix-v3-${{ runner.os }}-
 
     - name: Export the Nix store cache key
       shell: bash
