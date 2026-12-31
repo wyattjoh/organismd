@@ -32,7 +32,7 @@ pub use process::{
     process_open_files, process_peak_memory, process_state, signal,
 };
 #[allow(unused_imports)]
-pub use proxy::Proxy;
+pub use proxy::{Cut, Proxy};
 #[allow(unused_imports)]
 pub use public::{FakePublic, pingap_routes};
 #[allow(unused_imports)]
@@ -155,6 +155,12 @@ impl TestBucket {
         store::versions(self, prefix)
     }
 
+    /// The size of every object under `prefix/`, by key, while an Instance may
+    /// be deleting some.
+    pub fn sizes(&self, prefix: &str) -> std::collections::BTreeMap<String, u64> {
+        store::sizes(self, prefix)
+    }
+
     /// The object at `key`, if there is one.
     pub fn get(&self, key: &str) -> Option<String> {
         store::get(self, key)
@@ -199,6 +205,11 @@ impl TestBucket {
     /// Writes `body` to `key`, as another writer to the bucket would.
     pub fn put(&self, key: &str, body: &str) {
         store::put(self, key, body);
+    }
+
+    /// [`TestBucket::put`] for a body that isn't text.
+    pub fn put_bytes(&self, key: &str, body: &[u8]) {
+        store::put_bytes(self, key, body);
     }
 }
 

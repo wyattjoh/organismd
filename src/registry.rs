@@ -72,13 +72,17 @@ impl Layout {
         *self == Self::default()
     }
 
+    /// Whether an organismd that needs `needed` knows this layout, and the one
+    /// it is being converted to.
+    pub fn known(self, needed: u32) -> bool {
+        let known = 1..=needed;
+        known.contains(&self.number) && self.converting_to.is_none_or(|to| known.contains(&to))
+    }
+
     /// Whether data in this layout can be served where `needed` is needed.
     pub fn check(self, needed: u32) -> Result<(), LayoutRefusal> {
-        let known = 1..=needed;
         let layout = self;
-        if !known.contains(&self.number)
-            || self.converting_to.is_some_and(|to| !known.contains(&to))
-        {
+        if !self.known(needed) {
             Err(LayoutRefusal::Unknown { layout, needed })
         } else if self.number != needed || self.converting_to.is_some() {
             Err(LayoutRefusal::Unconverted { layout, needed })
@@ -97,6 +101,9 @@ impl LayoutRefusal {
             stored.push_str(&format!(", converting to layout {to}"));
         }
         let why = match self {
+            _ if (layout.number, layout.converting_to) == (2, Some(1)) => {
+                "is only partly converted: the way back to layout 1 was cut short and must be finished with organismctl".to_string()
+            }
             Self::Unconverted { .. } => format!(
                 "has not been converted to layout {needed}, which this organismd needs and cannot convert to"
             ),
@@ -388,6 +395,51 @@ mod layout_tests {
         assert!(reason.contains("has not been converted"), "{reason}");
         let recorded = record(Some(serde_json::json!({ "number": 2 }))).unwrap();
         assert_eq!(recorded.layout.check(2), Ok(()));
+    }
+
+    #[test]
+    fn a_way_back_cut_short_is_told_from_a_layout_nobody_converts() {
+        let back = Layout {
+            number: 2,
+            converting_to: Some(1),
+        };
+        for needed in [1, 2] {
+            let reason = back.check(needed).unwrap_err().reason("shop");
+            assert!(
+                reason.contains("back to layout 1 was cut short"),
+                "{reason}"
+            );
+            assert!(reason.contains("organismctl"), "{reason}");
+        }
+        let unknown = Layout {
+            number: 3,
+            converting_to: Some(2),
+        };
+        let unknown = unknown.check(2).unwrap_err().reason("shop");
+        assert!(unknown.contains("does not know"), "{unknown}");
+        let newer = Layout::of(2).check(1).unwrap_err().reason("shop");
+        assert!(newer.contains("does not know"), "{newer}");
+    }
+
+    #[test]
+    fn a_layout_is_known_up_to_the_needed_one_on_the_way_there_or_back() {
+        let layout = |number, converting_to| Layout {
+            number,
+            converting_to,
+        };
+        for known in [layout(1, None), layout(1, Some(2)), layout(2, Some(1))] {
+            assert!(known.known(2), "{known:?}");
+        }
+        for (unknown, needed) in [
+            (layout(2, None), 1),
+            (layout(1, Some(2)), 1),
+            (layout(2, Some(1)), 1),
+            (layout(3, None), 2),
+            (layout(2, Some(3)), 2),
+            (layout(0, None), 2),
+        ] {
+            assert!(!unknown.known(needed), "{unknown:?} for {needed}");
+        }
     }
 
     #[test]

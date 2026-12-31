@@ -240,7 +240,7 @@ fn a_tombstone_in_an_unknown_layout_deletes_nothing() {
 }
 
 #[test]
-fn a_newer_workerd_serves_a_fresh_app_and_refuses_an_older_ones() {
+fn a_newer_workerd_serves_a_fresh_app_and_refuses_one_on_its_way_back() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let identity = identity();
@@ -253,6 +253,9 @@ fn a_newer_workerd_serves_a_fresh_app_and_refuses_an_older_ones() {
         (200, "1".into())
     );
     daemon.stop();
+    edit_record(&bucket, |record| {
+        record.insert("layout".into(), json!({ "number": 2, "convertingTo": 1 }));
+    });
     let before = stored(&bucket);
 
     let next = DaemonConfig {
@@ -272,7 +275,7 @@ fn a_newer_workerd_serves_a_fresh_app_and_refuses_an_older_ones() {
 
     let view = app(&daemon, "shop");
     let reason = view["startError"].as_str().expect("a startError");
-    assert!(reason.contains("has not been converted"), "{reason}");
+    assert!(reason.contains("was cut short"), "{reason}");
     assert!(view["instances"].as_array().unwrap().is_empty(), "{view}");
     daemon.stop();
     assert_eq!(stored(&bucket), before, "{}", daemon.logs());

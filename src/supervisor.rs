@@ -4,6 +4,7 @@ mod assets;
 pub(crate) mod backoff;
 mod change;
 mod commit;
+mod convert;
 mod events;
 mod exposure;
 pub use commit::{CommitSecrets, CommitWorker, WorkerView};
@@ -177,6 +178,9 @@ struct Entry {
     /// Distinguishes a Commit Roll from an unpublished crash restore for Operator admission.
     workerd_committing: bool,
     workerd_roll: Option<(u64, Arc<WorkerdInstance>, Arc<WorkerdInstance>)>,
+    /// What keeps an App in a layout organismd can't serve stopped, when that
+    /// is more than the layout itself: its conversion, or why that failed.
+    held: Option<String>,
     /// Why a restored App's Instance could not start; retried with the crash
     /// backoff until it does.
     start_error: Option<String>,
@@ -662,11 +666,14 @@ impl Supervisor {
         records.retain(|record| !record.deleted);
         // Every live App is tracked before any Instance starts, so each Instance's
         // share of the host counts every App.
+        let mut unconverted = Vec::new();
         {
             let mut apps = self.apps.lock().unwrap();
             for record in &records {
                 let mut entry = Entry::new(record.clone());
-                if let Some(reason) = entry.refusal() {
+                if let Some(waiting) = self.awaits_conversion(&mut entry) {
+                    unconverted.push(waiting);
+                } else if let Some(reason) = entry.refusal() {
                     eprintln!("organismd: {reason}");
                     // A tombstone's cleanup waits for an organismd that
                     // knows the layout.
@@ -685,12 +692,14 @@ impl Supervisor {
                 eprintln!("organismd: the restored Apps don't fit the host budget: {error}");
             }
         }
+        self.convert_apps(unconverted);
         let (unfinished, live): (Vec<_>, Vec<_>) =
             records.into_iter().partition(|record| record.deleting);
         for record in live {
             if self.registry.fence().is_cancelled() {
                 return;
             }
+            // Refused, or started by its conversion.
             if layout_refusal(&record.app.name, record.layout).is_some() {
                 continue;
             }
@@ -698,9 +707,7 @@ impl Supervisor {
             // Never guess that a legacy record was migrated, and never start
             // a legacy runtime's record through workerd.
             if !record.is_workerd() {
-                let error = format!(
-                    "App {name} is a legacy Registry record and requires the explicit INFRA-459 migration"
-                );
+                let error = legacy_refusal(&name);
                 eprintln!("organismd: {error}; not starting it");
                 if let Some(entry) = self.apps.lock().unwrap().get_mut(&name) {
                     entry.start_error = Some(error);
@@ -713,7 +720,7 @@ impl Supervisor {
         }
         self.publish_services();
         for record in unfinished {
-            if layout_refusal(&record.app.name, record.layout).is_some() {
+            if !record.layout.known(crate::workerd::layout()) {
                 continue;
             }
             // The generation a restored App's entry starts at.
@@ -1590,6 +1597,10 @@ fn not_found(name: &str) -> Error {
     Error::NotFound(format!("App {name} does not exist"))
 }
 
+fn legacy_refusal(name: &str) -> String {
+    format!("App {name} is a legacy Registry record and requires the explicit INFRA-459 migration")
+}
+
 /// Why App `name`, stored in `layout`, may not be run or written, if so.
 fn layout_refusal(name: &str, layout: Layout) -> Option<String> {
     (layout.check(crate::workerd::layout()).err()).map(|refusal| refusal.reason(name))
@@ -1679,9 +1690,14 @@ pub(crate) fn deployed_scripts<'a>(
 
 impl Entry {
     /// Why nothing may run or write this App, when its stored layout is one
-    /// this organismd can't serve.
+    /// this organismd can't serve. An App being deleted only has to be in one
+    /// it knows: emptying its Prefix takes no conversion.
     fn refusal(&self) -> Option<String> {
-        layout_refusal(&self.app.name, self.layout)
+        if self.deletion != Deletion::Live && self.layout.known(crate::workerd::layout()) {
+            return None;
+        }
+        let reason = layout_refusal(&self.app.name, self.layout)?;
+        Some(self.held.clone().unwrap_or(reason))
     }
 
     /// Whether workerd owns the App; see [`Record::is_workerd`].
@@ -1705,6 +1721,7 @@ impl Entry {
             workerd_pending_port: None,
             workerd_committing: false,
             workerd_roll: None,
+            held: None,
             start_error: None,
             deletion: if record.deleting {
                 Deletion::Pending

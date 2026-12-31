@@ -110,6 +110,19 @@ fn try_list_as(
     })
 }
 
+/// The size of every object under `prefix`, from the listing alone, so an
+/// object deleted meanwhile is no error.
+pub fn sizes(bucket: &TestBucket, prefix: &str) -> BTreeMap<String, u64> {
+    let client = admin_store(&bucket.name);
+    let prefix = ObjectPath::from(prefix);
+    runtime()
+        .block_on(client.list(Some(&prefix)).try_collect::<Vec<_>>())
+        .unwrap_or_else(|error| panic!("list objects in test bucket: {error}"))
+        .into_iter()
+        .map(|object| (object.location.to_string(), object.size))
+        .collect()
+}
+
 pub fn versions(bucket: &TestBucket, prefix: &str) -> BTreeMap<String, (Vec<u8>, String)> {
     let client = admin_store(&bucket.name);
     let prefix = ObjectPath::from(prefix);

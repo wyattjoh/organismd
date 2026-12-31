@@ -20,7 +20,8 @@ pub struct Proxy {
     refused: Held,
     /// Holds a response after its matching request reached SeaweedFS.
     response: Held,
-    /// Optional response delay and request count for storage-latency benchmarks.
+    /// Optional response delay and request count for storage-latency benchmarks,
+    /// and the write to cut the store off at.
     metrics: Arc<Metrics>,
 }
 
@@ -29,6 +30,62 @@ struct Metrics {
     delay_ms: AtomicUsize,
     requests: AtomicUsize,
     responses: AtomicUsize,
+    writes: Writes,
+}
+
+/// Where [`Proxy::cut_writes`] drops the connection of the write it cuts at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// Before the store sees the write.
+    BeforeStore,
+    /// After the store answered, before organismd sees the answer.
+    AfterStore,
+}
+
+/// organismd's own writes to some keys, and the one to cut at.
+#[derive(Default)]
+struct Writes {
+    /// What the paths to count contain; none counts nothing.
+    paths: Mutex<Vec<String>>,
+    seen: AtomicUsize,
+    /// The write to cut at, from 1; 0 never cuts.
+    at: AtomicUsize,
+    after_store: AtomicBool,
+    cut: AtomicBool,
+}
+
+impl Writes {
+    /// Counts `chunk` when it starts one of the writes, and says where to cut
+    /// it, if at all. An Instance's writes don't count: only organismd's
+    /// client names itself `object_store`. A bulk delete names its keys in
+    /// its body, which may come in a later chunk, so each one counts.
+    fn take(&self, chunk: &[u8]) -> Option<Cut> {
+        let line = chunk.split(|byte| *byte == b'\r').next()?;
+        let line = std::str::from_utf8(line).ok()?;
+        let (method, path) = line.split_once(' ')?;
+        let paths = self.paths.lock().unwrap();
+        let counted = match method {
+            "PUT" | "DELETE" => paths.iter().any(|part| path.contains(part)),
+            "POST" => {
+                paths.iter().any(|part| path.contains(part))
+                    || (!paths.is_empty() && path.contains("?delete"))
+            }
+            _ => false,
+        };
+        let client = b"object_store/";
+        if !counted || !chunk.windows(client.len()).any(|window| window == client) {
+            return None;
+        }
+        let seen = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
+        let at = self.at.load(Ordering::SeqCst);
+        if at == 0 || seen < at {
+            None
+        } else if seen == at && self.after_store.load(Ordering::SeqCst) {
+            Some(Cut::AfterStore)
+        } else {
+            Some(Cut::BeforeStore)
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -110,6 +167,31 @@ impl Proxy {
             usize::try_from(delay.as_millis()).expect("delay fits usize"),
             Ordering::SeqCst,
         );
+    }
+
+    /// Counts organismd's writes (PUT, POST, DELETE) to paths containing one of
+    /// `paths`, from now on, and drops the connection of the `at`-th at
+    /// `cut`. Later ones are dropped before the store sees them, so the store
+    /// keeps what a crash at that write would leave. An `at` of 0 only counts.
+    pub fn cut_writes(&self, paths: &[&str], at: usize, cut: Cut) {
+        let writes = &self.metrics.writes;
+        let mut counted = writes.paths.lock().unwrap();
+        writes.seen.store(0, Ordering::SeqCst);
+        writes.at.store(at, Ordering::SeqCst);
+        let after = cut == Cut::AfterStore;
+        writes.after_store.store(after, Ordering::SeqCst);
+        writes.cut.store(false, Ordering::SeqCst);
+        *counted = paths.iter().map(|path| path.to_string()).collect();
+    }
+
+    /// The writes counted since [`Proxy::cut_writes`].
+    pub fn writes(&self) -> usize {
+        self.metrics.writes.seen.load(Ordering::SeqCst)
+    }
+
+    /// Whether the write to cut at has been cut.
+    pub fn cut(&self) -> bool {
+        self.metrics.writes.cut.load(Ordering::SeqCst)
     }
 
     /// Cumulative upstream HTTP requests. Subtract snapshots around one API
@@ -273,12 +355,14 @@ fn relay(
     let ends = [client.try_clone().unwrap(), server.try_clone().unwrap()];
     let targeted = Arc::new(AtomicBool::new(false));
     let forwarded = Arc::new(AtomicBool::new(false));
+    let cutting = Arc::new(AtomicBool::new(false));
     let reverse = {
         let stalled = stalled.clone();
         let ends = [client.try_clone().unwrap(), server.try_clone().unwrap()];
         let response = response.clone();
         let targeted = targeted.clone();
         let forwarded = forwarded.clone();
+        let cutting = cutting.clone();
         let held = held.clone();
         let metrics = metrics.clone();
         thread::spawn(move || {
@@ -290,6 +374,7 @@ fn relay(
                 Some((&response, &targeted)),
                 &ends,
                 Some((&forwarded, &held, &metrics)),
+                &cutting,
             )
         })
     };
@@ -301,6 +386,7 @@ fn relay(
         Some((&response, &targeted)),
         &ends,
         Some((&forwarded, &held, &metrics)),
+        &cutting,
     );
     let _ = reverse.join();
 }
@@ -310,6 +396,8 @@ fn relay(
 /// A request chunk that matches `held` is dropped the same way once the hold
 /// is released, or sent on if it is forwarded, leaving the connection open
 /// for SeaweedFS to answer even if the client has gone.
+/// `cutting` marks a connection whose next answer is dropped with it.
+#[allow(clippy::too_many_arguments)]
 fn pump(
     mut from: TcpStream,
     mut to: TcpStream,
@@ -318,6 +406,7 @@ fn pump(
     response: Option<(&Held, &AtomicBool)>,
     ends: &[TcpStream; 2],
     forwarded_response: Option<(&AtomicBool, &Held, &Metrics)>,
+    cutting: &AtomicBool,
 ) {
     let metrics = forwarded_response
         .expect("relay tracks forwarded responses")
@@ -339,6 +428,23 @@ fn pump(
                 .any(|method| buffer[..read].starts_with(method))
         {
             metrics.requests.fetch_add(1, Ordering::SeqCst);
+        }
+        if requests.is_some() {
+            match metrics.writes.take(&buffer[..read]) {
+                Some(Cut::BeforeStore) => {
+                    // A later write than the one whose answer is awaited
+                    // isn't the cut.
+                    if !metrics.writes.after_store.load(Ordering::SeqCst) {
+                        metrics.writes.cut.store(true, Ordering::SeqCst);
+                    }
+                    break;
+                }
+                Some(Cut::AfterStore) => cutting.store(true, Ordering::SeqCst),
+                None => {}
+            }
+        } else if cutting.load(Ordering::SeqCst) {
+            metrics.writes.cut.store(true, Ordering::SeqCst);
+            break;
         }
         // Count/delay every HTTP response, not just the first response on a
         // keep-alive TCP connection. SeaweedFS and object_store use HTTP/1.1.

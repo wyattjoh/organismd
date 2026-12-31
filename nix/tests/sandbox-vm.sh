@@ -12,7 +12,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 tests=("$@")
-if ((${#tests[@]} == 0)); then tests=(organismctl sandbox workerd_activation commit supervision status tailscale); fi
+if ((${#tests[@]} == 0)); then tests=(organismctl sandbox workerd_activation commit supervision status tailscale conversion); fi
 
 # Before the build, so a host without KVM fails at once.
 if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then

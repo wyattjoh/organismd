@@ -132,6 +132,12 @@ Run `organismctl status` and read the daemon's log, `journalctl -u organism` on 
 
 **Fix:** `organismctl status` names the layout; run an organismd release that knows it, since this one leaves the app stopped and its data untouched.
 
+### `App … is converting its stored data to layout 2`
+
+**Cause:** a newer workerd needs the app's data in another layout. The daemon converts it once and then starts the app.
+
+**Fix:** wait. If it fails, `organismctl status` shows why.
+
 ## Every app stopped
 
 ### `…; killing every Instance`

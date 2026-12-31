@@ -161,6 +161,19 @@ impl Bucket {
         }
     }
 
+    /// Whether the store has no such bucket, as for an App's own before its
+    /// first launch.
+    pub async fn missing(&self) -> anyhow::Result<bool> {
+        match self.store.list(None).next().await {
+            None | Some(Ok(_)) => Ok(false),
+            // object_store reports a failed listing only as a generic error.
+            Some(Err(error)) if format!("{error:?}").contains("<Code>NoSuchBucket</Code>") => {
+                Ok(true)
+            }
+            Some(Err(error)) => Err(error.into()),
+        }
+    }
+
     /// Deletes every object under `prefix/`, one batch at a time, each only
     /// while organismd still holds the lease. Listing is segment-based, so
     /// the Prefix `app` never matches keys of a sibling Prefix such as
@@ -258,4 +271,48 @@ pub fn lost_race(error: &anyhow::Error) -> bool {
         error.downcast_ref::<object_store::Error>(),
         Some(object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+
+    use super::*;
+
+    /// A bucket whose store answers every request with `status` and `body`.
+    async fn answering(status: StatusCode, body: &'static str) -> Bucket {
+        let router = axum::Router::new().fallback(move || async move { (status, body) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, router).into_future());
+        let config = Config::parse(&format!(
+            r#"{{ "bucket": "own", "region": "auto", "endpoint": "http://{address}", "budget": {{ "memoryMb": 1024 }} }}"#
+        ));
+        let credentials = Credentials {
+            access_key_id: "id".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+        };
+        Bucket::new(&config.unwrap(), &credentials).unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_store_that_names_no_such_bucket_says_it_is_missing() {
+        let missing = "<Error><Code>NoSuchBucket</Code><Message>none</Message></Error>";
+        let bucket = answering(StatusCode::NOT_FOUND, missing).await;
+        assert!(bucket.missing().await.unwrap());
+        let empty = "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>";
+        let bucket = answering(StatusCode::OK, empty).await;
+        assert!(!bucket.missing().await.unwrap());
+        for (status, body) in [
+            (StatusCode::NOT_FOUND, "not found"),
+            (
+                StatusCode::FORBIDDEN,
+                "<Error><Code>AccessDenied</Code></Error>",
+            ),
+        ] {
+            let bucket = answering(status, body).await;
+            assert!(bucket.missing().await.is_err(), "{status}");
+        }
+    }
 }

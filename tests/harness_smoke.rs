@@ -1,6 +1,10 @@
 mod harness;
 
-use harness::{DaemonConfig, Harness, bucket_exists};
+use std::io::Write as _;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use harness::{Cut, DaemonConfig, Harness, bucket_exists, wait_until};
 
 #[test]
 fn harness_provides_isolated_bucket() {
@@ -75,4 +79,41 @@ fn app_requests_refuse_retired_placement_weight() {
         daemon.request("PATCH", "/apps/shop", Some(json!({"placementWeight":null})));
     assert_eq!(code, 400, "{error}");
     assert!(error.to_string().contains("placementWeight"), "{error}");
+}
+
+#[test]
+fn a_proxy_cuts_a_write_before_or_after_the_store_takes_it() {
+    const RECORD: &str = "_organism/apps/shop.json";
+    let harness = Harness::start();
+    for (cut, landed) in [(Cut::BeforeStore, false), (Cut::AfterStore, true)] {
+        let bucket = harness.bucket();
+        let proxy = harness.proxy();
+        let mut daemon = harness.daemon_with(
+            &bucket,
+            DaemonConfig {
+                endpoint: Some(proxy.endpoint.clone()),
+                ..DaemonConfig::default()
+            },
+        );
+        proxy.cut_writes(&["/_organism/apps/shop.json"], 2, cut);
+        daemon.create_app("shop");
+        assert_eq!((proxy.writes(), proxy.cut()), (1, false), "{cut:?}");
+        let created = bucket.get(RECORD).unwrap();
+
+        // Never answered: organismd is killed while it writes.
+        let mut request = UnixStream::connect(&daemon.socket).unwrap();
+        let body = r#"{"memoryMb":256}"#;
+        write!(
+            request,
+            "PATCH /apps/shop HTTP/1.1\r\nHost: organismd\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        wait_until("the write to be cut", Duration::from_secs(30), || {
+            proxy.cut().then_some(())
+        });
+        daemon.kill();
+        let stored = bucket.get(RECORD).unwrap();
+        assert_eq!(stored != created, landed, "{cut:?}: {stored}");
+    }
 }

@@ -517,9 +517,7 @@ impl Supervisor {
             self.live_entry(name, |entry| (entry.created, entry.is_workerd()))?;
         check_incarnation(name, created, current)?;
         if !workerd {
-            return Err(Error::Conflict(format!(
-                "App {name} is a legacy Registry record and requires the explicit INFRA-459 migration"
-            )));
+            return Err(Error::Conflict(super::legacy_refusal(name)));
         }
         let commit = exposure::checked(commit)?;
         self.commit_workerd(
