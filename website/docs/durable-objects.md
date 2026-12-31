@@ -41,6 +41,10 @@ An idle object leaves memory after about ten seconds. Keep important state in st
 
 Deleting the app deletes its objects.
 
+## Order of calls
+
+Await each call when order matters. Calls sent to an object without awaiting the one before can arrive in any order while the object is starting.
+
 ## Deploys and crashes
 
 On a deploy, the old process hands its objects to the new one:
