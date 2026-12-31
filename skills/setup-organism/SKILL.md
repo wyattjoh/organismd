@@ -48,7 +48,7 @@ Present an inventory with `component → proposed change → limitation/data imp
 
 Check queue consumer ownership, Durable Object class changes, cross-App data sharing, reserved `__ORGANISM_` env names, and single-module bundling before declaring compatibility. For App secrets (native bindings) or Redacted State, confirm the Organism has its persistent age identity configured. Do not return or log binding values.
 
-Confirm unresolved decisions together, leading with recommendations: stack entry and stage, provider release, any coordinated version upgrade, credential source, API URL, Tailscale Service or operator ingress, and unsupported-feature/data handling. Distinguish the authenticated API address from a Worker's URL. Reuse an existing Organism; host provisioning is outside this skill.
+Confirm unresolved decisions together, leading with recommendations: stack entry and stage, provider release, any coordinated version upgrade, credential source, API URL, Tailscale Service or operator ingress, and unsupported-feature/data handling. Distinguish the authenticated API address from a Worker's URL. Reuse an existing Organism; when there is none, tell the user to run `/host-organism` (Codex: `$host-organism`) first.
 
 ## Configure the approved target
 
