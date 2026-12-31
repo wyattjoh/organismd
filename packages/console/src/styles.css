@@ -1,100 +1,42 @@
-/* The workflow-editor palette, lifted out of its hardcoded hex values into
-   tokens. Dark only, as the source is. */
+/* The website's palette and type (website/src/styles.css), dark only. Mint
+   means "live" or healthy and nothing else. */
 @import "tailwindcss";
-@import "@fontsource-variable/inter/opsz.css";
+@import "@fontsource/paper-mono/400.css";
+@import "@fontsource/paper-mono/500.css";
+@import "@fontsource/paper-mono/600.css";
 
 @theme {
-  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
-  --font-display: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  --font-sans: "Paper Mono", ui-monospace, monospace;
+  --font-mono: "Paper Mono", ui-monospace, monospace;
 
   --color-canvas: #0c0c0f;
-  --color-panel: #111114;
-  --color-card: #141417;
-  --color-header: #16161a;
-  --color-raise: #17171c;
-  --color-well: #121215;
-  --color-field: #1b1b20;
-  --color-field-hover: #222228;
-  --color-field-active: #18181c;
-  --color-field-top: #27272e;
+  --color-panel: #121215;
+  --color-raised: #17171c;
+  --color-hair: #26262d;
+  --color-edge: #3a3a45;
   --color-ink: #fcfdff;
+  --color-muted: #8f8f9b;
 
-  --color-accent: #5016ff;
-  --color-accent-hover: #5b25ff;
-  --color-violet: #7f59f0;
-  --color-lilac: #9875ff;
-  --color-ok: #59f089;
-  --color-err: #f05959;
-  --color-warn: #ffb575;
-  --color-info: #59ebf0;
-  --color-mint: #75ffd3;
-  --color-sky: #75caff;
-
-  --shadow-surface:
-    0 2px 4px -1px rgb(0 0 0 / 0.08), 0 1px 1px -1px rgb(0 0 0 / 0.12), 0 0 0 1px rgb(0 0 0 / 0.12),
-    inset 0 1px 0 rgb(255 255 255 / 0.04), inset 0 0 0 1px rgb(253 253 255 / 0.04);
-  --shadow-raised:
-    0 4px 8px rgb(0 0 0 / 0.08), 0 2px 4px rgb(0 0 0 / 0.12), 0 1px 2px rgb(0 0 0 / 0.16),
-    inset 0 1px 0 rgb(255 255 255 / 0.04), inset 0 0 0 1px rgb(253 253 255 / 0.04);
-  --shadow-card: 0 2px 4px rgb(0 0 0 / 0.16), 0 0 0 1px rgb(0 0 0 / 0.12);
-  --shadow-frame: 0 0 0 1px rgb(0 0 0 / 0.12);
-  --shadow-well:
-    0 0 0 1px rgb(0 0 0 / 0.24), 0 1px 1px rgb(0 0 0 / 0.05), inset 0 2px 4px rgb(0 0 0 / 0.2);
-  --shadow-tag:
-    0 1px 2px rgb(0 0 0 / 0.08), 0 1px 0 rgb(0 0 0 / 0.12), 0 0 0 1px rgb(0 0 0 / 0.16),
-    inset 0 0 0 1px rgb(253 253 255 / 0.04);
-  --shadow-accent:
-    0 2px 6.5px rgb(80 22 255 / 0.22), 0 4px 4px rgb(80 22 255 / 0.25), 0 0 0 1px rgb(0 0 0 / 0.12),
-    inset 0 1px 0 rgb(255 255 255 / 0.04);
-
-  --ease-power3-out: cubic-bezier(0.25, 1, 0.5, 1);
-  --ease-power3-in-out: cubic-bezier(0.76, 0, 0.24, 1);
-  --ease-smooth-in-out: cubic-bezier(0.7, 0, 0, 1);
-
-  --animate-run-ping: run-ping 1.2s var(--ease-power3-out) infinite;
-  --animate-fade-in: fade-in 400ms var(--ease-power3-out) both;
-  --animate-dash-flow: dash-flow 1s linear infinite;
-
-  @keyframes run-ping {
-    0% {
-      transform: scale(1);
-      opacity: 0.6;
-    }
-    100% {
-      transform: scale(2.6);
-      opacity: 0;
-    }
-  }
-  @keyframes fade-in {
-    from {
-      opacity: 0;
-      transform: translateY(4px);
-    }
-  }
-  @keyframes dash-flow {
-    to {
-      stroke-dashoffset: -12;
-    }
-  }
+  --color-purple: #795cf6;
+  --color-violet: #9875ff;
+  --color-soft: #b9a3ff;
+  --color-live: #7bf9ca;
+  --color-err: #ff7d86;
+  --color-warn: #f3cb86;
+  --color-info: #86c5ff;
 }
 
-@utility font-display {
-  font-family: var(--font-display);
-  font-variation-settings: "opsz" 32;
+/* The counting grid printed on the website's petri dish. */
+@utility dish-grid {
+  background:
+    linear-gradient(var(--grid-line) 1px, transparent 1px) 0 -1px / 56px 56px,
+    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px) -1px 0 / 56px 56px,
+    var(--color-canvas);
+  --grid-line: color-mix(in srgb, var(--color-hair) 60%, transparent);
 }
 
-@utility text-etched {
-  text-shadow: 0 -1px 0.25px rgb(0 0 0 / 0.32);
-}
-
-@utility groove {
-  background: linear-gradient(
-    to bottom,
-    rgb(0 0 0 / 0.32) 0,
-    rgb(0 0 0 / 0.32) 1.5px,
-    rgb(83 86 101 / 0.06) 1.5px
-  );
+@utility gutter {
+  padding-inline: max(clamp(1.25rem, 3vw, 2.5rem), (100% - 1200px) / 2);
 }
 
 @layer base {
@@ -102,10 +44,29 @@
     color-scheme: dark;
   }
   body {
-    @apply bg-canvas font-sans font-medium text-white antialiased;
-    font-variation-settings: "opsz" 14;
+    @apply bg-canvas font-sans text-ink;
+    font-variant-ligatures: none;
+    font-feature-settings:
+      "liga" 0,
+      "calt" 0;
   }
   :focus-visible {
-    @apply outline-none;
+    @apply rounded-[6px] outline-2 outline-offset-3 outline-soft;
+  }
+}
+
+/* Selecting a Worker in the Overview unfolds its bindings to the right. */
+html:active-view-transition-type(worker) {
+  &::view-transition-new(.binding):only-child {
+    animation: 320ms cubic-bezier(0.2, 0.8, 0.2, 1) both unfold;
+  }
+  &::view-transition-old(.binding):only-child {
+    animation-duration: 140ms;
+  }
+}
+@keyframes unfold {
+  from {
+    opacity: 0;
+    transform: translateX(-48px) scale(0.96);
   }
 }

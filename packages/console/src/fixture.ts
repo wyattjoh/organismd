@@ -171,14 +171,14 @@ const ROUTES = "__ORGANISM_ROUTES";
 /**
  * Every committed App's Workers in deploy order, as organismd's
  * `GET /apps/{name}/workers` lists them: each single-Worker App as its
- * anchor, plus a routed multi-Worker App (its members, the anchor, then
+ * primary Worker, plus a routed multi-Worker App (its members, the primary Worker, then
  * `organism-router`) and one committed without a router.
  */
 const fixtureWorkers: Record<string, RawWorker[]> = {
   ...Object.fromEntries(
     Object.entries(singleWorkerConfigs).map(([name, { artifact, config }]) => [
       name,
-      [{ role: "anchor", script: name, artifact, config }],
+      [{ role: "primary", script: name, artifact, config }],
     ]),
   ),
   "store-4b7e": [
@@ -211,7 +211,7 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
       },
     },
     {
-      role: "anchor",
+      role: "primary",
       script: "store-4b7e",
       artifact: "b5b5b5b56c6c6c6c",
       config: {
@@ -282,7 +282,7 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
       },
     },
     {
-      role: "anchor",
+      role: "primary",
       script: "organismsample-api-dev-omk2uz4mog",
       artifact: "9e9e9e9eafafafaf",
       config: {
@@ -337,7 +337,7 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
       config: {
         d1_databases: [{ binding: "DB", database_name: "jobs" }],
         queues: { consumers: [{ queue: "jobs-pending", max_batch_size: 5, max_retries: 10 }] },
-        // The anchor, and a Worker no Commit deploys.
+        // The primary Worker, and a Worker no Commit deploys.
         services: [
           { binding: "JOBS", service: "jobs-2d9c" },
           { binding: "NOTIFY", service: "jobs-notifier" },
@@ -346,7 +346,7 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
       },
     },
     {
-      role: "anchor",
+      role: "primary",
       script: "jobs-2d9c",
       artifact: "3c3c3c3c4d4d4d4d",
       config: {
@@ -358,6 +358,31 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
       },
     },
   ],
+};
+
+// Where Workers are exposed, by script; any other is reached only from
+// within its App.
+const tailnet = (label: string) => ({
+  service: {
+    service: `svc:${label}`,
+    url: `https://${label}.example.ts.net`,
+    state: "active",
+    error: null,
+    tags: ["tag:organism"],
+  },
+});
+const fixtureExposure: Record<string, object> = {
+  ...Object.fromEntries(Object.keys(singleWorkerConfigs).map((name) => [name, tailnet(name)])),
+  "store-4b7e": {
+    ...tailnet("store-4b7e"),
+    public: { hostnames: ["store.example"], urls: ["https://store.example"] },
+  },
+  "store-api": tailnet("store-api"),
+  "organismsample-api-dev-omk2uz4mog": {
+    ...tailnet("sample-api"),
+    public: { hostnames: ["sample.example"], urls: ["https://sample.example"] },
+  },
+  "jobs-2d9c": tailnet("jobs-2d9c"),
 };
 
 const app = (name: string, overrides: Record<string, unknown>) => {
@@ -388,6 +413,7 @@ const appBase = (name: string) => ({
     role,
     script,
     artifact,
+    ...fixtureExposure[script],
   })),
   converged: true,
 });
@@ -529,8 +555,13 @@ const NODE_LOGS: { level: LogLine["level"]; message: string }[] = [
  * as `GET /apps/{name}/logs` streams one: its Workers (all but the router,
  * which tags nothing) and its Node take turns.
  */
-export const fixtureLogLine = (name: string, n: number, ts: number): LogLine => {
-  const scripts = (fixtureWorkers[name] ?? [])
+export const fixtureLogLine = (
+  name: string,
+  n: number,
+  ts: number,
+  workers: readonly { role: string; script: string }[] = fixtureWorkers[name] ?? [],
+): LogLine => {
+  const scripts = workers
     .filter((worker) => worker.role !== "router")
     .map((worker) => worker.script);
   const speakers = [...scripts, null];

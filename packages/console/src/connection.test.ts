@@ -111,7 +111,7 @@ test("following a Worker's logs subscribes on every connection and on each new s
   const logs = () => connection.getSnapshot().logs;
   const frame = (worker: string | null, replace: boolean, message: string) =>
     JSON.stringify({ type: "logs", app: "blog", worker, replace, lines: [logLine(message)] });
-  let unfollowAnchor = () => {};
+  let unfollowPrimary = () => {};
   try {
     const socket = await deadline(accepted.promise);
     expect(JSON.parse(await deadline(received.promise))).toEqual({
@@ -164,7 +164,7 @@ test("following a Worker's logs subscribes on every connection and on each new s
     expect(logs()?.lines.map((line) => line.message)).toEqual(["one", "two"]);
     // Selecting another Worker subscribes again and drops the old lines.
     received = Promise.withResolvers<string>();
-    unfollowAnchor = connection.followLogs({ app: "blog", worker: "blog" });
+    unfollowPrimary = connection.followLogs({ app: "blog", worker: "blog" });
     expect(JSON.parse(await deadline(received.promise))).toEqual({
       type: "subscribe",
       app: "blog",
@@ -174,9 +174,9 @@ test("following a Worker's logs subscribes on every connection and on each new s
     // The old selection's cleanup no longer unsubscribes the new one.
     unfollowApi();
     changed = Promise.withResolvers<void>();
-    socket.send(frame("blog", true, "anchor"));
+    socket.send(frame("blog", true, "primary"));
     await deadline(changed.promise);
-    expect(logs()?.lines.map((line) => line.message)).toEqual(["anchor"]);
+    expect(logs()?.lines.map((line) => line.message)).toEqual(["primary"]);
     // A new connection subscribes again.
     accepted = Promise.withResolvers<ServerWebSocket<undefined>>();
     received = Promise.withResolvers<string>();
@@ -184,7 +184,7 @@ test("following a Worker's logs subscribes on every connection and on each new s
     const replacement = await deadline(accepted.promise);
     expect(JSON.parse(await deadline(received.promise))).toMatchObject({ worker: "blog" });
     received = Promise.withResolvers<string>();
-    unfollowAnchor();
+    unfollowPrimary();
     expect(JSON.parse(await deadline(received.promise))).toEqual({
       type: "subscribe",
       app: null,
@@ -193,7 +193,7 @@ test("following a Worker's logs subscribes on every connection and on each new s
     expect(logs()).toBeUndefined();
     replacement.close();
   } finally {
-    unfollowAnchor();
+    unfollowPrimary();
     unsubscribe();
     await server.stop(true);
   }

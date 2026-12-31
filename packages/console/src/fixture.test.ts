@@ -38,12 +38,12 @@ test("vite fixtures speak the production snapshot and logs protocol over WebSock
     expect(workers["store-4b7e"]?.workers.map((worker) => worker.role)).toEqual([
       "member",
       "member",
-      "anchor",
+      "primary",
       "router",
     ]);
     expect(workers["jobs-2d9c"]?.workers.map((worker) => worker.role)).toEqual([
       "member",
-      "anchor",
+      "primary",
     ]);
     const serialized = JSON.stringify(message);
     expect(serialized).not.toContain('"managedBy"');

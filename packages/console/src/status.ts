@@ -2,6 +2,7 @@
 // (src/supervisor/status.rs). Decoding drops every field not declared here,
 // so an App's `env`, `owner` and `managedBy` never leave the Worker.
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 
 /**
  * A figure the sampler hasn't produced yet.
@@ -70,11 +71,20 @@ export const InstanceView = Schema.Struct({
 });
 
 /**
- * The part a Worker plays in its App's last Commit: its anchor, which Hosts
+ * The part a Worker plays in its App's last Commit: its primary Worker, which Hosts
  * naming no Worker reach, another member, or the generated router
- * (`organism-router`).
+ * (`organism-router`). organismd before the rename calls the primary Worker
+ * the `anchor`.
  */
-export const WorkerRole = Schema.Literals(["anchor", "member", "router"]);
+export const WorkerRole = Schema.Literals(["primary", "member", "router", "anchor"]).pipe(
+  Schema.decodeTo(
+    Schema.Literals(["primary", "member", "router"]),
+    SchemaTransformation.transform({
+      decode: (role) => (role === "anchor" ? "primary" : role),
+      encode: (role) => role,
+    }),
+  ),
+);
 
 /**
  * Decoded type of {@link WorkerRole}.
@@ -88,6 +98,10 @@ export const WorkerView = Schema.Struct({
   role: WorkerRole,
   script: Schema.String,
   artifact: Schema.String,
+  /** Its own Tailscale Service; without a tailnet node it has no `url`. */
+  service: Schema.optional(Schema.Struct({ url: Schema.optional(Schema.NullOr(Schema.String)) })),
+  /** Its public hostnames. */
+  public: Schema.optional(Schema.Struct({ hostnames: Schema.Array(Schema.String) })),
   access: Schema.optional(
     Schema.Struct({
       mode: Schema.Literal("tailnet"),
@@ -105,7 +119,7 @@ export type WorkerView = typeof WorkerView.Type;
 /**
  * The Artifact ids of an App's Workers, in deploy order: what tells one
  * Commit's Workers from another's, since a Commit changing only a member
- * other than the anchor may leave the App's Version unchanged.
+ * other than the primary Worker may leave the App's Version unchanged.
  *
  * @param workers - Workers in deploy order.
  * @returns Their Artifact ids.

@@ -9,8 +9,7 @@ import { Status } from "./status.ts";
  * A `GET /status` body as anonymous viewers may see it: decoding through
  * the public schema drops every private field.
  */
-export const publicStatus = (raw: unknown) =>
-  Schema.decodeUnknownEffect(Status)(raw).pipe(Effect.flatMap(Schema.encodeEffect(Status)));
+export const publicStatus = (raw: unknown) => Schema.decodeUnknownEffect(Status)(raw);
 
 /**
  * Every Worker of an App's last Commit as anonymous viewers may see it, or
@@ -19,7 +18,7 @@ export const publicStatus = (raw: unknown) =>
 export const publicAppWorkers = ({ app, version, workers }: CommittedWorkers) =>
   version === null || workers.length === 0
     ? Effect.succeed(null)
-    : Schema.encodeEffect(AppWorkers)({
+    : Schema.decodeUnknownEffect(AppWorkers)({
         app,
         version,
         workers: workers.map(({ role, script, artifact, access, config }) => ({

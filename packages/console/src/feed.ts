@@ -100,7 +100,7 @@ type CachedWorkers = {
 
 // What an App's public Workers depend on: its Workers' Artifacts in deploy
 // order, and whether it is deleting. Its Version can't tell, since a Commit
-// changing only a member other than the anchor may leave the served Version
+// changing only a member other than the primary Worker may leave the served Version
 // unchanged.
 const cacheKey = (app: AppStatus) => JSON.stringify([workerArtifacts(app.workers), app.deleting]);
 
@@ -300,7 +300,7 @@ export const createFeed = (
             // Reconnect for a current snapshot instead of caching mismatched data.
             // This deliberately compares the Worker list, not the Version: the
             // frame's `version` comes from the `/workers` body itself, and a
-            // Commit changing only a member other than the anchor may keep the
+            // Commit changing only a member other than the primary Worker may keep the
             // Version.
             if (live && (committed === undefined || !sameWorkers(committed, app))) {
               throw new Error("App changed while collecting its config");
