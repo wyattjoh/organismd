@@ -26,6 +26,8 @@ pub struct Status {
     pub workerd_durable_object_moves: bool,
     /// Whether a Commit can also acknowledge App settings.
     pub workerd_commit_settings: bool,
+    /// Whether a Commit can name the git commit it was made from.
+    pub workerd_commit_source: bool,
     pub apps: Vec<AppStatus>,
     /// organismd's tailnet node, read from `tailscaled` at request time.
     pub tailscale: TailscaleView,
@@ -120,6 +122,7 @@ impl Supervisor {
             workerd_workflow_aliases: true,
             workerd_durable_object_moves: true,
             workerd_commit_settings: true,
+            workerd_commit_source: true,
             storage_credentials: self.storage.credentials().view(),
             state_reseal,
         }

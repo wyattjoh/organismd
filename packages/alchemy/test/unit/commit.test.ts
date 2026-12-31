@@ -5,6 +5,7 @@ import {
   type Client,
   type CommitSecrets,
   type CommitSettings,
+  type CommitSource,
   type CommitWorker,
   OrganismApiError,
   type Status,
@@ -290,5 +291,87 @@ describe("commitWorkers", () => {
     expect(Exit.isFailure(failed)).toBe(true);
     // Only a new App's failed first Commit deletes it.
     expect(deleted).toBe(false);
+  });
+});
+
+describe("commitWorkers and the git commit", () => {
+  const source = { commit: "a".repeat(40), repository: "https://example.test/owner/repo" };
+  const recording = (status?: Status) => {
+    const organism = fakeOrganism(status);
+    const sent: (CommitSource | undefined)[] = [];
+    const commit = organism.client.commit;
+    organism.client.commit = (...args) => {
+      sent.push(args[5]);
+      return commit(...args);
+    };
+    let reads = 0;
+    const submit = (previous: Committed | undefined, read = source, artifact = "a1") =>
+      Effect.runPromiseExit(
+        commitWorkers(
+          organism.client,
+          "shop",
+          {
+            workers: [worker(artifact, "api")],
+            secrets: {},
+            defaultScript: "api",
+            exposureChanged: false,
+          },
+          previous,
+          Effect.void,
+          async () => {
+            reads += 1;
+            return read;
+          },
+        ),
+      );
+    return { sent, submit, reads: () => reads };
+  };
+
+  test("names no commit to a daemon that doesn't advertise it", async () => {
+    const { sent, submit } = recording();
+    succeeded(await submit(undefined));
+    expect(sent).toEqual([undefined]);
+  });
+
+  test("names it to a daemon that does, reading it once", async () => {
+    const { sent, submit, reads } = recording({ id: "new", workerdCommitSource: true });
+    const first = succeeded(await submit(undefined));
+    succeeded(await submit(first, source, "a2"));
+    expect(sent).toEqual([source, source]);
+    expect(reads()).toBe(1);
+  });
+
+  test("Commits nothing when only the git commit changed", async () => {
+    const { sent, submit, reads } = recording({ id: "new", workerdCommitSource: true });
+    const first = succeeded(await submit(undefined));
+    const other = { ...source, commit: "b".repeat(40) };
+    expect(succeeded(await submit(first, other))).toEqual(first);
+    expect(sent).toHaveLength(1);
+    expect(reads()).toBe(1);
+  });
+
+  test("Commits when the status can't be read", async () => {
+    const organism = fakeOrganism();
+    organism.client.status = () =>
+      Effect.fail(
+        new OrganismApiError({ method: "GET", path: "/status", status: 500, message: "x" }),
+      );
+    const result = await Effect.runPromiseExit(
+      commitWorkers(
+        organism.client,
+        "shop",
+        {
+          workers: [worker("a1", "api")],
+          secrets: {},
+          defaultScript: "api",
+          exposureChanged: false,
+        },
+        undefined,
+        Effect.void,
+        async () => source,
+      ),
+    );
+    succeeded(result);
+    expect(organism.commits).toHaveLength(1);
   });
 });

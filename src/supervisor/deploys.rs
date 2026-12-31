@@ -17,7 +17,7 @@ use super::{Error, Supervisor, not_found};
 use crate::access::{self, Scope};
 use crate::app::App;
 use crate::bucket::Bucket;
-use crate::deploys::{self, Artifacts, Deploy, Document, Unreadable};
+use crate::deploys::{self, Artifacts, Deploy, Document, Source, Unreadable};
 use crate::lease;
 use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
@@ -276,13 +276,22 @@ impl Supervisor {
     }
 
     /// Queues the entry of the Commit `record` acknowledged over `fallback`.
-    pub(super) fn record_deploy(&self, fallback: &Record, record: &Record, repeat: Repeat) {
+    pub(super) fn record_deploy(
+        &self,
+        fallback: &Record,
+        record: &Record,
+        source: Option<Source>,
+        repeat: Repeat,
+    ) {
         let track = (self.apps.lock().unwrap().get(&record.app.name))
             .filter(|entry| entry.created == record.created)
             .map(|entry| entry.deploys.clone());
         if let Some(track) = track {
             let pending = Pending::Commit {
-                deploy: Box::new(Deploy::of(record, lease::now_ms())),
+                deploy: Box::new(Deploy {
+                    source,
+                    ..Deploy::of(record, lease::now_ms())
+                }),
                 before: deploys::artifacts(fallback),
                 repeat,
             };

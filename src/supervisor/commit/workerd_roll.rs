@@ -12,6 +12,7 @@ use super::{
 };
 use crate::app::{self, App, CommitSettings};
 use crate::artifact::Artifact;
+use crate::deploys::Source;
 use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
 use crate::state::Authority;
@@ -22,7 +23,8 @@ use crate::workerd::config::{
 };
 
 pub(in crate::supervisor) enum RollChange<'a> {
-    Commit(&'a SecretBindings),
+    /// The secrets to Commit, and the git commit the deploy came from.
+    Commit(&'a SecretBindings, Option<Source>),
     Settings(App),
 }
 
@@ -82,7 +84,7 @@ impl Supervisor {
         }
         let settings_roll = matches!(&change, RollChange::Settings(_));
         let origin = match &change {
-            RollChange::Commit(_) => CommitOrigin::Requested,
+            RollChange::Commit(..) => CommitOrigin::Requested,
             RollChange::Settings(_) => CommitOrigin::Recorded,
         };
         let mut loaded = LoadedArtifacts::new();
@@ -140,7 +142,7 @@ impl Supervisor {
         let needs_handoff = old.is_some() && !migrations.is_empty();
         let mut leases_lapse = None;
         let repeat = match &change {
-            RollChange::Commit(secrets) => {
+            RollChange::Commit(secrets, _) => {
                 Some(self.deploy_repeat(&fallback, &next.app, &commit, secrets))
             }
             RollChange::Settings(_) => None,
@@ -155,8 +157,10 @@ impl Supervisor {
                 entry.logs.set_scripts(deployed_scripts(entry.deployed.iter().chain([&commit])));
             })?;
             let restored_secrets;
+            let mut source = None;
             let secrets = match change {
-                RollChange::Commit(secrets) => {
+                RollChange::Commit(secrets, from) => {
+                    source = from;
                     staged = self.stage_workerd_secrets(&fallback, secrets).await?;
                     secrets
                 }
@@ -286,7 +290,7 @@ impl Supervisor {
 
             acknowledged = true;
             if let Some(repeat) = repeat && record.migration_error.is_none() {
-                self.record_deploy(&fallback, &record, repeat);
+                self.record_deploy(&fallback, &record, source, repeat);
             }
             // A first Commit keeps its Config even on migration failure. A
             // timeout may have left SQL running: don't publish that child.

@@ -26,6 +26,53 @@ pub struct DeployedWorker {
     pub artifact: String,
 }
 
+/// The git commit a deploy was made from, as the deploying side reported it.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+}
+
+const MAX_REPOSITORY_BYTES: usize = 2048;
+
+impl Source {
+    /// Why it can't be recorded. It names the field and never its value,
+    /// which may hold a credential.
+    pub fn refused(&self) -> Option<&'static str> {
+        let hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+        if !matches!(self.commit.len(), 40 | 64) || !self.commit.bytes().all(hex) {
+            return Some("source.commit: it is 40 or 64 lowercase hex digits");
+        }
+        if self
+            .repository
+            .as_deref()
+            .is_some_and(|url| !plain_https(url))
+        {
+            return Some(
+                "source.repository: it is an https URL with a host and no user, password, query or fragment, at most 2048 bytes",
+            );
+        }
+        None
+    }
+}
+
+/// Whether `url` is an https URL with nothing that could hold a credential.
+/// The parser forgives much, so the text is checked first.
+fn plain_https(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    url.len() <= MAX_REPOSITORY_BYTES
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && !url.contains(['?', '#', '\\'])
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && reqwest::Url::parse(url).is_ok_and(|url| url.has_host())
+}
+
 /// One deploy. Built field by field, never from a serialized
 /// [`crate::registry::Deployed`], whose vars and Access programs must not
 /// reach the history.
@@ -42,6 +89,8 @@ pub struct Deploy {
     pub workers: Vec<DeployedWorker>,
     /// The scripts added, removed or given another Artifact.
     pub changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
     /// Added at a restart for a deploy whose entry was never written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recovered: bool,
@@ -81,6 +130,7 @@ impl Deploy {
             stage: managed_by.map(|managed| managed.stage.clone()),
             workers,
             changed: Vec::new(),
+            source: None,
             recovered: false,
         }
     }
@@ -208,6 +258,7 @@ mod tests {
                 })
                 .collect(),
             changed: Vec::new(),
+            source: None,
             recovered: false,
         }
     }

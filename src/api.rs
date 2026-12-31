@@ -426,6 +426,7 @@ fn scoped_status(status: Value, scope: &Scope) -> Value {
         "workerdWorkflowAliases": status["workerdWorkflowAliases"],
         "workerdDurableObjectMoves": status["workerdDurableObjectMoves"],
         "workerdCommitSettings": status["workerdCommitSettings"],
+        "workerdCommitSource": status["workerdCommitSource"],
         "apps": apps,
         "tailscale": pick(&status["tailscale"], &["enabled", "magicDnsSuffix"]),
         "public": pick(&status["public"], &["enabled", "domains"]),
@@ -653,6 +654,10 @@ struct CommitRequest {
     /// App settings to acknowledge with the Worker Config.
     #[serde(default)]
     settings: Option<crate::app::CommitSettings>,
+    /// The git commit the deploy was made from. Only the deploy history
+    /// keeps it: it is no part of the Commit.
+    #[serde(default)]
+    source: Option<crate::deploys::Source>,
     /// The shape from before per-Worker exposure, refused by name.
     #[serde(default)]
     artifacts: Retired,
@@ -703,7 +708,7 @@ async fn commit(
     Leased(authority): Leased,
     request: Result<Json<CommitRequest>, JsonRejection>,
 ) -> Response {
-    let request = match request {
+    let mut request = match request {
         Ok(Json(request)) => request,
         Err(rejection) => {
             // Serde data errors may contain the offending value, including secrets.
@@ -714,6 +719,10 @@ async fn commit(
             return error(status, "invalid Commit request body".into());
         }
     };
+    let source = request.source.take();
+    if let Some(refused) = source.as_ref().and_then(crate::deploys::Source::refused) {
+        return supervisor::Error::Invalid(refused.into()).into_response();
+    }
     let (commit, secrets, settings) = match request.into_commit() {
         Ok(commit) => commit,
         Err(refused) => return refused.into_response(),
@@ -722,7 +731,7 @@ async fn commit(
     let app_name = name.clone();
     let committed = tokio::spawn(async move {
         supervisor
-            .commit(&app_name, commit, secrets, settings, authority)
+            .commit(&app_name, commit, secrets, settings, source, authority)
             .await
     })
     .await

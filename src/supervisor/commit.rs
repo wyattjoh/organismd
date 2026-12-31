@@ -495,6 +495,7 @@ impl Supervisor {
         commit: Deployed,
         mut secrets: SecretBindings,
         settings: Option<crate::app::CommitSettings>,
+        source: Option<crate::deploys::Source>,
         authority: Authority,
     ) -> Result<Committed, Error> {
         limits::check(&commit)?;
@@ -525,7 +526,7 @@ impl Supervisor {
             name,
             created,
             commit,
-            workerd_roll::RollChange::Commit(&secrets),
+            workerd_roll::RollChange::Commit(&secrets, source),
             settings,
             &authority,
         )

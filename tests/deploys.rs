@@ -331,7 +331,9 @@ fn a_deploy_lost_with_organismd_is_recovered() {
         commit(&daemon, "shop", &only_worker("shop", &v1)),
     );
     proxy.hold_matching(&writes(&bucket));
-    let second = commit(&daemon, "shop", &only_worker("shop", &v2));
+    let mut sourced = only_worker("shop", &v2);
+    sourced["source"] = json!({ "commit": "a".repeat(40) });
+    let second = commit(&daemon, "shop", &sourced);
     wait_until("the held write", TIMEOUT, || proxy.holding().then_some(()));
     daemon.kill();
     proxy.release_held();
@@ -344,6 +346,7 @@ fn a_deploy_lost_with_organismd_is_recovered() {
     let deploys = recorded(&daemon, "shop", second);
     assert_eq!(deploys.len(), 2);
     assert_eq!(deploys[0]["recovered"], true);
+    assert_eq!(deploys[0].get("source"), None);
     assert_eq!(deploys[0]["changed"], json!(["shop"]));
     assert_eq!(scripts(&deploys[0]), [("shop".to_string(), v2)]);
     assert!(deploys[0]["time"].as_u64().unwrap() >= before);
@@ -408,6 +411,105 @@ fn a_late_write_never_shows_on_a_recreated_app() {
     assert!(history(&daemon, "shop").is_empty());
     let generation = commit(&daemon, "shop", &plain);
     assert_eq!(recorded(&daemon, "shop", generation).len(), 1);
+}
+
+fn with_source(body: &Value, source: Value) -> Value {
+    let mut body = body.clone();
+    body["source"] = source;
+    body
+}
+
+#[test]
+fn an_entry_keeps_the_source_the_deploy_named() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let plain = only_worker("shop", &daemon.stage(greeter("v1")));
+    let source = json!({
+        "commit": "a".repeat(40),
+        "repository": "https://git.example.test:8443/owner/repo",
+    });
+    let body = with_source(&plain, source.clone());
+    let first = commit(&daemon, "shop", &body);
+    let deploys = recorded(&daemon, "shop", first);
+    assert_eq!(deploys[0]["source"], source);
+    let version = view(&daemon, "shop")["version"].clone();
+
+    // Another source alone changes neither the Version nor the history.
+    let other = json!({ "commit": "b".repeat(64) });
+    commit(&daemon, "shop", &with_source(&plain, other.clone()));
+    assert_eq!(view(&daemon, "shop")["version"], version);
+    let deploys = sentinel(&daemon, "shop", &plain);
+    assert_eq!(deploys.len(), 2);
+    assert_eq!(deploys[1]["source"], source);
+    assert_eq!(deploys[0].get("source"), None);
+
+    // A commit without a remote.
+    let changed = with_source(&with_vars(&plain, "local"), other.clone());
+    let deploys = recorded(&daemon, "shop", commit(&daemon, "shop", &changed));
+    assert_eq!(deploys[0]["source"], other);
+}
+
+#[test]
+fn a_malformed_source_is_refused_without_repeating_it() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let plain = only_worker("shop", &daemon.stage(greeter("v1")));
+    let good = "a".repeat(40);
+    let refused = |source: Value, field: &str, value: &str| {
+        let (status, body) = daemon.request(
+            "POST",
+            "/apps/shop/commit",
+            Some(with_source(&plain, source.clone())),
+        );
+        assert_eq!(status, 400, "{source}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains(field), "{source}: {error}");
+        assert!(!error.contains(value), "{source}: {error}");
+    };
+    for commit in [
+        "a".repeat(39),
+        "a".repeat(41),
+        "a".repeat(63),
+        "A".repeat(40),
+        "g".repeat(40),
+    ] {
+        refused(json!({ "commit": commit }), "source.commit", &commit);
+    }
+    let long = format!("https://example.test/{}", "a".repeat(2048));
+    for repository in [
+        "http://example.test/owner/repo",
+        "git@example.test:owner/repo",
+        "https://",
+        "https:///owner/repo",
+        "https://token-value@example.test/owner/repo",
+        "https://user:token-value@example.test/owner/repo",
+        "https://@example.test/owner/repo",
+        "https://example.test/owner/repo?token=token-value",
+        "https://example.test/owner/repo#token-value",
+        "https://example.test\\@other.test/repo",
+        "https://exa mple.test/repo",
+        long.as_str(),
+    ] {
+        refused(
+            json!({ "commit": good, "repository": repository }),
+            "source.repository",
+            repository,
+        );
+    }
+    // A shape serde refuses is answered without naming any value.
+    for source in [
+        json!({ "commit": 7 }),
+        json!({ "repository": "https://token-value@example.test/r" }),
+        json!({ "commit": good, "token-value": "token-value" }),
+        json!("token-value"),
+    ] {
+        refused(source, "invalid Commit request body", "token-value");
+    }
+    assert_eq!(view(&daemon, "shop")["version"], Value::Null);
 }
 
 const ACCESS_POLICY: &str =

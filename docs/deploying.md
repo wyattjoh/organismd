@@ -36,6 +36,7 @@ In CI, set `ORGANISM_URL` and `ORGANISM_API_TOKEN` instead, with a [deploy token
 ## Good to know
 
 - **Workers joined by service bindings are one App.** They share a process and data, and a deployed Worker can't move to another App.
+- **The deploy history names your git commit** when you deploy from a clean checkout.
 - **A Worker's `url`** is its public hostname, else its Tailscale address, else a loopback port on the host.
 - **Removing an App's last Worker deletes the App and its data.** So does `alchemy destroy`.
 - **Don't run `alchemy plan --detailed`** on a stack that declares `SecretKey` values: it can print them.

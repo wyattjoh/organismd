@@ -100,6 +100,8 @@ export type Status = {
    * Whether a Commit can acknowledge App settings alongside its Workers.
    */
   workerdCommitSettings?: boolean | undefined;
+  /** Whether a Commit can name the git commit it was made from. */
+  workerdCommitSource?: boolean | undefined;
   /** Absent on a daemon predating Worker Access Commits. */
   workerAccessVersion?: number;
   sandbox?: { mode: "none" | "landlock" };
@@ -142,6 +144,12 @@ export type CommittedWorkers = {
 export type CommitSettings = {
   memoryMb?: number | null | undefined;
   env?: Record<string, string> | undefined;
+};
+
+/** The git commit a deploy was made from. */
+export type CommitSource = {
+  commit: string;
+  repository?: string | undefined;
 };
 
 /**
@@ -192,6 +200,7 @@ export type Client = {
     secrets: CommitSecrets | undefined,
     defaultScript: string,
     settings?: CommitSettings | undefined,
+    source?: CommitSource | undefined,
   ) => Effect.Effect<CommitResult, OrganismApiError>;
   /**
    * Whether the deploy holds a Stack lease, so the Apps it creates or takes
@@ -575,7 +584,7 @@ export const make = (
       ),
     stageAsset: (sha256, body) =>
       request("PUT", `/artifacts/assets/${sha256}`, body, { leased: true }).pipe(Effect.asVoid),
-    commit: (name, workers, secrets, defaultScript, settings) =>
+    commit: (name, workers, secrets, defaultScript, settings, source) =>
       request<CommitResult>(
         "POST",
         `${app(name)}/commit`,
@@ -584,6 +593,7 @@ export const make = (
           defaultScript,
           ...(secrets === undefined ? {} : { secrets }),
           ...(settings === undefined ? {} : { settings }),
+          ...(source === undefined ? {} : { source }),
         },
         { leased: true },
       ).pipe(Effect.map((response) => response.body)),

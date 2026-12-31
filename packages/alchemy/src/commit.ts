@@ -3,6 +3,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as Client from "./client.ts";
 import { secretsDigest } from "./env.ts";
+import { readSource } from "./git.ts";
 import type { SettingsChange } from "./settings.ts";
 import { type AccessClause, type WorkerAccess, WORKER_ACCESS_VERSION } from "./worker-access.ts";
 
@@ -99,6 +100,31 @@ export const isCommitted = (
   );
 };
 
+const sources = new WeakMap<Client.Client, Promise<Client.CommitSource | undefined>>();
+
+/**
+ * The source to name in a Commit through `client`, if there is one and its
+ * organismd takes it. Nothing about it fails a deploy.
+ */
+const sourceFor = Effect.fnUntraced(function* (
+  client: Client.Client,
+  read: () => Promise<Client.CommitSource | undefined>,
+) {
+  let pending = sources.get(client);
+  if (pending === undefined) {
+    pending = read().catch(() => undefined);
+    sources.set(client, pending);
+  }
+  const source = yield* Effect.promise(() => pending);
+  if (source === undefined) return undefined;
+  // A refused token dies rather than fails, and neither may stop the Commit.
+  const status = yield* client.status().pipe(
+    Effect.timeout("3 seconds"),
+    Effect.catchCause(() => Effect.succeed(undefined)),
+  );
+  return status?.workerdCommitSource === true ? source : undefined;
+});
+
 /**
  * Commits the Workers when their Artifact, bindings or exposure changes,
  * including any changed settings. With no Worker change, PATCH settings alone.
@@ -114,6 +140,8 @@ export const isCommitted = (
  * @param previous - What the App last Committed; `undefined` for a new App.
  * @param onFailedFirstCommit - Runs when the App's first Commit fails, such
  *   as deleting the App just created for it.
+ * @param commitSource - Reads the git commit to name with the Commit, at most
+ *   once per client, and only for a Commit that is sent.
  * @returns What the App has Committed now.
  */
 export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
@@ -128,6 +156,7 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
   },
   previous: Committed | undefined,
   onFailedFirstCommit: Effect.Effect<void> = Effect.void,
+  commitSource: () => Promise<Client.CommitSource | undefined> = readSource,
 ) {
   if (want.workers.some((worker) => "access" in worker && worker.access !== undefined)) {
     const status = yield* client.status();
@@ -171,6 +200,7 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
       message: `Organism: App ${name} needs a daemon advertising workerdCommitSettings at GET /status to change App settings and Workers together.`,
     });
   }
+  const source = yield* sourceFor(client, commitSource);
   const result = yield* client
     .commit(
       name,
@@ -178,6 +208,7 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
       digest === undefined ? undefined : want.secrets,
       want.defaultScript,
       want.settings,
+      source,
     )
     .pipe(Effect.tapError(() => (previous === undefined ? onFailedFirstCommit : Effect.void)));
   return {
