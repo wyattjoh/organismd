@@ -38,7 +38,7 @@ After a crash, the next daemon waits up to 35 seconds by default for the bucket'
 
 A newer release can convert your apps' stored data to a layout that an earlier one cannot read. Convert it back first:
 
-1. Back up the bucket.
+1. Back up the bucket. If the earlier release has no [request recording](/docs/observability#request-metrics) setting, turn recording back on for every app that turned it off (`organismctl app update <app> --record-requests on`, and in its stack): the earlier daemon neither runs nor lists an app that has it off.
 2. Stop the daemon.
 3. Run the **newer** `organismctl`, with the daemon's user and environment:
 
