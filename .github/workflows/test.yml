@@ -18,7 +18,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Always run, including Nix-only pull requests. Do not enter devenv: this
+  # Runs on every push, and on a pull request that changes an input, including a
+  # Nix-only one. Do not enter devenv: this
   # distribution lane has only the flake's public locked nixpkgs input. It runs
   # without the Nix build sandbox, so it is not native sandbox evidence; see
   # docs/nix.md.
@@ -29,15 +30,53 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          # The scope diffs the pull request against its base, so it needs history.
+          fetch-depth: 0
           persist-credentials: false
-      - name: Install Nix
+
+      # A pull request that changes no input of the distribution checks skips the
+      # steps below, and the job still succeeds. See changed-scope.sh.
+      - name: Scope
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          set -euo pipefail
+          set -eo pipefail
+          decision=$(mktemp)
+          bash .forgejo/scripts/changed-scope.sh nix-package > "$decision"
+          cat "$decision"
+          cat "$decision" >> "$GITHUB_OUTPUT"
+
+      # The cache restores into /nix, so the runner's user must own it first.
+      - name: Make /nix
+        if: ${{ steps.scope.outputs.run != 'false' }}
+        run: |
           sudo mkdir -p /nix
           sudo chown "$(id -u):$(id -g)" /nix
-          curl -sSfL https://releases.nixos.org/nix/nix-2.34.8/install | sh -s -- --no-daemon --yes
+
+      # The store holds the toolchain and the vendored crates. Its key follows
+      # what picks them, with no fallback, so it cannot grow across changes.
+      - uses: actions/cache/restore@v6
+        id: store
+        if: ${{ steps.scope.outputs.run != 'false' }}
+        with:
+          path: |
+            /nix
+            ~/.nix-profile
+            ~/.local/state/nix
+            ~/.cache/nix
+          key: nix-package-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'Cargo.lock', 'nix/**', 'src/workerd-version') }}
+
+      - name: Install Nix
+        if: ${{ steps.scope.outputs.run != 'false' }}
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.nix-profile/bin/nix" ]; then
+            curl -sSfL https://releases.nixos.org/nix/nix-2.34.8/install | sh -s -- --no-daemon --yes
+          fi
           echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
       - name: Check clean distribution source
+        if: ${{ steps.scope.outputs.run != 'false' }}
         env:
           NIX_CONFIG: |
             experimental-features = nix-command flakes
@@ -51,6 +90,17 @@ jobs:
           trap 'rm -rf "$source"' EXIT
           git archive HEAD Cargo.toml Cargo.lock build.rs src nix flake.nix flake.lock | tar -x -C "$source"
           timeout 80m nix flake check "path:$source" --system x86_64-linux --print-build-logs
+
+      - name: Save Nix store
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.scope.outputs.run != 'false' && steps.store.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            /nix
+            ~/.nix-profile
+            ~/.local/state/nix
+            ~/.cache/nix
+          key: ${{ steps.store.outputs.cache-primary-key }}
 
   # The same six shards as on Forgejo; .forgejo/scripts/test-shard.sh assigns
   # the test files and changed-scope.sh narrows a pull request's run.

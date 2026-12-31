@@ -177,6 +177,32 @@ check console-src-and-test pull_request $'packages/console/src/x.ts\npackages/al
   'run=true narrowed=true rust_tests= stack_files=test/stack/console.test.ts checks_only=false' \
   "$skip" "$skip"
 
+# check_nix <name> <event> <files> <decision of the nix-package job>
+check_nix() {
+  local got
+  got=$(decide nix-package "$2" "$3" '')
+  if [[ "$got" != "$4" ]]; then
+    echo "$1: nix-package: expected [$4], got [$got]" >&2
+    exit 1
+  fi
+}
+
+for input in Cargo.toml Cargo.lock build.rs src/main.rs nix/workerd.nix flake.nix flake.lock \
+  .github/workflows/test.yml .forgejo/workflows/test.yml .forgejo/scripts/changed-scope.sh \
+  '"src/\303\251.rs"'; do
+  check_nix "input: $input" pull_request $'README.md\n'"$input" "$full"
+done
+check_nix no-input pull_request $'docs/nix.md\ntests/commit.rs\npackages/alchemy/src/x.ts\ndevenv.nix\nMakefile' "$skip"
+check_nix empty-list pull_request '' "$full"
+check_nix push push 'docs/guide.md' "$full"
+nix_unknown_base=$(env -u BASE_SHA -u GITHUB_BASE_REF -u ORGANISM_SCOPE_CHANGED_FILES \
+  GITHUB_EVENT_NAME=pull_request ORGANISM_SCOPE_BASE=no-such-ref-for-scope \
+  bash "$scope" nix-package 2>/dev/null | paste -sd' ' -)
+if [[ "$nix_unknown_base" != "$full" ]]; then
+  echo "unknown base: nix-package: expected [$full], got [$nix_unknown_base]" >&2
+  exit 1
+fi
+
 # An unknown base must widen the run rather than skip it.
 unknown_base=$(env -u BASE_SHA -u GITHUB_BASE_REF -u ORGANISM_SCOPE_CHANGED_FILES \
   GITHUB_EVENT_NAME=pull_request ORGANISM_SCOPE_BASE=no-such-ref-for-scope \

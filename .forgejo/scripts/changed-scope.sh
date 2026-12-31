@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Decides which parts of one CI shard a pull request needs, from the files it
-# changes. Prints run= and narrowed= and, when narrowed, rust_tests=,
+# Decides which parts of one CI shard, or whether the nix-package job, a pull
+# request needs, from the files it changes. Prints run= and narrowed= and, when narrowed, rust_tests=,
 # stack_files= and checks_only= as $GITHUB_OUTPUT lines; reasons go to stderr.
 # A path that no narrower rule places widens its shard back to the full run,
 # so a shard only skips what is proven out of scope. Only pull_request events
@@ -89,13 +89,30 @@ classify() {
   esac
 }
 
+# Prints whether the nix-package job runs: its inputs are what its `git archive`
+# unpacks, and this decision and the workflows that run it.
+nix_package() {
+  local path
+  while IFS= read -r path; do
+    case "$path" in
+      # git quotes a path with unusual characters, which no rule below matches.
+      \"* | Cargo.toml | Cargo.lock | build.rs | src/* | nix/* | flake.nix | flake.lock | .github/workflows/test.yml | .forgejo/workflows/test.yml | .forgejo/scripts/changed-scope.sh)
+        full "$path is an input of nix-package"
+        return 0
+        ;;
+    esac
+  done <<< "$1"
+  log "no input of nix-package changed"
+  narrow false "" "" false
+}
+
 main() {
   local shard=$1 changed path scope name file owner n
   local alchemy=0 checks=0 console=0 lint=0
   local stack_changed="" rust_changed="" stack_files="" rust_tests=""
 
   case "$shard" in
-    rust-[1-3] | stacks-[1-3]) ;;
+    rust-[1-3] | stacks-[1-3] | nix-package) ;;
     *)
       echo "unknown shard: $shard" >&2
       return 2
@@ -118,6 +135,11 @@ main() {
   }
   if [[ -z "$changed" ]]; then
     full "the pull request changes no files"
+    return 0
+  fi
+
+  if [[ "$shard" == nix-package ]]; then
+    nix_package "$changed"
     return 0
   fi
 

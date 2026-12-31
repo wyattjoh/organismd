@@ -12,7 +12,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Always run, including Nix-only pull requests. Do not enter devenv: this
+  # Runs on every push, and on a pull request that changes an input, including a
+  # Nix-only one. Do not enter devenv: this
   # distribution lane has only the flake's public locked nixpkgs input.
   # Isolation is the existing rootless Podman job container, NOT a Nix build
   # sandbox. Strict native sandboxed acceptance is separate; see docs/nix.md.
@@ -21,7 +22,25 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The scope diffs the pull request against its base, so it needs history.
+          fetch-depth: 0
+
+      # A pull request that changes no input of the distribution checks skips the
+      # steps below, and the job still succeeds. See changed-scope.sh.
+      - name: Scope
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eo pipefail
+          decision=$(mktemp)
+          bash .forgejo/scripts/changed-scope.sh nix-package > "$decision"
+          cat "$decision"
+          cat "$decision" >> "$GITHUB_OUTPUT"
+
       - name: Install Nix
+        if: ${{ steps.scope.outputs.run != 'false' }}
         run: |
           set -euo pipefail
           sudo mkdir -p /nix
@@ -29,6 +48,7 @@ jobs:
           curl -sSfL https://releases.nixos.org/nix/nix-2.34.8/install | sh -s -- --no-daemon --yes
           echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
       - name: Check clean distribution source
+        if: ${{ steps.scope.outputs.run != 'false' }}
         env:
           NIX_CONFIG: |
             experimental-features = nix-command flakes
