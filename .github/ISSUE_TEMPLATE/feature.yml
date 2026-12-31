@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest something organismd should do.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: Check the [limitations page](https://organismd.dev/docs/limitations) first; some gaps are deliberate.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The problem, and how you work around it today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would help?
+      description: Optional. How you would like it to work.

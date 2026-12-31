@@ -1,5 +1,7 @@
 # Contributing
 
+Report bugs and suggest features in [GitHub issues](https://github.com/wyattjoh/organismd/issues/new/choose), and [vulnerabilities privately](../SECURITY.md). For a large change, open an issue before you write it. CI on a pull request from a fork starts once a maintainer approves it. Everyone here follows the [code of conduct](../CODE_OF_CONDUCT.md).
+
 ## Develop
 
 ```sh

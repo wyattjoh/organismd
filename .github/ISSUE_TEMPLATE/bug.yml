@@ -1,0 +1,49 @@
+name: Bug report
+description: Something does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Found a security problem? [Report it privately](https://github.com/wyattjoh/organismd/security/advisories/new) instead.
+        Remove tokens, credentials and private host names from anything you paste here.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Include what you expected instead, and the full error message.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: The smallest Worker, stack or commands that show the problem.
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part?
+      options:
+        - Daemon (organismd)
+        - CLI (organismctl)
+        - Alchemy provider
+        - Console
+        - Docs, website or agent skills
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Versions and host
+      description: The organismd version or commit, the provider version, and your operating system and kernel.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The daemon's log from around the failure, if you have it.
+      render: text

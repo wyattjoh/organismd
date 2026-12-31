@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/wyattjoh/organismd/security/advisories/new
+    about: Report security problems privately, never in a public issue.
+  - name: Troubleshooting guide
+    url: https://organismd.dev/docs/troubleshooting
+    about: Common errors and how to fix them.
