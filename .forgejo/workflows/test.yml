@@ -66,7 +66,7 @@ jobs:
   # The integration tests run one at a time, so they are split across
   # parallel jobs; .forgejo/scripts/test-shard.sh assigns the test files, rust-1
   # also runs the formatting check, clippy, unit tests, and the required live
-  # workerd/SeaweedFS Config fixture before the App API and legacy tests;
+  # workerd/SeaweedFS Config fixture;
   # stacks-1 runs the package checks. The runner takes eight jobs at once,
   # so the six shards leave two slots free.
   test:
@@ -76,6 +76,9 @@ jobs:
       fail-fast: false
       matrix:
         shard: [rust-1, rust-2, rust-3, stacks-1, stacks-2, stacks-3]
+    env:
+      # Each of these shards runs two of GitHub's; see test-shard.sh.
+      ORGANISM_SHARDS_PER_KIND: "3"
     steps:
       - uses: actions/checkout@v7
         with:

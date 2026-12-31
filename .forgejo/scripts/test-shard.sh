@@ -5,49 +5,66 @@
 # narrowed to the files it changes by changed-scope.sh, which sets the
 # ORGANISM_SCOPE_* variables this script honours; see integration-tests.md.
 #
-# The runner takes eight jobs at once, so the six shards leave two slots free
-# for a concurrent run. rust-1..3 run the Rust test binaries and stacks-1..3 the
-# Alchemy stack files, each list balanced by its measured duration: rust-1 also
-# runs the formatting check, clippy and the unit tests, and stacks-1 runs the
-# checks and `alchemy dev` test first. A Rust binary or stack file named in no
+# GitHub runs six shards of each kind, rust-1..6 and stacks-1..6, one for each
+# list below. Forgejo takes eight jobs at once, so it runs three of each
+# (ORGANISM_SHARDS_PER_KIND=3) and leaves two slots free for a concurrent run:
+# list i goes to shard (i - 1) % 3 + 1, so its shard 1 runs lists 1 and 4.
+#
+# The lists are balanced by measured duration. Shard rust-1 also runs the
+# formatting check, clippy, the unit tests and the workerd fixture, rust-3 the
+# organism-migrate tool, and stacks-1 the checks and `alchemy dev` test, so
+# lists 1 and rust list 3 hold less. A Rust binary or stack file named in no
 # list goes to a shard by a checksum of its own name, so adding one never moves
-# another file. To add one, put it in a list once its duration is known, and
-# keep the six lists close in duration.
+# another file. To add one, put it in a list once its duration is known.
+
+# The lists are read by name, through shard_of.
+# shellcheck disable=SC2034
 set -euo pipefail
 
-RUST_SHARDS=3
-STACKS_SHARDS=3
-RUST_SHARD_1=(public storage_credentials state_service daemon_apps)
-RUST_SHARD_2=(workerd_activation registry_lease supervision d1_migrations state_seal events harness_smoke static_assets app_cli)
-RUST_SHARD_3=(tailscale status commit token_revocation stack_lease_apps state_read_bench commit_race api_scopes logs workerd_r2 app_management sandbox remote_api)
+SHARDS_PER_KIND=${ORGANISM_SHARDS_PER_KIND:-6}
+# How many RUST_SHARD_<n> and STACKS_SHARD_<n> lists there are.
+LISTS_PER_KIND=6
+
+RUST_SHARD_1=(public)
+RUST_SHARD_2=(workerd_activation events harness_smoke static_assets app_cli)
+RUST_SHARD_3=(tailscale status)
+RUST_SHARD_4=(storage_credentials state_service daemon_apps)
+RUST_SHARD_5=(registry_lease supervision d1_migrations state_seal)
+RUST_SHARD_6=(commit token_revocation stack_lease_apps state_read_bench commit_race api_scopes logs workerd_r2 app_management sandbox remote_api)
 STACKS_SHARD_1=(
   test/stack/queues.test.ts
   test/stack/recovery.test.ts
   test/stack/warnings.test.ts
   test/stack/websockets.test.ts
   test/stack/worker-access.test.ts
-  test/stack/bindings.test.ts
-  test/stack/workflows.test.ts
-  test/stack/secrets.test.ts
-  test/stack/assets.test.ts
-  test/stack/d1.test.ts
 )
 STACKS_SHARD_2=(
   test/stack/app-members.test.ts
   test/stack/tailscale.test.ts
   test/stack/astro.test.ts
   test/stack/containers.test.ts
-  test/stack/worker.test.ts
-  test/stack/component.test.ts
-  test/stack/vite.test.ts
-  test/stack/ownership.test.ts
-  test/stack/public.test.ts
 )
 STACKS_SHARD_3=(
   test/stack/retire.test.ts
   test/stack/member-bindings.test.ts
   test/stack/state.test.ts
   test/stack/effect-ui.test.ts
+)
+STACKS_SHARD_4=(
+  test/stack/bindings.test.ts
+  test/stack/workflows.test.ts
+  test/stack/secrets.test.ts
+  test/stack/assets.test.ts
+  test/stack/d1.test.ts
+)
+STACKS_SHARD_5=(
+  test/stack/worker.test.ts
+  test/stack/component.test.ts
+  test/stack/vite.test.ts
+  test/stack/ownership.test.ts
+  test/stack/public.test.ts
+)
+STACKS_SHARD_6=(
   test/stack/roots.test.ts
   test/stack/plain.test.ts
   test/stack/assets-only.test.ts
@@ -69,33 +86,34 @@ contains() {
   return 1
 }
 
+# Prints the number of the shard that runs a file, from the lists with the
+# prefix given (RUST_SHARD or STACKS_SHARD).
+shard_of() {
+  local prefix=$1 name=$2 i list
+  for ((i = 1; i <= LISTS_PER_KIND; i++)); do
+    list="${prefix}_${i}[@]"
+    if contains "$name" "${!list}"; then
+      echo $(((i - 1) % SHARDS_PER_KIND + 1))
+      return 0
+    fi
+  done
+  echo $(($(cksum <<< "$name" | cut -d' ' -f1) % SHARDS_PER_KIND + 1))
+}
+
 # Prints the number of the rust-N shard that runs the test binary named.
 rust_shard_of() {
-  local name=$1
-  if contains "$name" "${RUST_SHARD_1[@]}"; then
-    echo 1
-  elif contains "$name" "${RUST_SHARD_2[@]}"; then
-    echo 2
-  elif contains "$name" "${RUST_SHARD_3[@]}"; then
-    echo 3
-  else
-    echo $(( $(cksum <<< "$name" | cut -d' ' -f1) % RUST_SHARDS + 1 ))
-  fi
+  shard_of RUST_SHARD "$1"
 }
 
 # Prints the number of the stacks-N shard that runs the Alchemy stack file named
 # relative to the package.
 stack_shard_of() {
-  local file=$1
-  if contains "$file" "${STACKS_SHARD_1[@]}"; then
-    echo 1
-  elif contains "$file" "${STACKS_SHARD_2[@]}"; then
-    echo 2
-  elif contains "$file" "${STACKS_SHARD_3[@]}"; then
-    echo 3
-  else
-    echo $(( $(cksum <<< "$file" | cut -d' ' -f1) % STACKS_SHARDS + 1 ))
-  fi
+  shard_of STACKS_SHARD "$1"
+}
+
+# Succeeds for the name of a shard in this layout.
+known_shard() {
+  [[ "$1" =~ ^(rust|stacks)-([1-9][0-9]*)$ ]] && ((BASH_REMATCH[2] <= SHARDS_PER_KIND))
 }
 
 # Prints `--test <name>` for each integration test binary in the chosen shard.
@@ -222,9 +240,13 @@ run_migrate_tool() {
 
 main() {
   local shard=$1
+  if ! known_shard "$shard"; then
+    echo "unknown shard: $shard" >&2
+    return 2
+  fi
   wait_for_seaweedfs
   case "$shard" in
-    rust-1 | rust-2 | rust-3)
+    rust-*)
       if [[ "$shard" == rust-1 ]]; then
         cargo fmt --check
         cargo clippy --all-targets -- -D warnings
@@ -242,12 +264,8 @@ main() {
       bun run --cwd packages/alchemy test:dev
       run_stacks 1
       ;;
-    stacks-2 | stacks-3)
+    stacks-*)
       run_stacks "${shard#stacks-}"
-      ;;
-    *)
-      echo "unknown shard: $shard" >&2
-      return 2
       ;;
   esac
 }

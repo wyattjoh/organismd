@@ -3,10 +3,12 @@ set -euo pipefail
 
 scope="$(dirname "$0")/changed-scope.sh"
 
-# Prints one shard's decision on a single line, for the given event and files.
+# Prints one shard's decision on a single line, for the given event and files,
+# in Forgejo's layout of three shards of each kind unless SHARDS says otherwise.
 decide() {
   local shard=$1 event=$2 files=$3 package_diff=$4
   env -u BASE_SHA -u GITHUB_BASE_REF GITHUB_EVENT_NAME="$event" \
+    ORGANISM_SHARDS_PER_KIND="${SHARDS:-3}" \
     ORGANISM_SCOPE_CHANGED_FILES="$files" ORGANISM_SCOPE_PACKAGE_JSON_DIFF="$package_diff" \
     bash "$scope" "$shard" 2>/dev/null | paste -sd' ' -
 }
@@ -149,20 +151,23 @@ for dependency in src/workerd/config.rs tests/harness/daemon.rs build.rs Cargo.l
   check "workerd dependency: $dependency" pull_request "$dependency" '' \
     "$full" "$full" "$full" "$full" "$full" "$full"
 done
-(
-  source "$(dirname "$scope")/test-shard.sh"
-  unset ORGANISM_SCOPE_NARROWED
-  for shard in 1 2 3; do
-    args=$(rust_test_args "$shard")
-    selected=$(grep -oE -- '--test workerd_activation( |$)' <<< "$args" || true)
-    expected=''
-    if [[ "$shard" == 2 ]]; then expected='--test workerd_activation '; fi
-    if [[ "$selected" != "$expected" ]]; then
-      echo "full rust-$shard: expected [$expected], got [$selected]" >&2
-      exit 1
-    fi
-  done
-)
+for count in 3 6; do
+  (
+    export ORGANISM_SHARDS_PER_KIND=$count
+    source "$(dirname "$scope")/test-shard.sh"
+    unset ORGANISM_SCOPE_NARROWED
+    for ((shard = 1; shard <= count; shard++)); do
+      args=$(rust_test_args "$shard")
+      selected=$(grep -oE -- '--test workerd_activation( |$)' <<< "$args" || true)
+      expected=''
+      if [[ "$shard" == 2 ]]; then expected='--test workerd_activation '; fi
+      if [[ "$selected" != "$expected" ]]; then
+        echo "full rust-$shard of $count: expected [$expected], got [$selected]" >&2
+        exit 1
+      fi
+    done
+  )
+done
 
 # Stack files owned by different shards each run only where they are owned.
 check queues-and-worker pull_request $'packages/alchemy/test/stack/queues.test.ts\npackages/alchemy/test/stack/worker.test.ts' '' \
@@ -217,16 +222,52 @@ if bash "$scope" no-such-shard >/dev/null 2>&1; then
   exit 1
 fi
 
-# A full run's shards together select every test binary and stack file exactly once.
-(
-  source "$(dirname "$scope")/test-shard.sh"
-  unset ORGANISM_SCOPE_NARROWED
-  want=$(ls tests/*.rs | sed 's|^tests/||; s|\.rs$||' | grep -vx alchemy_stacks | sort)
-  got=$(for shard in 1 2 3; do rust_args "$shard"; done | sed 's/--test //g' | tr ' ' '\n' | sed '/^$/d' | sort)
-  [[ "$got" == "$want" ]] || { echo "rust shards do not select every binary once" >&2; exit 1; }
-  want=$(cd packages/alchemy && ls test/stack/*.test.ts | sort)
-  got=$(for shard in 1 2 3; do stack_files "$shard"; done | tr ' ' '\n' | sed '/^$/d' | sort)
-  [[ "$got" == "$want" ]] || { echo "stacks shards do not select every file once" >&2; exit 1; }
-)
+# A full run's shards together select every test binary and stack file exactly
+# once, in Forgejo's layout and in GitHub's.
+for count in 3 6; do
+  (
+    export ORGANISM_SHARDS_PER_KIND=$count
+    source "$(dirname "$scope")/test-shard.sh"
+    unset ORGANISM_SCOPE_NARROWED
+    want=$(ls tests/*.rs | sed 's|^tests/||; s|\.rs$||' | grep -vx alchemy_stacks | sort)
+    got=$(for ((n = 1; n <= count; n++)); do rust_args "$n"; done | sed 's/--test //g' | tr ' ' '\n' | sed '/^$/d' | sort)
+    [[ "$got" == "$want" ]] || { echo "$count rust shards do not select every binary once" >&2; exit 1; }
+    want=$(cd packages/alchemy && ls test/stack/*.test.ts | sort)
+    got=$(for ((n = 1; n <= count; n++)); do stack_files "$n"; done | tr ' ' '\n' | sed '/^$/d' | sort)
+    [[ "$got" == "$want" ]] || { echo "$count stacks shards do not select every file once" >&2; exit 1; }
+  )
+done
+
+# GitHub's six shards of each kind narrow by the same rules.
+check_github() {
+  local shard=$1 files=$2 want=$3 got
+  got=$(SHARDS=6 decide "$shard" pull_request "$files" '')
+  if [[ "$got" != "$want" ]]; then
+    echo "github $files: $shard: expected [$want], got [$got]" >&2
+    exit 1
+  fi
+}
+
+check_github rust-6 'tests/commit.rs' \
+  'run=true narrowed=true rust_tests=--test commit stack_files= checks_only=false'
+check_github rust-3 'tests/commit.rs' "$skip"
+check_github rust-1 'tests/commit.rs' "$lint"
+check_github stacks-5 'packages/alchemy/test/stack/vite.test.ts' \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/vite.test.ts checks_only=false'
+check_github stacks-2 'packages/alchemy/test/stack/vite.test.ts' "$skip"
+check_github stacks-1 'packages/console/src/x.ts' \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/console.test.ts checks_only=false'
+check_github stacks-6 'packages/console/src/x.ts' "$skip"
+for shard in rust-{1..6} stacks-{1..6}; do check_github "$shard" 'src/main.rs' "$full"; done
+for shard in rust-7 stacks-0; do
+  if SHARDS=6 decide "$shard" pull_request 'src/main.rs' '' >/dev/null; then
+    echo "an unknown shard must fail: $shard" >&2
+    exit 1
+  fi
+done
+if decide rust-4 pull_request 'src/main.rs' '' >/dev/null; then
+  echo 'rust-4 is not a shard of three' >&2
+  exit 1
+fi
 
 echo 'change-scoped shard decisions passed'

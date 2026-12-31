@@ -111,13 +111,10 @@ main() {
   local alchemy=0 checks=0 console=0 lint=0
   local stack_changed="" rust_changed="" stack_files="" rust_tests=""
 
-  case "$shard" in
-    rust-[1-3] | stacks-[1-3] | nix-package) ;;
-    *)
-      echo "unknown shard: $shard" >&2
-      return 2
-      ;;
-  esac
+  if [[ "$shard" != nix-package ]] && ! known_shard "$shard"; then
+    echo "unknown shard: $shard" >&2
+    return 2
+  fi
   n=${shard#*-}
   if [[ "${GITHUB_EVENT_NAME:-}" != pull_request ]]; then
     full "event is ${GITHUB_EVENT_NAME:-unset}, not pull_request"
