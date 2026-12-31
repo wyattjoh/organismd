@@ -6,7 +6,8 @@
 }:
 runCommand "organism-package-versions" { nativeBuildInputs = [ jq ]; } ''
   test "$(${organismctl}/bin/organismctl --version)" = ${builtins.toJSON "organismctl ${organismctl.version}"}
-  test "$(${organismctl.workerd}/bin/workerd --version)" = ${builtins.toJSON "workerd 2026-12-29"}
+  # workerd names its V8 on a second line.
+  test "$(${organismctl.workerd}/bin/workerd --version | head -n 1)" = ${builtins.toJSON "workerd 2026-12-29"}
   jq -e --arg version ${builtins.toJSON organismctl.version} \
     --arg workerd ${builtins.toJSON organismctl.workerd.version} \
     '.version == $version and .workerdVersion == $workerd and (.source | startswith("/nix/store/"))' \
