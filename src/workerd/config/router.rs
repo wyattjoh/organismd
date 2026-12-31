@@ -18,6 +18,8 @@ pub(crate) struct RouterPlan<'a> {
     // An entry for every Worker, even if it has no ingress route or policy.
     pub policies: BTreeMap<&'a str, Option<&'a str>>,
     pub max_request_body_bytes: u64,
+    /// The Workers whose addresses each have a listener, in address order.
+    pub addresses: Vec<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -30,9 +32,49 @@ fn binding(script: &str) -> String {
     format!("WORKER_{script}")
 }
 
+/// The name of the socket of Worker `script`'s own address.
+pub(crate) fn address_socket(script: &str) -> String {
+    format!("address-{script}")
+}
+
+/// The service behind the listener of Worker `script`'s own address.
+pub(super) fn address_service(script: &str) -> String {
+    format!("__organism-address-{script}")
+}
+
 impl RouterPlan<'_> {
-    pub(super) fn write(&self, mut service: service::Builder<'_>, workers: &[WorkerInput<'_>]) {
-        service.set_name(SERVICE);
+    /// The service that leads to Worker `script` alone, whatever the Host: the
+    /// Router with no route and no other Worker, so the Access gate and the
+    /// body limit are the Router's own.
+    pub(super) fn write_address(
+        &self,
+        service: service::Builder<'_>,
+        script: &str,
+        workers: &[WorkerInput<'_>],
+    ) -> Result<(), String> {
+        let missing = || format!("no Worker {script:?} for its address");
+        let (&script, &policy) = self.policies.get_key_value(script).ok_or_else(missing)?;
+        let index =
+            (workers.iter().position(|worker| worker.script == script)).ok_or_else(missing)?;
+        let own = RouterPlan {
+            app: self.app,
+            default_script: script,
+            services: BTreeMap::new(),
+            hostnames: BTreeMap::new(),
+            policies: BTreeMap::from([(script, policy)]),
+            max_request_body_bytes: self.max_request_body_bytes,
+            addresses: Vec::new(),
+        };
+        own.write_as(&address_service(script), service, &workers[index..=index]);
+        Ok(())
+    }
+
+    pub(super) fn write(&self, service: service::Builder<'_>, workers: &[WorkerInput<'_>]) {
+        self.write_as(SERVICE, service, workers);
+    }
+
+    fn write_as(&self, name: &str, mut service: service::Builder<'_>, workers: &[WorkerInput<'_>]) {
+        service.set_name(name);
         let mut router = service.init_worker();
         router.set_compatibility_date("2026-09-01");
         let mut module = router.reborrow().init_modules(1).get(0);

@@ -368,19 +368,25 @@ pub struct ServiceExposure {
     pub tags: Option<Vec<String>>,
 }
 
+/// A Tailscale Service of an App and where it leads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedService {
+    pub exposure: ServiceExposure,
+    /// The loopback port of the App's Instance Serve proxies to: the
+    /// listener of this address, or else the Instance's public port.
+    pub port: u16,
+    /// Whether a Worker this port leads to needs Access grant evidence. The
+    /// public port leads to every Worker of the App: Serve selects a Service
+    /// before the router selects a Worker.
+    pub accept_access_cap: bool,
+}
+
 /// An App's services as the supervisor hands them over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppService {
     /// Its services: the App's own, labelled with its name, and its Worker
     /// Services'.
-    pub services: Vec<ServiceExposure>,
-    /// The public port of the App's Instance, which Serve proxies to on
-    /// loopback.
-    pub port: u16,
-    /// Whether any Worker in the committed App needs Access grant evidence.
-    /// Serve selects a Service before the router selects a Worker, so every
-    /// Service reaching this App accepts the same cap.
-    pub accept_access_cap: bool,
+    pub services: Vec<ServedService>,
     /// The App is being deleted: its service is no longer defined, but the
     /// node keeps whatever it already advertises and serves for it, so the
     /// Instance finishes the requests it accepted and its clients receive them,
@@ -391,9 +397,11 @@ pub struct AppService {
 impl AppService {
     /// The labels of the App's services.
     fn labels(&self) -> impl Iterator<Item = &str> {
-        self.services.iter().map(|service| service.label.as_str())
+        (self.services.iter()).map(|service| service.exposure.label.as_str())
     }
+}
 
+impl ServedService {
     fn proxy(&self) -> ProxyTarget {
         ProxyTarget {
             address: SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)),
@@ -406,6 +414,31 @@ impl AppService {
 struct ProxyTarget {
     address: SocketAddr,
     accept_access_cap: bool,
+}
+
+/// The ports Serve proxies to, as far as organismd knows.
+#[derive(Default)]
+struct Served {
+    /// Whether the serve config was read since organismd started. Until then
+    /// the node may still serve what an earlier organismd left.
+    known: bool,
+    /// The port of each service, by label, as the last pass that reached the
+    /// serve config left it.
+    ports: BTreeMap<String, u16>,
+    /// Further ports it may proxy to: those of a write without an answer yet,
+    /// and those of an Instance that stopped before Serve was seen to leave
+    /// it. The next pass that reaches the serve config settles them.
+    doubtful: BTreeSet<u16>,
+}
+
+impl Served {
+    fn any(&self, ports: &[u16]) -> bool {
+        self.all().any(|port| ports.contains(&port))
+    }
+
+    fn all(&self) -> impl Iterator<Item = u16> {
+        self.ports.values().chain(&self.doubtful).copied()
+    }
 }
 
 /// A service a pass keeps in place: an App's, or the API Service.
@@ -437,9 +470,8 @@ pub struct Tailscaled {
     /// restored yet" for "no Apps" and tears down the services the node
     /// still serves.
     services: watch::Sender<Option<Apps>>,
-    /// The port Serve proxies each service to, as the last pass that
-    /// reached the serve config left it, by label.
-    served: watch::Sender<BTreeMap<String, u16>>,
+    /// The ports Serve proxies to.
+    served: watch::Sender<Served>,
     /// Held by whatever changes the serve config or advertised services: a
     /// reconcile pass, a removal, or the drain. A pass reads the live Apps
     /// under it, so once a deleting App is unpublished no pass serves it
@@ -484,7 +516,7 @@ impl Tailscaled {
             local: LocalApi { socket },
             diagnostics: Mutex::default(),
             services: watch::channel(None).0,
-            served: watch::channel(BTreeMap::new()).0,
+            served: watch::channel(Served::default()).0,
             writes: tokio::sync::Mutex::new(()),
             draining: AtomicBool::new(false),
             changed: OnceLock::new(),
@@ -524,23 +556,38 @@ impl Tailscaled {
         });
     }
 
-    /// Waits, up to `timeout`, until Serve proxies no service to the Instance
-    /// port `port`, as once a pass takes up an App's new Instance port for every
-    /// one of its services; returns whether it did. A port is one Instance's
-    /// while that Instance runs, so no other App's service can hold it.
-    pub async fn unserved(&self, port: u16, timeout: Duration) -> bool {
+    /// Waits, up to `timeout`, until Serve proxies no service to any of
+    /// `ports`, an Instance's, as once a pass takes up the new Instance's
+    /// ports for every one of the App's services; returns whether it did. A
+    /// port is one Instance's while that Instance runs, so no other App's
+    /// service can hold it. After a timeout they count as `proxied` until a
+    /// pass has settled them.
+    pub async fn unserved(&self, ports: &[u16], timeout: Duration) -> bool {
         let mut served = self.served.subscribe();
-        tokio::time::timeout(timeout, async {
+        // Before the first pass nothing is known. Only an Instance with a
+        // public port alone goes without waiting: its App keeps that block.
+        let public_only = ports.len() == 1;
+        let unserved = tokio::time::timeout(timeout, async {
             // A pass may already have read the old target but not yet
             // recorded its Serve write. It holds `writes` through both.
             drop(self.writes.lock().await);
             served
-                .wait_for(|served| !served.values().any(|served| *served == port))
+                .wait_for(|served| (served.known || public_only) && !served.any(ports))
                 .await
                 .map(|_| ())
         })
         .await
-        .is_ok_and(|waited| waited.is_ok())
+        .is_ok_and(|waited| waited.is_ok());
+        if !unserved {
+            self.served
+                .send_modify(|served| served.doubtful.extend(ports));
+        }
+        unserved
+    }
+
+    /// Every port Serve proxies to, or may.
+    pub fn proxied(&self) -> BTreeSet<u16> {
+        self.served.borrow().all().collect()
     }
 
     /// Wakes `changed` whenever a service's state changes.
@@ -668,6 +715,9 @@ impl Tailscaled {
                     .set_serve_config(&config, etag.as_deref())
                     .await?;
             }
+            self.served.send_modify(|served| {
+                served.ports.retain(|label, _| !labels.contains(label));
+            });
         }
         for label in labels {
             let marker = match label == app {
@@ -1030,6 +1080,15 @@ impl Tailscaled {
         if suffix.is_empty() {
             bail!("the node has no MagicDNS suffix yet");
         }
+        // Defining the services can take long, and until the write below the
+        // node serves what an earlier organismd left.
+        if !self.served.borrow().known {
+            let (_, config) = self.local.serve_config().await?;
+            self.served.send_modify(|served| {
+                served.ports = proxied_ports(&config);
+                served.known = true;
+            });
+        }
         {
             let mut diagnostics = self.diagnostics.lock().unwrap();
             diagnostics.magic_dns_suffix = Some(suffix.clone());
@@ -1048,7 +1107,8 @@ impl Tailscaled {
         // The existing Serve targets of the Apps being deleted, by label.
         let draining: BTreeMap<&str, ProxyTarget> = (apps.iter())
             .filter(|(_, service)| service.draining)
-            .flat_map(|(_, service)| service.labels().map(|label| (label, service.proxy())))
+            .flat_map(|(_, service)| &service.services)
+            .map(|service| (service.exposure.label.as_str(), service.proxy()))
             .filter(|(label, _)| !targets.contains_key(*label))
             .collect();
         let awaiting = self
@@ -1099,8 +1159,8 @@ impl Tailscaled {
             .iter()
             .filter(|(_, service)| !service.draining)
             .flat_map(|(app, service)| {
-                service.services.iter().map(move |exposed| {
-                    let ServiceExposure { label, tags } = exposed;
+                service.services.iter().map(move |service| {
+                    let ServiceExposure { label, tags } = &service.exposure;
                     let worker = label != app;
                     let target = Target {
                         api: false,
@@ -1251,16 +1311,22 @@ impl Tailscaled {
             .chain(still_served)
             .collect();
         let config = serve_config(&proxies, suffix);
+        let ports: BTreeMap<String, u16> = (proxies.iter())
+            .map(|(label, proxy)| (label.clone(), proxy.address.port()))
+            .collect();
         if current != config {
+            // Should the answer get lost, it may still have taken effect.
+            self.served
+                .send_modify(|served| served.doubtful.extend(ports.values()));
             self.local
                 .set_serve_config(&config, etag.as_deref())
                 .await?;
         }
-        self.served.send_replace(
-            (proxies.iter())
-                .map(|(label, proxy)| (label.clone(), proxy.address.port()))
-                .collect(),
-        );
+        self.served.send_replace(Served {
+            known: true,
+            ports,
+            doubtful: BTreeSet::new(),
+        });
         let awaiting = (defined.keys()).any(|label| !approved.contains(&service_name(label)));
         if kept != wanted || awaiting {
             self.local.advertise(&wanted).await?;
@@ -1535,6 +1601,21 @@ fn serve_config(proxies: &BTreeMap<String, ProxyTarget>, suffix: &str) -> Value 
         })
         .collect();
     json!({ "TCP": closed_ports(), "Services": services })
+}
+
+/// The port `config`, a serve config, proxies each service to, by label.
+fn proxied_ports(config: &Value) -> BTreeMap<String, u16> {
+    let port = |service: &Value| {
+        let web = service["Web"].as_object()?.values().next()?;
+        let proxy = web["Handlers"]["/"]["Proxy"].as_str()?;
+        proxy.rsplit_once(':')?.1.parse().ok()
+    };
+    (config["Services"].as_object().into_iter().flatten())
+        .filter_map(|(name, service)| {
+            let label = name.strip_prefix("svc:")?;
+            Some((label.to_string(), port(service)?))
+        })
+        .collect()
 }
 
 /// `address` with an unspecified IP replaced by loopback, so `tailscaled`

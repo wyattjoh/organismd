@@ -409,6 +409,11 @@ pub struct TailscaleConfig {
     /// the node directly instead of through DERP.
     #[serde(default)]
     pub port: u16,
+    /// Gives each address of an App a loopback listener of its own, which
+    /// leads to that address's Worker alone; an App takes the setting up, or
+    /// drops it, at its next Commit.
+    #[serde(default)]
+    pub app_machines: bool,
 }
 
 impl TailscaleConfig {

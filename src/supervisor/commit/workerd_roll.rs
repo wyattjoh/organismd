@@ -16,7 +16,7 @@ use crate::deploys::Source;
 use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
 use crate::state::Authority;
-use crate::supervisor::workerd_instance::WorkerdInstance;
+use crate::supervisor::workerd_instance::{InstancePorts, WorkerdInstance};
 use crate::supervisor::{Deletion, resources};
 use crate::workerd::config::{
     ClassPlan, WorkerInput, preflight_class_roll, preflight_class_update, restore_class_plan,
@@ -188,7 +188,7 @@ impl Supervisor {
                     Ok(())
                 },
             ).await?;
-            let instance = Arc::new(self.own_workerd(candidate.instance, candidate.port, candidate.ceiling_mb, candidate.version.clone(), 0, tracked.clone()));
+            let instance = Arc::new(self.own_workerd(candidate.instance, InstancePorts { public: candidate.port, addresses: candidate.address_ports }, candidate.ceiling_mb, candidate.version.clone(), 0, tracked.clone()));
             if let Some(old) = &old {
                 if let Err(error) = self.live_entry(name, |entry| {
                     entry.workerd_roll = Some((candidate_generation, old.clone(), instance.clone()));
@@ -201,6 +201,7 @@ impl Supervisor {
             let artifact = commit_default_artifact(name, &commit);
             let mut record = Record {
                 port: candidate.port,
+                address_blocks: candidate.address_blocks,
                 version: Some(candidate.version.clone()),
                 artifact: Some(artifact.clone()),
                 deployed: Some(commit),
@@ -303,6 +304,7 @@ impl Supervisor {
                 }
                 entry.app.clone_from(&record.app);
                 entry.port = record.port;
+                entry.address_blocks.clone_from(&record.address_blocks);
                 entry.generation = record.generation;
                 entry.version.clone_from(&record.version);
                 entry.artifact.clone_from(&record.artifact);
@@ -321,7 +323,7 @@ impl Supervisor {
             self.publish_services();
             if let Some(old) = &old {
                 if installed && old.running() {
-                    self.await_workerd_ingress(name, old.port).await;
+                    self.await_workerd_ingress(name, old).await;
                 }
                 old.stop().await;
                 instance.inherit_leases(old);
@@ -401,24 +403,27 @@ impl Supervisor {
             .map_err(|error| Error::Conflict(format!("App {}: {error}", app.name)))
     }
 
-    async fn await_workerd_ingress(&self, name: &str, port: u16) {
+    /// Waits until no Service leads to any port of `old`, and no public
+    /// route to its public one.
+    async fn await_workerd_ingress(&self, name: &str, old: &WorkerdInstance) {
         const SWAP_TIMEOUT: Duration = Duration::from_secs(10);
+        let ports = old.ingress_ports();
         tokio::select! {
             _ = self.bucket.fence().cancelled() => {},
             _ = self.cleanup_stop.cancelled() => {},
             _ = async {
                 let (tailscale, public) = tokio::join!(
                     async { match &self.tailscale {
-                        Some(tailscale) => tailscale.unserved(port, SWAP_TIMEOUT).await,
+                        Some(tailscale) => tailscale.unserved(&ports, SWAP_TIMEOUT).await,
                         None => true,
                     } },
                     async { match &self.public {
-                        Some(public) => public.unserved(name, port, SWAP_TIMEOUT).await,
+                        Some(public) => public.unserved(name, old.port, SWAP_TIMEOUT).await,
                         None => true,
                     } },
                 );
                 if !tailscale || !public {
-                    eprintln!("organismd: ingress still points to App {name}'s old port {port} after {SWAP_TIMEOUT:?}; retiring it anyway");
+                    eprintln!("organismd: ingress still points to App {name}'s old ports {ports:?} after {SWAP_TIMEOUT:?}; retiring it anyway");
                 }
             } => {},
         }

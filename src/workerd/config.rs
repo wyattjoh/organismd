@@ -24,7 +24,7 @@ const NETWORK_SERVICE: &str = "__organism-network";
 pub(crate) use self::classes::{
     ClassPlan, preflight_class_roll, preflight_class_update, restore_class_plan,
 };
-pub(crate) use self::router::{RouterPlan, SERVICE as ROUTER_SERVICE};
+pub(crate) use self::router::{RouterPlan, SERVICE as ROUTER_SERVICE, address_socket};
 use crate::app_config::{ClassId, ClassKeys};
 use crate::artifact::{Artifact, assets::Directives};
 use crate::secrets::commit_sets::{SecretBinding, SecretBindings};
@@ -54,6 +54,13 @@ pub struct SocketBindings<'a> {
     pub operator_name: String,
     pub operator_service: String,
     pub(crate) router: Option<&'a RouterPlan<'a>>,
+}
+
+impl<'a> SocketBindings<'a> {
+    /// The Workers whose addresses each have a socket, in address order.
+    fn addresses(&self) -> &[&'a str] {
+        self.router.map_or(&[], |router| &router.addresses)
+    }
 }
 
 impl Default for SocketBindings<'_> {
@@ -283,6 +290,7 @@ fn encode_config(
         + r2_service_count
         + usize::from(console_api.is_some())
         + usize::from(sockets.router.is_some())
+        + sockets.addresses().len()
         + usize::from(operator_bindings.is_some())
         + usize::from(worker_service_count != 0);
     let mut config_services = config.reborrow().init_services(total_services as u32);
@@ -679,6 +687,11 @@ fn encode_config(
             workers,
         );
         infrastructure_index += 1;
+        for script in &router.addresses {
+            let service = config_services.reborrow().get(infrastructure_index as u32);
+            router.write_address(service, script, workers)?;
+            infrastructure_index += 1;
+        }
     }
     if let Some(bindings) = operator_bindings {
         operator::write(
@@ -1449,15 +1462,25 @@ fn workflow_duration_ms(value: &Value) -> Option<f64> {
 }
 
 fn write_sockets(config: &mut crate::workerd_capnp::config::Builder<'_>, sockets: &SocketBindings) {
-    let mut list = config.reborrow().init_sockets(2);
+    let mut list = config
+        .reborrow()
+        .init_sockets(2 + sockets.addresses().len() as u32);
     let mut public = list.reborrow().get(0);
     public.set_name(&sockets.public_name);
     public.reborrow().init_http();
     public.init_service().set_name(&sockets.public_service);
-    let mut operator = list.get(1);
+    let mut operator = list.reborrow().get(1);
     operator.set_name(&sockets.operator_name);
     operator.reborrow().init_http();
     operator.init_service().set_name(&sockets.operator_service);
+    for (index, script) in sockets.addresses().iter().enumerate() {
+        let mut socket = list.reborrow().get(2 + index as u32);
+        socket.set_name(address_socket(script));
+        socket.reborrow().init_http();
+        socket
+            .init_service()
+            .set_name(router::address_service(script));
+    }
 }
 
 fn write_cluster(

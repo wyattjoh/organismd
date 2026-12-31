@@ -38,6 +38,8 @@ struct Sampled {
 pub(super) struct WorkerdInstance {
     pid: u32,
     pub(super) port: u16,
+    /// The ports of its address listeners, in address order.
+    address_ports: Vec<u16>,
     pub(super) operator_path: PathBuf,
     /// The Instance's `aws_credentials_file`, rotated in place by rename.
     pub(super) credentials: CredentialsFile,
@@ -63,6 +65,14 @@ pub(super) struct WorkerdInstance {
     sampled: Arc<Sampled>,
 }
 
+/// The ports an Instance takes requests on.
+#[derive(Clone, Debug)]
+pub(super) struct InstancePorts {
+    pub public: u16,
+    /// Its address listeners', in address order.
+    pub addresses: Vec<u16>,
+}
+
 struct InstanceExit {
     at: Instant,
     status: Result<ExitStatus, String>,
@@ -79,7 +89,7 @@ impl Supervisor {
     pub(super) fn own_workerd(
         self: &Arc<Self>,
         mut instance: Instance,
-        port: u16,
+        ports: InstancePorts,
         ceiling_mb: u64,
         version: String,
         restarts: u32,
@@ -88,7 +98,8 @@ impl Supervisor {
         let (exited, exit) = watch::channel(None);
         let handle = WorkerdInstance {
             pid: instance.pid().expect("the ready Instance has a pid"),
-            port,
+            port: ports.public,
+            address_ports: ports.addresses,
             operator_path: instance.operator_path().to_owned(),
             credentials: instance.credentials().clone(),
             cluster: instance.cluster_addr(),
@@ -212,6 +223,14 @@ fn refresh(supervisor: Option<Arc<Supervisor>>, published: &AtomicBool) {
 }
 
 impl WorkerdInstance {
+    /// Every port ingress may proxy to.
+    pub(super) fn ingress_ports(&self) -> Vec<u16> {
+        [self.port]
+            .into_iter()
+            .chain(self.address_ports.iter().copied())
+            .collect()
+    }
+
     pub(super) fn running(&self) -> bool {
         self.exit.borrow().is_none()
     }
@@ -438,6 +457,7 @@ mod tests {
         WorkerdInstance {
             pid: 1,
             port: 1,
+            address_ports: Vec::new(),
             operator_path: PathBuf::new(),
             credentials: CredentialsFile::at(PathBuf::new()),
             cluster: SocketAddr::from(([127, 0, 0, 1], 0)),

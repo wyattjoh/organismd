@@ -5,6 +5,7 @@
 
 mod harness;
 
+use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -13,10 +14,11 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harness::{
-    CLIENT_SECRET, Daemon, DaemonConfig, FakeTailscaleApi, FakeTailscaled, Harness, TestBucket,
-    process_alive, signal, try_http_get, wait_until,
+    CLIENT_SECRET, Daemon, DaemonConfig, FakePublic, FakeTailscaleApi, FakeTailscaled, Harness,
+    TestBucket, pingap_routes, process_alive, signal, try_http_get, wait_until,
 };
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use tempfile::TempDir;
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2700,4 +2702,735 @@ fn a_foreign_api_service_is_a_conflict_left_alone() {
             .all(|event| event["config"]["Services"].get(&name).is_none())
     );
     assert_eq!(tailscale_status(&daemon)["apiService"]["state"], "conflict");
+}
+
+/// `config` with `tailscale.appMachines` on.
+fn app_machines(mut config: DaemonConfig) -> DaemonConfig {
+    config.tailscale.as_mut().unwrap()["appMachines"] = json!(true);
+    config
+}
+
+/// The loopback port Serve proxies each Service to, by label, in the serve
+/// config the fake in `data` holds.
+fn served_ports(data: &Path) -> BTreeMap<String, u16> {
+    let serving = std::fs::read_to_string(serving_file(data)).unwrap_or_default();
+    let serving: Value = serde_json::from_str(&serving).unwrap_or_default();
+    let services = serving["config"]["Services"].as_object();
+    (services.into_iter().flatten())
+        .map(|(service, config)| {
+            let label = service.strip_prefix("svc:").unwrap().to_string();
+            let web = &config["Web"][format!("{label}.{SUFFIX}:443")];
+            let proxy = web["Handlers"]["/"]["Proxy"].as_str().unwrap();
+            (label, proxy.rsplit_once(':').unwrap().1.parse().unwrap())
+        })
+        .collect()
+}
+
+/// Waits until Serve proxies exactly the Services `labels`, to ports of
+/// which `holds` is true.
+fn wait_served_ports(
+    data: &Path,
+    labels: &[&str],
+    holds: impl Fn(&BTreeMap<String, u16>) -> bool,
+) -> BTreeMap<String, u16> {
+    wait_until(&format!("Serve to proxy {labels:?}"), JOIN_TIMEOUT, || {
+        let ports = served_ports(data);
+        (ports.keys().map(String::as_str).eq(labels.iter().copied()) && holds(&ports))
+            .then_some(ports)
+    })
+}
+
+/// The address blocks App `name`'s Registry record lists.
+fn address_blocks(bucket: &TestBucket, name: &str) -> Vec<u16> {
+    let record = bucket.get(&format!("_organism/apps/{name}.json")).unwrap();
+    let record: Value = serde_json::from_str(&record).unwrap();
+    match record.get("addressBlocks") {
+        None => Vec::new(),
+        Some(blocks) => serde_json::from_value(blocks.clone()).unwrap(),
+    }
+}
+
+/// What `GET /` with the Host `host` answers on the loopback `port`.
+fn answer_on(port: u16, host: &str) -> (u16, String) {
+    let address = format!("127.0.0.1:{port}");
+    let response = try_http_get(&address, host, "/", Some(JOIN_TIMEOUT)).unwrap();
+    (response.status, response.body)
+}
+
+/// Commits App `name` a `worker(script)` with a Service for each of
+/// `scripts`, the first its `defaultScript`, and returns organismd's answer.
+fn commit_scripts(daemon: &Daemon, name: &str, scripts: &[&str]) -> (u16, Value) {
+    let workers: Vec<Value> = (scripts.iter())
+        .map(|script| exposed(&daemon.stage(worker(script)), script, json!({})))
+        .collect();
+    let request = json!({ "workers": workers, "defaultScript": scripts[0] });
+    daemon.request("POST", &format!("/apps/{name}/commit"), Some(request))
+}
+
+#[test]
+fn each_workers_service_leads_to_a_listener_of_its_own() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop", "cart", "admin"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+
+    // Three addresses take two address blocks: address i has port i % 2 of
+    // slot A of block i / 2.
+    let blocks = address_blocks(&bucket, "shop");
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    let public = port(&daemon, "shop") as u16;
+    let ports = wait_served_ports(data.path(), &["admin", "cart", "shop"], |_| true);
+    assert_eq!(ports["shop"], blocks[0]);
+    assert_eq!(ports["cart"], blocks[0] + 1);
+    assert_eq!(ports["admin"], blocks[1]);
+    assert!(!blocks.contains(&public), "{blocks:?} {public}");
+
+    // Whatever Host the caller sends, X-Forwarded-Host included, an address
+    // reaches its own Worker, which sees that Host.
+    for script in ["shop", "cart", "admin"] {
+        for host in ["shop", "cart", "admin", "other"] {
+            let host = format!("{host}.{SUFFIX}");
+            let answer = answer_on(ports[script], &host);
+            assert_eq!(answer, (200, format!("{script} {host}")));
+        }
+        let stream = std::net::TcpStream::connect(("127.0.0.1", ports[script])).unwrap();
+        stream.set_read_timeout(Some(JOIN_TIMEOUT)).unwrap();
+        let (mut writer, mut answer) = (&stream, String::new());
+        write!(
+            writer,
+            "GET / HTTP/1.1\r\nHost: {script}.{SUFFIX}\r\nX-Forwarded-Host: shop.{SUFFIX}\r\nX-Forwarded-Host: cart.{SUFFIX}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        (&stream).read_to_string(&mut answer).unwrap();
+        assert!(
+            answer.contains(&format!("{script} {script}.{SUFFIX}")),
+            "{answer}"
+        );
+        assert_eq!(through_serve(serve_port(data.path()), script).0, 200);
+    }
+    // The public port keeps the Router, which picks the Worker by Host.
+    for (host, script) in [("cart", "cart"), ("admin", "admin"), ("other", "shop")] {
+        let host = format!("{host}.{SUFFIX}");
+        assert_eq!(answer_on(public, &host), (200, format!("{script} {host}")));
+    }
+}
+
+/// Sends `request`, a whole HTTP/1.1 request, to the loopback `port` and
+/// returns the status and everything answered.
+fn send_raw(port: u16, request: &str) -> (u16, String) {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(JOIN_TIMEOUT)).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let status = answer
+        .split(' ')
+        .nth(1)
+        .and_then(|status| status.parse().ok());
+    (
+        status.unwrap_or_else(|| panic!("no status: {answer}")),
+        answer,
+    )
+}
+
+/// The pid of App `name`'s one Instance.
+fn instance_pid(daemon: &Daemon, name: &str) -> u32 {
+    let (_, app) = daemon.request("GET", &format!("/apps/{name}"), None);
+    app["instances"][0]["pid"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{app}")) as u32
+}
+
+#[test]
+fn a_gated_worker_keeps_its_gate_at_its_own_listener() {
+    if !harness::landlock_abi().is_some_and(|abi| abi >= 9) {
+        assert_ne!(
+            std::env::var("ORGANISM_REQUIRE_SANDBOX").as_deref(),
+            Ok("1")
+        );
+        println!("SKIPPED: Landlock ABI 9 or higher is required");
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            sandbox: Some("landlock".to_string()),
+            ..app_machines(tailnet(&fake, &api, runtime.path(), data.path()))
+        },
+    );
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let mut gated = exposed(&daemon.stage(worker("admin")), "admin", json!({}));
+    gated["access"] = json!({ "version": 1, "policyCount": 1, "requiresCaps": true,
+        "digest": "b90ebe90b5390498c3d38554b7e1d795f4467aa75571d7878ae535f3234aeb7e",
+        "policy": r#"{"version":1,"policies":[{"include":[{"kind":"everyone"}],"require":[],"exclude":[]}]}"# });
+    let open = exposed(&daemon.stage(worker("shop")), "shop", json!({}));
+    let request = json!({ "workers": [open, gated], "defaultScript": "shop" });
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+
+    // Serve is asked for grant evidence only where it leads to the gate.
+    let ports = wait_served_ports(data.path(), &["admin", "shop"], |_| true);
+    let serving: Value =
+        serde_json::from_str(&std::fs::read_to_string(serving_file(data.path())).unwrap()).unwrap();
+    let handler = |label: &str| {
+        serving["config"]["Services"][format!("svc:{label}")]["Web"]
+            [format!("{label}.{SUFFIX}:443")]["Handlers"]["/"]
+            .clone()
+    };
+    assert_eq!(
+        handler("admin")["AcceptAppCaps"],
+        json!(["organism.dev/cap/access"])
+    );
+    assert!(handler("shop").get("AcceptAppCaps").is_none(), "{serving}");
+
+    let ask = |port: u16, host: &str, headers: &str| {
+        let host = format!("Host: {host}.{SUFFIX}\r\nConnection: close\r\n");
+        send_raw(port, &format!("GET / HTTP/1.1\r\n{host}{headers}\r\n"))
+    };
+    let grant = |worker: &str| {
+        let grant = json!({ "organism.dev/cap/access": [
+            { "v": 1, "app": "shop", "worker": worker, "service": "ci" }
+        ] });
+        format!("Tailscale-App-Capabilities: {grant}\r\n")
+    };
+    for host in ["admin", "shop"] {
+        assert_eq!(ask(ports["admin"], host, "").0, 403, "{host}");
+        assert_eq!(ask(ports["admin"], host, &grant("shop")).0, 403, "{host}");
+        let (status, answer) = ask(ports["admin"], host, &grant("admin"));
+        assert_eq!(status, 200, "{answer}");
+        assert!(
+            answer.contains(&format!("admin {host}.{SUFFIX}")),
+            "{answer}"
+        );
+        let (status, answer) = ask(ports["shop"], host, "");
+        assert_eq!(status, 200, "{answer}");
+        assert!(
+            answer.contains(&format!("shop {host}.{SUFFIX}")),
+            "{answer}"
+        );
+    }
+    // Through the public port the Router gates it as before.
+    let public = port(&daemon, "shop") as u16;
+    assert_eq!(ask(public, "admin", "").0, 403);
+}
+
+#[test]
+fn a_listener_treats_a_request_as_the_public_port_does() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            router_body_limit: Some(16),
+            ..app_machines(tailnet(&fake, &api, runtime.path(), data.path()))
+        },
+    );
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let page = b"<h1>a page</h1>";
+    let digest: String = (sha2::Sha256::digest(page).iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let (status, body) = daemon.request_bytes("PUT", &format!("/artifacts/assets/{digest}"), page);
+    assert_eq!(status, 204, "{body}");
+    let echo = daemon.stage(json!({
+        "module": { "name": "worker.js", "content": r#"export default {
+  async fetch(request) {
+    const body = await request.text();
+    const headers = Object.fromEntries(request.headers);
+    return new Response(JSON.stringify({ url: request.url, body, headers }));
+  },
+};"# },
+        "config": { "compatibility_date": "2026-09-01" },
+    }));
+    let site = daemon.stage(json!({
+        "config": { "compatibility_date": "2026-09-01", "assets": {} },
+        "assets": [{ "path": "index.html", "sha256": digest, "size": page.len() }],
+    }));
+    let request = json!({
+        "workers": [exposed(&echo, "echo", json!({})), exposed(&site, "site", json!({}))],
+        "defaultScript": "echo",
+    });
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let ports = wait_served_ports(data.path(), &["echo", "site"], |_| true);
+    let public = port(&daemon, "shop") as u16;
+
+    let head = format!(
+        "POST /a/b?c=d HTTP/1.1\r\nHost: echo.{SUFFIX}\r\nConnection: close\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: echo.{SUFFIX}\r\nX-Forwarded-For: 100.100.7.7\r\nTailscale-User-Login: someone@example.com\r\n"
+    );
+    let declared = |body: &str| format!("{head}Content-Length: {}\r\n\r\n{body}", body.len());
+    let chunked = |body: &str| {
+        format!(
+            "{head}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        )
+    };
+    let content = |answer: &str| answer.split_once("\r\n\r\n").unwrap().1.to_string();
+    for request in [declared("sixteen bytes ok"), chunked("sixteen bytes ok")] {
+        let (status, own) = send_raw(ports["echo"], &request);
+        assert_eq!(status, 200, "{own}");
+        assert!(own.contains("sixteen bytes ok"), "{own}");
+        assert!(own.contains("/a/b?c=d"), "{own}");
+        assert!(own.contains(r#""x-forwarded-proto":"https""#), "{own}");
+        assert_eq!(content(&own), content(&send_raw(public, &request).1));
+    }
+    for request in [declared("seventeen bytes !"), chunked("seventeen bytes !")] {
+        assert_eq!(send_raw(ports["echo"], &request).0, 413);
+        assert_eq!(send_raw(public, &request).0, 413);
+    }
+
+    // A Worker of static assets alone has a listener too.
+    let (status, page) = answer_on(ports["site"], &format!("echo.{SUFFIX}"));
+    assert_eq!((status, page.as_str()), (200, "<h1>a page</h1>"));
+}
+
+#[test]
+fn public_hostnames_keep_the_router_beside_the_listeners() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let fakes = FakePublic::default();
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    config.public = Some(fakes.config(&["example.com"]));
+    config.env[0].1 = format!("{}:{}", fakes.dir().display(), fake.path());
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let mut cart = exposed(&daemon.stage(worker("cart")), "cart", json!({}));
+    cart["public"] = json!({ "hostnames": ["buy.example.com"] });
+    let shop = exposed(&daemon.stage(worker("shop")), "shop", json!({}));
+    let request = json!({ "workers": [shop, cart], "defaultScript": "shop" });
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+
+    let public = port(&daemon, "shop") as u16;
+    let ports = wait_served_ports(data.path(), &["cart", "shop"], |_| true);
+    assert!(!ports.values().any(|port| *port == public), "{ports:?}");
+    wait_until("Pingap to route the hostname", JOIN_TIMEOUT, || {
+        (pingap_routes(data.path()).get("buy.example.com") == Some(&format!("127.0.0.1:{public}")))
+            .then_some(())
+    });
+    let answer = answer_on(public, "buy.example.com");
+    assert_eq!(answer, (200, "cart buy.example.com".to_string()));
+}
+
+#[test]
+fn rolls_that_change_the_addresses_fail_no_request() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let commit = |scripts: &[&str]| {
+        let (status, body) = commit_scripts(&daemon, "shop", scripts);
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    };
+    commit(&["shop", "cart", "admin"]);
+    let first = address_blocks(&bucket, "shop");
+    wait_advertised(&fake, &["svc:admin", "svc:cart", "svc:shop"]);
+    wait_served_ports(data.path(), &["admin", "cart", "shop"], |_| true);
+    let serve = serve_port(data.path());
+    // Holds Serve on the old listeners for a while after the new Instance
+    // serves, which the Roll must wait out.
+    let delay = data.path().join("tailscale/fake-serve-config-delay-ms");
+    std::fs::write(&delay, "1500").unwrap();
+
+    let done = AtomicBool::new(false);
+    // Every Roll keeps the first two, so none of their requests may fail.
+    let answers: Vec<(&str, (u16, String, String))> = thread::scope(|scope| {
+        let requests: Vec<_> = (["shop", "cart"].into_iter())
+            .map(|script| {
+                let done = &done;
+                scope.spawn(move || {
+                    let mut answers = Vec::new();
+                    while !done.load(Ordering::SeqCst) {
+                        answers.push((script, through_serve(serve, script)));
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    answers
+                })
+            })
+            .collect();
+        let stop = StopOnDrop(&done);
+        thread::sleep(Duration::from_millis(300));
+
+        // Growing keeps the blocks, takes one more, and the other Slot.
+        let old = instance_pid(&daemon, "shop");
+        commit(&["shop", "cart", "admin", "blog", "docs"]);
+        assert!(!process_alive(old));
+        let grown = address_blocks(&bucket, "shop");
+        assert_eq!(grown.len(), 3, "{grown:?}");
+        assert_eq!(grown[..2], first[..]);
+        let labels = ["admin", "blog", "cart", "docs", "shop"];
+        let ports = wait_served_ports(data.path(), &labels, |_| true);
+        for (script, port) in [
+            ("shop", grown[0] + 2),
+            ("cart", grown[0] + 3),
+            ("admin", grown[1] + 2),
+            ("blog", grown[1] + 3),
+            ("docs", grown[2] + 2),
+        ] {
+            assert_eq!(ports[script], port, "{script}");
+            let answer = answer_on(port, "other.test");
+            assert_eq!(answer, (200, format!("{script} other.test")));
+        }
+
+        // A Roll of the App's settings keeps every block.
+        let old = instance_pid(&daemon, "shop");
+        let patch = Some(json!({ "memoryMb": 192 }));
+        let (status, body) = daemon.request("PATCH", "/apps/shop", patch);
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+        assert!(!process_alive(old));
+        assert_eq!(address_blocks(&bucket, "shop"), grown);
+        assert_eq!(served_ports(data.path())["docs"], grown[2]);
+
+        // Shrinking drops the last blocks.
+        let old = instance_pid(&daemon, "shop");
+        commit(&["shop", "cart"]);
+        assert!(!process_alive(old));
+        assert_eq!(address_blocks(&bucket, "shop"), grown[..1]);
+        let ports = wait_served_ports(data.path(), &["cart", "shop"], |_| true);
+        assert_eq!(ports["shop"], grown[0] + 2);
+        thread::sleep(Duration::from_millis(300));
+        drop(stop);
+        (requests.into_iter())
+            .flat_map(|requests| requests.join().unwrap())
+            .collect()
+    });
+    let failed: Vec<_> = (answers.iter())
+        .filter(|(script, (status, body, _))| {
+            *status != 200 || *body != format!("{script} {script}.{SUFFIX}")
+        })
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {} requests failed: {failed:?}",
+        failed.len(),
+        answers.len()
+    );
+    for script in ["shop", "cart"] {
+        let mut targets: Vec<&str> = (answers.iter())
+            .filter(|(from, _)| *from == script)
+            .map(|(_, (_, _, target))| target.as_str())
+            .collect();
+        targets.dedup();
+        assert_eq!(targets.len(), 4, "one listener per generation: {targets:?}");
+    }
+    println!("{} requests, none failed", answers.len());
+}
+
+/// Ends the request loops of a test that panics between them.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn apps_never_share_a_block_and_a_refused_commit_releases_its_own() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let first = harness::free_blocks(5);
+    let mut config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    config.port_range = Some((first, first + 19));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    daemon.create_app("blog");
+    let kept = address_blocks(&bucket, "shop");
+    let pid = instance_pid(&daemon, "shop");
+
+    // Two more blocks are free. A Commit of five addresses takes both while
+    // its candidate starts, which fails.
+    let broken = daemon.stage(json!({
+        "module": { "name": "worker.js", "content": "throw new Error('no start');" },
+        "config": { "compatibility_date": "2026-09-01" },
+    }));
+    let workers: Vec<Value> = (["shop", "a", "b", "c", "d"].iter())
+        .map(|script| exposed(&broken, script, json!({})))
+        .collect();
+    let request = json!({ "workers": workers, "defaultScript": "shop" });
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(address_blocks(&bucket, "shop"), kept);
+    assert_eq!(instance_pid(&daemon, "shop"), pid);
+
+    // So another App can have both, and then none is left.
+    let (status, body) = commit_scripts(&daemon, "blog", &["blog", "news", "feed"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let mut blocks: Vec<u16> = (["shop", "blog"].iter())
+        .flat_map(|app| {
+            let public = port(&daemon, app) as u16;
+            [public - (public - first) % 4]
+                .into_iter()
+                .chain(address_blocks(&bucket, app))
+        })
+        .collect();
+    blocks.sort_unstable();
+    assert_eq!(
+        blocks,
+        [first, first + 4, first + 8, first + 12, first + 16]
+    );
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop", "a", "b"]);
+    assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains("no free port block"), "{body}");
+    assert_eq!(address_blocks(&bucket, "shop"), kept);
+
+    // A block an App drops is free once its old Instance is gone.
+    let (status, body) = commit_scripts(&daemon, "blog", &["blog", "news"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop", "a", "b"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let labels = ["a", "b", "blog", "news", "shop"];
+    let ports = wait_served_ports(data.path(), &labels, |_| true);
+    for script in labels {
+        let answer = answer_on(ports[script], "other.test");
+        assert_eq!(answer, (200, format!("{script} other.test")));
+    }
+
+    // A finished delete leaves a record an older organismd can read.
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    assert_eq!(address_blocks(&bucket, "shop"), [0u16; 0]);
+}
+
+#[test]
+fn a_restart_brings_the_listeners_back_on_their_ports() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let first = harness::free_blocks(6);
+    let config = || DaemonConfig {
+        port_range: Some((first, first + 23)),
+        ..app_machines(tailnet(&fake, &api, runtime.path(), data.path()))
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let scripts = ["shop", "cart", "admin"];
+    // Twice, so the Instance is in Slot B.
+    for _ in 0..2 {
+        let (status, body) = commit_scripts(&daemon, "shop", &scripts);
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    }
+    let labels = ["admin", "cart", "shop"];
+    let blocks = address_blocks(&bucket, "shop");
+    let public = port(&daemon, "shop");
+    let ports = wait_served_ports(data.path(), &labels, |ports| ports["shop"] == blocks[0] + 2);
+    let answers = |ports: &BTreeMap<String, u16>| {
+        for script in scripts {
+            let answer = answer_on(ports[script], "other.test");
+            assert_eq!(answer, (200, format!("{script} other.test")));
+        }
+    };
+    answers(&ports);
+
+    // A crash.
+    let killed = instance_pid(&daemon, "shop");
+    signal(killed, libc::SIGKILL);
+    wait_until("the Instance to restart", RESTART_TIMEOUT, || {
+        let (_, app) = daemon.request("GET", "/apps/shop", None);
+        let instance = &app["instances"][0];
+        (instance["pid"] != killed && instance["ready"] == true).then_some(())
+    });
+    assert_eq!(served_ports(data.path()), ports);
+    answers(&ports);
+
+    // A daemon restart.
+    daemon.stop();
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    assert_eq!(wait_served_ports(data.path(), &labels, |_| true), ports);
+    assert_eq!(address_blocks(&bucket, "shop"), blocks);
+    answers(&ports);
+    daemon.stop();
+
+    // A port something else took meanwhile replaces its block alone, and
+    // the record names the new one.
+    let squatter = std::net::TcpListener::bind(("127.0.0.1", ports["cart"])).unwrap();
+    let daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    let moved = wait_served_ports(data.path(), &labels, |moved| moved["cart"] != ports["cart"]);
+    let replaced = address_blocks(&bucket, "shop");
+    assert_ne!(replaced[0], blocks[0]);
+    assert_eq!(replaced[1], blocks[1]);
+    assert_eq!(moved["shop"], replaced[0] + 2);
+    assert_eq!(moved["cart"], replaced[0] + 3);
+    assert_eq!(moved["admin"], ports["admin"]);
+    assert_eq!(port(&daemon, "shop"), public);
+    answers(&moved);
+    drop(squatter);
+
+    // A Roll never replaces one: it is refused and the old Instance serves.
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", replaced[1])).unwrap();
+    let (status, body) = commit_scripts(&daemon, "shop", &scripts);
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body.to_string().contains("address blocks, is taken"),
+        "{body}"
+    );
+    assert_eq!(address_blocks(&bucket, "shop"), replaced);
+    answers(&moved);
+}
+
+#[test]
+fn an_app_takes_the_setting_up_or_drops_it_at_its_next_commit() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let off = || tailnet(&fake, &api, runtime.path(), data.path());
+    let labels = ["cart", "shop"];
+    let commit = |daemon: &Daemon| {
+        let (status, body) = commit_scripts(daemon, "shop", &["shop", "cart"]);
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+        body["version"].clone()
+    };
+    let served_on_public_port = |daemon: &Daemon| {
+        let public = port(daemon, "shop") as u16;
+        let ports = wait_served_ports(data.path(), &labels, |ports| {
+            ports.values().all(|port| *port == public)
+        });
+        assert_eq!(address_blocks(&bucket, "shop"), [0u16; 0]);
+        for label in labels {
+            let answer = answer_on(ports[label], &format!("{label}.{SUFFIX}"));
+            assert_eq!(answer, (200, format!("{label} {label}.{SUFFIX}")));
+        }
+    };
+    let served_on_listeners = |daemon: &Daemon| {
+        let public = port(daemon, "shop") as u16;
+        let ports = wait_served_ports(data.path(), &labels, |ports| {
+            ports.values().all(|port| *port != public)
+        });
+        assert_eq!(address_blocks(&bucket, "shop").len(), 1);
+        for label in labels {
+            let answer = answer_on(ports[label], "other.test");
+            assert_eq!(answer, (200, format!("{label} other.test")));
+        }
+    };
+
+    let mut daemon = harness.daemon_with(&bucket, off());
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let without = commit(&daemon);
+    served_on_public_port(&daemon);
+    daemon.stop();
+
+    let mut daemon = harness.daemon_with(&bucket, app_machines(off()));
+    running(&daemon, None);
+    served_on_public_port(&daemon);
+    let patch = Some(json!({ "memoryMb": 192 }));
+    let (status, body) = daemon.request("PATCH", "/apps/shop", patch);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    served_on_public_port(&daemon);
+    assert_ne!(commit(&daemon), without);
+    served_on_listeners(&daemon);
+    daemon.stop();
+
+    let daemon = harness.daemon_with(&bucket, off());
+    running(&daemon, None);
+    served_on_listeners(&daemon);
+    assert_eq!(commit(&daemon), without);
+    served_on_public_port(&daemon);
+}
+
+#[test]
+fn ports_serve_is_slow_to_leave_go_to_nobody_else() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    // Two blocks for shop, one it drops, and blog's Port block.
+    let first = harness::free_blocks(4);
+    let mut config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    config.port_range = Some((first, first + 15));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    daemon.create_app("shop");
+    daemon.create_app("blog");
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop", "cart", "admin"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let blocks = address_blocks(&bucket, "shop");
+    let old = wait_served_ports(data.path(), &["admin", "cart", "shop"], |_| true);
+
+    // Serve takes longer than the Roll waits, and than organismd waits for
+    // the write's answer.
+    let delay = data.path().join("tailscale/fake-serve-config-delay-ms");
+    std::fs::write(&delay, "20000").unwrap();
+    let (status, body) = commit_scripts(&daemon, "shop", &["cart", "shop"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_eq!(address_blocks(&bucket, "shop"), blocks[..1]);
+    assert_eq!(served_ports(data.path()), old, "Serve still leads there");
+
+    // blog can't have the dropped block, nor shop go back to the ports its
+    // two services would now be the other way round on.
+    let (status, body) = commit_scripts(&daemon, "blog", &["blog"]);
+    assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains("no free port block"), "{body}");
+    let (status, body) = commit_scripts(&daemon, "shop", &["cart", "shop"]);
+    assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains("Serve still leads to"), "{body}");
+    assert_eq!(served_ports(data.path()), old, "Serve still leads there");
+
+    // Once Serve has moved on, both can.
+    std::fs::remove_file(&delay).unwrap();
+    for (app, scripts) in [("blog", &["blog"][..]), ("shop", &["cart", "shop"][..])] {
+        wait_until("Serve to leave the old ports", 2 * JOIN_TIMEOUT, || {
+            let (status, body) = commit_scripts(&daemon, app, scripts);
+            assert!(status == 200 || status == 409, "{body}");
+            (status == 200).then_some(())
+        });
+    }
+    assert_eq!(address_blocks(&bucket, "blog"), blocks[1..]);
+    let labels = ["blog", "cart", "shop"];
+    let ports = wait_served_ports(data.path(), &labels, |ports| {
+        ports["cart"] == blocks[0] && ports["shop"] == blocks[0] + 1
+    });
+    for script in labels {
+        let answer = answer_on(ports[script], "other.test");
+        assert_eq!(answer, (200, format!("{script} other.test")));
+    }
 }
