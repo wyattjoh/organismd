@@ -6,6 +6,8 @@ status: accepted
 
 An Organism that should be reachable on a tailnet needs a Tailscale node that can host Tailscale Services, serve HTTPS with Tailscale-issued certificates, and be driven from organismd without hand-configuring the host. organismd spawns and supervises its own `tailscaled` in userspace networking (`--tun=userspace-networking`), with its state under the data directory, its LocalAPI on a socket in a private directory with a short path (`$XDG_RUNTIME_DIR/organism-<hash>/`, else `$XDG_STATE_HOME/organism/run/organism-<hash>/`, the hash taken from the data directory), and `--no-logs-no-support`, and drives it only over that LocalAPI and the Tailscale REST API. The operator gives organismd one OAuth client secret in `ORGANISM_TAILSCALE_CLIENT_SECRET`; when the node has no state, organismd mints a single-use, pre-authorized, tagged auth key from it and joins with `start` followed by `login-interactive`.
 
+_Amended by [ADR 0034](0034-app-machines.md) (2026-12-31): with App machines on, organismd also runs one `tailscaled` for each App, joined the same way but ephemeral, with a sealed copy of its identity in the bucket when there is a secrets identity. The node here stays, and hosts the Services._
+
 ## Considered Options
 
 - **A Rust SDK.** The official `tailscale-rs` crate (0.6.1) lists Services, Serve, HTTPS certificates and MagicDNS as unsupported, which is everything an App's service needs. Revisit when it supports them.
