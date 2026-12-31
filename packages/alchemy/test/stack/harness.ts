@@ -68,8 +68,8 @@ export const tailscaleEnabled = process.env.ORGANISM_TEST_TAILSCALE !== "off";
 
 /**
  * The first port of the one block in the Organism's `portRange`, when
- * the runner's third pass gives it only one and holds its slot B
- * (`ORGANISM_TEST_ONE_BLOCK`), so every Roll fails.
+ * the runner's third pass gives it only one (`ORGANISM_TEST_ONE_BLOCK`),
+ * so holding its slot B once an App has it makes every Roll fail.
  */
 export const oneBlock = process.env.ORGANISM_TEST_ONE_BLOCK;
 

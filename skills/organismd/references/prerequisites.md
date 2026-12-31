@@ -43,7 +43,7 @@ A fresh install must set `storageCredentials`: with it unset and no App yet, org
 
 Choose the bucket, addresses and budget for the target. Set `endpoint` for an S3-compatible store. Keep AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN`) and the optional break-glass admin token `ORGANISM_API_TOKEN` in the daemon's environment, never in this file; day-to-day clients use API tokens minted with `organismctl token create`.
 
-Instances take their loopback ports from `portRange` (default `{ "first": 20000, "last": 29999 }`). Keep it below the host's ephemeral range (`net.ipv4.ip_local_port_range`; the sandbox refuses an overlap), clear of `api.listen`, and large enough for one block of four ports per App. Under the sandbox no Worker can connect to a port in the range, or to the TCP API's port, on any host, so keep it narrow and clear of ports Workers fetch from.
+Instances take their loopback ports from `portRange` (default `{ "first": 20000, "last": 29999 }`). Keep it below the host's ephemeral range (`net.ipv4.ip_local_port_range`; the sandbox refuses an overlap), clear of `api.listen`, and large enough for one block of four ports per App (a block in which another program listens on any port is never given out). Under the sandbox no Worker can connect to a port in the range, or to the TCP API's port, on any host, so keep it narrow and clear of ports Workers fetch from.
 
 Start from the checkout inside `devenv shell`:
 

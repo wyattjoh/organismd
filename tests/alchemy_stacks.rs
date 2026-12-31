@@ -32,8 +32,8 @@ const PLAIN_STACK_TESTS: &[&str] = &[
 ];
 
 /// The files the third pass runs against an Organism without Tailscale whose
-/// `portRange` holds one port block whose slot B something else holds,
-/// so an App's first Instance takes slot A and every Roll fails.
+/// `portRange` holds one port block, whose slot B the test takes once an
+/// App's first Instance has slot A, so the App's Rolls fail.
 const ONE_BLOCK_STACK_TESTS: &[&str] = &["test/stack/roll.test.ts"];
 
 /// The kind of Organism a pass runs its files against.
@@ -92,10 +92,6 @@ fn alchemy_stacks_deploy_through_organismd() {
 fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism: Organism) {
     let tailscale = organism == Organism::Tailnet;
     let one_block = (organism == Organism::OneBlock).then(|| free_blocks(1));
-    // Held for the whole pass, so every Roll finds its Instance's slot taken.
-    let _slot_b = one_block.map(|block| {
-        std::net::TcpListener::bind(("127.0.0.1", block + 2)).expect("hold the block's slot B")
-    });
     let bucket = harness.bucket();
     // The container stack tests read organismd's log to tell the host's
     // known fence failure from a real one.

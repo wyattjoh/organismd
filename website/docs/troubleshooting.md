@@ -57,7 +57,7 @@ Run `organismctl status` and read the daemon's log, `journalctl -u organism` on 
 <!-- agents -->
 ### `portRange … has no free port block: other Apps hold or other processes bind every one`
 
-**Cause:** each app needs four consecutive ports, and none are free.
+**Cause:** each app needs a block of four free ports, and every block belongs to another app or has a port that another program uses.
 
 **Fix:** widen `portRange` and restart the daemon, or free some ports.
 <!-- /agents -->

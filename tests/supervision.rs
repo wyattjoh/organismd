@@ -343,13 +343,36 @@ fn a_roll_hands_the_apps_durable_objects_to_an_instance_of_the_next_generation()
 }
 
 #[test]
+fn a_new_app_skips_a_block_whose_second_slot_is_taken() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let first = free_blocks(2);
+    // Something else holds the first block's slot B, so an App there could
+    // start but never Roll.
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", first + 2)).unwrap();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            port_range: Some((first, first + 7)),
+            ..DaemonConfig::default()
+        },
+    );
+    let app = committed(&daemon, "roomy", None);
+    assert_eq!(app["port"], first + 4, "{app}");
+    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "cramped" })));
+    assert_eq!(status, 409, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("has no free port block"), "{error}");
+
+    let rolled = update(&daemon, "roomy", json!({ "memoryMb": 192 }));
+    assert_eq!(rolled["port"], first + 6, "{rolled}");
+}
+
+#[test]
 fn a_roll_whose_slot_is_taken_keeps_the_old_instance_and_config() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let port = free_blocks(1);
-    // Something else holds the block's slot B, which the next generation's
-    // Instance needs.
-    let _squatter = std::net::TcpListener::bind(("127.0.0.1", port + 2)).unwrap();
     let data = tempfile::TempDir::new().unwrap();
     let config = || DaemonConfig {
         port_range: Some((port, port + 3)),
@@ -360,6 +383,9 @@ fn a_roll_whose_slot_is_taken_keeps_the_old_instance_and_config() {
     let app = committed(&daemon, "stubborn", None);
     let first = pids(&app)[0];
     assert_eq!(app["port"], port, "{app}");
+    // Something else takes the block's slot B, which the next generation's
+    // Instance needs, once the App has the block.
+    let squatter = std::net::TcpListener::bind(("127.0.0.1", port + 2)).unwrap();
 
     // The App's Instance holds slot A of the range's only block, and the
     // next generation's slot is taken: the change isn't applied, the old
@@ -398,7 +424,7 @@ fn a_roll_whose_slot_is_taken_keeps_the_old_instance_and_config() {
     assert_eq!(restored["instances"][0]["generation"], 0, "{restored}");
 
     // Once the slot is free, the same change Rolls the App.
-    drop(_squatter);
+    drop(squatter);
     let rolled = update(&daemon, "stubborn", json!({ "memoryMb": 192 }));
     assert_eq!(rolled["instances"][0]["generation"], 1, "{rolled}");
     assert!(rolled.get("roll").is_none(), "{rolled}");

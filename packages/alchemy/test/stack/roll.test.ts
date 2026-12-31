@@ -1,6 +1,6 @@
 // An App whose configuration change can't Roll. The runner's third pass
 // gives organismd one port block, whose Slot A the App's first Node takes
-// and whose Slot B the runner holds; every other pass skips here.
+// and whose Slot B the test then holds; every other pass skips here.
 import { describe, expect, test } from "bun:test";
 import {
   DEPLOY_TIMEOUT,
@@ -94,6 +94,7 @@ describe.skipIf(oneBlock === undefined)("an App on an Organism with one port blo
         "alchemy.run.ts": stackSource({}),
         "worker.ts": workerSource("hello"),
       });
+      let slotB: Bun.TCPSocketListener | undefined;
       try {
         expectSuccess("alchemy deploy", await shop.deploy());
         const app = await appFor(shop.stage);
@@ -103,6 +104,13 @@ describe.skipIf(oneBlock === undefined)("an App on an Organism with one port blo
         expect(before.version).toBeString();
         const node = before.instances.find((node: any) => node.publicPort === before.port);
         expect(node).toMatchObject({ running: true, ready: true });
+
+        // Only now, since a new App gets no block with a Slot taken.
+        slotB = Bun.listen({
+          hostname: "127.0.0.1",
+          port: Number(oneBlock) + 2,
+          socket: { data() {} },
+        });
 
         // The deploy requests a settings change and a new Worker, but the
         // replacement Node cannot start with its Slot occupied.
@@ -136,6 +144,7 @@ describe.skipIf(oneBlock === undefined)("an App on an Organism with one port blo
         expect(view.memoryMb).toBe(before.memoryMb);
         expect(proxy.count((method, route) => method === "PATCH" && route === path)).toBe(0);
       } finally {
+        slotB?.stop(true);
         await shop.dispose();
       }
     },

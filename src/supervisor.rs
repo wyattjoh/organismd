@@ -1396,7 +1396,8 @@ impl Supervisor {
     /// its slot of the block `placement` names, while the range still holds
     /// that block, no other App's Instance or record holds it, no reserved port
     /// is in it, and nothing else is bound to the slot's ports. Else, as
-    /// `placement` allows, its slot of the next free block after it.
+    /// `placement` allows, its slot of the next free block after it. An App
+    /// stays in its block while the block's other slot is taken.
     fn instance_ports(
         &self,
         apps: &BTreeMap<String, Entry>,
@@ -1434,8 +1435,9 @@ impl Supervisor {
     }
 
     /// The slot of `generation` in the first usable block from the one
-    /// holding `start` on, other than `skip`, whose ports nothing is bound
-    /// to. The block's other slot may be taken: a Roll would then fail.
+    /// holding `start` on, other than `skip`, with nothing bound to any port
+    /// of either slot: with the other one taken, every Roll that needs it
+    /// would fail.
     fn free_block(
         &self,
         taken: &HashSet<u16>,
@@ -1446,7 +1448,10 @@ impl Supervisor {
         self.port_range
             .blocks_from(start)
             .filter(|block| Some(*block) != skip && self.usable(*block, taken))
-            .find_map(|block| free_slot(slot(block, generation)))
+            .find_map(|block| {
+                free_slot(slot(block, generation + 1))?;
+                free_slot(slot(block, generation))
+            })
             .ok_or_else(|| PortsExhausted(self.port_range).into())
     }
 
@@ -1917,11 +1922,26 @@ mod port_tests {
 
     /// A Supervisor whose `portRange` is three blocks of free ports,
     /// below the kernel's ephemeral range so no other test's socket takes
-    /// one meanwhile.
+    /// one meanwhile, and in `ORGANISM_TEST_PORT_RANGE` when it is set. Each
+    /// call takes other blocks, so tests running side by side share none.
     fn supervisor() -> (Supervisor, u16) {
-        let seed = crate::token::random::<2>().map(u16::from_ne_bytes).unwrap();
-        let first = (0..225)
-            .map(|step| 30000 + (seed.wrapping_add(step) % 225) * 3 * BLOCK_PORTS)
+        static NEXT: std::sync::LazyLock<std::sync::atomic::AtomicU16> =
+            std::sync::LazyLock::new(|| {
+                let seed = crate::token::random::<2>().map(u16::from_ne_bytes).unwrap();
+                // Halved, so the count never wraps.
+                (seed / 2).into()
+            });
+        let (from, to) =
+            std::env::var("ORGANISM_TEST_PORT_RANGE")
+                .ok()
+                .map_or((30000, 32699), |range| {
+                    let (from, to) = range.split_once('-').expect("<first>-<last>");
+                    (from.trim().parse().unwrap(), to.trim().parse().unwrap())
+                });
+        let starts = (to - from + 1) / (3 * BLOCK_PORTS);
+        let first = (0..starts)
+            .map(|_| NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % starts)
+            .map(|start| from + start * 3 * BLOCK_PORTS)
             .find(|first| (0..3 * BLOCK_PORTS).all(|offset| bindable(first + offset)))
             .expect("twelve free consecutive ports");
         let config = crate::config::Config::parse(
@@ -2013,6 +2033,47 @@ mod port_tests {
                 first + 3
             )
         );
+    }
+
+    #[test]
+    fn an_app_gets_only_a_block_whose_two_slots_are_free() {
+        let (supervisor, first) = supervisor();
+        let second = first + BLOCK_PORTS;
+        // Slot B's public port in one block, its cluster port in the next.
+        let _public = TcpListener::bind(loopback(slot(first, 1))).unwrap();
+        let _cluster = TcpListener::bind(loopback(slot(second, 1) + 1)).unwrap();
+        let free = second + BLOCK_PORTS;
+        // Another test's forked child can hold a copy of a probe's listener
+        // for a moment, so the one free block may look taken at first.
+        fn retried<T>(attempt: impl Fn() -> anyhow::Result<T>) -> anyhow::Result<T> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match attempt() {
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    result => return result,
+                }
+            }
+        }
+        // A new App's block is looked for from a random port on.
+        for _ in 0..32 {
+            let block = retried(|| supervisor.new_block(&apps(&[]), "shop"));
+            assert_eq!(block.unwrap(), free);
+        }
+
+        // An App stays in its block while its own slot is free, and moves
+        // only to a block it can Roll in.
+        let apps = apps(&[("shop", first)]);
+        let kept = supervisor.instance_ports(&apps, "shop", 0, Placement::Keep(first));
+        assert_eq!(public(kept), first);
+        let moved = retried(|| supervisor.instance_ports(&apps, "shop", 1, Placement::Keep(first)));
+        assert_eq!(public(moved), slot(free, 1));
+        let _slot_a = retried(|| Ok(TcpListener::bind(loopback(free))?)).unwrap();
+        let error = supervisor
+            .instance_ports(&apps, "shop", 1, Placement::Keep(first))
+            .unwrap_err();
+        assert!(error.downcast_ref::<PortsExhausted>().is_some(), "{error}");
     }
 
     #[test]
