@@ -4,8 +4,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-
 use super::histogram::{BUCKET_BYTES, Histogram};
 use super::{Invocation, Source, Trigger};
 use crate::lease::now_ms;
@@ -24,9 +22,6 @@ const OTHER: &str = "other";
 /// How many Worker and Version names an App's cells can tell apart at once,
 /// as many as an id can name.
 const MAX_NAMES: usize = 1 << 16;
-
-/// How many reads are answered at once, each holding a copy of its figures.
-const READS_AT_ONCE: usize = 2;
 
 /// The most one hold of the lock copies out for a read: an hour of minutes,
 /// or fewer once they have this many cells.
@@ -413,11 +408,7 @@ pub struct Read {
 /// Every App's metrics. Clones share them. Each call holds the lock briefly
 /// and never across an await.
 #[derive(Clone)]
-pub struct Metrics {
-    store: Arc<Mutex<Store>>,
-    /// A place for each read being answered.
-    reads: Arc<Semaphore>,
-}
+pub struct Metrics(Arc<Mutex<Store>>);
 
 impl Default for Metrics {
     fn default() -> Self {
@@ -439,21 +430,11 @@ impl Metrics {
             max_names,
             expired: 0,
         };
-        Self {
-            store: Arc::new(Mutex::new(store)),
-            reads: Arc::new(Semaphore::new(READS_AT_ONCE)),
-        }
-    }
-
-    /// Waits for a place to answer a read in, held until the permit is
-    /// dropped. Waiting can be given up at any time.
-    pub async fn reading(&self) -> OwnedSemaphorePermit {
-        let place = self.reads.clone().acquire_owned().await;
-        place.expect("the semaphore is never closed")
+        Self(Arc::new(Mutex::new(store)))
     }
 
     fn lock(&self, now_ms: u64) -> MutexGuard<'_, Store> {
-        let mut store = self.store.lock().unwrap();
+        let mut store = self.0.lock().unwrap();
         store.expire(now_ms / 60_000);
         store
     }
@@ -597,7 +578,7 @@ impl Metrics {
                 break;
             }
             between();
-            store = self.store.lock().unwrap();
+            store = self.0.lock().unwrap();
         }
         read
     }
@@ -642,7 +623,7 @@ mod tests {
     }
 
     fn bytes(metrics: &Metrics) -> (usize, usize) {
-        let store = metrics.store.lock().unwrap();
+        let store = metrics.0.lock().unwrap();
         let actual = store.apps.iter().map(|(name, app)| app.bytes(name)).sum();
         (store.bytes, actual)
     }
@@ -800,7 +781,7 @@ mod tests {
     }
 
     fn names(metrics: &Metrics) -> (usize, usize) {
-        let store = metrics.store.lock().unwrap();
+        let store = metrics.0.lock().unwrap();
         let names = &store.apps["shop"].names;
         (names.len(), names.slots.len())
     }
@@ -853,7 +834,7 @@ mod tests {
         metrics.record_at(NOW, &source(1, "v1"), &[invocation(NOW)]);
         metrics.dropped_at(NOW, &source(1, "v1"));
         let full = {
-            let mut store = metrics.store.lock().unwrap();
+            let mut store = metrics.0.lock().unwrap();
             let app = store.apps.get_mut("shop").unwrap();
             let minute = app.minutes.get_mut(&MINUTE).unwrap();
             minute.dropped = u32::MAX;
@@ -938,18 +919,5 @@ mod tests {
             metrics.dropped_at(later, &source(1, "v1"));
         });
         assert_eq!(total(&read), PIECE_MINUTES as u64);
-    }
-
-    #[test]
-    fn two_reads_are_answered_at_once_and_a_waiter_may_give_up() {
-        use futures::FutureExt as _;
-
-        let metrics = Metrics::default();
-        let first = metrics.reading().now_or_never().expect("a place");
-        let _second = metrics.reading().now_or_never().expect("a place");
-        // Polled once, then given up.
-        assert!(metrics.reading().now_or_never().is_none());
-        drop(first);
-        assert!(metrics.reading().now_or_never().is_some());
     }
 }

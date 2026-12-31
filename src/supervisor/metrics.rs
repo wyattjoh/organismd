@@ -128,16 +128,20 @@ impl AppMetrics {
     }
 
     /// The JSON body of the figures over `range` ending now, of `worker` alone
-    /// when one is named. A few are made at a time, the rest waiting their
-    /// turn: each holds a copy of its figures and a body. Off the async
-    /// threads, as a full App's takes long to copy and encode.
-    pub async fn body(self, range: Range, worker: Option<String>) -> Vec<u8> {
-        let place = self.metrics.reading().await;
+    /// when one is named, made off the async threads, as a full App's takes
+    /// long to copy and encode. `place` is what bounds how many are made at
+    /// once: it is held until the body is, even if the caller has left, and
+    /// handed back with it.
+    pub async fn body<P: Send + 'static>(
+        self,
+        range: Range,
+        worker: Option<String>,
+        place: P,
+    ) -> (Vec<u8>, P) {
         let encode = move || {
-            // Held until the body is made, even if the caller has left.
-            let _place = place;
             let answer = self.answer(range, worker.as_deref());
-            serde_json::to_vec(&answer).expect("an answer is JSON")
+            let body = serde_json::to_vec(&answer).expect("an answer is JSON");
+            (body, place)
         };
         let body = tokio::task::spawn_blocking(encode).await;
         body.expect("encoding the metrics doesn't panic")

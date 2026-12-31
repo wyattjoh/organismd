@@ -2,6 +2,7 @@
 
 mod body;
 mod operator;
+mod reads;
 mod state;
 mod tokens;
 
@@ -30,6 +31,7 @@ use crate::artifact::{self, Artifact};
 use crate::registry::Deployed;
 use crate::state::Stacks;
 use crate::supervisor::{self, Supervisor};
+use crate::token::sha256_hex;
 use operator::{Route, forward};
 use state::Leased;
 
@@ -119,6 +121,7 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
         )
         .route("/artifacts/assets/missing", post(missing_assets))
         .layer(Extension(stacks.clone()))
+        .layer(Extension(reads::Reads::default()))
         .with_state(supervisor)
         .merge(state::router(stacks.clone()))
         .merge(tokens::router(tokens, stacks))
@@ -538,11 +541,13 @@ struct MetricsQuery {
 
 /// The App's request metrics over `?range=`, `24h` unless it says otherwise,
 /// of `?worker=<script>` alone when one is named (404 when the App has no such
-/// Worker).
+/// Worker). A few are answered at a time ([`reads::Reads`]).
 async fn app_metrics(
     State(supervisor): State<Arc<Supervisor>>,
     Extension(principal): Extension<Principal>,
+    Extension(reads): Extension<reads::Reads>,
     Path(name): Path<String>,
+    headers: HeaderMap,
     uri: Uri,
 ) -> Response {
     // The Scope check comes before the query is read, as for the logs.
@@ -568,8 +573,17 @@ async fn app_metrics(
         let why = format!("App {name} has no Worker {worker}");
         return supervisor::Error::NotFound(why).into_response();
     }
-    let body = metrics.body(range, worker).await;
-    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+    // The Unix socket's callers send no token, and share one place.
+    let caller = bearer(&headers).map_or_else(String::new, |token| sha256_hex(token.as_bytes()));
+    let Some(place) = reads.place(caller).await else {
+        let why = "other metrics reads are being answered; try again".to_string();
+        let mut busy = error(StatusCode::SERVICE_UNAVAILABLE, why);
+        let after = HeaderValue::from_static("10");
+        busy.headers_mut().insert(header::RETRY_AFTER, after);
+        return busy;
+    };
+    let (body, place) = metrics.body(range, worker, place).await;
+    reads.send(body, place)
 }
 
 /// `GET /apps/{name}/workers`'s body.
