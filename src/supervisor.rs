@@ -19,7 +19,7 @@ mod resources;
 mod status;
 mod workerd_instance;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,7 +48,7 @@ use crate::registry::{Deployed, Layout, Record, Registry};
 use crate::sandbox::{BaseRuleset, Sandbox, SandboxView};
 use crate::secrets::{self, Sealer};
 use crate::state::Authority;
-use crate::tailscale::{AppService, Tailscaled};
+use crate::tailscale::{AppService, ServedService, ServiceExposure, Tailscaled};
 use crate::workerd::cgroup::CgroupStats;
 use backoff::Backoff;
 use workerd_instance::WorkerdInstance;
@@ -146,6 +146,8 @@ pub struct Supervisor {
     created: AtomicU64,
     /// organismd's tailnet node, when it runs one.
     tailscale: Option<Arc<Tailscaled>>,
+    /// Whether a Commit gives each address of its App a listener of its own.
+    app_machines: bool,
     /// Confines every Instance; `None` with `sandbox.mode` `none`.
     sandbox: Option<Sandbox>,
     sandbox_view: SandboxView,
@@ -189,6 +191,8 @@ struct Entry {
     workerd: Option<Arc<WorkerdInstance>>,
     /// Reserved from unpublished slot selection through publication or reap.
     workerd_pending_port: Option<u16>,
+    /// Reserved with it: every address block of that Instance.
+    workerd_pending_blocks: Vec<u16>,
     /// Distinguishes a Commit Roll from an unpublished crash restore for Operator admission.
     workerd_committing: bool,
     workerd_roll: Option<(u64, Arc<WorkerdInstance>, Arc<WorkerdInstance>)>,
@@ -204,6 +208,8 @@ struct Entry {
     generation: u64,
     /// The Instance's public port as the App's Registry record last named it.
     port: u16,
+    /// The App's address blocks; see [`Record::address_blocks`].
+    address_blocks: Vec<u16>,
     /// The Version of the App's last Commit.
     version: Option<String>,
     /// The Artifact that Commit deployed, when known.
@@ -447,6 +453,7 @@ impl Supervisor {
             unsettled: Arc::default(),
             created: AtomicU64::new(0),
             tailscale: None,
+            app_machines: false,
             sandbox: None,
             sandbox_view: SandboxView {
                 mode: SandboxMode::None,
@@ -566,6 +573,13 @@ impl Supervisor {
         self
     }
 
+    /// Gives each address of an App a listener of its own from its next
+    /// Commit on (`tailscale.appMachines`), or takes them back at it.
+    pub fn with_app_machines(mut self, app_machines: bool) -> Self {
+        self.app_machines = app_machines;
+        self
+    }
+
     /// Reports the State reseal pass and its rotation report in status.
     pub fn with_state_reseal(mut self, reseal: Arc<crate::state::Reseal>) -> Self {
         self.reseal = Some(reseal);
@@ -639,6 +653,7 @@ impl Supervisor {
             created: self.next_created(),
             generation: 0,
             port,
+            address_blocks: Vec::new(),
             deleting: false,
             deleted: false,
             nonce: String::new(),
@@ -967,20 +982,10 @@ impl Supervisor {
                     );
                 }
                 if self.tailscale.is_some() {
-                    let accept_access_cap = entry.deployed.as_ref().is_some_and(|commit| {
-                        commit.workers.iter().any(|worker| {
-                            worker
-                                .access
-                                .as_ref()
-                                .is_some_and(|access| access.requires_caps)
-                        })
-                    });
                     services.insert(
                         name.clone(),
                         AppService {
-                            services: exposure.services,
-                            port,
-                            accept_access_cap,
+                            services: entry.served(exposure.services),
                             draining,
                         },
                     );
@@ -1329,8 +1334,10 @@ impl Supervisor {
             deleting: false,
             deleted: true,
             // Nothing is stored under the name any more, and an organismd that
-            // knows no layout must be able to read the record to reuse it.
+            // knows no layout or address block must be able to read the record
+            // to reuse it.
             layout: Default::default(),
+            address_blocks: Vec::new(),
             ..tombstone.clone()
         };
         self.write_record(&deleted, &Authority::default(), tombstone.clone())
@@ -1512,10 +1519,70 @@ impl Supervisor {
             return Ok(ports);
         }
         if let Placement::Stay(_) = placement {
-            return Err(SlotTaken(block.map_or(port, |block| slot(block, generation))).into());
+            let slot = block.map_or(port, |block| slot(block, generation));
+            return Err(SlotTaken::Public(slot).into());
         }
         let after = block.map_or(port, |block| block.wrapping_add(BLOCK_PORTS));
+        let taken = &taken | &self.own_blocks(apps, app);
         self.free_block(&taken, after, block, generation)
+    }
+
+    /// The address blocks of App `app`'s Instance of `generation` with
+    /// `addresses` addresses, whose public port is `public`: those
+    /// `recorded`, in order, each replaced alone by the next free block when
+    /// it can't be used, and further ones as needed. None is a block the App
+    /// already holds for something else. While a Roll runs (`rolling`) a
+    /// recorded block is never replaced, since the old Instance is in it, and
+    /// is refused while Serve still leads to the slot: the slot's ports may
+    /// now belong to other Workers of the App.
+    fn address_blocks(
+        &self,
+        apps: &BTreeMap<String, Entry>,
+        app: &str,
+        generation: u64,
+        public: u16,
+        addresses: usize,
+        (recorded, rolling): (&[u16], bool),
+    ) -> anyhow::Result<Vec<u16>> {
+        let others = self.allocated_blocks(apps, app);
+        let port_block = self.port_range.block_of(public);
+        let mut held = self.own_blocks(apps, app);
+        held.extend(port_block);
+        let proxied = self.proxied();
+        let mut blocks: Vec<u16> = Vec::new();
+        for index in 0..addresses.div_ceil(ADDRESSES_PER_BLOCK) {
+            let recorded = recorded.get(index).copied();
+            let block = recorded.and_then(|port| self.port_range.block_of(port));
+            let kept = block.filter(|block| {
+                self.usable(*block, &others)
+                    // A `portRange` with another `first` moves the blocks.
+                    && Some(*block) != port_block
+                    && !blocks.contains(block)
+                    && free_slot(slot(*block, generation)).is_some()
+            });
+            if let Some(block) = kept.filter(|_| rolling) {
+                let slot = slot(block, generation);
+                if (slot..slot + ADDRESSES_PER_BLOCK as u16).any(|port| proxied.contains(&port)) {
+                    return Err(SlotTaken::Proxied(slot).into());
+                }
+            }
+            let block = match (kept, recorded) {
+                (Some(block), _) => block,
+                (None, Some(port)) if rolling => {
+                    let slot = slot(block.unwrap_or(port), generation);
+                    return Err(SlotTaken::Address(slot).into());
+                }
+                (None, _) => {
+                    let after = block.or(blocks.last().copied()).or(port_block);
+                    let after = after.map_or(public, |block| block.wrapping_add(BLOCK_PORTS));
+                    let (free, _) = self.free_block(&(&others | &held), after, None, generation)?;
+                    (self.port_range.block_of(free.port())).expect("a block of portRange")
+                }
+            };
+            held.insert(block);
+            blocks.push(block);
+        }
+        Ok(blocks)
     }
 
     /// The public port of slot A of a free block for the new App `app`,
@@ -1562,11 +1629,39 @@ impl Supervisor {
     /// including the Instances of an App being deleted, until its entry is gone,
     /// and the one each live App's Registry record names, so an Instance not
     /// started yet, during a restore or while its start is retried, keeps
-    /// its block.
+    /// its block. Also each block Serve may still proxy to that `except`
+    /// itself doesn't hold, such as one an App dropped while Serve was slow to
+    /// leave it: a client of the old service would reach the block's next App.
     fn allocated_blocks(&self, apps: &BTreeMap<String, Entry>, except: &str) -> HashSet<u16> {
-        apps.iter()
-            .filter(|(name, _)| name.as_str() != except)
-            .flat_map(|(_, entry)| {
+        let own = self.own_blocks(apps, except);
+        let proxied = (self.proxied().into_iter())
+            .filter_map(|port| self.port_range.block_of(port))
+            .filter(|block| !own.contains(block));
+        self.held_blocks(
+            (apps.iter())
+                .filter(|(name, _)| name.as_str() != except)
+                .map(|(_, entry)| entry),
+        )
+        .into_iter()
+        .chain(proxied)
+        .collect()
+    }
+
+    /// Every port Serve proxies to, or may.
+    fn proxied(&self) -> BTreeSet<u16> {
+        (self.tailscale.as_ref()).map_or_else(BTreeSet::new, |tailscale| tailscale.proxied())
+    }
+
+    /// The Port block and address blocks App `app` itself holds.
+    fn own_blocks(&self, apps: &BTreeMap<String, Entry>, app: &str) -> HashSet<u16> {
+        self.held_blocks(apps.get(app))
+    }
+
+    /// The Port blocks and address blocks `entries` hold: recorded, reserved
+    /// for a candidate, or an Instance's until it is gone.
+    fn held_blocks<'a>(&self, entries: impl IntoIterator<Item = &'a Entry>) -> HashSet<u16> {
+        (entries.into_iter())
+            .flat_map(|entry| {
                 // An Active workerd DELETE can still be refused before its
                 // tombstone. Keep its recorded port even if the racing Commit
                 // reaped an unpublished child or the Instance was already down.
@@ -1575,13 +1670,18 @@ impl Supervisor {
                 let recorded = (entry.deletion == Deletion::Live
                     || entry.refusal().is_some()
                     || (entry.deletion == Deletion::Active && entry.is_workerd()))
-                .then_some(entry.port);
-                entry
-                    .workerd
-                    .iter()
+                .then_some(entry)
+                .into_iter()
+                .flat_map(|entry| [entry.port].into_iter().chain(entry.address_blocks.clone()));
+                // A Roll's old Instance may hold blocks its successor dropped.
+                let rolling =
+                    (entry.workerd_roll.iter()).flat_map(|(_, old, candidate)| [old, candidate]);
+                (entry.workerd.iter())
+                    .chain(rolling)
                     .filter(|instance| instance.running())
-                    .map(|instance| instance.port)
+                    .flat_map(|instance| instance.ingress_ports())
                     .chain(entry.workerd_pending_port)
+                    .chain(entry.workerd_pending_blocks.iter().copied())
                     .chain(recorded)
                     .collect::<Vec<_>>()
             })
@@ -1778,6 +1878,7 @@ impl Entry {
             secret_set: record.secret_set,
             workerd: None,
             workerd_pending_port: None,
+            workerd_pending_blocks: Vec::new(),
             workerd_committing: false,
             workerd_roll: None,
             held: None,
@@ -1790,6 +1891,7 @@ impl Entry {
             created: record.created,
             generation: record.generation,
             port: record.port,
+            address_blocks: record.address_blocks,
             version: record.version,
             artifact: record.artifact,
             deployed: record.deployed,
@@ -1826,6 +1928,37 @@ impl Entry {
         self.port
     }
 
+    /// Where each of `services` leads: the listener of its own address, or
+    /// the public port, and with it the Router, for an App without address
+    /// blocks.
+    fn served(&self, services: Vec<ServiceExposure>) -> Vec<ServedService> {
+        let needs_caps = |worker: &commit::CommitWorker| {
+            (worker.access.as_ref()).is_some_and(|access| access.requires_caps)
+        };
+        let workers = || self.deployed.iter().flat_map(|deployed| &deployed.workers);
+        let any_needs_caps = workers().any(needs_caps);
+        let addresses: HashMap<&str, u16> = (self.deployed.iter())
+            .flat_map(Deployed::addresses)
+            .zip(address_ports(&self.address_blocks, self.generation))
+            .collect();
+        (services.into_iter())
+            .map(|exposure| match addresses.get(exposure.label.as_str()) {
+                Some(&port) => ServedService {
+                    port,
+                    accept_access_cap: workers().any(|worker| {
+                        worker.script.as_deref() == Some(&exposure.label) && needs_caps(worker)
+                    }),
+                    exposure,
+                },
+                None => ServedService {
+                    port: self.public_port(),
+                    accept_access_cap: any_needs_caps,
+                    exposure,
+                },
+            })
+            .collect()
+    }
+
     /// The App's Registry record.
     fn record(&self) -> Record {
         Record {
@@ -1844,6 +1977,7 @@ impl Entry {
             created: self.created,
             generation: self.generation,
             port: self.public_port(),
+            address_blocks: self.address_blocks.clone(),
             deleting: self.deletion != Deletion::Live,
             deleted: false,
             nonce: String::new(),
@@ -1936,6 +2070,18 @@ fn slot(block: u16, generation: u64) -> u16 {
     block + if generation.is_multiple_of(2) { 0 } else { 2 }
 }
 
+/// How many addresses one address block serves, each with a port in either Slot.
+const ADDRESSES_PER_BLOCK: usize = 2;
+
+/// The port of each address of the Instance of `generation` in `blocks`, in
+/// address order (ADR 0034).
+fn address_ports(blocks: &[u16], generation: u64) -> impl Iterator<Item = u16> {
+    (blocks.iter()).flat_map(move |block| {
+        let first = slot(*block, generation);
+        [first, first + 1]
+    })
+}
+
 /// `portRange` has no block left for an App.
 #[derive(Debug)]
 struct PortsExhausted(PortRange);
@@ -1952,19 +2098,38 @@ impl std::fmt::Display for PortsExhausted {
 
 impl std::error::Error for PortsExhausted {}
 
-/// The slot of the App's block an Instance must start in, whose public port this
-/// is, is taken.
+/// The slot of a block an Instance must start in, whose first port this is, is
+/// taken.
 #[derive(Debug)]
-struct SlotTaken(u16);
+enum SlotTaken {
+    /// The slot of the App's Port block.
+    Public(u16),
+    /// The slot of one of its address blocks.
+    Address(u16),
+    /// The slot of one of its address blocks, by Serve: nothing listens there,
+    /// but a service still leads to it.
+    Proxied(u16),
+}
 
 impl std::fmt::Display for SlotTaken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "public port {} or operator port {}, the Instance's slot of the App's port block, is taken",
-            self.0,
-            self.0.wrapping_add(1)
-        )
+        match self {
+            Self::Public(port) => write!(
+                f,
+                "public port {port} or operator port {}, the Instance's slot of the App's port block, is taken",
+                port.wrapping_add(1)
+            ),
+            Self::Address(port) => write!(
+                f,
+                "port {port} or {}, the Instance's slot of one of the App's address blocks, is taken",
+                port.wrapping_add(1)
+            ),
+            Self::Proxied(port) => write!(
+                f,
+                "Tailscale Serve still leads to port {port} or {}, the Instance's slot of one of the App's address blocks; try again once it has moved on",
+                port.wrapping_add(1)
+            ),
+        }
     }
 }
 
@@ -2255,6 +2420,97 @@ mod port_tests {
             .instance_ports(&apps, "shop", 1, Placement::Keep(first))
             .unwrap_err();
         assert!(error.downcast_ref::<PortsExhausted>().is_some(), "{error}");
+    }
+
+    #[test]
+    fn an_address_keeps_its_place_in_its_block_in_either_slot() {
+        assert_eq!(
+            address_ports(&[100, 208], 0).collect::<Vec<_>>(),
+            [100, 101, 208, 209]
+        );
+        assert_eq!(
+            address_ports(&[100, 208], 3).collect::<Vec<_>>(),
+            [102, 103, 210, 211]
+        );
+    }
+
+    #[test]
+    fn an_app_holds_one_address_block_for_every_two_addresses() {
+        let (supervisor, first) = supervisor();
+        let (second, third) = (first + BLOCK_PORTS, first + 2 * BLOCK_PORTS);
+        let apps = apps(&[("shop", second)]);
+        let blocks = |generation, addresses, recorded: &[u16], rolling| {
+            let public = slot(second, generation);
+            let recorded = (recorded, rolling);
+            supervisor.address_blocks(&apps, "shop", generation, public, addresses, recorded)
+        };
+        assert_eq!(blocks(0, 0, &[], false).unwrap(), [0u16; 0]);
+        assert_eq!(blocks(0, 1, &[], false).unwrap(), [third]);
+        assert_eq!(blocks(0, 2, &[], false).unwrap(), [third]);
+        // Never its own Port block, though no other App holds that.
+        assert_eq!(blocks(0, 3, &[], false).unwrap(), [third, first]);
+        assert_eq!(blocks(1, 3, &[first], true).unwrap(), [first, third]);
+        assert_eq!(blocks(1, 1, &[first, third], true).unwrap(), [first]);
+        let error = blocks(0, 5, &[], false).unwrap_err();
+        assert!(error.downcast_ref::<PortsExhausted>().is_some(), "{error}");
+    }
+
+    #[test]
+    fn a_taken_address_block_is_replaced_alone_and_never_during_a_roll() {
+        let (supervisor, first) = supervisor();
+        let (second, third) = (first + BLOCK_PORTS, first + 2 * BLOCK_PORTS);
+        let apps = apps(&[("shop", first)]);
+        // Slot B of the recorded block: slot A's Instance stays there.
+        let _squatter = TcpListener::bind(loopback(second + 3)).unwrap();
+        let blocks = |generation, rolling| {
+            let public = slot(first, generation);
+            supervisor.address_blocks(&apps, "shop", generation, public, 2, (&[second], rolling))
+        };
+        assert_eq!(blocks(0, false).unwrap(), [second]);
+        assert_eq!(blocks(1, false).unwrap(), [third]);
+        assert_eq!(
+            blocks(1, true).unwrap_err().to_string(),
+            format!(
+                "port {} or {}, the Instance's slot of one of the App's address blocks, is taken",
+                second + 2,
+                second + 3
+            )
+        );
+    }
+
+    #[test]
+    fn address_blocks_are_kept_from_other_apps_and_from_the_port_block() {
+        let (supervisor, first) = supervisor();
+        let (second, third) = (first + BLOCK_PORTS, first + 2 * BLOCK_PORTS);
+        let mut apps = apps(&[("shop", first)]);
+        apps.get_mut("shop").unwrap().address_blocks = vec![second];
+        assert_eq!(supervisor.new_block(&apps, "blog").unwrap(), third);
+        // Nor does the App's own Port block move into one.
+        let _squatter = TcpListener::bind(loopback(first)).unwrap();
+        let moved = supervisor.instance_ports(&apps, "shop", 0, Placement::Keep(first));
+        assert_eq!(public(moved), third);
+        apps.get_mut("shop").unwrap().workerd_pending_blocks = vec![third];
+        let error = supervisor.new_block(&apps, "blog").unwrap_err();
+        assert!(error.downcast_ref::<PortsExhausted>().is_some(), "{error}");
+    }
+
+    #[test]
+    fn a_moved_range_never_puts_an_address_in_the_port_block() {
+        let (supervisor, first) = supervisor();
+        // Blocks now start one port later, so slot B's public port and the
+        // next block's first port fall in one block.
+        let supervisor = supervisor.with_port_range(PortRange {
+            first: first + 1,
+            last: first + 3 * BLOCK_PORTS - 1,
+        });
+        let mut apps = apps(&[("shop", first + 2)]);
+        apps.get_mut("shop").unwrap().address_blocks = vec![first + 4];
+        let kept = supervisor.instance_ports(&apps, "shop", 1, Placement::Keep(first + 2));
+        let kept = public(kept);
+        assert_eq!(kept, first + 3);
+        let recorded: (&[u16], bool) = (&[first + 4], false);
+        let blocks = supervisor.address_blocks(&apps, "shop", 1, kept, 1, recorded);
+        assert_eq!(blocks.unwrap(), [first + 5]);
     }
 
     #[test]

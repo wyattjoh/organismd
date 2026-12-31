@@ -22,7 +22,7 @@ organismd joins your tailnet as its own node and gives each Worker a private add
 
 `organismctl status` shows each service's state. `awaitingApproval` means that the policy hasn't approved the node.
 
-Workers of one App are not isolated from each other: whoever reaches one of its services can reach them all. Put Workers that need separate trust in separate Apps.
+Workers of one App are not isolated from each other: whoever reaches one of its services can reach them all. Put Workers that need separate trust in separate Apps. With `tailscale.appMachines` on, a service reaches only its own Worker from outside, but Workers of one App still call each other.
 
 ## Serve Apps publicly
 

@@ -27,7 +27,7 @@ const NETWORK_SERVICE: &str = "__organism-network";
 pub(crate) use self::classes::{
     ClassPlan, preflight_class_roll, preflight_class_update, restore_class_plan,
 };
-pub(crate) use self::router::{RouterPlan, SERVICE as ROUTER_SERVICE};
+pub(crate) use self::router::{RouterPlan, SERVICE as ROUTER_SERVICE, address_socket};
 use crate::app_config::{ClassId, ClassKeys};
 use crate::artifact::{Artifact, assets::Directives};
 use crate::secrets::commit_sets::{SecretBinding, SecretBindings};
@@ -57,6 +57,13 @@ pub struct SocketBindings<'a> {
     pub operator_name: String,
     pub operator_service: String,
     pub(crate) router: Option<&'a RouterPlan<'a>>,
+}
+
+impl<'a> SocketBindings<'a> {
+    /// The Workers whose addresses each have a socket, in address order.
+    fn addresses(&self) -> &[&'a str] {
+        self.router.map_or(&[], |router| &router.addresses)
+    }
 }
 
 impl Default for SocketBindings<'_> {
@@ -302,6 +309,7 @@ fn encode_config(
         + usize::from(console_api.is_some())
         + usize::from(metrics.is_some())
         + usize::from(sockets.router.is_some())
+        + sockets.addresses().len()
         + usize::from(operator_bindings.is_some())
         + usize::from(worker_service_count != 0);
     let mut config_services = config.reborrow().init_services(total_services as u32);
@@ -715,6 +723,11 @@ fn encode_config(
             metrics.is_some(),
         );
         infrastructure_index += 1;
+        for script in &router.addresses {
+            let service = config_services.reborrow().get(infrastructure_index as u32);
+            router.write_address(service, script, workers, metrics.is_some())?;
+            infrastructure_index += 1;
+        }
     }
     if let Some(bindings) = operator_bindings {
         operator::write(
@@ -1501,7 +1514,9 @@ fn write_sockets(
     sockets: &SocketBindings,
     recorded: bool,
 ) {
-    let mut list = config.reborrow().init_sockets(2);
+    let mut list = config
+        .reborrow()
+        .init_sockets(2 + sockets.addresses().len() as u32);
     let mut public = list.reborrow().get(0);
     public.set_name(&sockets.public_name);
     public.reborrow().init_http();
@@ -1510,10 +1525,20 @@ fn write_sockets(
     if recorded && sockets.router.is_some() && sockets.public_service == router::SERVICE {
         service.set_entrypoint(router::UNTRACED_ENTRYPOINT);
     }
-    let mut operator = list.get(1);
+    let mut operator = list.reborrow().get(1);
     operator.set_name(&sockets.operator_name);
     operator.reborrow().init_http();
     operator.init_service().set_name(&sockets.operator_service);
+    for (index, script) in sockets.addresses().iter().enumerate() {
+        let mut socket = list.reborrow().get(2 + index as u32);
+        socket.set_name(address_socket(script));
+        socket.reborrow().init_http();
+        let mut service = socket.init_service();
+        service.set_name(router::address_service(script));
+        if recorded {
+            service.set_entrypoint(router::UNTRACED_ENTRYPOINT);
+        }
+    }
 }
 
 fn write_cluster(
@@ -2381,6 +2406,7 @@ mod tests {
             hostnames: BTreeMap::new(),
             policies: BTreeMap::from([("shop", None)]),
             max_request_body_bytes: 1024,
+            addresses: vec!["shop"],
         };
         let sockets = SocketBindings {
             public_service: router::SERVICE.into(),
@@ -2406,6 +2432,12 @@ mod tests {
                 panic!("the public socket is HTTP");
             };
             let entrypoint = public.get_service().unwrap().get_entrypoint().unwrap();
+            // The listener of the Worker's own address enters as the public one.
+            let own = config.get_sockets().unwrap().get(2);
+            assert_eq!(own.get_name().unwrap(), "address-shop");
+            let own = own.get_service().unwrap();
+            assert_eq!(own.get_name().unwrap(), "__organism-address-shop");
+            assert_eq!(own.get_entrypoint().unwrap(), entrypoint);
             let (mut module, mut address) = (String::new(), None);
             for service in config.get_services().unwrap() {
                 let name = service.get_name().unwrap().to_str().unwrap();

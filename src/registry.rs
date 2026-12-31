@@ -177,6 +177,10 @@ pub struct Record {
     /// The loopback public port of the App's Instance, so a restarted daemon
     /// starts the Instance on it again unless something else took it.
     pub port: u16,
+    /// The first port of each address block the App holds, in address order
+    /// (ADR 0034); empty while its Services proxy to `port`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub address_blocks: Vec<u16>,
     /// A tombstone: the App's delete began, so a restarted daemon finishes
     /// it instead of starting the App's Instances against a half-deleted Prefix.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -215,6 +219,17 @@ pub struct Deployed {
     /// (REGISTRY-COMPAT (ADR 0013): make it required once no record lacks it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_script: Option<String>,
+}
+
+impl Deployed {
+    /// The script of each Worker with an address of its own on the tailnet,
+    /// in the Commit's Worker order, which numbers the addresses. None for a
+    /// legacy record, whose Services belong to the App.
+    pub fn addresses(&self) -> impl Iterator<Item = &str> {
+        (self.workers.iter())
+            .filter(|worker| self.default_script.is_some() && worker.service.is_some())
+            .filter_map(|worker| worker.script.as_deref())
+    }
 }
 
 impl Record {

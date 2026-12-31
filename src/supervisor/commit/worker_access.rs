@@ -150,6 +150,7 @@ pub(super) fn router_plan<'a>(
         hostnames: BTreeMap::new(),
         policies: BTreeMap::new(),
         max_request_body_bytes,
+        addresses: Vec::new(),
     };
     for (script, worker) in scripts.into_iter().zip(&commit.workers) {
         if worker.service.is_some() {

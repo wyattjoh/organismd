@@ -96,6 +96,7 @@ An empty section, `{}`, turns [Tailscale](/docs/tailscale) on with the defaults.
 | `tailscale.apiService` | unset | Publishes the API as a service of this name. Needs `api.listen`. |
 | `tailscale.apiServiceTags` | none | Tags for the API's service. Required with `apiService`. |
 | `tailscale.port` | `0`, a random one | UDP port for direct connections. |
+| `tailscale.appMachines` | `false` | Leads each worker's service to that worker alone. An app takes it up at its next deploy that changes something. |
 <!-- agents -->
 | `tailscale.apiUrl` | `"https://api.tailscale.com"` | For testing only. |
 <!-- /agents -->

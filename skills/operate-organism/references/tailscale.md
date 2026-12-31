@@ -1,6 +1,6 @@
 # Join a tailnet
 
-Contents: Gate a Worker's tailnet ingress, Prepare the tailnet, Read a service's state.
+Contents: Give each Worker an address of its own, Gate a Worker's tailnet ingress, Prepare the tailnet, Read a service's state.
 
 An Organism can join a [Tailscale](https://tailscale.com) tailnet as a tagged node. organismd runs its own `tailscaled` (1.98.9 or newer, the first release with the Serve and Services fixes for TS-2026-005, TS-2026-007 and TS-2026-008; pinned in the devenv) in userspace networking, so it needs no `tailscaled` installed or configured on the host and leaves any host node alone. Add a `tailscale` section to the config:
 
@@ -12,6 +12,7 @@ An Organism can join a [Tailscale](https://tailscale.com) tailnet as a tagged no
   "apiService": "organism-api", // optional: serve the API as svc:organism-api; needs api.listen
   "apiServiceTags": ["tag:organism-api"], // the API Service's tags; required with apiService
   "port": 41642,                // optional: tailscaled's UDP port; default 0, a random one
+  "appMachines": false,         // lead each Worker's service to that Worker alone; default false
 }
 ```
 
@@ -26,6 +27,15 @@ A Worker can choose its service's tags in place of the `serviceTags` with `organ
 Workers joined by service bindings deploy as one App, sharing its Instance, so its Tailscale Services all proxy to that one Instance and are kept, drained and deleted under the same rules. Every App, a single-Worker App included, gets a router, generated into its App Config as the `__organism-router` service (no `organism-router` script is deployed). It receives the App's public socket and routes by `Host`: an exact public hostname first, then a Worker's Tailscale Service label (its script name, if it has a service), and every other request to the default Worker, the primary Worker, whose script is the App's name and which keeps its Durable Objects. It also applies each Worker's Access gate, replacing any client-supplied `Cf-Access` identity, enforces `limits.maxRequestBodyBytes` (default and maximum 1 GiB) and returns a Worker's own WebSocket upgrades untouched. Without Tailscale the names only route, behind your own ingress, which must keep the client's Host. A script name with a service is unique across the Organism's App names and services, so organismd refuses (409) a Commit taking one another App holds. Cron Triggers are native scheduled bindings to each Worker, not a router fan-out. `organismctl status` prints a row for each service, and `organismctl app show` a block for each Worker. A service a Commit drops is deleted at the next pass, but only while organismd keeps running; one dropped across a restart stays defined until you delete it in the admin console.
 
 Set `apiService` to also serve the Organism API over the tailnet as the API Service, `svc:<apiService>`, at `https://<apiService>.<tailnet>.ts.net`. It has no default, and organismd refuses to start when it is set without `api.listen`, since the service proxies HTTPS 443 to that TCP API. Every request through it still needs an API token, so point Alchemy's `ORGANISM_URL` at the service URL and keep the token. organismd defines and advertises it the way it does an App's service, but serves it by proxying to `api.listen`, not to an Instance. It carries the `apiServiceTags`, which are required with `apiService` and never fall back to the `serviceTags`, so the tailnet's grants to the API stay separate from its grants to the Apps, and a comment naming the Organism's API, which marks it as organismd's; a service of that name organismd didn't define is a `conflict` and left alone. No App may take its name: creating one answers 409. `GET /status` reports it under `tailscale.apiService` (name, URL, state and error, the same states as an App's service), and `organismctl status` prints an `API Service:` line. organismd never deletes its definition; after unsetting `apiService`, delete `svc:<apiService>` in the admin console if you no longer want it.
+
+## Give each Worker an address of its own
+
+By default every service of an App leads to one port, where the router picks the Worker by `Host`, so a grant to one service reaches every Worker of the App. Set `tailscale.appMachines` to `true` and restart organismd to lead each service to a loopback listener of its own, bound to that one Worker ([ADR 0034](https://github.com/wyattjoh/organismd/blob/main/docs/adr/0034-app-machines.md)). A caller granted one Worker's service then reaches only that Worker, whatever `Host` it sends. The Worker's Access gate and `limits.maxRequestBodyBytes` apply there too. Public hostnames still go through the router. This does not separate the Workers of an App from each other: they still call each other and share its data ([ADR 0019](https://github.com/wyattjoh/organismd/blob/main/docs/adr/0019-app-workers-share-one-trust-boundary.md)).
+
+- **Each App changes at its next Commit.** A deploy that changes nothing sends no Commit, so change something in each App first, such as a var. An App has taken the setting up once its services lead to different ports, which its Registry record (`_organism/apps/<app>.json` in the bucket) shows as `addressBlocks`. Until then, through restarts and `organismctl app update` too, its services keep leading where they did. The same holds when you turn the setting off.
+- **Ports.** An App takes one more block of four ports from `portRange` for every two services, its address blocks. When none is left, the Commit is refused and the App keeps serving as it was. A Commit is also refused while Tailscale Serve is slow to leave the ports it needs (`Tailscale Serve still leads to port …`): deploy again once it has moved on. If that lasts, look at the tailnet node's state in `organismctl status`.
+- **Other processes on the host** can connect to these ports and choose the `Host` and identity headers, as on the public port. Fence the whole `portRange` from other local users.
+- **Before going back to an organismd without the setting**, turn it off and Commit every App, until no Registry record lists `addressBlocks`. An older organismd skips a Registry record that lists address blocks, so that App is neither served nor shown.
 
 ## Gate a Worker's tailnet ingress
 
