@@ -9,7 +9,7 @@ use super::{CommitOrigin, Deletion, Error, LoadedArtifacts, Supervisor, check_in
 use crate::registry::Record;
 use crate::state::Authority;
 use crate::supervisor::Backoff;
-use crate::supervisor::workerd_instance::WorkerdInstance;
+use crate::supervisor::workerd_instance::{InstancePorts, WorkerdInstance};
 
 impl Supervisor {
     pub(in crate::supervisor) async fn restore_workerd(
@@ -214,7 +214,10 @@ impl Supervisor {
             .await?;
         let instance = Arc::new(self.own_workerd(
             candidate.instance,
-            candidate.port,
+            InstancePorts {
+                public: candidate.port,
+                addresses: candidate.address_ports,
+            },
             candidate.ceiling_mb,
             candidate.sampled_as,
             restarts,
@@ -225,6 +228,7 @@ impl Supervisor {
         }
         let record = Record {
             port: candidate.port,
+            address_blocks: candidate.address_blocks,
             version: Some(candidate.version),
             sqlite_class_keys: candidate.sqlite_class_keys,
             ..fallback.clone()
@@ -241,7 +245,7 @@ impl Supervisor {
                     record.version.as_deref().expect("regenerated Version"),
                 );
             }
-            if record.version != fallback.version || record.port != fallback.port || record.sqlite_class_keys != fallback.sqlite_class_keys {
+            if record.version != fallback.version || record.port != fallback.port || record.address_blocks != fallback.address_blocks || record.sqlite_class_keys != fallback.sqlite_class_keys {
                 self.write_record_while(&record, &Authority::default(), fallback.clone(), async {
                     instance.exited().await;
                     Error::Conflict(format!("App {name}'s workerd candidate exited during restore"))
@@ -260,6 +264,7 @@ impl Supervisor {
             // acknowledged fields after this lock holder reaps the child.
             let entry = apps.get_mut(name).expect("Commit lock holds the App");
             entry.port = record.port;
+            entry.address_blocks.clone_from(&record.address_blocks);
             entry.version = record.version;
             entry.sqlite_class_keys = record.sqlite_class_keys;
             self.install_workerd(entry, &instance)
@@ -275,6 +280,12 @@ impl Supervisor {
             println!(
                 "organismd: App {name} restored on public port {}, since {} was taken",
                 record.port, fallback.port
+            );
+        }
+        if record.address_blocks != fallback.address_blocks {
+            println!(
+                "organismd: App {name} restored on address blocks {:?}, since one of {:?} was taken",
+                record.address_blocks, fallback.address_blocks
             );
         }
         self.publish_services();

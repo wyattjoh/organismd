@@ -39,6 +39,8 @@ pub(in crate::supervisor) enum CandidateClasses {
 pub(in crate::supervisor) struct WorkerdCandidate<'a> {
     pub(in crate::supervisor) instance: Instance,
     pub(in crate::supervisor) port: u16,
+    pub(in crate::supervisor) address_blocks: Vec<u16>,
+    pub(in crate::supervisor) address_ports: Vec<u16>,
     pub(in crate::supervisor) ceiling_mb: u64,
     pub(in crate::supervisor) version: String,
     /// What the Instance's CPU and memory samples are kept as.
@@ -47,6 +49,16 @@ pub(in crate::supervisor) struct WorkerdCandidate<'a> {
     pub(in crate::supervisor) sqlite_class_keys: BTreeSet<String>,
     // Held until the caller publishes the slot or kills and reaps the child.
     _reservation: PortReservation<'a>,
+}
+
+/// What [`Supervisor::reserve_workerd_slot`] reserved.
+struct ReservedSlot<'a> {
+    public: SocketAddr,
+    cluster: SocketAddr,
+    address_blocks: Vec<u16>,
+    key: String,
+    ceiling: u64,
+    reservation: PortReservation<'a>,
 }
 
 struct PortReservation<'a> {
@@ -61,6 +73,7 @@ impl Drop for PortReservation<'_> {
             && entry.created == self.created
         {
             entry.workerd_pending_port = None;
+            entry.workerd_pending_blocks.clear();
             entry.workerd_roll = None;
             self.supervisor.changed.notify_one();
         }
@@ -72,7 +85,8 @@ impl Supervisor {
         &self,
         record: &Record,
         same_block: bool,
-    ) -> Result<(SocketAddr, SocketAddr, String, u64, PortReservation<'_>), Error> {
+        addresses: usize,
+    ) -> Result<ReservedSlot<'_>, Error> {
         // A CREATE holds `app_settings` from slot selection until its Entry is
         // visible. Only the slot selection/reservation, not child I/O, needs
         // to wait on that lock; other allocations then see the pending slot.
@@ -95,6 +109,16 @@ impl Supervisor {
         let (public, cluster) = self
             .instance_ports(&apps, app, record.generation, placement)
             .map_err(|error| crate::supervisor::start_failed(app, error))?;
+        let address_blocks = self
+            .address_blocks(
+                &apps,
+                app,
+                record.generation,
+                public.port(),
+                addresses,
+                (&record.address_blocks, same_block),
+            )
+            .map_err(|error| crate::supervisor::start_failed(app, error))?;
         let budgeted: Vec<_> = crate::supervisor::live(&apps).collect();
         let ceiling =
             crate::supervisor::resources::ceiling_mb(&self.budget, &budgeted, &record.app)
@@ -105,20 +129,22 @@ impl Supervisor {
                 Some(token::hex(&token::random::<32>().map_err(Error::Internal)?));
         }
         entry.workerd_pending_port = Some(public.port());
-        Ok((
+        entry.workerd_pending_blocks.clone_from(&address_blocks);
+        Ok(ReservedSlot {
             public,
             cluster,
-            entry
+            address_blocks,
+            key: entry
                 .workerd_peer_key
                 .clone()
                 .expect("cluster key initialized"),
             ceiling,
-            PortReservation {
+            reservation: PortReservation {
                 supervisor: self,
                 app: app.clone(),
                 created: record.created,
             },
-        ))
+        })
     }
 
     /// Start an unpublished Instance from Artifacts already validated and loaded in Commit order.
@@ -165,7 +191,18 @@ impl Supervisor {
         }
         self.require_access_sandbox(deployed)?;
         let app = &record.app.name;
-        let router = worker_access::router_plan(app, deployed, self.max_request_body_bytes)?;
+        let mut router = worker_access::router_plan(app, deployed, self.max_request_body_bytes)?;
+        // Only a Commit takes the setting up or drops it: any other start
+        // brings back what the record says.
+        let own_listeners = match &classes {
+            CandidateClasses::Restore | CandidateClasses::SettingsRoll { .. } => {
+                !record.address_blocks.is_empty()
+            }
+            _ => self.app_machines,
+        };
+        if own_listeners {
+            router.addresses = deployed.addresses().collect();
+        }
         let scripts = workerd_worker_scripts(app, deployed)?;
         if scripts.len() != artifacts.len() {
             return Err(Error::Internal(anyhow!(
@@ -239,8 +276,19 @@ impl Supervisor {
         sqlite_class_keys.extend(class_plan.sqlite_keys().cloned());
 
         let generation = record.generation;
-        let (public, cluster, key, ceiling, reservation) =
-            self.reserve_workerd_slot(record, same_block).await?;
+        let ReservedSlot {
+            public,
+            cluster,
+            address_blocks,
+            key,
+            ceiling,
+            reservation,
+        } = self
+            .reserve_workerd_slot(record, same_block, router.addresses.len())
+            .await?;
+        let address_ports: Vec<u16> = crate::supervisor::address_ports(&address_blocks, generation)
+            .take(router.addresses.len())
+            .collect();
         // An earlier Instance of this generation could write anywhere in its
         // data directory, symlinks included, so organismd follows nothing it
         // left there.
@@ -379,7 +427,17 @@ impl Supervisor {
             .transpose()
             .map_err(Error::Internal)?;
         self.refuse_while_closing()?;
-        let sockets = InstanceSockets::bind_private(public, cluster).map_err(Error::Internal)?;
+        let sockets = InstanceSockets::bind_private(
+            public,
+            cluster,
+            (router.addresses.iter().zip(&address_ports))
+                .map(|(script, port)| {
+                    let socket = workerd::config::address_socket(script);
+                    (socket, SocketAddr::new(public.ip(), *port))
+                })
+                .collect(),
+        )
+        .map_err(Error::Internal)?;
         before_launch.await?;
         self.refuse_while_closing()?;
         let cgroup = self
@@ -442,6 +500,8 @@ impl Supervisor {
         Ok(WorkerdCandidate {
             instance,
             port: public.port(),
+            address_blocks,
+            address_ports,
             ceiling_mb: ceiling,
             sampled_as: source,
             version: encoded.version,

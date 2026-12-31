@@ -89,7 +89,7 @@ A `GET` or `HEAD` body that does not declare its length may hold at most 64 KiB.
 
 ## Ports
 
-Each app gets four loopback ports from `portRange`, 20000 to 29999 by default. That is room for 2,500 apps.<!-- agents --> If no block is free, creating an app fails with an error that names the range.<!-- /agents -->
+Each app gets four loopback ports from `portRange`, 20000 to 29999 by default. That is room for 2,500 apps. With `tailscale.appMachines` on, an app takes four more for every two workers with a service.<!-- agents --> If no block is free, creating an app fails with an error that names the range.<!-- /agents -->
 
 An app's HTTP port changes with each deploy. Tailscale and public hostnames follow it. If you run your own proxy, read the port after each deploy:
 

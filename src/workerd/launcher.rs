@@ -46,16 +46,29 @@ pub struct InstanceSockets {
     pub public: TcpListener,
     pub operator: UnixListener,
     pub cluster: SocketAddr,
+    /// The listener of each address that has its own, by socket name.
+    addresses: Vec<(String, TcpListener)>,
     operator_path: PathBuf,
     _operator_dir: Option<tempfile::TempDir>,
 }
 
 impl InstanceSockets {
-    /// Give the Instance an owned, short, private socket directory outside dataDir.
-    pub(crate) fn bind_private(public: SocketAddr, cluster: SocketAddr) -> anyhow::Result<Self> {
+    /// Give the Instance an owned, short, private socket directory outside dataDir,
+    /// and a listener on each of `addresses`.
+    pub(crate) fn bind_private(
+        public: SocketAddr,
+        cluster: SocketAddr,
+        addresses: Vec<(String, SocketAddr)>,
+    ) -> anyhow::Result<Self> {
         let directory = tempfile::Builder::new().prefix("organism-op-").tempdir()?;
         let mut sockets = Self::bind(public, directory.path(), "operator.sock", cluster)?;
         sockets._operator_dir = Some(directory);
+        for (name, address) in addresses {
+            let listener = TcpListener::bind(address)
+                .with_context(|| format!("bind address listener {address}"))?;
+            listener.set_nonblocking(true)?;
+            sockets.addresses.push((name, listener));
+        }
         Ok(sockets)
     }
 
@@ -93,6 +106,7 @@ impl InstanceSockets {
             public,
             operator,
             cluster,
+            addresses: Vec::new(),
             operator_path,
             _operator_dir: None,
         };
@@ -335,6 +349,11 @@ impl Instance {
         let cgroup_fd = spec.cgroup.as_ref().map(InstanceCgroup::process_fd);
         let public_fd = spec.sockets.public.as_raw_fd();
         let operator_fd = spec.sockets.operator.as_raw_fd();
+        let addresses = &spec.sockets.addresses;
+        let inherited: Vec<_> = [public_fd, operator_fd, control_fd]
+            .into_iter()
+            .chain(addresses.iter().map(|(_, listener)| listener.as_raw_fd()))
+            .collect();
         let mut command = Command::new(&spec.program);
         command
             .env_clear()
@@ -350,6 +369,10 @@ impl Instance {
                 "--socket-fd",
                 &format!("{}={operator_fd}", spec.socket_names.operator),
             ])
+            .args(addresses.iter().flat_map(|(name, listener)| {
+                let socket = format!("{name}={}", listener.as_raw_fd());
+                ["--socket-fd".to_owned(), socket]
+            }))
             .args(["--cluster-addr", &spec.sockets.cluster.to_string()])
             .args(["--control-fd", &control_fd.to_string()])
             .env("AWS_REGION", &spec.region)
@@ -362,12 +385,12 @@ impl Instance {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         // Workerd requires descriptors inherited without CLOEXEC. Tokio's
-        // pipes remain CLOEXEC; these three listeners and the control socket
+        // pipes remain CLOEXEC; these listeners and the control socket
         // are explicitly made inheritable immediately before exec.
         unsafe {
             use std::os::unix::process::CommandExt;
             command.as_std_mut().pre_exec(move || {
-                for fd in [public_fd, operator_fd, control_fd] {
+                for &fd in &inherited {
                     let flags = libc::fcntl(fd, libc::F_GETFD);
                     if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                         return Err(io::Error::last_os_error());
@@ -450,9 +473,12 @@ impl Instance {
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
             .context("workerd readiness deadline is too large")?;
-        while !self
-            .expected_sockets
-            .iter()
+        let addresses: Vec<String> = (self.sockets.iter())
+            .flat_map(|sockets| &sockets.addresses)
+            .map(|(name, _)| name.clone())
+            .collect();
+        while !(self.expected_sockets.iter())
+            .chain(&addresses)
             .all(|name| self.events.iter().any(|event| &event.name == name))
         {
             if let Some(status) = self.child.try_wait()? {
