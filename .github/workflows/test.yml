@@ -13,43 +13,62 @@ on:
 permissions:
   contents: read
 
+# Each push to main has a group of its own: a later push that only changes
+# documentation skips the tests, so it must not cancel the run that has them.
 concurrency:
-  group: test-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: test-${{ github.event_name }}-${{ github.event.pull_request.number || github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # Runs on every push, and on a pull request that changes an input, including a
-  # Nix-only one. Do not enter devenv: this
+  # Decides from the changed files which of the jobs below start; see
+  # changed-scope.sh. ci-complete fails if this job does.
+  scope:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ORGANISM_SHARDS_PER_KIND: "6"
+    outputs:
+      shards: ${{ steps.scope.outputs.shards }}
+      nix_package: ${{ steps.scope.outputs.nix_package }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The scope diffs the change against its base, so it needs history.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scope
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -eo pipefail
+          decision=$(mktemp)
+          bash .forgejo/scripts/changed-scope.sh jobs > "$decision"
+          cat "$decision"
+          cat "$decision" >> "$GITHUB_OUTPUT"
+      # website.yml's version. The scan needs nothing else, so it runs on every change.
+      - run: npm install --global bun@1.4.4
+      - name: Scan for real host names
+        run: bun test packages/alchemy/test/unit/tree.test.ts
+
+  # Runs when a pull request changes an input, including a Nix-only one, and on
+  # any push that changes more than documentation. Do not enter devenv: this
   # distribution lane has only the flake's public locked nixpkgs input. It runs
   # without the Nix build sandbox, so it is not native sandbox evidence; see
   # docs/nix.md.
   nix-package:
-    if: github.server_url == 'https://github.com'
+    needs: scope
+    if: needs.scope.outputs.nix_package != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
-          # The scope diffs the pull request against its base, so it needs history.
-          fetch-depth: 0
           persist-credentials: false
-
-      # A pull request that changes no input of the distribution checks skips the
-      # steps below, and the job still succeeds. See changed-scope.sh.
-      - name: Scope
-        id: scope
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -eo pipefail
-          decision=$(mktemp)
-          bash .forgejo/scripts/changed-scope.sh nix-package > "$decision"
-          cat "$decision"
-          cat "$decision" >> "$GITHUB_OUTPUT"
 
       # The cache restores into /nix, so the runner's user must own it first.
       - name: Make /nix
-        if: ${{ steps.scope.outputs.run != 'false' }}
         run: |
           sudo mkdir -p /nix
           sudo chown "$(id -u):$(id -g)" /nix
@@ -58,7 +77,6 @@ jobs:
       # what picks them, with no fallback, so it cannot grow across changes.
       - uses: actions/cache/restore@v6
         id: store
-        if: ${{ steps.scope.outputs.run != 'false' }}
         with:
           path: |
             /nix
@@ -68,7 +86,6 @@ jobs:
           key: nix-package-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'Cargo.lock', 'nix/**', 'src/workerd-version') }}
 
       - name: Install Nix
-        if: ${{ steps.scope.outputs.run != 'false' }}
         run: |
           set -euo pipefail
           if [ ! -x "$HOME/.nix-profile/bin/nix" ]; then
@@ -76,7 +93,6 @@ jobs:
           fi
           echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
       - name: Check clean distribution source
-        if: ${{ steps.scope.outputs.run != 'false' }}
         env:
           NIX_CONFIG: |
             experimental-features = nix-command flakes
@@ -92,7 +108,7 @@ jobs:
           timeout 80m nix flake check "path:$source" --system x86_64-linux --print-build-logs
 
       - name: Save Nix store
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.scope.outputs.run != 'false' && steps.store.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.store.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6
         with:
           path: |
@@ -103,15 +119,16 @@ jobs:
           key: ${{ steps.store.outputs.cache-primary-key }}
 
   # Twice Forgejo's shards, from the same lists: .forgejo/scripts/test-shard.sh
-  # assigns the test files and changed-scope.sh narrows a pull request's run.
+  # assigns the test files and changed-scope.sh narrows the run.
   test:
-    if: github.server_url == 'https://github.com'
+    needs: scope
+    if: needs.scope.outputs.shards != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        shard: [rust-1, rust-2, rust-3, rust-4, rust-5, rust-6, stacks-1, stacks-2, stacks-3, stacks-4, stacks-5, stacks-6]
+        shard: ${{ fromJSON(needs.scope.outputs.shards) }}
     env:
       ORGANISM_SHARDS_PER_KIND: "6"
       # The repository's caches share 10 GB, so shards that compile the same
@@ -129,10 +146,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # What this shard runs; the scope job already decided that it does.
       - name: Scope
         id: scope
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -eo pipefail
           decision=$(mktemp)
@@ -144,20 +162,17 @@ jobs:
       # Deleting takes minutes, so it runs on beside the steps that follow;
       # nothing they use is deleted.
       - name: Free disk space
-        if: ${{ steps.scope.outputs.run != 'false' }}
         run: |
           df -h /
           nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
 
       # devenv-agents is public, so no token is passed.
       - uses: ./.forgejo/actions/devenv
-        if: ${{ steps.scope.outputs.run != 'false' }}
 
       # devenv points CARGO_HOME and BUN_INSTALL into .devenv/state. Only main
       # saves caches, so pull requests do not evict them.
       - uses: actions/cache/restore@v6
         id: cargo
-        if: ${{ steps.scope.outputs.run != 'false' }}
         with:
           path: |
             .devenv/state/cargo/registry
@@ -169,7 +184,6 @@ jobs:
 
       - uses: actions/cache/restore@v6
         id: bun
-        if: ${{ steps.scope.outputs.run != 'false' }}
         with:
           path: .devenv/state/bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
@@ -178,7 +192,6 @@ jobs:
       # Hosted kernels are below Landlock ABI 9 (Linux 7.1), so the daemons run
       # with sandbox.mode none and the sandbox tests skip.
       - name: Report the Landlock ABI
-        if: ${{ steps.scope.outputs.run != 'false' }}
         run: |
           uname -r
           # landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)
@@ -189,7 +202,6 @@ jobs:
             print STDOUT "Landlock: $line\n";'
 
       - name: Test ${{ matrix.shard }}
-        if: ${{ steps.scope.outputs.run != 'false' }}
         env:
           # A budget the daemon divides between Apps, not an allocation, so it
           # may exceed the runner's memory; see integration-tests.md.
@@ -209,8 +221,9 @@ jobs:
           trap 'df -h /; timeout 2m devenv down || echo "SeaweedFS cleanup failed" >&2' EXIT
           devenv shell -- bash .forgejo/scripts/test-shard.sh ${{ matrix.shard }}
 
+      # A narrowed run compiles too little to save for the others.
       - name: Save Cargo cache
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && contains(fromJSON('["rust-1", "rust-3", "stacks-1"]'), matrix.shard) && steps.scope.outputs.run != 'false' && steps.cargo.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && contains(fromJSON('["rust-1", "rust-3", "stacks-1"]'), matrix.shard) && steps.scope.outputs.narrowed != 'true' && steps.cargo.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6
         with:
           path: |
@@ -220,14 +233,14 @@ jobs:
           key: ${{ steps.cargo.outputs.cache-primary-key }}
 
       - name: Save Bun cache
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.shard == 'stacks-1' && steps.scope.outputs.run != 'false' && steps.bun.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.shard == 'stacks-1' && steps.bun.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6
         with:
           path: .devenv/state/bun/install/cache
           key: ${{ steps.bun.outputs.cache-primary-key }}
 
       - name: Save Nix store
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.shard == 'stacks-1' && env.NIX_STORE_CACHE_HIT != 'true' && steps.scope.outputs.run != 'false' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.shard == 'stacks-1' && env.NIX_STORE_CACHE_HIT != 'true' }}
         uses: actions/cache/save@v6
         with:
           path: |
@@ -238,17 +251,20 @@ jobs:
           key: ${{ env.NIX_STORE_CACHE_KEY }}
 
   # One stable check for branch protection. It runs even when a job it needs
-  # failed, since GitHub counts a skipped required check as passing.
+  # failed, since GitHub counts a skipped required check as passing. The scope
+  # job must succeed; the others may be skipped, which only it decides.
   ci-complete:
     if: always() && github.server_url == 'https://github.com'
-    needs: [test, nix-package]
+    needs: [scope, test, nix-package]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every job
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          SCOPE: ${{ needs.scope.result }}
+          RESULTS: ${{ needs.test.result }} ${{ needs.nix-package.result }}
         run: |
-          echo "results: $RESULTS"
+          echo "scope: $SCOPE; test and nix-package: $RESULTS"
+          test "$SCOPE" = success
           for result in $RESULTS; do
-            test "$result" = success
+            test "$result" = success || test "$result" = skipped
           done

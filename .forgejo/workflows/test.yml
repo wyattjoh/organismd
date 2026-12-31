@@ -7,13 +7,15 @@ on:
   workflow_dispatch:
 
 # Forgejo reports a pull_request run's github.ref as its base branch, so key PRs by number.
+# Each push to main has a group of its own: a later push that only changes
+# documentation skips the tests, so it must not cancel the run that has them.
 concurrency:
-  group: test-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: test-${{ github.event_name }}-${{ github.event.pull_request.number || github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # Runs on every push, and on a pull request that changes an input, including a
-  # Nix-only one. Do not enter devenv: this
+  # Runs when a pull request changes an input, including a Nix-only one, and on
+  # any push that changes more than documentation. Do not enter devenv: this
   # distribution lane has only the flake's public locked nixpkgs input.
   # Isolation is the existing rootless Podman job container, NOT a Nix build
   # sandbox. Strict native sandboxed acceptance is separate; see docs/nix.md.
@@ -31,7 +33,7 @@ jobs:
       - name: Scope
         id: scope
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -eo pipefail
           decision=$(mktemp)
@@ -86,15 +88,15 @@ jobs:
           fetch-depth: 0
 
       # Decides from the changed files whether this shard runs and what it
-      # runs; a pull request that changes nothing it needs skips the rest of
-      # the job. Pushes always run everything. See changed-scope.sh. The
+      # runs; a change to nothing it needs skips the rest of
+      # the job, as does a push that only changes documentation. See changed-scope.sh. The
       # decision goes to a file first, so a crashing script fails this step
       # instead of leaving the outputs empty; later steps run unless run is
       # exactly false, so a missing output still runs the full shard.
       - name: Scope
         id: scope
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -eo pipefail
           decision=$(mktemp)
@@ -182,9 +184,23 @@ jobs:
             ~/.cache/nix
           key: ${{ env.NIX_STORE_CACHE_KEY }}
 
+  # Documentation skips every shard, so this scan has a job of its own.
+  tree:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      # website.yml's version. The scan needs nothing else, so it runs on every change.
+      - run: npm install --global bun@1.4.4
+      - name: Scan for real host names
+        run: bun test packages/alchemy/test/unit/tree.test.ts
+
   # One stable check only passes when every shard and distribution check passes.
   ci-complete:
-    needs: [test, nix-package]
+    needs: [test, nix-package, tree]
     runs-on: ubuntu-latest
     steps:
       - run: echo "all required CI jobs passed"
