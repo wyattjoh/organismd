@@ -337,10 +337,8 @@ impl Instance {
         command
             .env_clear()
             .args(["serve", "--binary", "-", "--experimental"])
-            // Each thread would have its own copy of a Worker's globals, the
-            // cache of workerd's KV Worker included, and so miss the writes of
-            // the others. Releases that read layout 1 have one thread and
-            // refuse the flag.
+            // ADR 0034. Releases that read layout 1, which only tests run, have
+            // one thread and refuse the flag.
             .args((crate::workerd::layout() > 1).then_some("--multithreaded=off"))
             .args([
                 "--socket-fd",

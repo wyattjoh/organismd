@@ -39,7 +39,7 @@ in
 }
 ```
 
-`organismctl.workerd` is the runtime derivation. The workerd package version is pinned once in `src/workerd-version`; Nix packaging and organismd's startup check both read it. Since workerd's binary reports its release date (`2026-12-01`) rather than its npm semver (`1.20261201.1`), the check compares that date derived from the pin. Both flake and devenv reuse `nix/workerd.nix`, which packages Cloudflare's hash-pinned per-platform npm binary and applies autoPatchelf on Linux. The workerd package is available as `.#workerd`, and the NixOS service puts it on PATH.
+`organismctl.workerd` is the runtime derivation. The workerd package version is pinned once in `src/workerd-version`; Nix packaging and organismd's startup check both read it. Since workerd's binary reports its release date (`2026-12-29`) rather than its npm semver (`1.20261229.1`), the check compares that date derived from the pin. Both flake and devenv reuse `nix/workerd.nix`, which packages Cloudflare's hash-pinned per-platform npm binary and applies autoPatchelf on Linux. The workerd package is available as `.#workerd`, and the NixOS service puts it on PATH.
 
 For an interactive shell, make both packages available:
 

@@ -1,5 +1,5 @@
-//! `organismctl layout back` takes what the next workerd release wrote back to
-//! layout 1, and the pinned release then serves it.
+//! `organismctl layout back` takes what the pinned workerd release wrote back to
+//! layout 1, and the previous release then serves it.
 
 mod harness;
 
@@ -85,12 +85,12 @@ fn every_kind_of_storage_survives_the_way_back_with_shared_and_prefix_credential
     };
     let survives = |config: &dyn Fn(Workerd) -> DaemonConfig| {
         let bucket = harness.bucket();
-        let daemon = harness.daemon_with(&bucket, config(Workerd::Next));
+        let daemon = harness.daemon_with(&bucket, config(Workerd::Pinned));
         daemon.create_app("shop");
         daemon.commit_artifact("shop", every_kind());
         let address = serving(&daemon, "shop");
         let (before, coming) = leave_every_kind(&bucket, daemon, &address);
-        let run = harness.way_back(&bucket, &config(Workerd::Next), &["--all"]);
+        let run = harness.way_back(&bucket, &config(Workerd::Pinned), &["--all"]);
         let (code, output) = run.wait(TIMEOUT);
         assert_eq!(code, 0, "{output}");
         assert!(
@@ -100,7 +100,7 @@ fn every_kind_of_storage_survives_the_way_back_with_shared_and_prefix_credential
         assert_back(&bucket, "shop");
 
         let started = now_ms();
-        let daemon = harness.daemon_with(&bucket, config(Workerd::Pinned));
+        let daemon = harness.daemon_with(&bucket, config(Workerd::Previous));
         let address = serving(&daemon, "shop");
         find_every_kind(&bucket, &address, started, &before, &coming);
     };
@@ -123,7 +123,7 @@ fn cut_way_back(harness: &Harness, bucket: &TestBucket, app: &Stored, at: usize,
     proxy.cut_writes(&SHOP_WRITES, at, cut);
     let config = DaemonConfig {
         endpoint: Some(proxy.endpoint.clone()),
-        ..brief(Workerd::Next)
+        ..brief(Workerd::Pinned)
     };
     let mut run = harness.way_back(bucket, &config, &["--app", "shop"]);
     let deadline = Instant::now() + TIMEOUT;
@@ -224,7 +224,7 @@ fn a_run_cut_at_any_write_either_way_is_taken_back_by_the_next() {
     let converting = |bucket: &TestBucket, app: &Stored, port_range, at, cut| {
         let config = DaemonConfig {
             port_range: Some(port_range),
-            ..brief(Workerd::Next)
+            ..brief(Workerd::Pinned)
         };
         let finished = cut_conversion(&harness, bucket, app, config, at, cut);
         finished.map(|mut daemon| daemon.stop()).is_none()
@@ -234,7 +234,7 @@ fn a_run_cut_at_any_write_either_way_is_taken_back_by_the_next() {
     };
     thread::scope(|scope| {
         scope.spawn(|| {
-            let prepare = |ports| small_app(&harness, Workerd::Next, ports);
+            let prepare = |ports| small_app(&harness, Workerd::Pinned, ports);
             let cuts = try_cuts(&harness, ports, prepare, taking_back);
             // Both ways to cut the marker, two alarm entries, two writes for
             // each of three objects, the index's leader.json and the rest of
@@ -242,14 +242,14 @@ fn a_run_cut_at_any_write_either_way_is_taken_back_by_the_next() {
             assert!(cuts >= 24, "only {cuts} cuts of the way back");
         });
         scope.spawn(|| {
-            let prepare = |ports| small_app(&harness, Workerd::Pinned, ports);
+            let prepare = |ports| small_app(&harness, Workerd::Previous, ports);
             let ports = ports + 4 * CUT_LANES;
             let cuts = try_cuts(&harness, ports, prepare, converting);
             assert!(cuts >= 20, "only {cuts} cuts of the conversion");
         });
         scope.spawn(|| {
             let prepare = |ports| {
-                let app = small_app(&harness, Workerd::Pinned, ports);
+                let app = small_app(&harness, Workerd::Previous, ports);
                 let bucket = harness.bucket();
                 assert!(converting(&bucket, &app, ports, 5, Cut::BeforeStore));
                 let marker = json!({ "number": 1, "convertingTo": 2 });
@@ -266,9 +266,9 @@ fn a_run_cut_at_any_write_either_way_is_taken_back_by_the_next() {
 fn one_that_cannot_go_back_holds_up_no_other(harness: &Harness) {
     let bucket = harness.bucket();
     let names = ["dying", "gone", "good", "held", "newer", "odd"];
-    counted(harness, &bucket, Workerd::Next, &names);
+    counted(harness, &bucket, Workerd::Pinned, &names);
 
-    let mut daemon = harness.daemon_with(&bucket, next());
+    let mut daemon = harness.daemon(&bucket);
     let (code, output) = way_back(harness, &bucket, &["--all"]);
     assert_eq!(code, 1, "{output}");
     assert!(output.contains("leased by another organismd"), "{output}");
@@ -330,7 +330,7 @@ fn one_that_cannot_go_back_holds_up_no_other(harness: &Harness) {
 
     let (code, output) = way_back(harness, &bucket, &["--app", "good"]);
     assert_eq!((code, line(&output, "good")), (0, "already in layout 1"));
-    let daemon = harness.daemon(&bucket);
+    let daemon = harness.daemon_with(&bucket, previous());
     let address = serving(&daemon, "good");
     assert_eq!(http_get(&address, "/?name=a"), (200, "3".into()));
 }
@@ -355,7 +355,7 @@ fn there_and_back_twice(harness: &Harness) {
     };
     let mut texts = Vec::new();
     for step in 0..5 {
-        let workerd = [Workerd::Pinned, Workerd::Next][step % 2];
+        let workerd = [Workerd::Previous, Workerd::Pinned][step % 2];
         let mut daemon = harness.daemon_with(&bucket, config(workerd));
         if step == 0 {
             daemon.create_app("shop");
@@ -377,7 +377,7 @@ fn there_and_back_twice(harness: &Harness) {
         ask(&address, &format!("/arm?room={text}&at={due}"));
         texts.push(text);
         daemon.stop();
-        if workerd == Workerd::Next {
+        if workerd == Workerd::Pinned {
             take_back(harness, &bucket, "shop");
         }
     }
@@ -386,7 +386,7 @@ fn there_and_back_twice(harness: &Harness) {
 fn alarms_set_before_a_crash_go_back(harness: &Harness) {
     const ROOMS: usize = 24;
     let bucket = harness.bucket();
-    let mut daemon = harness.daemon_with(&bucket, brief(Workerd::Next));
+    let mut daemon = harness.daemon_with(&bucket, brief(Workerd::Pinned));
     daemon.create_app("shop");
     daemon.commit_artifact("shop", rooms());
     let address = serving(&daemon, "shop");
@@ -424,7 +424,7 @@ fn alarms_set_before_a_crash_go_back(harness: &Harness) {
         .and_then(|rest| rest.split(' ').next()?.parse().ok())
         .expect("how many alarms");
     assert!((armed.clone().count()..=ROOMS).contains(&count), "{output}");
-    let _daemon = harness.daemon(&bucket);
+    let _daemon = harness.daemon_with(&bucket, previous());
     for room in armed {
         let at = wait_seen(&bucket, &format!("alarm/r{room}"), TIMEOUT);
         assert!(at >= due, "r{room} {} ms early", due - at);
@@ -439,11 +439,11 @@ fn alarms_set_before_a_crash_go_back(harness: &Harness) {
 fn a_marker_that_is_refused_changes_nothing_and_one_that_lands_unheard_counts() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    counted(&harness, &bucket, Workerd::Next, &["blog", "shop"]);
+    counted(&harness, &bucket, Workerd::Pinned, &["blog", "shop"]);
     let proxy = harness.proxy();
     let config = DaemonConfig {
         endpoint: Some(proxy.endpoint.clone()),
-        ..brief(Workerd::Next)
+        ..brief(Workerd::Pinned)
     };
     let args = ["--app", "shop"];
 
@@ -486,7 +486,7 @@ fn a_marker_that_is_refused_changes_nothing_and_one_that_lands_unheard_counts() 
     let (code, output) = run.wait(TIMEOUT);
     assert_eq!(code, 0, "{output}");
 
-    let daemon = harness.daemon(&bucket);
+    let daemon = harness.daemon_with(&bucket, previous());
     for name in ["blog", "shop"] {
         let address = serving(&daemon, name);
         assert_eq!(http_get(&address, "/?name=a"), (200, "3".into()));
@@ -498,12 +498,17 @@ fn a_run_told_to_stop_or_without_its_lease_leaves_the_rest_to_the_next() {
     const OTHER: &str = r#"{"holder":"another","expiresAt":0}"#;
     let harness = Harness::start();
     let bucket = harness.bucket();
-    counted(&harness, &bucket, Workerd::Next, &["blog", "news", "shop"]);
+    counted(
+        &harness,
+        &bucket,
+        Workerd::Pinned,
+        &["blog", "news", "shop"],
+    );
     let marker = json!({ "number": 2, "convertingTo": 1 });
     let proxy = harness.proxy();
     let config = DaemonConfig {
         endpoint: Some(proxy.endpoint.clone()),
-        ..brief(Workerd::Next)
+        ..brief(Workerd::Pinned)
     };
     // Holds the answer to the first write below `name`.
     let held = |name: &str, args: &[&str]| {
@@ -563,7 +568,7 @@ fn a_run_told_to_stop_or_without_its_lease_leaves_the_rest_to_the_next() {
     proxy.drop_held_response();
     take_back(&harness, &bucket, "shop");
 
-    let daemon = harness.daemon(&bucket);
+    let daemon = harness.daemon_with(&bucket, previous());
     for name in ["blog", "news", "shop"] {
         let address = serving(&daemon, name);
         assert_eq!(http_get(&address, "/?name=a"), (200, "3".into()));

@@ -46,7 +46,7 @@ A daemon that finds the lease held exits with an error. It does not wait as a st
 
 The daemon takes the lease, then starts each app from its last recorded commit, one at a time.<!-- agents --> An app that is slow to start delays those after it, for up to `rollTimeoutSeconds` each. You cannot deploy until all have been tried. If an app's record cannot be read, the daemon logs the problem and still starts the other apps.<!-- /agents -->
 
-After a clean stop, a new daemon can start at once. After a crash or a power loss, it must wait for the lease to expire.
+After a clean stop, a new daemon can start at once. After a crash, a power loss or a stop during an unfinished [data conversion](/docs/maintenance#upgrade-the-daemon), it must wait for the lease to expire.
 
 ## Move to a replacement host
 

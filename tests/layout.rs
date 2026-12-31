@@ -7,9 +7,7 @@ use std::collections::BTreeMap;
 
 use age::secrecy::ExposeSecret as _;
 use harness::layouts::{app, record, serving};
-use harness::{
-    Daemon, DaemonConfig, Harness, TestBucket, Workerd, counter, greeter, http_get, only_worker,
-};
+use harness::{Daemon, DaemonConfig, Harness, TestBucket, counter, greeter, http_get, only_worker};
 use serde_json::{Value, json};
 
 const RECORD: &str = "_organism/apps/shop.json";
@@ -93,16 +91,12 @@ fn an_app_in_an_unknown_layout_is_refused_and_left_untouched() {
         http_get(&serving(&daemon, "shop"), "/?name=a"),
         (200, "1".into())
     );
-    assert!(
-        record(&bucket, "shop").get("layout").is_none(),
-        "{}",
-        record(&bucket, "shop")
-    );
+    assert_eq!(record(&bucket, "shop")["layout"], json!({ "number": 2 }));
     daemon.stop();
 
     for (layout, expected) in [
-        (json!({ "number": 2 }), "does not know"),
-        (json!({ "number": 1, "convertingTo": 1 }), "was cut short"),
+        (json!({ "number": 3 }), "does not know"),
+        (json!({ "number": 2, "convertingTo": 1 }), "was cut short"),
     ] {
         edit_record(&bucket, |record| {
             record.insert("layout".into(), layout);
@@ -151,7 +145,7 @@ fn an_app_in_an_unknown_layout_is_refused_and_left_untouched() {
     }
 
     edit_record(&bucket, |record| {
-        record.remove("layout");
+        record.insert("layout".into(), json!({ "number": 2 }));
     });
     let daemon = harness.daemon_with(&bucket, config(&identity));
     assert_eq!(
@@ -160,11 +154,7 @@ fn an_app_in_an_unknown_layout_is_refused_and_left_untouched() {
     );
     let (status, response) = daemon.request("PATCH", "/apps/shop", Some(json!({ "owner": null })));
     assert!(status < 300, "{response}\n{}", daemon.logs());
-    assert!(
-        record(&bucket, "shop").get("layout").is_none(),
-        "{}",
-        record(&bucket, "shop")
-    );
+    assert_eq!(record(&bucket, "shop")["layout"], json!({ "number": 2 }));
 }
 
 #[test]
@@ -180,7 +170,7 @@ fn a_tombstone_in_an_unknown_layout_deletes_nothing() {
     daemon.stop();
     bucket.put("shop/operator-data.txt", "App data");
     edit_record(&bucket, |record| {
-        record.insert("layout".into(), json!({ "number": 2 }));
+        record.insert("layout".into(), json!({ "number": 3 }));
         record.insert("deleting".into(), true.into());
     });
     let before = stored(&bucket);
@@ -207,16 +197,12 @@ fn a_tombstone_in_an_unknown_layout_deletes_nothing() {
     });
     let daemon = harness.daemon_with(&bucket, config(&identity));
     daemon.create_app("shop");
-    assert!(
-        record(&bucket, "shop").get("layout").is_none(),
-        "{}",
-        record(&bucket, "shop")
-    );
+    assert_eq!(record(&bucket, "shop")["layout"], json!({ "number": 2 }));
     assert!(app(&daemon, "shop")["startError"].is_null());
 }
 
 #[test]
-fn a_newer_workerd_serves_a_fresh_app_and_refuses_one_on_its_way_back() {
+fn a_fresh_app_is_served_beside_one_cut_short_on_its_way_back() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let identity = identity();
@@ -234,11 +220,7 @@ fn a_newer_workerd_serves_a_fresh_app_and_refuses_one_on_its_way_back() {
     });
     let before = stored(&bucket);
 
-    let next = DaemonConfig {
-        workerd: Workerd::Next,
-        ..config(&identity)
-    };
-    let mut daemon = harness.daemon_with(&bucket, next);
+    let mut daemon = harness.daemon_with(&bucket, config(&identity));
     daemon.create_app("blog");
     daemon.commit_artifact("blog", counter());
     let address = serving(&daemon, "blog");

@@ -180,9 +180,10 @@ pub fn rooms() -> Value {
     artifact
 }
 
-pub fn next() -> DaemonConfig {
+/// organismd as it was before the pinned release needed layout 2.
+pub fn previous() -> DaemonConfig {
     DaemonConfig {
-        workerd: Workerd::Next,
+        workerd: Workerd::Previous,
         ..DaemonConfig::default()
     }
 }
@@ -611,7 +612,7 @@ pub fn every_object(bucket: &TestBucket) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-/// Puts `app` in `bucket` and starts the next release on it, cut off from the
+/// Puts `app` in `bucket` and starts the pinned release on it, cut off from the
 /// store at its `at`-th write to shop and killed there. Returns organismd
 /// running when the conversion finished with fewer writes; else its lease has
 /// run out.
@@ -629,7 +630,7 @@ pub fn cut_conversion(
     let proxy = harness.proxy();
     proxy.cut_writes(&SHOP_WRITES, at, cut);
     let config = DaemonConfig {
-        workerd: Workerd::Next,
+        workerd: Workerd::Pinned,
         endpoint: Some(proxy.endpoint.clone()),
         lease_ttl_seconds: Some(LEASE_TTL.as_secs()),
         ..config

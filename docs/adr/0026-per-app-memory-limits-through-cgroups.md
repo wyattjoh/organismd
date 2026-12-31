@@ -4,7 +4,7 @@ status: accepted
 
 # Per-App memory limits through cgroups
 
-Open-source workerd enforces no CPU, heap or request-body limit: every isolate gets a null limit enforcer, and nothing in it reports memory pressure or sheds load ([ADR 0023](0023-stock-workerd-in-cluster-mode.md)). celld's `CELLD_MAX_RSS_MB` and its shedding, which [ADR 0002](0002-one-app-one-fleet-one-prefix.md)'s split of the host budget relied on, have no counterpart. So organismd caps each App from outside the process.
+Open-source workerd enforces no CPU or request-body limit, and nothing in it reports memory pressure or sheds load ([ADR 0023](0023-stock-workerd-in-cluster-mode.md)). Since 1.20261229.1 it can limit each isolate's heap, which is off by default and which organismd leaves off. celld's `CELLD_MAX_RSS_MB` and its shedding, which [ADR 0002](0002-one-app-one-fleet-one-prefix.md)'s split of the host budget relied on, have no counterpart. So organismd caps each App from outside the process.
 
 ## Decision
 

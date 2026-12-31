@@ -474,7 +474,7 @@ mod tests {
             .unwrap();
         let record: Record = serde_json::from_value(json!({
             "app": {"name": "shop"}, "runtime": "workerd", "created": 1,
-            "generation": 0, "port": port,
+            "generation": 0, "port": port, "layout": {"number": crate::workerd::layout()},
         }))
         .unwrap();
         let artifact = |code: &str, bindings| -> Artifact {

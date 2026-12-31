@@ -312,7 +312,9 @@ manual DELETE, recursive Prefix removal, or batch delete as a fallback.
 
 ## Disposable fixtures
 
-With `capnp`, pinned celld v0.6.3, workerd 1.20261201.1 and SeaweedFS on `PATH`, run:
+The tool writes stored data in layout 1, which organismd converts when it first starts the App. These fixtures read it back with the last workerd that reads layout 1.
+
+With `capnp`, pinned celld v0.6.3 and SeaweedFS on `PATH`, and `ORGANISM_MIGRATE_TEST_WORKERD` naming workerd 1.20261201.1 (`$ORGANISM_TEST_PREVIOUS_WORKERD/workerd` in the devenv shell), run:
 
 ```sh
 cargo test --locked --manifest-path tools/organism-migrate/Cargo.toml --test export -- --ignored --test-threads=1

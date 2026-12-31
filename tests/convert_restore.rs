@@ -70,7 +70,7 @@ export default {
 fn through(proxy: &Proxy) -> DaemonConfig {
     DaemonConfig {
         endpoint: Some(proxy.endpoint.clone()),
-        ..next()
+        ..DaemonConfig::default()
     }
 }
 
@@ -106,7 +106,7 @@ fn retired(bucket: &TestBucket) -> BTreeMap<String, (Vec<u8>, String)> {
 fn an_app_is_converted_once_and_serves_what_it_stored() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let mut daemon = harness.daemon(&bucket);
+    let mut daemon = harness.daemon_with(&bucket, previous());
     daemon.create_app("shop");
     daemon.commit_artifact("shop", worker());
     let address = serving(&daemon, "shop");
@@ -117,7 +117,7 @@ fn an_app_is_converted_once_and_serves_what_it_stored() {
     assert!(record(&bucket, "shop").get("layout").is_none());
     assert!(!bucket.keys("shop/v1/alarms").is_empty());
 
-    let mut daemon = harness.daemon_with(&bucket, next());
+    let mut daemon = harness.daemon(&bucket);
     let address = serving(&daemon, "shop");
     assert_eq!(record(&bucket, "shop")["layout"], json!({ "number": 2 }));
     assert!(app(&daemon, "shop")["startError"].is_null());
@@ -139,7 +139,7 @@ fn an_app_is_converted_once_and_serves_what_it_stored() {
     assert_eq!(lease_end(&bucket), 0, "{}", daemon.logs());
 
     let (objects, stored) = (retired(&bucket), bucket.versions(RECORD_DIR));
-    let mut daemon = harness.daemon_with(&bucket, next());
+    let mut daemon = harness.daemon(&bucket);
     let address = serving(&daemon, "shop");
     assert_eq!(http_get(&address, "/count"), (200, "3".into()));
     assert_eq!(http_get(&address, "/fired"), (200, "1".into()));
@@ -156,7 +156,7 @@ const RECORD_DIR: &str = "_organism/apps";
 fn a_deleted_apps_record_has_no_layout_and_the_next_app_of_its_name_gets_one() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = harness.daemon_with(&bucket, next());
+    let daemon = harness.daemon(&bucket);
     daemon.create_app("shop");
     assert_eq!(record(&bucket, "shop")["layout"], json!({ "number": 2 }));
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
@@ -172,7 +172,7 @@ fn a_deleted_apps_record_has_no_layout_and_the_next_app_of_its_name_gets_one() {
 fn a_stop_during_a_conversion_is_prompt_and_the_next_start_finishes_it() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    counted(&harness, &bucket, Workerd::Pinned, &["shop", "blog"]);
+    counted(&harness, &bucket, Workerd::Previous, &["shop", "blog"]);
     let mut own = bucket.keys("shop/v1/do").into_iter();
     let own = (own.find(|key| key.ends_with("/own.json"))).expect("an own.json");
 
@@ -235,7 +235,7 @@ fn a_stop_during_a_conversion_is_prompt_and_the_next_start_finishes_it() {
     });
     assert_eq!(http_get(&address, "/?name=a"), (200, "4".into()));
     daemon.stop();
-    let daemon = harness.daemon_with(&bucket, next());
+    let daemon = harness.daemon(&bucket);
     let address = serving(&daemon, "shop");
     assert_eq!(http_get(&address, "/?name=a"), (200, "5".into()));
 }
@@ -244,7 +244,7 @@ fn a_stop_during_a_conversion_is_prompt_and_the_next_start_finishes_it() {
 fn a_stop_with_an_old_alarm_entry_still_being_deleted_lets_the_lease_run_out() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let mut daemon = harness.daemon(&bucket);
+    let mut daemon = harness.daemon_with(&bucket, previous());
     daemon.create_app("shop");
     daemon.commit_artifact("shop", worker());
     let address = serving(&daemon, "shop");
@@ -274,9 +274,9 @@ fn a_stop_with_an_old_alarm_entry_still_being_deleted_lets_the_lease_run_out() {
 fn an_app_refused_before_any_write_does_not_keep_the_lease() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    counted(&harness, &bucket, Workerd::Pinned, &["shop"]);
+    counted(&harness, &bucket, Workerd::Previous, &["shop"]);
     bucket.put(&own_json(&bucket, "shop"), "not a leader record");
-    let mut daemon = harness.daemon_with(&bucket, next());
+    let mut daemon = harness.daemon(&bucket);
     let reason = refused(&daemon, "shop");
     assert!(reason.contains("own.json"), "{reason}");
     daemon.stop();
@@ -289,7 +289,7 @@ fn an_app_refused_before_any_write_does_not_keep_the_lease() {
 fn a_record_write_without_an_answer_is_settled_before_the_conversion_goes_on() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    counted(&harness, &bucket, Workerd::Pinned, &["shop"]);
+    counted(&harness, &bucket, Workerd::Previous, &["shop"]);
     let before = bucket.versions("shop");
 
     let proxy = harness.proxy();
@@ -343,7 +343,7 @@ fn an_unfinished_delete_in_a_known_layout_is_finished_without_a_conversion() {
     counted(
         &harness,
         &bucket,
-        Workerd::Pinned,
+        Workerd::Previous,
         &["shop", "blog", "news"],
     );
     let stored = |name: &str| -> Value {

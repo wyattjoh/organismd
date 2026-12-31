@@ -30,6 +30,8 @@ These steps do not cover `bucketPerApp`. For a real recovery, keep the original 
 2. [Install](/docs/install) the new `organismctl` with the exact workerd release it requires.
 3. Restart the daemon and check `organismctl status`.
 
+**The release with workerd 1.20261229.1 converts every app's stored data once**, at its first start. An app with 10,000 Durable Objects took about 12 seconds in a local test. An app stays offline until its data is converted. If its data can't be converted, it stays stopped, `organismctl status` shows why, and the other apps start.
+
 After a crash, the next daemon waits up to 35 seconds by default for the bucket's lock to expire. To downgrade, see [Go back to an earlier release](#go-back-to-an-earlier-release). If a release also changes the Alchemy provider, upgrade the daemon first.
 
 ## Go back to an earlier release
@@ -45,7 +47,7 @@ A newer release can convert your apps' stored data to a layout that an earlier o
    ```
 
 4. If an app is `not finished`, wait 35 seconds and run the command again.
-5. Install the earlier release and start its daemon.
+5. Install the earlier release, with the exact workerd it requires, and start its daemon.
 
 If you skip step 3, the earlier daemon leaves the converted apps stopped. Their data stays as it is, so you can still stop the daemon and run the command.
 

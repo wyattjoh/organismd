@@ -1,7 +1,7 @@
 # workerd is not in nixpkgs. Repackage Cloudflare's per-platform npm binary;
 # hashes are the npm registry integrity values of the matching
 # @cloudflare/workerd-* package. Keep the pinned release's version and every hash
-# together here; `workerdRelease` takes another release (workerd-next.nix).
+# together here; `workerdRelease` takes another release (workerd-previous.nix).
 {
   lib,
   stdenv,
@@ -11,8 +11,8 @@
   workerdRelease ? {
     version = lib.trim (builtins.readFile ../src/workerd-version);
     sha512 = {
-      x86_64-linux = "Y+ON1Pd7EFHZXu82kSHC+8/+tcBuSxGPEW0jGU6YC0xk4iY3iieHcDYe9vQDD/NulBZDNqN4eOKJHj8SVR5plQ==";
-      aarch64-darwin = "oc6uK56CE/VktpEU+cCIKg/o25GwWXPgJjzab7kKUss23Gu3Xqw1y5XKoXnozx40rDmceF4dPXslFGH4dTEtRw==";
+      x86_64-linux = "Di3nZ2r1RhSyEeYjOapEU/cWH0GzyNxqjBPJWOnL9sBkmmitHKJB+oEcB0FAIz3Wmm+tBywm2iNFy23OziG/NA==";
+      aarch64-darwin = "qmB2NurL7/3CyN3KfWPTZrxVpb9LFiC58CsPEaM8DRui17j2X+9BOoV6ZcZWA0Z4XyLq6FLMK2ZyxgbGnoXloA==";
     };
   },
 }:
