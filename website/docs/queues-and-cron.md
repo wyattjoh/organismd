@@ -48,7 +48,7 @@ In an Effect-native worker, `Cloudflare.Queues.consumeQueueMessages` declares th
 
 The sending and consuming workers must be the same worker, or be [joined by service bindings](/docs/workers). The same applies to the consumer of a dead-letter queue.
 
-Each app has its own copy of a queue, so a consumer in another app would never receive the messages. A plan refuses that. It can't see into other stacks, so it only warns when no worker in the stack sends to a consumer's queue.
+Each app has its own copy of a queue, so a consumer in another app would never receive the messages. A plan refuses that.<!-- agents --> It can't see into other stacks, so it only warns when no worker in the stack sends to a consumer's queue.<!-- /agents -->
 
 ### Delivery and retries
 
@@ -60,7 +60,9 @@ Delivery is **at least once** and order is not guaranteed, so handlers must tole
 | `maxWaitTimeMs` | 5000 | Rounded up to whole seconds, at most 60 seconds |
 | `maxRetries` | 3 | After the first delivery |
 | `retryDelay` | 0 seconds | `message.retry({ delaySeconds })` overrides it |
+<!-- agents -->
 | `maxConcurrency` | No set limit | At most 1024 |
+<!-- /agents -->
 
 When retries run out, the message goes to the dead-letter queue. **Without a dead-letter queue, it is deleted.** Give the dead-letter queue a consumer as well.
 
@@ -74,8 +76,12 @@ One message can be up to 128 KB. One `sendBatch()` can hold 100 messages and 256
 
 - `messageRetentionPeriod`, `deliveryDelay`, `deliveryPaused` and `jurisdiction` on a queue are refused. You can still delay one message with `send(body, { delaySeconds })`.
 - A queue has one consumer, which must be a worker in the stack. There is no HTTP pull consumer.
+<!-- agents -->
 - `backlogCount` covers only part of the queue.
+<!-- /agents -->
+<!-- agents -->
 - Removing a consumer stops delivery at the next deploy. Waiting messages stay until they expire.
+<!-- /agents -->
 
 ## Cron triggers
 
@@ -102,7 +108,7 @@ Expressions have five fields and use **UTC**. As on Cloudflare, weekday 1 is Sun
 ### When a run fails or is missed
 
 - The same scheduled time can run twice. Use `controller.scheduledTime` as an idempotency key.
-- A handler that throws is retried up to six times. The first retry comes after two seconds, and the delay doubles each time. A retry is dropped if the next scheduled time arrives first.
+- A handler that throws is retried up to six times.<!-- agents --> The first retry comes after two seconds, and the delay doubles each time. A retry is dropped if the next scheduled time arrives first.<!-- /agents -->
 - A run that takes longer than ten minutes counts as failed. For long jobs, start a [workflow](/docs/workflows) or send a queue message.
 - Runs for one worker do not overlap. A scheduled time that passes during a run is skipped.
 - If Organism was stopped, only the earliest missed time runs after it starts.

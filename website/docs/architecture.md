@@ -17,8 +17,12 @@ Each app is one workerd process with its own part of an S3 bucket. A daemon, org
 | Worker | One script, as you declare it in your stack. |
 | App | The unit Organism runs: one worker, or several joined by service bindings. |
 | Instance | One running workerd process that serves an app. |
+<!-- agents -->
 | Prefix | The part of the bucket that holds an app's data. It has the same name as the app. |
+<!-- /agents -->
+<!-- agents -->
 | Commit | The step that makes uploaded workers the running version of an app. |
+<!-- /agents -->
 
 ### How workers become apps
 
@@ -27,7 +31,7 @@ You do not declare apps. The provider groups the workers that your service bindi
 - `shop`, containing the workers `shop` and `cart`;
 - `blog`, containing one worker.
 
-An app is named after the worker that no other worker binds. If there are several, the one whose logical ID sorts first gives the name.
+An app is named after the worker that no other worker binds.<!-- agents --> If there are several, the one whose logical ID sorts first gives the name.<!-- /agents -->
 
 Workers in one app share a process, a memory limit and stored data, and they deploy together. Workers in different apps share none of these. Binding a KV namespace with the same name from two apps gives you two separate namespaces.
 
@@ -37,14 +41,16 @@ A deployed worker cannot move to another app, because its data would stay behind
 
 Each app is its own workerd cluster, normally with one process. Cluster mode keeps Durable Objects in the bucket, so they outlive the host's disk and can move to a new process during a deploy. It does not make an app highly available, because no second process is waiting to take over.
 
+<!-- agents -->
 Cluster mode is an experimental workerd feature. Organism pins one exact release and will not start with another.
+<!-- /agents -->
 
 The bucket is the source of truth, and only one organismd may use it at a time. If that daemon loses contact with the bucket for too long, it stops every app. See [State and recovery](/docs/state-and-recovery).
 
 ## The path of a request
 
 1. The request arrives through a [Tailscale Service](/docs/tailscale), a [public hostname](/docs/public-hostnames), or a proxy that you run. All of them forward to the app's port on `127.0.0.1`.
-2. A small router inside the workerd process picks the worker. It checks for an exact public hostname, then for a worker name as the first label of the host. Otherwise it uses the app's default worker.
+2. A small router inside the workerd process picks the worker.<!-- agents --> It checks for an exact public hostname, then for a worker name as the first label of the host. Otherwise it uses the app's default worker.<!-- /agents -->
 3. The router applies the worker's [access policy](/docs/tailscale#limit-who-can-reach-a-worker), if it has one, and enforces the [request size limit](/docs/resources#request-size).
 4. The worker runs. Calls to other workers in the app stay inside the process.
 

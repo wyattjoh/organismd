@@ -23,7 +23,9 @@ Workers in one [app](/docs/architecture) share one limit. If two of them set dif
 
 On the host, use `organismctl app update shop --memory-mb 1024`, or `--memory-mb auto` to return to a share. If a stack manages the app, change the stack too, or a later deploy may put the old value back.
 
+<!-- agents -->
 Organism refuses a change that would push the explicit limits over the budget or leave an automatic app with nothing.
+<!-- /agents -->
 
 ### When limits take effect
 
@@ -41,9 +43,11 @@ On an 8 GB host that only runs Organism, start with a budget of 5 to 6 GB.
 
 The limit covers the whole process, and swap is off. When an app goes over it:
 
-1. The kernel kills the app, and requests in flight fail. Other apps are not affected.
-2. The daemon logs `workerd Instance <pid> exited (reason: oom)`.
-3. The daemon starts the app again after 1 second. The wait doubles up to 60 seconds if the app keeps dying.
+- The kernel kills the app, and requests in flight fail. Other apps are not affected.
+<!-- agents -->
+- The daemon logs `workerd Instance <pid> exited (reason: oom)`.
+<!-- /agents -->
+- The daemon starts the app again after 1 second. The wait doubles up to 60 seconds if the app keeps dying.
 
 [Durable Objects](/docs/durable-objects) can stay unavailable for about 20 seconds after the kill. [Guarantees](/docs/guarantees) covers recent writes.
 
@@ -57,6 +61,9 @@ There is no warning as an app approaches its limit. Watch `MEMORY` against `CEIL
 
 An app runs its JavaScript on one thread, so a busy app uses roughly one core. A long computation in one worker delays the others in the same app, so put heavy work in its own app.
 
+There is no per-request CPU limit. An app that stops answering, for example because of an endless loop, is killed and restarted after `unreadyRestartSeconds`, 30 by default. If your app does long computations or queries, raise [the setting](/docs/configuration#resources).
+
+<!-- agents -->
 There is no per-request CPU limit, and the `cpuMs` limit of a dynamically loaded worker has no effect. A worker in an endless loop blocks the whole app, so the daemon restarts an app that stops answering:
 
 1. The daemon checks every app once a second. If a serving app fails every check for `unreadyRestartSeconds`, 30 by default, the daemon kills it. Requests in flight fail.
@@ -64,18 +71,21 @@ There is no per-request CPU limit, and the `cpuMs` limit of a dynamically loaded
 3. It starts the app again after 1 second, or later if the app keeps hanging, as after running out of memory.
 
 An app that is starting, being deployed or running D1 migrations is not affected. An app that is only busy, with a long computation or D1 query, looks the same as one that hangs. If yours can block for that long, raise [`unreadyRestartSeconds`](/docs/configuration#resources), which applies to every app. Values above 60 have no further effect on a blocked app: workerd ends itself after about 60 seconds without progress.
+<!-- /agents -->
 
 ## Request size
 
 `limits.maxRequestBodyBytes` caps request bodies for all apps, at 1 GiB by default. A request that declares a larger `Content-Length` gets a `413` before your worker runs.
 
-If a request does not declare its length, your worker receives the body as it arrives. At the limit the body is cut off, and your worker's read of it fails. That failure is lost if your worker passes the body on with `fetch(request)`, to a Durable Object or another worker: the receiver sees a cut-off body as a complete one, whether it went over the limit or its client left. Where that matters, require a `Content-Length`, pass the stream over RPC, or read the body before you forward it.
+If a request does not declare its length, your worker receives the body as it arrives. At the limit the body is cut off, and your worker's read of it fails.<!-- agents --> That failure is lost if your worker passes the body on with `fetch(request)`, to a Durable Object or another worker: the receiver sees a cut-off body as a complete one, whether it went over the limit or its client left. Where that matters, require a `Content-Length`, pass the stream over RPC, or read the body before you forward it.<!-- /agents -->
 
+<!-- agents -->
 A `GET` or `HEAD` body that does not declare its length may hold at most 64 KiB.
+<!-- /agents -->
 
 ## Ports
 
-Each app gets four loopback ports from `portRange`, 20000 to 29999 by default. That is room for 2,500 apps. If no block is free, creating an app fails with an error that names the range.
+Each app gets four loopback ports from `portRange`, 20000 to 29999 by default. That is room for 2,500 apps.<!-- agents --> If no block is free, creating an app fails with an error that names the range.<!-- /agents -->
 
 An app's HTTP port changes with each deploy. Tailscale and public hostnames follow it. If you run your own proxy, read the port after each deploy:
 

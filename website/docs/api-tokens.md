@@ -18,7 +18,7 @@ API tokens decide who can deploy apps, read status and change data over the netw
 
 The listener does not provide TLS, so keep it on loopback or a private network. [Tailscale](/docs/tailscale) can serve it over HTTPS at `https://<apiService>.your-tailnet.ts.net` if you set `tailscale.apiService`.
 
-The [sandbox](/docs/security) stops apps from connecting to the listener's port unless you name them in `sandbox.apiApps`. An app may still reach the API through a proxy on another port. It needs a token either way.
+The [sandbox](/docs/security) stops apps from connecting to the listener's port unless you name them in `sandbox.apiApps`.<!-- agents --> An app may still reach the API through a proxy on another port. It needs a token either way.<!-- /agents -->
 
 ## Create and revoke tokens
 
@@ -34,11 +34,11 @@ organismctl token revoke 0123456789abcdef
 
 The token is printed once. Tokens do not expire unless you add `--expires 2027-06-30`, which stops one from working at the start of that day in UTC.
 
-Revoking a token takes effect at once, and so does its expiry. Requests it already started end too: event and log streams, KV and R2 downloads, and changes that have not finished. A deploy that runs with it stops, and the lease it took on its stack and stage is released, so another deploy can start. A change that was already recorded stays, and a KV or R2 write already sent to the app still finishes.
+Revoking a token takes effect at once, and so does its expiry.<!-- agents --> Requests it already started end too: event and log streams, KV and R2 downloads, and changes that have not finished. A deploy that runs with it stops, and the lease it took on its stack and stage is released, so another deploy can start. A change that was already recorded stays, and a KV or R2 write already sent to the app still finishes.<!-- /agents -->
 
 An observer cannot read encrypted [secrets](/docs/secrets), but it can read plain worker variables and an app's `env` settings. Do not put sensitive values there.
 
-You can also set `ORGANISM_API_TOKEN` in the daemon's environment as a recovery admin token. It does not appear in `token list`, and removing it requires a restart. Leave it unset if you do not need it.
+You can also set `ORGANISM_API_TOKEN` in the daemon's environment as a recovery admin token.<!-- agents --> It does not appear in `token list`, and removing it requires a restart. Leave it unset if you do not need it.<!-- /agents -->
 
 ## Deploy token scopes
 

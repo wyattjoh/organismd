@@ -20,18 +20,24 @@ You also need to look after a Linux host, a bucket and their backups.
 
 ## Performance and scale
 
-- **An app's size is limited.** It holds at most 64 workers and 256 MiB of built code, configuration and D1 migrations, among [other limits](/docs/deploys#size-limits).
+- **An app's size is limited.** It holds at most 64 workers and 256 MiB of built code, configuration and D1 migrations.
 - **An app doesn't scale out.** It can't spread across processes or hosts. Each Durable Object, KV namespace and D1 database is handled by one object, which limits its throughput.
 - **There is no edge.** Requests go to your host wherever the user is. There is no built-in CDN, and the Cache API has no cache behind it.
+<!-- agents -->
 - **CPU time isn't limited.** A busy loop in one app can take CPU time from the others, and blocks its own app until the daemon [restarts it](/docs/resources#cpu), after 30 seconds by default.
+<!-- /agents -->
+<!-- agents -->
 - **[R2 listing](/docs/r2) is slow.** A page holds 100 objects and needs a separate request for each one's metadata.
+<!-- /agents -->
 
 ## Data
 
 - **There is no backup or export command.** You [copy the app's part of the bucket](/docs/maintenance#what-to-back-up). Turn on versioning or replication at your storage provider if you need protection from mistakes.
 - **Deleting an app deletes its data.** Removing the app's last worker from your stack, or running `alchemy destroy`, does this too. There is no setting to keep the data.
+<!-- agents -->
 - **Renaming a store creates an empty one.** The old data remains in the bucket, but Organism has no command to move it.
-- **Apps can't share data.** Put workers that need the same KV namespace, database or R2 bucket in one app by joining them with a service binding, or give one app an HTTP API. An app can't connect to another app's local port, so call it at its public hostname, or at its Tailscale address if the host itself is on your tailnet. Joining or splitting apps that are already deployed is refused.
+<!-- /agents -->
+- **Apps can't share data.** Put workers that need the same KV namespace, database or R2 bucket in one app by joining them with a service binding, or give one app an HTTP API.<!-- agents --> An app can't connect to another app's local port, so call it at its public hostname, or at its Tailscale address if the host itself is on your tailnet.<!-- /agents --> Joining or splitting apps that are already deployed is refused.
 - **D1 migrations only go forward.** A failed deploy restores the old code but not the old schema.
 
 ## Security
@@ -43,9 +49,13 @@ You also need to look after a Linux host, a bucket and their backups.
 - Containers, Workers AI, Vectorize, Hyperdrive, Browser Rendering, email and several other products are refused. [Compatibility](/docs/compatibility) has the full list.
 - There are no preview deployments, gradual rollouts or percentage splits.
 - Next.js, Nuxt and SvelteKit helpers aren't supported.
+<!-- agents -->
 - Static files don't support range requests.
+<!-- /agents -->
 - Output from `console.log` isn't yet [captured](/docs/observability).
+<!-- agents -->
 - A few storage settings, such as R2 `locks` and D1 `readReplication`, are accepted and do nothing.
+<!-- /agents -->
 - Without [Tailscale](/docs/tailscale) or a [public hostname](/docs/public-hostnames), an app is reachable only from the host itself, unless you run your own proxy.
 
 ## Maturity

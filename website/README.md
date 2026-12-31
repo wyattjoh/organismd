@@ -14,8 +14,8 @@ bun run deploy --stage prod   # organismd.dev, with your Alchemy profile
 - **Type:** Paper Mono for everything, with ligatures off in code.
 - **Mascot:** `src/Mascot.ts` draws it from `public/brand/organism-on-dark.svg`, and from `organism-small.svg` in the header. The light theme hides the lilac keyline. `vite.config.ts` reads both files at build time, so replacing them, with the same ids, changes every mascot.
 - **Motion:** only in answer to a click, plus a blink now and then. Reduced motion turns both off.
-- **Docs:** each page is `docs/<slug>.md`, listed in `src/docs-nav.ts`, which orders the sidebar. The Markdown plugin fails the build on syntax it does not support.
-- **Agents:** `agents.ts` writes `/llms.txt`, `/llms-full.txt`, each docs page as `.md`, and `/.well-known/agent-skills/` at build time. The skills are the repository's own `skills/`, so edit them there. The dev server doesn't serve these files; use `bun run preview`.
+- **Docs:** each page is `docs/<slug>.md`, listed in `src/docs-nav.ts`, which orders the sidebar. The Markdown plugin fails the build on syntax it does not support. Write the web page for people, and put limits, edge cases and internals between `<!-- agents -->` and `<!-- /agents -->`, on lines of their own or inside a paragraph: only the `.md` version and `llms-full.txt` show them.
+- **Agents:** `agents.ts` writes `/llms.txt`, `/llms-full.txt` (the docs and every skill with its references), each docs page as `.md`, and `/.well-known/agent-skills/` at build time. The skills are the repository's own `skills/`, so edit them there. The dev server doesn't serve these files; use `bun run preview`.
 
 ## Deploy from CI
 

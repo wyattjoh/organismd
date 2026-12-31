@@ -48,7 +48,9 @@ const api = yield* Cloudflare.Worker("Api", {
 - **Data does not cross apps.** Members that bind the same KV namespace, D1 database, R2 bucket or queue see the same data. Workers in different apps each get a separate, private copy, and the plan warns about this. It refuses a queue that one app sends to and another consumes.
 - **Grouping is fixed once deployed.** A change that would join two deployed apps, or split one, is refused.
 - **Bindings stay inside the stack.** A service binding to a worker declared elsewhere is refused.
+<!-- agents -->
 - **A group needs an entry worker.** Every member must be reachable from a worker that no other member binds. Workers that only bind each other in a circle do not deploy.
+<!-- /agents -->
 
 A deployed worker's pinned `name` cannot change.
 
@@ -62,15 +64,17 @@ Every deploy replaces the process. Long downloads, streaming responses and WebSo
 
 The [memory limit](/docs/resources) covers the whole app, and an app that exceeds it is killed and restarted. Set it on any member with `organism: { memoryMb: 256 }`.
 
-There is no CPU limit, so a busy loop in one worker blocks every worker in the app, until the daemon [restarts it](/docs/resources#cpu). A request that declares a body over 1 GiB receives status 413. A body that does not declare its length is cut off at that size, and [forwarding one needs care](/docs/resources#request-size). The operator can lower the limit with `limits.maxRequestBodyBytes`.
+There is no CPU limit, so a busy loop in one worker blocks every worker in the app, until the daemon [restarts it](/docs/resources#cpu).<!-- agents --> A request that declares a body over 1 GiB receives status 413. A body that does not declare its length is cut off at that size, and [forwarding one needs care](/docs/resources#request-size). The operator can lower the limit with `limits.maxRequestBodyBytes`.<!-- /agents -->
 
 ## Compatibility dates and Node.js
 
 The compatibility date and flags go to workerd unchanged. Without a date, you get Alchemy's default. The date cannot be in the future or later than the bundled workerd supports, so a very recent date can require an Organism upgrade.
 
-`nodejs_compat` is normally on. Add `no_nodejs_compat` to opt out. An ordinary worker with a date before 2024-09-23 does not get it automatically.
+`nodejs_compat` is normally on. Add `no_nodejs_compat` to opt out.<!-- agents --> An ordinary worker with a date before 2024-09-23 does not get it automatically.<!-- /agents -->
 
+<!-- agents -->
 Experimental compatibility flags are accepted, although Cloudflare refuses them in production. Avoid them if the same code must also run there.
+<!-- /agents -->
 
 ## Outbound fetch
 
@@ -78,6 +82,7 @@ A worker can call `fetch()` on the public internet, on private networks such as 
 
 Link-local and common cloud metadata addresses are always blocked. Only the Linux sandbox keeps a worker away from other apps and the Organism API. See [Security](/docs/security) before you run code you do not trust.
 
+<!-- agents -->
 ## Dynamic workers
 
 A worker can load code at run time through a Worker Loader binding, `env: { LOADER: Cloudflare.Workers.WorkerLoader() }`:
@@ -92,6 +97,7 @@ return worker.getEntrypoint().fetch(request);
 ```
 
 Loaded code shares the app's process and memory limit. Do not treat it as a strong boundary for hostile code.
+<!-- /agents -->
 
 ## Differences from Cloudflare
 

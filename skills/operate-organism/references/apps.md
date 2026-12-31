@@ -1,0 +1,85 @@
+# Apps and their data
+
+## Manage an existing App
+
+Use the App's name from `organismctl status`:
+
+```sh
+organismctl app show APP_NAME          # settings, Instance, ownership, and cleanup state
+organismctl app show APP_NAME --json   # full API response, including Instance environment values
+organismctl app config APP_NAME        # committed configuration, Version, and Artifact as JSON
+organismctl app update APP_NAME --memory-mb 512
+```
+
+Updates leave unspecified fields unchanged. Limits apply to the App's Instance; `--memory-mb auto` clears the explicit limit and restores automatic budget sharing. The App `env` is a whole-field replacement: repeat `--env KEY=VALUE` for every variable to keep. On workerd it is compatibility metadata stored with the App, not Worker bindings or process environment ([ADR 0027](https://github.com/wyattjoh/organismd/blob/main/docs/adr/0027-commit-rolls-the-app-config.md#managed-app-settings)). `--clear-env` removes all of it. `show` and `update` print a summary by default (environment keys only), or the API response with `--json`. `config` prints pretty JSON by default, or compact JSON with `--json`. For an App of several Workers, `config` shows only the Worker deployed last; `app show --json` lists every Worker of its last Commit under `workers` (`role`, `script`, `artifact`), and `GET /apps/{name}/workers` adds each Worker's committed config.
+
+A change to an App's memory or `env` **Rolls** it without stopping it, as does every Commit: workerd reads its config only at startup ([ADR 0023](https://github.com/wyattjoh/organismd/blob/main/docs/adr/0023-stock-workerd-in-cluster-mode.md)), so an Instance of the next generation starts beside the old one in the other Slot, with its own data directory and port and the App's full memory share, so the host briefly runs over its memory budget. Once the new Instance is ready (it announces every listener and answers `/ready`), the change is recorded with the new Instance's generation and port in one Registry write, the Tailscale Service moves to the new port, and the old Instance gets SIGTERM, hands its Durable Objects over, and its data directory is deleted. Requests keep reaching the old Instance until then; one that arrives just as Serve switches over can get a 503, and an external ingress must follow the App's new `port`. An Instance killed without SIGTERM leaves its objects unavailable until its 20-second ownership lease expires. A new Instance that doesn't become ready within `rollTimeoutSeconds` (default 120) is stopped, the change is not applied, and the old Instance keeps serving its configuration, also across a crash or daemon restart. The update then fails, saying so, and status reports the failed Roll under the App's `roll` (`state: "failed"`) until a later change Rolls the App or returns it to the configuration its Instance runs. While a Roll runs, status lists both Instances and reports `roll` with `state: "rolling"` and `overcommitMb`, the memory the two Instances hold over the budget.
+
+```sh
+organismctl app update APP_NAME --env RUST_LOG=warn
+organismctl app update APP_NAME --memory-mb auto --clear-env
+organismctl app rotate-storage-credentials APP_NAME  # new storage key swapped in place, old one revoked
+organismctl app delete APP_NAME        # type the exact App name to confirm
+organismctl app delete APP_NAME --yes  # explicit confirmation for automation
+```
+
+**Each workerd Instance has a hard memory Ceiling.** From `budget.memoryMb`, subtract Apps with explicit `memoryMb` and divide the rest evenly among the other Apps. Each Instance receives its Ceiling at launch. Changing or clearing a committed App’s `memoryMb` Rolls it onto the new Ceiling; other Apps take their new shares the next time they start. During a Roll, the candidate gets its full Ceiling beside its predecessor. The kernel can OOM-kill an Instance that exceeds its cap; organismd logs `oom` and retries the acknowledged Commit after the normal crash backoff.
+
+**An Instance may open as many files as organismd's hard limit allows.** workerd holds about five files for each Durable Object class while it starts, so an App with 256 classes needs about 1,300, more than the usual soft limit of 1,024. organismd raises each Instance's soft limit to the hard limit it was started with (on macOS to at most 10,240) and leaves its own limits alone. It never raises the hard limit: if that is under 2,048, a failed start names it, and you raise it yourself, with `LimitNOFILE` under systemd or `ulimit -Hn` in a shell.
+
+**An Instance that stops answering is killed and restarted.** Open-source workerd enforces no CPU limit, so one request that never yields (an endless loop) holds the Instance's only thread and every other request waits behind it. organismd probes each Instance's `GET /ready` every second; once a serving Instance has failed every probe for `unreadyRestartSeconds` (top level of the config, default 30; workerd itself exits after about 60 s without progress, so a higher value gives a blocked Instance no more time), organismd SIGKILLs it with no drain, logs it, reports `unready` as its last exit, and restarts it after the normal crash backoff, counted in `restarts`. The requests it held fail. An Instance that is starting, being Rolled in or running D1 migrations is not affected. One that is merely busy for longer than the setting is killed too, so raise it for Apps that do long synchronous work or run long D1 queries ([ADR 0030](https://github.com/wyattjoh/organismd/blob/main/docs/adr/0030-restart-unready-instances.md)).
+
+**To restart one App by hand, change its memory limit**, which Rolls it onto a new Instance with the same Version, even while the old one hangs (it is killed after 10 s):
+
+```sh
+organismctl app show APP_NAME                     # note the current limit
+organismctl app update APP_NAME --memory-mb 513   # any value other than the current one
+organismctl app update APP_NAME --memory-mb 512   # optional: put it back, which Rolls it again
+```
+
+A change of `env` alone, or a deploy that changes nothing, does not start a new process. A deploy onto a hung App works; with D1 migrations it takes about 35 s longer, while the leases of the killed Instance lapse.
+
+`limits.mode` defaults to `cgroup` and requires a delegated Linux cgroup v2 memory subtree. Use `limits.mode: "none"` for local development without enforcement (including on macOS); startup warns and `/status` reports the selected mode. `limits.maxRequestBodyBytes` caps request bodies at the router (default and maximum 1 GiB): a larger declared `Content-Length` gets 413 before the Worker starts, and a body without one is streamed and cut off at the limit, so the Worker's read of it fails. That failure does not survive a forward: if the Worker passes such a body on with `fetch(request)`, to a Durable Object or another Worker, the callee reads a body that was cut off (over the limit, or by a client that left) as a complete one. Where that matters, require a `Content-Length`, pass the stream over RPC, or read the body before forwarding it. A `GET` or `HEAD` body without a `Content-Length` is capped at 64 KiB. Remove the retired `budget.placementWeight` and App/Worker `placementWeight` settings before upgrading; the retired `celld` and `containers` config sections are refused (see [Run an Organism](daemon.md)).
+
+**A backup of an App's data, D1 included, is a copy of the App's whole Prefix.** There is no backup or export command, so back up an App's KV, D1, Queue, R2 and Durable Object data by copying every object under its Prefix, and restore the Prefix whole. The Prefix doesn't hold the App's Registry record, sealed secrets or Artifacts, which live under `_organism/`. Never put a lifecycle or expiry rule on an App's Prefix, beyond aborting incomplete multipart uploads: workerd's cluster mode keeps its ownership and lease records there.
+
+**Deleting an App permanently removes its entire Prefix and persistent data, not just its running Instances. There is no keep-data mode.** Without `--yes`, deletion requires terminal input and an exact-name confirmation. The command displays the managing Stack/stage when known and reports success only after the API confirms cleanup is complete. A failed or timed-out DELETE can still have started irreversible deletion: organismctl checks the App once, reports pending cleanup and retry timing when available, and exits unsuccessfully without sending another DELETE. Check `app show` or `status` for subsequent progress.
+
+All App commands accept `--socket PATH` (or `ORGANISM_SOCKET`) and `--timeout-seconds N` before or after the App subcommand. Each API request has a 60-second deadline by default; confirmation time is excluded, and a deletion failure's follow-up state check is capped at five seconds. Increase the deadline for a slow Roll or large Prefix cleanup: a Roll can take up to `rollTimeoutSeconds` (120 s by default), and organismd finishes it even if `app update` gives up waiting, so check `organismctl app show` for its `roll`.
+
+Operator updates and deletion do not edit Alchemy state. For an App managed by Alchemy, change or destroy its Stack for lasting desired-state changes.
+
+## Work with an App's data
+
+Use `organismctl d1`, `organismctl kv`, and `organismctl r2` on the daemon host. They connect to organismd's management socket (`--socket` or `ORGANISM_SOCKET`), not to the App's public URL. Use the deployed database identity, KV namespace ID (the binding name if the Artifact has no `id`), or R2 bucket name. The same names in another App refer to different storage.
+
+```sh
+organismctl d1 shop execute orders --command 'select count(*) from orders'
+organismctl kv shop put cache images/logo --file logo.png
+organismctl kv shop get cache images/logo > logo.png
+organismctl kv shop list cache --prefix images/
+printf '%s' '{"keys":["old-a","old-b"]}' | organismctl kv shop bulk delete cache
+organismctl r2 shop put photos images/original --file original.jpg --content-type image/jpeg
+organismctl r2 shop head photos images/original
+organismctl r2 shop get photos images/original > original.jpg
+printf '%s' '{"keys":["old-a","old-b"]}' | organismctl r2 shop multi-delete photos
+```
+
+`put` reads an inline value, `--file PATH`, or stdin when neither is given. `get` writes raw bytes to stdout. Bulk commands read JSON from `--file PATH` or stdin. `--timeout-seconds` defaults to 60 for CLI requests.
+
+The management HTTP API exposes these methods below `/apps/{name}`. Percent-encode each resource and key as one path segment, including any `/` inside a key.
+
+| Method | Path | Request / response |
+| --- | --- | --- |
+| GET, PUT, DELETE | `/kv/{namespace}/keys/{key}` | Raw value bytes for GET/PUT; PUT and DELETE return 204. Optional PUT `CF-KV-Metadata` JSON header and `expiration` or `expiration_ttl` query. |
+| GET | `/kv/{namespace}/list` | JSON page; optional `prefix`, `cursor`, `limit`. |
+| POST | `/kv/{namespace}/bulk/get` | `{ "keys": ["a"], "type": "text", "withMetadata": false }`; value map, with `null` for missing keys. `type` and `withMetadata` are optional. |
+| POST | `/kv/{namespace}/bulk/put` | `{ "entries": [{ "key": "a", "value": "hello" }] }`; optional per-entry `base64`, `metadata`, `expiration`, `expirationTtl`. |
+| POST | `/kv/{namespace}/bulk/delete` | `{ "keys": ["a"] }`. |
+| GET, HEAD, PUT, DELETE | `/r2/{bucket}/objects/{key}` | GET streams bytes and accepts `Range`; HEAD returns object headers; PUT streams raw bytes and returns JSON metadata; DELETE returns 204. |
+| GET | `/r2/{bucket}/list` | JSON page; optional `prefix`, `cursor`, `limit`, `delimiter`, `startAfter`. |
+| POST | `/r2/{bucket}/multi-delete` | `{ "keys": ["a"] }` (1–1000 keys); returns 204. |
+
+KV bulk puts and deletes accept 1–1000 entries and try each key independently and return `{"results":[{"key":"a","status":204}]}` in input order, with an `error` on each failed entry. They are not transactions; the CLI prints these results and exits nonzero if any entry fails.
+
+On TCP, a deploy token must have `operator` and reach the App's Scope; observers cannot use these routes. An unbound resource returns 404, a Roll returns 409, and no acknowledged Instance returns 503. `operator.maxBodyBytes` limits management request bodies to 100 MiB by default; the underlying protocols may have smaller limits (for example, 25 MiB per KV value). A D1 reply (query results or the migration list) over 32 MiB of JSON is refused with 400; its statements may already have run. organismd stages an upload whole in an unnamed file in its `TMPDIR` (`/tmp` by default) before it forwards it, so one that is cut short, by its client or by the end of its API token, never reaches the Instance. Leave room there for `operator.maxBodyBytes` for each App uploading at once: an App takes one Operator request at a time. The retired `organismctl celld` and `POST /apps/{name}/celld` are no longer available.

@@ -61,7 +61,9 @@ The first requests to a new service can hang for most of a minute while Tailscal
 
 | State | Meaning | What to do |
 | --- | --- | --- |
+<!-- agents -->
 | `defining` | Not defined in the tailnet yet. | Wait a few seconds. |
+<!-- /agents -->
 | `awaitingApproval` | The tailnet has not approved the node as host. | Check `autoApprovers`, or approve it in the admin console. |
 | `serving` | Reachable by whoever your grants allow. | Nothing. If the app is down, the address answers `502`. |
 | `conflict` | Something else already uses this name. | Delete that service or rename the worker. |
@@ -131,10 +133,13 @@ A visitor must match at least one `include` rule, every `require` rule and no `e
 | `group` | A group declared in the stack, or a `cap-group:<name>` claim |
 | `serviceToken` | A `cap-service:<name>` claim, for tagged machines |
 
+<!-- agents -->
 You can share rules with `Cloudflare.Access.Policy` and `Cloudflare.Access.Group` resources in the same stack. Unsupported rules fail the deploy.
+<!-- /agents -->
 
 For an allowed user, your worker receives the login in the `Cf-Access-Authenticated-User-Email` header. A value sent by the visitor is removed.
 
+<!-- agents -->
 ### Machines and groups
 
 Tagged devices have no user login. To admit one, grant it a capability in your Tailscale policy. The destination is the Organism node's tag, and the app and worker names must match exactly:
@@ -152,6 +157,7 @@ Tagged devices have no user login. To admit one, grant it a capability in your T
 ```
 
 The matching rule is `{ serviceToken: { tokenId: "cap-service:ci" } }`. The device also needs an ordinary grant to reach the app's service. For users, write `"group": "finance"` in place of `service` to match `cap-group:finance`. A group claim alone does not identify a machine.
+<!-- /agents -->
 
 ### What policies do not do
 
@@ -159,10 +165,16 @@ The matching rule is `{ serviceToken: { tokenId: "cap-service:ci" } }`. The devi
 - A worker with a policy returns 403 to every request from its [public hostname](/docs/public-hostnames).
 - Service bindings are not checked. Another worker in the same app can call a gated worker and expose it.
 - A deploy with a policy is refused unless the [sandbox](/docs/security) is on.
+<!-- agents -->
 - The identity headers are not signed. Any process on the host that can reach the app's port can forge them.
+<!-- /agents -->
 
 ## Limits
 
 - On a new host, or after losing `dataDir`, Organism joins as a new device with a suffix such as `organism-1`. Services keep their addresses. Remove the old device yourself.
+<!-- agents -->
 - Changing `hostname` or `tags` has no effect on a node that has already joined.
+<!-- /agents -->
+<!-- agents -->
 - A service can stay defined in your tailnet if the daemon restarts just after a deploy drops it, or after you remove `apiService`. Delete it in the admin console.
+<!-- /agents -->

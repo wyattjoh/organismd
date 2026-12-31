@@ -16,7 +16,7 @@ yield* Cloudflare.Worker("Site", {
 });
 ```
 
-`assets: "./public"` is enough when the defaults suit you. Leave out `main` to deploy files alone. Such an app can't have bindings or `runWorkerFirst`.
+`assets: "./public"` is enough when the defaults suit you. Leave out `main` to deploy files alone.<!-- agents --> Such an app can't have bindings or `runWorkerFirst`.<!-- /agents -->
 
 By default a request that matches a file doesn't run your worker, and everything else does. `runWorkerFirst` sends requests to the worker first, for every path with `true` or for the listed routes. A route starts with `/`, or with `!/` to exclude a path. The worker can fetch files through the `ASSETS` binding.
 
@@ -27,7 +27,9 @@ These options follow Cloudflare:
 | `htmlHandling` | How `/about` maps to `about.html`, and trailing slashes |
 | `notFoundHandling` | `none`, `404-page` or `single-page-application` |
 | `headers`, `redirects` | Rules given in code instead of `_headers` and `_redirects` files |
+<!-- agents -->
 | `base` | Serve the files under a path such as `/docs` |
+<!-- /agents -->
 
 `_headers`, `_redirects` and `.assetsignore` files are honored. An [access policy](/docs/tailscale#limit-who-can-reach-a-worker) on the worker also covers its files.
 
@@ -68,15 +70,21 @@ Secrets never reach the build, but plain `env` values do and may end up in brows
 | Files | 20,000 |
 | Size of one file | 25 MiB |
 | Total size | 1 GiB |
+<!-- agents -->
 | `_headers` or `_redirects` | 100 KiB each |
 | Header rules | 100 |
 | Redirects | 2,000 static and 100 dynamic |
 | `runWorkerFirst` routes | 100, each up to 100 characters |
+<!-- /agents -->
 
 Symbolic links and special files are refused.
 
 ## Differences from Cloudflare
 
 - **Range requests return the whole file**, with a `200` and not a `206`. This affects video seeking and resumable downloads. Put large media in [R2](/docs/r2) and serve it from a worker, which can support ranges.
+<!-- agents -->
 - Changing only a file still [replaces the app's process](/docs/deploys), but the app's reported version stays the same.
+<!-- /agents -->
+<!-- agents -->
 - `serveDirectly` is refused.
+<!-- /agents -->

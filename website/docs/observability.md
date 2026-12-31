@@ -59,8 +59,10 @@ Errors follow the tables. `organismctl app show shop` prints one app in detail, 
 | `starting` | Running, not checked yet. |
 | `ready` | The last check passed. |
 | `not ready` | Running, but the last check failed. After 30 seconds of failures it is [killed and restarted](/docs/resources#cpu). |
+<!-- agents -->
 | `restarting in ...` | It exited and will start again. |
 | `exited` | It stopped and no restart is pending. |
+<!-- /agents -->
 
 The check runs once a second and does not call your code, so a worker that answers every request with a `500` is still `ready`. To know whether an app works, request one of its URLs from an uptime monitor.
 
@@ -90,7 +92,9 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8081/status \
 
 There is no unauthenticated health endpoint and no Prometheus endpoint.
 
+<!-- agents -->
 `GET /events` sends one full status document per line (newline-delimited JSON), after each change and at least every 5 seconds. It keeps no history.
+<!-- /agents -->
 
 ## The console
 

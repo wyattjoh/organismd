@@ -14,11 +14,31 @@ const WELL_KNOWN = ".well-known/agent-skills";
 /** The docs' Markdown under each page's own address, plus `.md`. */
 const markdownPath = (slug: string) => `${docPath(slug).slice(1)}.md`;
 
+/**
+ * A docs page is written once. The web page leaves out what sits between
+ * `<!-- agents -->` and `<!-- /agents -->`; the Markdown keeps it.
+ */
+const OPEN = "<!-- agents -->";
+const CLOSE = "<!-- /agents -->";
+const forPeople = (source: string, id: string) => {
+  const text = source
+    // Marked lines go whole, so a list or table around them stays in one piece.
+    .replace(/^<!-- agents -->\n[\s\S]*?^<!-- \/agents -->\n/gm, "")
+    .replace(/<!-- agents -->[\s\S]*?<!-- \/agents -->/g, "");
+  if (text.includes(OPEN) || text.includes(CLOSE)) throw new Error(`${id}: an agents marker has no partner`);
+  return text;
+};
+const forAgents = (source: string) =>
+  source
+    .replace(/^<!-- \/?agents -->\n/gm, "")
+    .replaceAll(OPEN, "")
+    .replaceAll(CLOSE, "");
+
 const docsMarkdown = pages.map(
   ({ slug }) =>
     [
       slug,
-      readFileSync(new URL(`./docs/${slug}.md`, import.meta.url), "utf8")
+      forAgents(readFileSync(new URL(`./docs/${slug}.md`, import.meta.url), "utf8"))
         // A diagram becomes its description, and links go to the Markdown pages.
         .replace(/^::Diagram\{.*text="([^"]*)".*\}$/gm, "> Diagram: $1")
         .replace(/\]\(\/docs\/([\w-]+)/g, (_, to: string) => `](/${markdownPath(to)}`),
@@ -89,7 +109,7 @@ It supports Workers, Durable Objects, KV, D1, R2, Queues, Cron Triggers, static 
 
 ## Docs
 
-- [Everything in one file](${SITE}/llms-full.txt): the docs and the skills' main files
+- [Everything in one file](${SITE}/llms-full.txt): the docs and the skills, with their references
 
 ${groups.map(({ title, pages }) => `### ${title}
 
@@ -107,7 +127,11 @@ ${all.map(({ name, description }) => `- [${name}](${SITE}/${WELL_KNOWN}/${name}/
 `;
   return [
     ["llms.txt", llms],
-    ["llms-full.txt", `${[summary, ...docsMarkdown.map(([, body]) => body.trim()), ...all.map(({ body }) => body.replace(/^---\n[\s\S]*?\n---\n/, "").trim())].join("\n\n---\n\n")}\n`],
+    ["llms-full.txt", `${[summary, ...docsMarkdown.map(([, body]) => body.trim()), ...all.flatMap(({ files }) =>
+      files
+        .filter(([path]) => path.endsWith(".md"))
+        .map(([, body]) => body.toString("utf8").replace(/^---\n[\s\S]*?\n---\n/, "").trim()),
+    )].join("\n\n---\n\n")}\n`],
     ...docsMarkdown.map(([slug, body]) => [markdownPath(slug), body] as const),
     [`${WELL_KNOWN}/index.json`, `${JSON.stringify(index, null, 2)}\n`],
     ...archives,
@@ -118,6 +142,11 @@ ${all.map(({ name, description }) => `- [${name}](${SITE}/${WELL_KNOWN}/${name}/
 
 export const agents = (): Plugin => ({
   name: "organism-agents",
+  // Before the Markdown plugin, which has no comments.
+  transform: {
+    order: "pre",
+    handler: (source, id) => (/\/docs\/[\w-]+\.md$/.test(id) ? { code: forPeople(source, id), map: null } : undefined),
+  },
   generateBundle() {
     if (this.environment.name !== "client") return;
     for (const [fileName, source] of agentFiles()) this.emitFile({ type: "asset", fileName, source });

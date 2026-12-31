@@ -39,7 +39,7 @@ A minimal `organism.jsonc`:
 }
 ```
 
-A fresh install must set `storageCredentials`: with it unset and no App yet, organismd refuses to start, naming the choices (`prefix` with `minio`, `aws` or `seaweedfs`; `bucketPerApp` with `r2`; or `shared`, where every App's Instances hold organismd's own credentials). `prefix` needs the `secrets` section, whose 0600 age identity encrypts each App's key, and an admin identity allowed to issue keys (`docs/operating.md`, "Scope storage credentials").
+A fresh install must set `storageCredentials`: with it unset and no App yet, organismd refuses to start, naming the choices (`prefix` with `minio`, `aws` or `seaweedfs`; `bucketPerApp` with `r2`; or `shared`, where every App's Instances hold organismd's own credentials). `prefix` needs the `secrets` section, whose 0600 age identity encrypts each App's key, and an admin identity allowed to issue keys (the `operate-organism` skill's storage credentials reference).
 
 Choose the bucket, addresses and budget for the target. Set `endpoint` for an S3-compatible store. Keep AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN`) and the optional break-glass admin token `ORGANISM_API_TOKEN` in the daemon's environment, never in this file; day-to-day clients use API tokens minted with `organismctl token create`.
 
@@ -59,13 +59,13 @@ The config's `sandbox` section also takes `readPaths` (more paths every Instance
 
 ## Public hostnames
 
-A Worker can be served on the public internet (its `domain`) only when the daemon config has a `public` section (`domains`, `tunnelTokenFile`, `pingap.listen`). organismd then runs `cloudflared` and Pingap itself, but the operator sets up the rest once: `pingap` 0.15 or newer and `cloudflared` 2025.4.0 or newer on `PATH`; a remotely-managed Cloudflare Tunnel whose ingress sends `*.<domain>` to `http://<pingap.listen>` with a final `http_status:404` catch-all; a proxied wildcard DNS record per domain; and the tunnel token in a file of organismd's user with mode 0600. The checkout's `docs/networking.md` section "Serve Apps publicly" is authoritative. Confirm these with the user before relying on a public URL; deploying a Worker with `domain` to an Organism without the section is refused.
+A Worker can be served on the public internet (its `domain`) only when the daemon config has a `public` section (`domains`, `tunnelTokenFile`, `pingap.listen`). organismd then runs `cloudflared` and Pingap itself, but the operator sets up the rest once: `pingap` 0.15 or newer and `cloudflared` 2025.4.0 or newer on `PATH`; a remotely-managed Cloudflare Tunnel whose ingress sends `*.<domain>` to `http://<pingap.listen>` with a final `http_status:404` catch-all; a proxied wildcard DNS record per domain; and the tunnel token in a file of organismd's user with mode 0600. The `operate-organism` skill's public hostnames reference is authoritative. Confirm these with the user before relying on a public URL; deploying a Worker with `domain` to an Organism without the section is refused.
 
 ## Source pointers
 
 When working in the organismd checkout, consult:
 
-- `docs/operating.md`: operator setup. `docs/deploying.md`: the canonical deployment example.
+- `skills/operate-organism/`: operator detail. `docs/deploying.md`: the short deployment example.
 - `CONTEXT.md`: App, member, anchor Worker, Prefix, Artifact, Commit, and lease vocabulary.
 - `packages/alchemy/src/component.ts`, `settings.ts`, `url.ts`, `providers.ts`, and `state.ts`: how Workers group into Apps and Commit, `organism` settings, URLs, provider mode, and Stack lease behavior.
 - `docs/adr/0002-one-app-one-fleet-one-prefix.md`, `0007-destroy-deletes-prefix.md`, `0011-landlock-node-sandbox-and-public-endpoint.md`, and `0013-worker-is-the-deploy-unit.md`: isolation, data lifecycle, the Instance sandbox and public endpoint, and the deployment boundary.

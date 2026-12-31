@@ -52,7 +52,9 @@ organismctl app delete shop [--yes]
 
 **To restart an app**, set its memory limit to a different value. That starts a new process with the same version, even if the old one hangs. Set it back afterwards if you like, which restarts the app once more. Changing only `--env` does not restart it.
 
+<!-- agents -->
 `--env` sets metadata that your code cannot read. Set worker variables in your stack. If the command times out, the daemon carries on; check with `app show`.
+<!-- /agents -->
 
 **`rotate-storage-credentials`** gives the app a new bucket key and revokes the old one, without a restart. It is refused when `storageCredentials.mode` is `shared`.
 
@@ -87,7 +89,7 @@ organismctl token revoke <id>
 
 ## Data commands
 
-The `d1`, `kv` and `r2` commands go through the app's running process, so they fail while the app is down or in the middle of a deploy. They reach only resources that the app's workers bind. Only one can run against an app at a time; a second is refused with a `409`. Uploads are limited by `operator.maxBodyBytes`, 100 MiB by default. The daemon first writes each upload to its `TMPDIR`, `/tmp` by default, so leave room there.
+The `d1`, `kv` and `r2` commands go through the app's running process, so they fail while the app is down or in the middle of a deploy. They reach only resources that the app's workers bind. Only one can run against an app at a time; a second is refused with a `409`. Uploads are limited by `operator.maxBodyBytes`, 100 MiB by default.<!-- agents --> The daemon first writes each upload to its `TMPDIR`, `/tmp` by default, so leave room there.<!-- /agents -->
 
 ### d1
 
@@ -113,6 +115,7 @@ echo '{"keys":["a","b"]}' | organismctl kv shop bulk get cache
 
 `put` takes the value as an argument, from `--file`, or from standard input. `--expiration-ttl` is a number of seconds, at least 60, and `--expiration` is a Unix time in seconds. `list` returns one page; pass its cursor to `--cursor` for the next.
 
+<!-- agents -->
 `bulk get`, `bulk put` and `bulk delete` read JSON from `--file` or standard input. `get` and `delete` take `{"keys": [...]}`, and `put` takes entries:
 
 ```json
@@ -120,6 +123,7 @@ echo '{"keys":["a","b"]}' | organismctl kv shop bulk get cache
 ```
 
 Bulk writes are not atomic. The output lists every result, and the command exits with `1` if any key failed.
+<!-- /agents -->
 
 ### r2
 
@@ -132,4 +136,6 @@ organismctl r2 shop list photos --prefix 2026/ --delimiter /
 echo '{"keys":["a.jpg","b.jpg"]}' | organismctl r2 shop multi-delete photos
 ```
 
+<!-- agents -->
 `list` also takes `--limit`, `--cursor` and `--start-after`. `multi-delete` accepts up to 1,000 keys.
+<!-- /agents -->

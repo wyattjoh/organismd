@@ -1,0 +1,43 @@
+# Run the daemon
+
+Use the repository's [devenv](https://devenv.sh/) shell for the pinned Rust toolchain and workerd binary. organismd runs its Instances in a Landlock sandbox by default, which needs Linux with Landlock ABI 9 (Linux 7.1 or newer, with `landlock` among the kernel's LSMs); on any other host, including macOS, set `"sandbox": { "mode": "none" }` (see [Sandbox Instances](sandbox.md)). You need an existing S3 bucket and credentials with permission to read, write, list, and delete objects and to perform conditional writes. Destructive App cleanup also requires strongly consistent LIST and HEAD results after writes and deletes: an empty LIST is how organismd confirms a Prefix is gone, and HEAD confirms each batch makes deletion progress. LIST key ordering is not required. AWS S3 general-purpose buckets and the local SeaweedFS test service provide this; eventually consistent LIST backends cannot safely confirm cleanup. For an S3-compatible store, set `endpoint` and `region` as appropriate; without `endpoint`, organismd uses AWS S3. organismd finds `workerd` on its `PATH` and refuses to start unless it is the release pinned in `src/workerd-version`.
+
+SeaweedFS replaces MinIO as the local test, CI and devenv store. `prefix` storage credentials still support MinIO, AWS S3 and SeaweedFS for home labs and testing, and `bucketPerApp` supports R2.
+
+Create `organism.jsonc` (choose your own bucket and addresses):
+
+```jsonc
+{
+  "bucket": "my-organism-bucket",
+  "region": "us-east-1",
+  "api": { "listen": "127.0.0.1:8081" },
+  "budget": { "memoryMb": 4096 },
+  "secrets": { "identityFile": "/run/secrets/organism-identity" },
+  "storageCredentials": { "mode": "prefix", "backend": "aws" },
+}
+```
+
+`storageCredentials` gives each App's Instances credentials that reach only the App's Prefix; on MinIO or SeaweedFS set `backend` to `minio` or `seaweedfs`, and see [Scope storage credentials](storage-credentials.md) for the admin identity each backend needs. `prefix` mode keeps each App's key encrypted to the age identity in `secrets.identityFile` (from `age-keygen`; a regular file owned by organismd's user, mode 0600 or 0400). A fresh install must choose: with `storageCredentials` unset and no App in its Registry yet, organismd refuses to start, naming `prefix` with each backend, `bucketPerApp` with `r2`, and `shared`.
+
+`api.listen` enables the TCP API that Alchemy uses; every TCP request needs an API token as its bearer token ([API tokens](api-tokens.md)). The local `organismctl` client uses the API's Unix socket instead (by default under `$XDG_RUNTIME_DIR/organism/`, or under the user's state directory), which is an admin's. Keep tokens and bucket credentials in the environment, not the config file.
+
+Each App's Instance serves it on a loopback port from `portRange` (top level of the config), by default `{ "first": 20000, "last": 29999 }`, and keeps that port across restarts, since the App's Tailscale Service proxies to it. The range splits into blocks of four ports starting at `first`, one block per App: a public and a cluster (peer) port for each of the two Instances a Roll runs side by side, so a Roll alternates the App between its block's two Slots. Keep the range below the kernel's ephemeral range (`sysctl net.ipv4.ip_local_port_range`, by default 32768-60999 on Linux): otherwise an outgoing connection can take an Instance's port as its source port while the Instance is down, and the Service would then reach whatever holds it. Under the sandbox organismd refuses to start with a range that overlaps it. The sandbox also keeps Workers from connecting to any port in the range on any host, not just loopback, so narrow it to what your Apps need (four ports each) and keep it clear of ports your Workers fetch from. The range may not include `api.listen`, and must hold at least one block, and a block for every App; when it runs out, creating an App is refused, and an Instance that has to move reports the error in `organismctl status` until a block frees up. A Roll whose Instance finds the other Slot of its App's block taken fails and leaves the old Instance serving.
+
+```sh
+devenv shell
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...  # and optionally ORGANISM_API_TOKEN, a break-glass admin token
+cargo run -- daemon --config organism.jsonc
+```
+
+In another devenv shell, inspect the running Organism:
+
+```sh
+cargo run -- status --json
+# After deploying an App, inspect its state and logs by name:
+cargo run -- app show APP_NAME
+curl -H "Authorization: Bearer $ORGANISM_API_TOKEN" "$ORGANISM_URL/apps/APP_NAME/logs?tail=100"
+```
+
+The daemon's configuration is global; Alchemy supplies each App's settings. An age identity (`secrets.identityFile`, or `"secrets": {}` with the systemd credential `organism-secrets-identity`) seals App secrets, Redacted State and scoped storage credentials. Remove the retired `secrets.listen` setting from older configs. organismd refuses to start with the identity in `ORGANISM_SECRETS_IDENTITY`. It also refuses the retired `celld` and `containers` sections: move `celld.portRange` to `portRange` and `celld.rollTimeoutSeconds` to `rollTimeoutSeconds`, and remove the rest. See [AGENTS.md](https://github.com/wyattjoh/organismd/blob/main/AGENTS.md) for development-specific behavior and constraints.
+
+organismd checks the identity file before reading it and refuses to start on an unsafe one: `secrets.identityFile` must be a regular file owned by organismd's uid with no group or other bits, and the credential a regular file owned by root or that uid with no other bits (systemd gives it mode 0440 or 0400). Before upgrading a daemon whose `identityFile` is more open, or owned by someone else, `chown` that file to organismd's user, `chmod 600` it and make sure the user can traverse its directory.

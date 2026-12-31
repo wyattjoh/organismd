@@ -12,7 +12,7 @@ An app's workers always deploy together. The running process is called an **inst
 bunx --bun alchemy deploy --stage prod
 ```
 
-1. **The deploy takes a lease on its stack and stage.** A second deploy of the same stack and stage fails at once and names the holder. The lease of a crashed deploy expires after 60 seconds by default.
+1. **The deploy takes a lease on its stack and stage.** A second deploy of the same stack and stage fails at once and names the holder.<!-- agents --> The lease of a crashed deploy expires after 60 seconds by default.<!-- /agents -->
 2. **Alchemy builds and uploads the code.** If one worker in an app fails to build, none of them is committed.
 3. **Alchemy sends one commit for the app**, and Organism starts the new instance on a second local port.
 4. **Organism waits until it is ready**, for up to `rollTimeoutSeconds`, which is 120 by default.
@@ -38,7 +38,7 @@ If you run your own proxy in front of an app, it must follow the app's [current 
 
 In these cases nothing serves for a short time:
 
-- **The app has D1 migration files.** This happens on every commit of such an app, even if all the files were applied earlier. All pending SQL must finish within `d1.migrationTimeoutSeconds`, 120 by default. If the old instance hangs or has just crashed, the deploy first waits up to about 35 seconds until its databases are free. If the old instance stops before it has released a database, as it can when storage is slow, the deploy tries again for up to 24 seconds, within the same time limit.
+- **The app has D1 migration files.** This happens on every commit of such an app, even if all the files were applied earlier. All pending SQL must finish within `d1.migrationTimeoutSeconds`, 120 by default.<!-- agents --> If the old instance hangs or has just crashed, the deploy first waits up to about 35 seconds until its databases are free. If the old instance stops before it has released a database, as it can when storage is slow, the deploy tries again for up to 24 seconds, within the same time limit.<!-- /agents -->
 - **A Durable Object class is renamed or moved to another worker.**
 - **One commit both adds and removes worker names.**
 
@@ -49,11 +49,16 @@ In these cases nothing serves for a short time:
 | The build or upload | The old version, untouched |
 | The new instance does not become ready | The old version. In a stop-first deploy it is started again |
 | A D1 migration on an existing app | The old version, started again. Migration files that finished stay applied |
+<!-- agents -->
 | A D1 migration on the app's first deploy | Nothing. Alchemy deletes the app it just created |
+<!-- /agents -->
+<!-- agents -->
 | The deploy's lease is lost after the commit was recorded | The new version, although the deploy reports an error. Run the deploy again |
+<!-- /agents -->
 
 Write migrations that the previous version of your code can tolerate, because that version can end up running against the new schema.
 
+<!-- agents -->
 ## Size limits
 
 Organism refuses a deploy that is over one of these fixed limits, and names the field and the limit. An app that was deployed before a limit existed keeps running, and must fit at its next deploy.
@@ -76,7 +81,9 @@ Organism refuses a deploy that is over one of these fixed limits, and names the 
 | WebAssembly modules | 64 |
 
 "Counted once for each worker" means that two workers which share the same code or variables count them twice. Static files are not part of the built code and have [their own limits](/docs/static-assets).
+<!-- /agents -->
 
+<!-- agents -->
 ## Crashes
 
 If an instance exits, Organism starts the same commit again. The first restart waits one second, and the wait doubles up to 60 seconds. It resets once an instance has stayed up for 60 seconds. An instance that is running but does not answer is reported as not ready, and is not restarted.
@@ -87,6 +94,7 @@ organismctl app show shop
 ```
 
 After a crash, a Durable Object can stay unavailable for up to 20 seconds, even if the app reports ready before that.
+<!-- /agents -->
 
 ## Renames
 
@@ -118,6 +126,10 @@ organismctl app delete shop
 
 Removing the last worker of an app from your stack has the same effect at the next deploy. If you remove one worker of several, the rest of the app stays.
 
+<!-- agents -->
 If the bucket or Tailscale is unreachable, Organism retries the delete until everything is gone, also after a restart.
+<!-- /agents -->
 
+<!-- agents -->
 Removing only a Durable Object class does not delete its objects. They are served again if you add the class back.
+<!-- /agents -->
