@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
@@ -22,7 +22,7 @@ const CPU_INTERVAL: Duration = Duration::from_secs(5);
 /// How long after an Instance dies without handing off its objects no other
 /// can claim them: workerd's 20 s ownership lease, and the 4 s of clock skew
 /// it allows for.
-const OWNERSHIP_LEASE: Duration = Duration::from_secs(24);
+pub(super) const OWNERSHIP_LEASE: Duration = Duration::from_secs(24);
 
 /// What organismd's own samplers last saw of an Instance.
 #[derive(Default)]
@@ -53,8 +53,8 @@ pub(super) struct WorkerdInstance {
     pub(super) retired: CancellationToken,
     published: Arc<AtomicBool>,
     handoff: Arc<AtomicBool>,
-    /// When the leases an earlier Instance of the App died holding lapse.
-    inherited_leases: OnceLock<Instant>,
+    /// When the last leases an earlier Instance of the App died holding lapse.
+    inherited_leases: Mutex<Option<Instant>>,
     exit: watch::Receiver<Option<InstanceExit>>,
     cgroup: Option<PathBuf>,
     pub(super) ceiling_mb: u64,
@@ -101,7 +101,7 @@ impl Supervisor {
             retired: CancellationToken::new(),
             published: Arc::default(),
             handoff: Arc::default(),
-            inherited_leases: OnceLock::new(),
+            inherited_leases: Mutex::default(),
             exit,
             cgroup: instance.cgroup().map(|group| group.path().to_path_buf()),
             ceiling_mb,
@@ -246,12 +246,12 @@ impl WorkerdInstance {
         Ok(self.leases_lapse())
     }
 
-    /// Takes over the wait for the leases `previous`, which this Instance
-    /// replaces, died holding.
+    /// Takes over the wait for the leases `previous`, another Instance of
+    /// the App, died holding, for whichever Instance comes next.
     pub(super) fn inherit_leases(&self, previous: &WorkerdInstance) {
-        if let Some(lapse) = previous.leases_lapse() {
-            let _ = self.inherited_leases.set(lapse);
-        }
+        let lapse = previous.leases_lapse();
+        let mut inherited = self.inherited_leases.lock().unwrap();
+        *inherited = lapse.max(*inherited);
     }
 
     /// When the leases this Instance, or one before it, died holding lapse.
@@ -261,7 +261,7 @@ impl WorkerdInstance {
             .as_ref()
             .filter(|exit| !matches!(&exit.status, Ok(status) if status.success()))
             .map(|exit| exit.at + OWNERSHIP_LEASE);
-        own.max(self.inherited_leases.get().copied())
+        own.max(*self.inherited_leases.lock().unwrap())
     }
 
     pub(super) async fn exited(&self) {
@@ -450,7 +450,7 @@ mod tests {
             retired: CancellationToken::new(),
             published: Arc::new(AtomicBool::new(false)),
             handoff: Arc::new(AtomicBool::new(false)),
-            inherited_leases: OnceLock::new(),
+            inherited_leases: Mutex::default(),
             exit,
             cgroup: None,
             ceiling_mb: 0,
@@ -541,7 +541,7 @@ mod tests {
         assert_eq!(instance.finish_handoff().await.unwrap(), None);
         // One that never handed off, replaced before its leases lapsed.
         let earlier = Instant::now() + Duration::from_secs(5);
-        instance.inherited_leases.set(earlier).unwrap();
+        *instance.inherited_leases.lock().unwrap() = Some(earlier);
         assert_eq!(instance.finish_handoff().await.unwrap(), Some(earlier));
 
         exit.send_replace(Some(clean(libc::SIGKILL)));

@@ -489,6 +489,91 @@ fn a_deploy_just_after_a_hung_instance_restarted_migrates() {
 }
 
 #[test]
+fn a_deploy_migrates_a_database_its_old_instance_exited_without_releasing() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let databases = [("DB", "shop-db", None)];
+    let good = daemon.stage(d1_worker("v1", &databases, &[]));
+    let next = daemon.stage(d1_worker("v2", &databases, &[CREATE_ITEMS]));
+    committed(&daemon, &[(&good, "shop")]);
+    query(&daemon, "CREATE TABLE kept (n INTEGER)");
+    query(&daemon, "INSERT INTO kept VALUES (7)");
+
+    // The old Instance can neither release its database nor leave the
+    // cluster, as when storage is too slow for its drain. It still exits
+    // cleanly, and its lease holds.
+    proxy.refuse_matching_either(r#""node":"""#, r#""expires_ms":0"#);
+    committed(&daemon, &[(&next, "shop")]);
+    assert!(proxy.refused_matches() > 1, "nothing was refused");
+    let logs = daemon.logs();
+    assert!(!logs.contains("died without handing off"), "{logs}");
+    assert!(logs.contains("is not reachable yet"), "{logs}");
+    assert_eq!(applied_lines(&daemon, "0001_items.sql", "shop-db"), 1);
+    assert_eq!(json_at(&daemon, "/rows?table=kept"), json!([7]));
+    assert_eq!(json_at(&daemon, "/rows?table=items"), json!([1]));
+    proxy.refuse_matching(None);
+}
+
+/// Commits a migration that outlasts its time limit and its Instance's
+/// drain, on top of `before`, then one that must succeed right after.
+fn migrates_after_a_killed_candidate(before: Option<Value>) {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            // Shorter than the leases, so retrying alone can't outlast them.
+            migration_timeout_seconds: Some(3),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    if let Some(before) = before {
+        let before = daemon.stage(before);
+        committed(&daemon, &[(&before, "shop")]);
+    }
+    let databases = [("DB", "shop-db", None)];
+    let endless = (
+        "migrations/0002_endless.sql",
+        "CREATE TABLE counted (n INTEGER); INSERT INTO counted WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT count(*) FROM c;",
+    );
+    let endless = daemon.stage(d1_worker("v2", &databases, &[CREATE_ITEMS, endless]));
+    let fixed = (
+        "migrations/0002_endless.sql",
+        "INSERT INTO items VALUES (2);",
+    );
+    let fixed = daemon.stage(d1_worker("v3", &databases, &[CREATE_ITEMS, fixed]));
+
+    let (status, body) = commit(&daemon, &[(&endless, "shop")]);
+    assert_eq!(status, 500, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("timed out"),
+        "{body}"
+    );
+    committed(&daemon, &[(&fixed, "shop")]);
+    assert_eq!(json_at(&daemon, "/rows?table=items"), json!([1, 2]));
+}
+
+#[test]
+fn a_deploy_just_after_a_killed_candidate_migrates() {
+    migrates_after_a_killed_candidate(Some(d1_worker("v1", &[("DB", "shop-db", None)], &[])));
+}
+
+#[test]
+fn a_deploy_just_after_a_killed_first_candidate_migrates() {
+    migrates_after_a_killed_candidate(None);
+}
+
+#[test]
 fn a_long_migration_is_not_taken_for_a_hung_instance() {
     let harness = Harness::start();
     let bucket = harness.bucket();

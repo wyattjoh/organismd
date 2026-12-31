@@ -16,7 +16,14 @@ use tokio::time::{Instant, timeout_at};
 
 use super::Error;
 use crate::artifact::{Module, d1::declared};
+use crate::supervisor::workerd_instance::OWNERSHIP_LEASE;
 use crate::workerd::config::WorkerInput;
+
+/// How often to read a database's migration history again after it lost its
+/// connection.
+const HISTORY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// What D1 answers when the Instance could not reach the database's owner.
+const CONNECTION_LOST: &str = "Network connection lost";
 
 pub(super) struct Database {
     identity: String,
@@ -126,18 +133,25 @@ pub(super) async fn apply(
     let deadline = Instant::now()
         .checked_add(timeout)
         .context("D1 migration timeout overflow")?;
+    // The old Instance is gone, so whatever it still held lapses by then.
+    let leases_lapse = Instant::now() + OWNERSHIP_LEASE;
     for db in plan {
-        apply_database(socket, db, deadline)
+        apply_database(socket, db, deadline, leases_lapse)
             .await
             .with_context(|| format!("D1 migrations for database {:?}", db.identity))?;
     }
     Ok(())
 }
 
-async fn apply_database(socket: &Path, db: &Database, deadline: Instant) -> anyhow::Result<()> {
+async fn apply_database(
+    socket: &Path,
+    db: &Database,
+    deadline: Instant,
+    leases_lapse: Instant,
+) -> anyhow::Result<()> {
     // Keep organismd's column definitions and filename keys unchanged (ADR 0020).
     let table = &db.table;
-    let reply = query(socket, &db.identity, deadline, json!([
+    let reply = read_history(socket, &db.identity, deadline, leases_lapse, json!([
         {"sql": format!("CREATE TABLE IF NOT EXISTS \"{table}\" (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);")},
         {"sql": format!("SELECT name FROM \"{table}\"")},
     ])).await.context("read migration history")?;
@@ -165,6 +179,45 @@ async fn apply_database(socket: &Path, db: &Database, deadline: Instant) -> anyh
         );
     }
     Ok(())
+}
+
+/// Runs the history `batch`, again while it loses its connection, until
+/// `leases_lapse`. workerd exits cleanly even when it ran out of time to
+/// release a database or to leave the cluster, and until the next Instance
+/// notices, or the lease lapses, it sends the database's queries to the one
+/// that is gone (ADR 0020). Only this batch may be repeated: it creates a
+/// table if missing, and reads. A migration file whose answer was lost may
+/// have run.
+async fn read_history(
+    socket: &Path,
+    database: &str,
+    deadline: Instant,
+    leases_lapse: Instant,
+    batch: Value,
+) -> anyhow::Result<Bytes> {
+    let mut retrying = false;
+    loop {
+        let started = Instant::now();
+        let error = match query(socket, database, deadline, batch.clone()).await {
+            Err(error) if error.to_string().contains(CONNECTION_LOST) => error,
+            answered => return answered,
+        };
+        let next = Instant::now() + HISTORY_RETRY_INTERVAL;
+        if started >= leases_lapse || next >= deadline {
+            return Err(error);
+        }
+        if !retrying {
+            eprintln!(
+                "organismd: D1 database {database:?} is not reachable yet after the hand-off; reading its migration history again for up to {}s",
+                leases_lapse
+                    .min(deadline)
+                    .saturating_duration_since(started)
+                    .as_secs()
+            );
+            retrying = true;
+        }
+        tokio::time::sleep_until(next).await;
+    }
 }
 
 async fn query(
@@ -199,4 +252,93 @@ async fn query(
         "D1 did not acknowledge the query batch"
     );
     Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::UnixListener;
+
+    use super::*;
+
+    const LOST: &str = r#"{"error":"Network connection lost."}"#;
+    const HISTORY: &str = r#"[{"success":true},{"success":true,"results":[]}]"#;
+    const APPLIED: &str = r#"[{"success":true},{"success":true}]"#;
+
+    /// Applies one migration file against an Operator socket that gives
+    /// each request the next of `replies`, and answers with the outcome and
+    /// how many requests it got.
+    async fn applied(replies: &[&'static str], timeout: Duration) -> (anyhow::Result<()>, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("operator.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let plan = [Database {
+            identity: "shop-db".into(),
+            table: "d1_migrations".into(),
+            script: "shop".into(),
+            files: vec![File {
+                number: 1,
+                module: Arc::new(
+                    serde_json::from_value(json!({
+                        "name": "migrations/0001_items.sql",
+                        "content": "CREATE TABLE items (n INTEGER)",
+                    }))
+                    .unwrap(),
+                ),
+            }],
+        }];
+        let mut asked = 0;
+        let serve = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let reply = replies.get(asked).expect("an unexpected request");
+                asked += 1;
+                let _ = stream.read(&mut [0; 4096]).await.unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        let outcome = tokio::select! {
+            outcome = apply(&socket, &plan, timeout) => outcome,
+            () = serve => unreachable!(),
+        };
+        (outcome, asked)
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn a_history_read_that_loses_its_connection_is_repeated() {
+        let (outcome, asked) = applied(&[LOST, LOST, HISTORY, APPLIED], LONG).await;
+        outcome.unwrap();
+        assert_eq!(asked, 4);
+    }
+
+    #[tokio::test]
+    async fn a_migration_that_loses_its_connection_is_not_repeated() {
+        let (outcome, asked) = applied(&[HISTORY, LOST], LONG).await;
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains("apply 0001_items.sql"), "{error}");
+        assert_eq!(asked, 2);
+    }
+
+    #[tokio::test]
+    async fn a_history_read_refused_for_another_reason_is_not_repeated() {
+        let refused = r#"{"error":"database disk image is malformed"}"#;
+        let (outcome, asked) = applied(&[refused], LONG).await;
+        assert!(outcome.is_err());
+        assert_eq!(asked, 1);
+    }
+
+    #[tokio::test]
+    async fn a_history_read_is_not_repeated_past_the_migration_deadline() {
+        let (outcome, asked) = applied(&[LOST, LOST], Duration::from_millis(1500)).await;
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains("Network connection lost"), "{error}");
+        assert_eq!(asked, 2);
+    }
 }

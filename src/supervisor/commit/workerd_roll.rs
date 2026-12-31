@@ -270,6 +270,11 @@ impl Supervisor {
                 // hold up creates, PATCHes, and restarts for it.
                 drop(settings_guard);
                 instance.stop().await;
+                // A migration that outlasts the drain gets the candidate
+                // killed: the restored Instance waits for its leases too.
+                if let Some(old) = &old && old.retired.is_cancelled() {
+                    old.inherit_leases(&instance);
+                }
                 return Err(error);
             }
 
@@ -317,7 +322,7 @@ impl Supervisor {
             if !installed {
                 instance.stop().await;
                 if let Some(failure) = &failed_migrations {
-                    let restored = self.start_committed_workerd(name, created, 0, old.as_deref()).await;
+                    let restored = self.start_committed_workerd(name, created, 0, Some(&*instance)).await;
                     self.supervise_workerd(name.to_owned(), created, restored.ok());
                     return Err(Error::Internal(anyhow::anyhow!("{failure}")));
                 }
