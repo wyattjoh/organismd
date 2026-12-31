@@ -38,18 +38,19 @@ After a crash, the next daemon waits up to 35 seconds by default for the bucket'
 
 A newer release can convert your apps' stored data to a layout that an earlier one cannot read. Convert it back first:
 
-1. Back up the bucket. If the earlier release has no [request recording](/docs/observability#request-metrics) setting, turn recording back on for every app that turned it off (`organismctl app update <app> --record-requests on`, and in its stack): the earlier daemon neither runs nor lists an app that has it off.
-2. Stop the daemon.
-3. Run the **newer** `organismctl`, with the daemon's user and environment:
+1. If the earlier release has no [request recording](/docs/observability#request-metrics) setting, turn recording back on for every app that turned it off (`organismctl app update <app> --record-requests on`, and in its stack): the earlier daemon neither runs nor lists an app that has it off.
+2. Back up the bucket.
+3. Stop the daemon.
+4. Run the **newer** `organismctl`, with the daemon's user and environment:
 
    ```sh
    organismctl layout back --config /etc/organism/organism.jsonc --all
    ```
 
-4. If an app is `not finished`, wait 35 seconds and run the command again.
-5. Install the earlier release, with the exact workerd it requires, and start its daemon.
+5. If an app is `not finished`, wait 35 seconds and run the command again.
+6. Install the earlier release, with the exact workerd it requires, and start its daemon.
 
-If you skip step 3, the earlier daemon leaves the converted apps stopped. Their data stays as it is, so you can still stop the daemon and run the command.
+If you skip step 4, the earlier daemon leaves the converted apps stopped. Their data stays as it is, so you can still stop the daemon and run the command.
 
 ## Move to another host
 
