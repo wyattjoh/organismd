@@ -129,10 +129,12 @@ impl Minute {
 /// held once and forgotten when nothing refers to it any more.
 #[derive(Default)]
 struct Names {
-    /// By id, the name and how many refer to it; a free id has none.
-    slots: Vec<Option<(Arc<str>, u32)>>,
+    /// By id, the name and how many refer to it. Maps, so a name forgotten
+    /// leaves no memory behind.
+    names: BTreeMap<u16, (Arc<str>, u32)>,
     ids: BTreeMap<Arc<str>, u16>,
-    free: Vec<u16>,
+    /// Where the search for a free id starts.
+    next: u16,
 }
 
 impl Names {
@@ -145,8 +147,7 @@ impl Names {
     }
 
     fn name(&self, id: u16) -> &Arc<str> {
-        let slot = self.slots[usize::from(id)].as_ref();
-        &slot.expect("an id in use has a name").0
+        &self.names[&id].0
     }
 
     /// The id of `name`, given one if need be: the caller has checked that
@@ -155,36 +156,35 @@ impl Names {
         if let Some(id) = self.id(name) {
             return id;
         }
-        let id = self.free.pop().unwrap_or_else(|| {
-            self.slots.push(None);
-            u16::try_from(self.slots.len() - 1).expect("the caller checked for room")
-        });
+        while self.names.contains_key(&self.next) {
+            self.next = self.next.wrapping_add(1);
+        }
+        let id = self.next;
+        self.next = id.wrapping_add(1);
         let name = Arc::<str>::from(name);
-        self.slots[usize::from(id)] = Some((name.clone(), 0));
+        self.names.insert(id, (name.clone(), 0));
         self.ids.insert(name, id);
         id
     }
 
     fn hold(&mut self, id: u16) {
-        if let Some((_, uses)) = &mut self.slots[usize::from(id)] {
+        if let Some((_, uses)) = self.names.get_mut(&id) {
             *uses += 1;
         }
     }
 
     /// Gives up one reference to `id`, and returns the bytes that freed.
     fn release(&mut self, id: u16) -> usize {
-        let slot = &mut self.slots[usize::from(id)];
-        if let Some((_, uses)) = slot {
+        if let Some((_, uses)) = self.names.get_mut(&id) {
             *uses -= 1;
             if *uses > 0 {
                 return 0;
             }
         }
-        let Some((name, _)) = slot.take() else {
+        let Some((name, _)) = self.names.remove(&id) else {
             return 0;
         };
         self.ids.remove(&name);
-        self.free.push(id);
         name_bytes(&name)
     }
 
@@ -624,6 +624,13 @@ mod tests {
 
     fn bytes(metrics: &Metrics) -> (usize, usize) {
         let store = metrics.0.lock().unwrap();
+        for app in store.apps.values() {
+            // What the estimate can't see: room held for nothing.
+            for minute in app.minutes.values() {
+                assert_eq!(minute.cells.capacity(), minute.cells.len());
+            }
+            assert_eq!(app.names.names.len(), app.names.ids.len());
+        }
         let actual = store.apps.iter().map(|(name, app)| app.bytes(name)).sum();
         (store.bytes, actual)
     }
@@ -780,10 +787,21 @@ mod tests {
         assert_eq!(total(&read(&metrics, 3)), 1);
     }
 
-    fn names(metrics: &Metrics) -> (usize, usize) {
-        let store = metrics.0.lock().unwrap();
-        let names = &store.apps["shop"].names;
-        (names.len(), names.slots.len())
+    fn names(metrics: &Metrics) -> usize {
+        metrics.0.lock().unwrap().apps["shop"].names.len()
+    }
+
+    #[test]
+    fn ids_wrap_around_past_those_in_use() {
+        let mut names = Names::default();
+        let kept = names.intern("kept");
+        let freed = names.intern("freed");
+        names.hold(freed);
+        assert_eq!(names.release(freed), name_bytes("freed"));
+        names.next = u16::MAX;
+        assert_eq!(names.intern("last"), u16::MAX);
+        assert_eq!(names.intern("again"), freed);
+        assert_eq!((&**names.name(kept), names.len()), ("kept", 3));
     }
 
     #[test]
@@ -801,7 +819,7 @@ mod tests {
             assert_eq!(read.series.len(), 9);
             let newest = format!("d{day}v7");
             assert!(read.series.contains_key(&("shop".into(), newest.into())));
-            assert_eq!(names(&metrics), (10, 10));
+            assert_eq!(names(&metrics), 10);
             let (estimated, actual) = bytes(&metrics);
             assert_eq!(estimated, actual);
         }
@@ -823,7 +841,7 @@ mod tests {
         let read = read(&metrics, 1);
         assert_eq!((total(&read), read.dropped), (3, 2));
         assert_eq!(read.series[&("shop".into(), "v1".into())][0].1.count, 2);
-        assert_eq!(names(&metrics), (3, 3));
+        assert_eq!(names(&metrics), 3);
         let (estimated, actual) = bytes(&metrics);
         assert_eq!(estimated, actual);
     }

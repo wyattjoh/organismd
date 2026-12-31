@@ -134,6 +134,7 @@ pub fn local(router: Router) -> Router {
     router
         .layer(Extension(Principal::Admin))
         .layer(Extension(Validity::default()))
+        .layer(Extension(reads::Caller::default()))
 }
 
 /// The API as the TCP listener serves it: every request needs an API token,
@@ -157,6 +158,9 @@ async fn authenticate(
         return unauthorized("a valid bearer token is required");
     };
     request.extensions_mut().insert(principal);
+    let caller =
+        bearer(request.headers()).map_or_else(String::new, |token| sha256_hex(token.as_bytes()));
+    request.extensions_mut().insert(reads::Caller(caller));
     request.extensions_mut().insert(validity.clone());
     let (request, body) = body::guard(request, validity);
     body.explain(next.run(request).await)
@@ -546,8 +550,8 @@ async fn app_metrics(
     State(supervisor): State<Arc<Supervisor>>,
     Extension(principal): Extension<Principal>,
     Extension(reads): Extension<reads::Reads>,
+    Extension(caller): Extension<reads::Caller>,
     Path(name): Path<String>,
-    headers: HeaderMap,
     uri: Uri,
 ) -> Response {
     // The Scope check comes before the query is read, as for the logs.
@@ -573,8 +577,6 @@ async fn app_metrics(
         let why = format!("App {name} has no Worker {worker}");
         return supervisor::Error::NotFound(why).into_response();
     }
-    // The Unix socket's callers send no token, and share one place.
-    let caller = bearer(&headers).map_or_else(String::new, |token| sha256_hex(token.as_bytes()));
     let Some(place) = reads.place(caller).await else {
         let why = "other metrics reads are being answered; try again".to_string();
         let mut busy = error(StatusCode::SERVICE_UNAVAILABLE, why);
