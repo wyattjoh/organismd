@@ -1,7 +1,9 @@
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { publicAppWorkers, publicStatus, snapshotFrame } from "./api.ts";
 import type { CommittedWorkers } from "./config.ts";
+import { publicDeploys, type Deploys } from "./deploys.ts";
 import { sameArtifacts, workerArtifacts, type AppStatus } from "./status.ts";
 import { keepRecent, LogLine, type FeedError, type Logs, type Snapshot } from "./messages.ts";
 
@@ -30,6 +32,11 @@ export type FeedSource = {
     handlers: { onOpen: () => void; onLines: (raw: readonly unknown[]) => void },
     signal: AbortSignal,
   ) => Promise<"ended" | "gone">;
+  /**
+   * organismd's `GET /apps/{name}/deploys` body, or `undefined` for a 404,
+   * as an organismd without the route answers.
+   */
+  deploys: (app: string, signal: AbortSignal) => Promise<unknown>;
 };
 
 /**
@@ -62,6 +69,39 @@ type LogFollow = {
 
 const logsFrame = ({ app, worker }: LogTarget, replace: boolean, lines: readonly LogLine[]) =>
   JSON.stringify({ type: "logs", app, worker, replace, lines } satisfies Logs);
+
+// An App's history, read while any viewer wants it, and the frame last made
+// of it.
+type DeployFollow = {
+  app: string;
+  viewers: Set<Viewer>;
+  marker: string | undefined;
+  frame: string | undefined;
+  controller: AbortController;
+};
+
+const deploysFrame = (app: string, state: Deploys["state"], deploys: Deploys["deploys"] = []) =>
+  JSON.stringify({ type: "deploys", app, state, deploys } satisfies Deploys);
+
+// The one status figure no viewer sees, read only to know when to read a
+// history again.
+const decodeGenerations = Schema.decodeUnknownOption(
+  Schema.Struct({
+    apps: Schema.Array(
+      Schema.Struct({
+        name: Schema.String,
+        lastDeployGeneration: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+      }),
+    ),
+  }),
+);
+
+// What moves when an App's history does: the generation of its newest entry,
+// or before organismd reports one, its Version and Workers.
+const deployMarker = (app: AppStatus, generation: number | null | undefined) =>
+  typeof generation === "number"
+    ? JSON.stringify(generation)
+    : JSON.stringify([app.version, workerArtifacts(app.workers)]);
 
 const decodeLine = Schema.decodeUnknownOption(LogLine);
 
@@ -119,7 +159,9 @@ const sameWorkers = (committed: CommittedWorkers, app: AppStatus) =>
  * upstream when the last viewer leaves. Each reconnect receives a full
  * snapshot, so neither side needs a replay cursor. Likewise each viewer may
  * follow one App's logs, or one Worker's: one upstream log stream per App
- * and Worker, open only while a viewer subscribes to it.
+ * and Worker, open only while a viewer subscribes to it. A viewer may also
+ * want one App's deploy history: it is read once for all its viewers, and
+ * again when the App's status says it moved.
  */
 export const createFeed = (
   source: FeedSource,
@@ -138,6 +180,26 @@ export const createFeed = (
   // Subscriptions sent before the first snapshot, checked once it arrives.
   const pending = new Map<Viewer, LogTarget>();
 
+  const deployFollows = new Map<string, DeployFollow>();
+  // The App whose history each viewer wants.
+  const watching = new Map<Viewer, string>();
+  // Each App's marker in the latest snapshot.
+  let markers = new Map<string, string>();
+  // Histories asked for before the first snapshot.
+  const pendingDeploys = new Map<Viewer, string>();
+
+  const unwatch = (viewer: Viewer) => {
+    const app = watching.get(viewer);
+    if (app === undefined) return;
+    watching.delete(viewer);
+    const follow = deployFollows.get(app);
+    if (follow === undefined) return;
+    follow.viewers.delete(viewer);
+    if (follow.viewers.size !== 0) return;
+    follow.controller.abort();
+    deployFollows.delete(app);
+  };
+
   const unsubscribe = (viewer: Viewer) => {
     const key = subscriptions.get(viewer);
     if (key === undefined) return;
@@ -153,6 +215,8 @@ export const createFeed = (
   const remove = (viewer: Viewer) => {
     unsubscribe(viewer);
     pending.delete(viewer);
+    unwatch(viewer);
+    pendingDeploys.delete(viewer);
     viewers.delete(viewer);
     if (viewers.size !== 0) return;
     controller?.abort();
@@ -280,6 +344,85 @@ export const createFeed = (
     waitUntil(runLogs(follow));
   };
 
+  const sendDeploys = (follow: DeployFollow, frame: string) => {
+    follow.frame = frame;
+    for (const viewer of follow.viewers) send(viewer, frame);
+  };
+
+  // Reads a history until organismd answers, backing off between failures.
+  // Until one has been read, a failure says so, in words of the console's own.
+  const readDeploys = async (follow: DeployFollow, signal: AbortSignal) => {
+    const retry = backoff();
+    while (!signal.aborted) {
+      try {
+        const raw = await source.deploys(follow.app, signal);
+        if (signal.aborted) return;
+        const frame =
+          raw === undefined
+            ? deploysFrame(follow.app, "unsupported")
+            : deploysFrame(
+                follow.app,
+                "ready",
+                await Effect.runPromise(publicDeploys(follow.app, raw), { signal }),
+              );
+        if (!signal.aborted) sendDeploys(follow, frame);
+        return;
+      } catch (error) {
+        if (signal.aborted) return;
+        logError(error);
+        if (follow.frame === undefined) sendDeploys(follow, deploysFrame(follow.app, "failed"));
+      }
+      await retry.wait(signal);
+    }
+  };
+
+  // Has a connected viewer receive `app`'s deploy history, in place of the
+  // one before, or none with `null`. As with logs it waits for the first
+  // snapshot, which must hold the App.
+  const watchDeploys = (viewer: Viewer, app: string | null) => {
+    if (!viewers.has(viewer)) return;
+    pendingDeploys.delete(viewer);
+    if (watching.get(viewer) !== app) unwatch(viewer);
+    if (app === null) return;
+    if (known === undefined) {
+      pendingDeploys.set(viewer, app);
+      return;
+    }
+    if (!known.has(app)) return;
+    watching.set(viewer, app);
+    const existing = deployFollows.get(app);
+    if (existing !== undefined) {
+      existing.viewers.add(viewer);
+      if (existing.frame !== undefined) send(viewer, existing.frame);
+      return;
+    }
+    const follow: DeployFollow = {
+      app,
+      viewers: new Set([viewer]),
+      marker: markers.get(app),
+      frame: undefined,
+      controller: new AbortController(),
+    };
+    deployFollows.set(app, follow);
+    waitUntil(readDeploys(follow, follow.controller.signal));
+  };
+
+  // Reads again the histories the latest snapshot says moved, and drops those
+  // of Apps that went.
+  const refreshDeploys = () => {
+    for (const follow of deployFollows.values()) {
+      const marker = markers.get(follow.app);
+      if (marker === undefined) {
+        for (const viewer of follow.viewers) unwatch(viewer);
+      } else if (marker !== follow.marker) {
+        follow.marker = marker;
+        follow.controller.abort();
+        follow.controller = new AbortController();
+        waitUntil(readDeploys(follow, follow.controller.signal));
+      }
+    }
+  };
+
   const run = async (active: AbortController) => {
     const retry = backoff();
     while (!active.signal.aborted) {
@@ -316,6 +459,15 @@ export const createFeed = (
           known = new Map(
             status.apps.map((app) => [app.name, new Set(app.workers.map(({ script }) => script))]),
           );
+          const generations = new Map(
+            Option.getOrUndefined(decodeGenerations(raw))?.apps.map((app) => [
+              app.name,
+              app.lastDeployGeneration,
+            ]),
+          );
+          markers = new Map(
+            status.apps.map((app) => [app.name, deployMarker(app, generations.get(app.name))]),
+          );
           latest = snapshotFrame(
             status,
             Object.fromEntries([...next].map(([app, value]) => [app, value.workers])),
@@ -323,6 +475,8 @@ export const createFeed = (
           broadcast(latest);
           retry.reset();
           for (const [viewer, target] of pending) subscribe(viewer, target);
+          refreshDeploys();
+          for (const [viewer, app] of pendingDeploys) watchDeploys(viewer, app);
         }, active.signal);
         if (!active.signal.aborted) throw new Error("Organism event stream ended");
       } catch (error) {
@@ -331,6 +485,8 @@ export const createFeed = (
         latest = undefined;
         // An upstream restart may reuse a Worker list but have different state.
         cache.clear();
+        // It may also answer for a history it couldn't before.
+        for (const follow of deployFollows.values()) follow.marker = undefined;
         broadcast(failure);
       }
       if (active.signal.aborted) return;
@@ -348,5 +504,6 @@ export const createFeed = (
     },
     remove,
     subscribe,
+    watchDeploys,
   };
 };

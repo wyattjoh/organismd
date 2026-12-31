@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 import { AppWorkers } from "./config.ts";
+import { Deploys } from "./deploys.ts";
 import { Status } from "./status.ts";
 
 /**
@@ -87,10 +88,10 @@ export const Logs = Schema.Struct({
 /**
  * Validated frames shared by production, fixtures and the browser.
  */
-export const ServerMessage = Schema.Union([Snapshot, FeedError, Logs]);
+export const ServerMessage = Schema.Union([Snapshot, FeedError, Logs, Deploys]);
 
 /**
- * The one frame a viewer sends: follow `app`'s logs in place of any App
+ * A frame a viewer sends: follow `app`'s logs in place of any App
  * before, or none with `null`. With a `worker`, only that Worker's lines
  * and the Node's, which no Worker printed; with `null`, every line.
  */
@@ -99,6 +100,31 @@ export const Subscribe = Schema.Struct({
   app: Schema.NullOr(Schema.String),
   worker: Schema.NullOr(Schema.String),
 });
+
+/**
+ * The other frame a viewer sends: the App whose deploy history it wants, in
+ * place of any App before, or none with `null`.
+ */
+export const WatchDeploys = Schema.Struct({
+  type: Schema.Literal("deploys"),
+  app: Schema.NullOr(Schema.String),
+});
+
+/**
+ * The longest frame a viewer may send, well past two names of 63 characters.
+ */
+export const MAX_CLIENT_FRAME = 1024;
+
+// A viewer's frame as `schema` reads it, or `undefined`.
+const decodeFrame = <A>(schema: Schema.Codec<A>, raw: unknown): A | undefined => {
+  try {
+    if (typeof raw !== "string") return Schema.decodeUnknownSync(schema)(raw);
+    if (raw.length > MAX_CLIENT_FRAME) return undefined;
+    return Schema.decodeUnknownSync(schema)(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
+};
 
 // An App or script name as organismd's `app::validate_name` allows it:
 // 1 to 63 lowercase letters, digits or dashes, starting and ending with a
@@ -112,15 +138,21 @@ const NAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
  * `worker` needs an `app`.
  */
 export const decodeSubscribe = (raw: unknown): Subscribe | undefined => {
-  let frame: Subscribe;
-  try {
-    frame = Schema.decodeUnknownSync(Subscribe)(typeof raw === "string" ? JSON.parse(raw) : raw);
-  } catch {
-    return undefined;
-  }
+  const frame = decodeFrame(Subscribe, raw);
+  if (frame === undefined) return undefined;
   const { app, worker } = frame;
   if (app === null) return worker === null ? frame : undefined;
   return NAME.test(app) && (worker === null || NAME.test(worker)) ? frame : undefined;
+};
+
+/**
+ * Decodes a viewer's {@link WatchDeploys} frame, or `undefined` for anything
+ * else, its `app` a valid name, as {@link decodeSubscribe} holds its own.
+ */
+export const decodeWatchDeploys = (raw: unknown): WatchDeploys | undefined => {
+  const frame = decodeFrame(WatchDeploys, raw);
+  if (frame === undefined) return undefined;
+  return frame.app === null || NAME.test(frame.app) ? frame : undefined;
 };
 
 /**
@@ -147,3 +179,8 @@ export type Logs = typeof Logs.Type;
  * The decoded subscribe frame.
  */
 export type Subscribe = typeof Subscribe.Type;
+
+/**
+ * The decoded frame naming the App whose deploys a viewer wants.
+ */
+export type WatchDeploys = typeof WatchDeploys.Type;

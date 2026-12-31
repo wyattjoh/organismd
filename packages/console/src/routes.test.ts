@@ -8,6 +8,7 @@ test("every page of an App has its own path, which reads back as that page", () 
   const page = { params: { app: "store-4b7e" }, search: { worker: "store-api" } };
   const paths = {
     AppOverview: "/apps/store-4b7e?worker=store-api",
+    AppDeploys: "/apps/store-4b7e/deploys?worker=store-api",
     AppLogs: "/apps/store-4b7e/logs?worker=store-api",
     AppInstances: "/apps/store-4b7e/instances?worker=store-api",
     AppStatusJson: "/apps/store-4b7e/json?worker=store-api",

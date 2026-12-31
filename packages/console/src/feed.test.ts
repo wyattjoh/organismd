@@ -13,6 +13,13 @@ type Follow = {
   end: (outcome?: "ended" | "gone") => void;
 };
 
+type Read = {
+  app: string;
+  signal: AbortSignal;
+  answer: (body: unknown) => void;
+  fail: (error: Error) => void;
+};
+
 const harness = () => {
   const messages: string[] = [];
   const lookups: string[] = [];
@@ -21,6 +28,8 @@ const harness = () => {
   let signal: AbortSignal | undefined;
   let watches = 0;
   let workers = fixtureCommittedWorkers;
+  // Every upstream history read, newest last.
+  const reads: Read[] = [];
   // Every upstream log stream opened, newest last.
   const follows: Follow[] = [];
   const feed = createFeed(
@@ -36,6 +45,12 @@ const harness = () => {
       workers: async (app) => {
         lookups.push(app);
         return workers(app);
+      },
+      deploys: (app, active) => {
+        const answer = Promise.withResolvers<unknown>();
+        active.addEventListener("abort", () => answer.resolve(undefined), { once: true });
+        reads.push({ app, signal: active, answer: answer.resolve, fail: answer.reject });
+        return answer.promise;
       },
       logs: ({ app, worker }, { onOpen, onLines }, active) => {
         const ended = Promise.withResolvers<"ended" | "gone">();
@@ -56,6 +71,7 @@ const harness = () => {
     messages,
     lookups,
     follows,
+    reads,
     work,
     emit: async (raw: unknown) => {
       if (emit === undefined) throw new Error("not watching");
@@ -339,6 +355,7 @@ test("upstream reconnects resynchronize viewers instead of replaying stale snaps
         );
       },
       workers: async (app) => fixtureCommittedWorkers(app),
+      deploys: async () => undefined,
       logs: async () => "ended" as const,
     },
     (promise) => work.push(promise),
@@ -377,6 +394,7 @@ test("upstream errors expose no address, credentials or raw failure to viewers",
       },
       workers: async () => undefined,
       logs: async () => "ended" as const,
+      deploys: async () => undefined,
     },
     (promise) => {
       work = promise;
@@ -579,6 +597,7 @@ test("a failing stream retries without starting the view over each time", async 
         );
       },
       workers: async (app) => fixtureCommittedWorkers(app),
+      deploys: async () => undefined,
       logs: async () => {
         attempts++;
         throw new Error("upstream unreachable");
@@ -671,6 +690,239 @@ test("the feed follows at most MAX_LOG_FOLLOWS targets at once", async () => {
     expect(h.follows.filter((follow) => !follow.signal.aborted)).toHaveLength(MAX_LOG_FOLLOWS);
   } finally {
     for (const viewer of viewers) h.feed.remove(viewer);
+    await h.stop();
+  }
+});
+
+const upstream = (app: string, version = "v2", extra: Record<string, unknown> = {}) => ({
+  app,
+  deploys: [
+    {
+      time: 1_790_000_000_000,
+      generation: 4,
+      version,
+      stack: "private-stack",
+      stage: "prod",
+      workers: [
+        { script: "store-api", role: "member", artifact: "private-artifact" },
+        { script: "organism-router", role: "router", artifact: "private-artifact" },
+      ],
+      changed: ["store-api", "store-email", "organism-router"],
+      source: { commit: "a".repeat(40), repository: "https://code.example/o/r" },
+      vars: { TOKEN: "private-value" },
+      ...extra,
+    },
+  ],
+});
+
+const deployFrames = (messages: readonly string[]) =>
+  messages.flatMap((message) => {
+    const decoded = Schema.decodeUnknownSync(ServerMessage)(JSON.parse(message));
+    return decoded.type === "deploys" ? [decoded] : [];
+  });
+
+const generation = (name: string, lastDeployGeneration: number) => ({
+  ...fixtureStatus,
+  apps: fixtureStatus.apps.map((app) =>
+    app.name === name ? { ...app, lastDeployGeneration } : app,
+  ),
+});
+
+test("an App's history is read once for all its viewers, only they get it, without private fields", async () => {
+  const h = harness();
+  const second: string[] = [];
+  const other: string[] = [];
+  const viewer = { send: (message: string) => second.push(message), close: () => {} };
+  const bystander = { send: (message: string) => other.push(message), close: () => {} };
+  await h.emit(fixtureStatus);
+  h.feed.add(viewer);
+  h.feed.add(bystander);
+  try {
+    h.feed.watchDeploys(h.viewer, "store-4b7e");
+    h.feed.watchDeploys(viewer, "store-4b7e");
+    expect(h.reads.map((read) => read.app)).toEqual(["store-4b7e"]);
+    h.reads[0]!.answer(upstream("store-4b7e"));
+    await Bun.sleep(10);
+    const [frame] = deployFrames(h.messages);
+    expect(frame).toEqual({
+      type: "deploys",
+      app: "store-4b7e",
+      state: "ready",
+      deploys: [
+        {
+          time: 1_790_000_000_000,
+          version: "v2",
+          stage: "prod",
+          changed: [
+            { script: "store-api", removed: false },
+            { script: "store-email", removed: true },
+          ],
+          recovered: false,
+          source: { commit: "a".repeat(40), repository: "https://code.example/o/r" },
+        },
+      ],
+    });
+    expect(deployFrames(second)).toEqual([frame!]);
+    expect(deployFrames(other)).toEqual([]);
+    expect(h.messages.join()).not.toContain("private-");
+    // A late viewer gets what was read, without another read.
+    h.feed.watchDeploys(bystander, "store-4b7e");
+    expect(deployFrames(other)).toEqual([frame!]);
+    expect(h.reads).toHaveLength(1);
+  } finally {
+    h.feed.remove(viewer);
+    h.feed.remove(bystander);
+    await h.stop();
+  }
+});
+
+test("a repository that could hold a credential or script never reaches viewers", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  try {
+    for (const [index, repository] of [
+      "javascript:alert(1)",
+      "http://code.example/o/r",
+      "https://user:secret@code.example/o/r",
+    ].entries()) {
+      h.feed.watchDeploys(h.viewer, null);
+      h.feed.watchDeploys(h.viewer, "blog-91be");
+      h.reads[index]!.answer(
+        upstream("blog-91be", "v2", { source: { commit: "b".repeat(40), repository } }),
+      );
+      await Bun.sleep(10);
+      expect(deployFrames(h.messages).at(-1)?.deploys[0]?.source).toEqual({
+        commit: "b".repeat(40),
+      });
+    }
+  } finally {
+    await h.stop();
+  }
+});
+
+test("a history is read again when lastDeployGeneration moves, and only then", async () => {
+  const h = harness();
+  await h.emit(generation("blog-91be", 1));
+  try {
+    h.feed.watchDeploys(h.viewer, "blog-91be");
+    h.reads[0]!.answer(upstream("blog-91be", "v1"));
+    await Bun.sleep(10);
+    await h.emit(generation("blog-91be", 1));
+    expect(h.reads).toHaveLength(1);
+    await h.emit(generation("blog-91be", 2));
+    expect(h.reads).toHaveLength(2);
+    h.reads[1]!.answer(upstream("blog-91be", "v2"));
+    await Bun.sleep(10);
+    expect(deployFrames(h.messages).at(-1)?.deploys[0]?.version).toBe("v2");
+    expect(h.messages.join()).not.toContain("lastDeployGeneration");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("without lastDeployGeneration, a new Version or Artifact reads the history again", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  try {
+    h.feed.watchDeploys(h.viewer, "store-4b7e");
+    await h.emit(fixtureStatus);
+    expect(h.reads).toHaveLength(1);
+    await h.emit({
+      ...fixtureStatus,
+      apps: fixtureStatus.apps.map((app) =>
+        app.name === "store-4b7e" ? { ...app, version: "v0e0e0e0e" } : app,
+      ),
+    });
+    expect(h.reads).toHaveLength(2);
+    expect(h.reads[0]!.signal.aborted).toBe(true);
+    const changed = replaceArtifact("store-4b7e", "store-email", "e4e4e4e45f5f5f5f");
+    h.setWorkers(changed.workers);
+    await h.emit(changed.status);
+    expect(h.reads).toHaveLength(3);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("a history waits for a snapshot and must name one of its Apps", async () => {
+  const h = harness();
+  try {
+    h.feed.watchDeploys(h.viewer, "blog-91be");
+    expect(h.reads).toHaveLength(0);
+    await h.emit(fixtureStatus);
+    expect(h.reads.map((read) => read.app)).toEqual(["blog-91be"]);
+    h.feed.watchDeploys(h.viewer, "nowhere");
+    expect(h.reads).toHaveLength(1);
+    expect(h.reads[0]!.signal.aborted).toBe(true);
+    // An App that goes takes its read with it.
+    h.feed.watchDeploys(h.viewer, "blog-91be");
+    await h.emit({ ...fixtureStatus, apps: [] });
+    expect(h.reads[1]!.signal.aborted).toBe(true);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("the last viewer to leave stops the read", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  h.feed.watchDeploys(h.viewer, "blog-91be");
+  await h.stop();
+  expect(h.reads[0]!.signal.aborted).toBe(true);
+});
+
+test("an organismd without the route gives an empty, unsupported history", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  try {
+    h.feed.watchDeploys(h.viewer, "blog-91be");
+    h.reads[0]!.answer(undefined);
+    await Bun.sleep(10);
+    expect(deployFrames(h.messages)).toEqual([
+      { type: "deploys", app: "blog-91be", state: "unsupported", deploys: [] },
+    ]);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("a failed read says so without upstream text, retries, and leaves the rest running", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  try {
+    h.feed.watchDeploys(h.viewer, "blog-91be");
+    h.reads[0]!.fail(new Error("http://10.0.0.4:7777 refused"));
+    await Bun.sleep(1_100);
+    expect(h.reads).toHaveLength(2);
+    h.reads[1]!.answer({ app: "another", deploys: [] });
+    await Bun.sleep(10);
+    expect(deployFrames(h.messages)).toEqual([
+      { type: "deploys", app: "blog-91be", state: "failed", deploys: [] },
+    ]);
+    expect(h.messages.join()).not.toContain("10.0.0.4");
+    await h.emit(fixtureStatus);
+    expect(JSON.parse(h.messages.at(-1)!).type).toBe("snapshot");
+    await Bun.sleep(2_000);
+    h.reads[2]!.answer(upstream("blog-91be"));
+    await Bun.sleep(10);
+    expect(deployFrames(h.messages).at(-1)?.state).toBe("ready");
+  } finally {
+    await h.stop();
+  }
+}, 8_000);
+
+test("an entry longer than viewers are sent is cut, not the history lost", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  try {
+    h.feed.watchDeploys(h.viewer, "blog-91be");
+    const changed = Array.from({ length: 200 }, (_, n) => `worker-${n}`);
+    h.reads[0]!.answer(upstream("blog-91be", "v2", { stage: "s".repeat(300), changed }));
+    await Bun.sleep(10);
+    const [entry] = deployFrames(h.messages).at(-1)!.deploys;
+    expect(entry?.stage).toHaveLength(128);
+    expect(entry?.changed).toHaveLength(128);
+  } finally {
     await h.stop();
   }
 });

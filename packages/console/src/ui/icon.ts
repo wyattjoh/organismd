@@ -11,6 +11,7 @@ const ART = {
   menu: "M4 7h16M4 12h16M4 17h16",
   apps: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
   overview: "M3 9h6v6H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3M15 6h-3v12h3",
+  deploys: "M12 7v5l3 2M4 12a8 8 0 1 0 2.5-5.8M4 4v4h4",
   logs: "M4 6h16M4 12h16M4 18h10",
   metrics: "M4 4v16h16M8 14l4-5 3 3 5-6",
   instances: "M4 4h16v6H4zM4 14h16v6H4zM8 7v.1M8 17v.1",

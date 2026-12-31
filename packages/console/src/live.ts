@@ -3,11 +3,22 @@ import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import { createFeed, type Viewer } from "./feed.ts";
-import { decodeSubscribe, type Subscribe } from "./messages.ts";
+import {
+  decodeSubscribe,
+  decodeWatchDeploys,
+  type Subscribe,
+  type WatchDeploys,
+} from "./messages.ts";
 import { Organism } from "./organism.ts";
 
 // What a viewer's subscribe frame asks to follow, if anything.
 const target = ({ app, worker }: Subscribe) => (app === null ? null : { app, worker });
+
+// What a socket asked for last of each, kept through hibernation.
+type Attachment = { logs?: Subscribe; deploys?: WatchDeploys };
+
+const attached = (socket: Cloudflare.WebSocket) =>
+  (socket.deserializeAttachment() ?? {}) as Attachment;
 
 /**
  * The console App's singleton live feed: one authenticated organismd
@@ -40,6 +51,8 @@ export default class ConsoleLive extends Cloudflare.DurableObject<ConsoleLive>()
                 .pipe(Effect.provide(context)),
               { signal },
             ),
+          deploys: (app, signal) =>
+            Effect.runPromise(organism.deploys(app).pipe(Effect.provide(context)), { signal }),
         },
         (work) => state.raw.waitUntil(work),
         (error) => console.error("Console event stream failed", error),
@@ -60,15 +73,16 @@ export default class ConsoleLive extends Cloudflare.DurableObject<ConsoleLive>()
         feed.remove(viewer);
       };
       // A reconstructed instance must reconnect its upstream even when
-      // the browser sockets survived hibernation, and each socket's log
-      // subscription, kept as its attachment, with it.
+      // the browser sockets survived hibernation, and what each socket asked
+      // for, kept as its attachment, with it.
       for (const socket of yield* state.getWebSockets()) {
         add(socket);
-        const subscription = decodeSubscribe(socket.deserializeAttachment());
         const viewer = viewers.get(socket.ws);
-        if (subscription !== undefined && viewer !== undefined) {
-          feed.subscribe(viewer, target(subscription));
-        }
+        if (viewer === undefined) continue;
+        const subscription = decodeSubscribe(attached(socket).logs);
+        if (subscription !== undefined) feed.subscribe(viewer, target(subscription));
+        const watch = decodeWatchDeploys(attached(socket).deploys);
+        if (watch !== undefined) feed.watchDeploys(viewer, watch.app);
       }
       return {
         fetch: Effect.gen(function* () {
@@ -78,17 +92,23 @@ export default class ConsoleLive extends Cloudflare.DurableObject<ConsoleLive>()
         }),
         webSocketMessage: (socket: Cloudflare.WebSocket, message: string | ArrayBuffer) =>
           Effect.sync(() => {
-            // The only frame a viewer may send picks the App whose logs it
-            // follows; clients cannot invoke daemon operations.
+            // The only frames a viewer may send pick the App whose logs or
+            // deploys it wants; clients cannot invoke daemon operations.
             const subscription = decodeSubscribe(message);
+            const watch = decodeWatchDeploys(message);
             const viewer = viewers.get(socket.ws);
-            if (subscription === undefined || viewer === undefined) {
-              socket.ws.close(1008, "Read-only feed");
-              remove(socket);
+            if (viewer !== undefined && subscription !== undefined) {
+              socket.serializeAttachment({ ...attached(socket), logs: subscription });
+              feed.subscribe(viewer, target(subscription));
               return;
             }
-            socket.serializeAttachment(subscription);
-            feed.subscribe(viewer, target(subscription));
+            if (viewer !== undefined && watch !== undefined) {
+              socket.serializeAttachment({ ...attached(socket), deploys: watch });
+              feed.watchDeploys(viewer, watch.app);
+              return;
+            }
+            socket.ws.close(1008, "Read-only feed");
+            remove(socket);
           }),
         webSocketClose: (socket: Cloudflare.WebSocket) =>
           Effect.sync(() => {

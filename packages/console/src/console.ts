@@ -18,6 +18,7 @@ import {
   shareOfCeiling,
   version,
 } from "./format.ts";
+import { DeploysPanel } from "./deploys-panel.ts";
 import { SHOWS_METRICS, showsPage } from "./features.ts";
 import { AppJson } from "./json-panel.ts";
 import { LogsPanel } from "./logs-panel.ts";
@@ -368,6 +369,7 @@ const AppDetail = <M>(
   if (SHOWS_METRICS && page._tag === "AppMetrics") {
     return Metrics(h, { app, config, worker, onSelectWorker });
   }
+  if (page._tag === "AppDeploys") return DeploysPanel(h, app.name);
   if (page._tag === "AppInstances") return AppInstances(h, app);
   if (page._tag === "AppStatusJson") return AppJson(h, { view: "status", app, config });
   if (page._tag === "AppConfigJson") return AppJson(h, { view: "config", app, config });

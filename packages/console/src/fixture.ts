@@ -547,6 +547,89 @@ export const fixtureCommittedWorkers = (name: string): CommittedWorkers | undefi
   };
 };
 
+const HOUR = 3_600_000;
+
+/**
+ * The fixture's `GET /apps/{name}/deploys` body for `name`, newest first, the
+ * newest at `now` minus an hour, or `undefined` for the App standing in for
+ * an organismd without the route. `sample` covers every kind of entry.
+ */
+export const fixtureDeploys = (name: string, now: number) => {
+  if (name === "legacy-3310") return undefined;
+  if (name === "scratch-e2b9") return { app: name, deploys: [] };
+  const workers = (fixtureWorkers[name] ?? []).map(({ role, script, artifact }) => ({
+    role,
+    script,
+    artifact,
+  }));
+  const version = fixtureStatus.apps.find((app) => app.name === name)?.version ?? "v7f3a91c2";
+  const all = workers.map(({ script }) => script);
+  const commit = (seed: string) => seed.repeat(40).slice(0, 40);
+  const repository = "https://git.example/demo/sample";
+  const entry = (hoursAgo: number, overrides: Record<string, unknown>) => ({
+    time: now - hoursAgo * HOUR,
+    generation: 100 - hoursAgo,
+    version,
+    stack: name,
+    stage: "prod",
+    workers,
+    changed: all,
+    ...overrides,
+  });
+  // A deploy no stack manages names neither.
+  const unstaged = (deploy: object) =>
+    Object.fromEntries(
+      Object.entries(deploy).filter(([key]) => key !== "stack" && key !== "stage"),
+    );
+  if (name !== "sample") {
+    return {
+      app: name,
+      deploys: [entry(1, { source: { commit: commit("4"), repository } })],
+    };
+  }
+  return {
+    app: name,
+    deploys: [
+      entry(1, { changed: all.slice(2, 3), source: { commit: commit("a1f3c9d"), repository } }),
+      entry(5, {
+        version: "v91c0de44",
+        changed: [all[0], "organismsample-thumbnailer-dev-k2j4h6g8f0"],
+        source: { commit: commit("b7"), repository },
+      }),
+      entry(26, { version: "v7ab31e02", changed: [], source: { commit: commit("c4") } }),
+      entry(50, { version: "v5510ffd9", stage: "preview", recovered: true }),
+      entry(74, {
+        version: "v40be7c11",
+        source: { commit: commit("d9"), repository: "http://git.example/demo/sample" },
+      }),
+      unstaged(entry(98, { version: "v1188aa00" })),
+    ],
+  };
+};
+
+/**
+ * The history once a deploy arrives, made at `now`, on the fixture's page
+ * opened at `opened`, whose entries keep their times.
+ */
+export const fixtureNextDeploy = (name: string, opened: number, now: number) => {
+  const before = fixtureDeploys(name, opened);
+  const newest = before?.deploys[0];
+  if (before === undefined || newest === undefined) return before;
+  return {
+    app: name,
+    deploys: [
+      {
+        ...newest,
+        time: now,
+        generation: newest.generation + 1,
+        version: "vf00dcafe",
+        source: { commit: "e".repeat(40), repository: "https://git.example/demo/sample" },
+      },
+      ...before.deploys,
+    ],
+  };
+};
+
 // What the fixture's Workers print, in turn.
 const SAMPLE_LOGS: { level: LogLine["level"]; message: (script: string) => string }[] = [
   { level: "log", message: (script) => `${script} answered GET / 200 in 4ms` },

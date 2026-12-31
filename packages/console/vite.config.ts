@@ -4,9 +4,16 @@ import * as Effect from "effect/Effect";
 import { defineConfig, type Plugin } from "vite";
 import { WebSocketServer } from "ws";
 import { publicAppWorkers, publicStatus, snapshotFrame } from "./src/api.ts";
-import { fixtureCommittedWorkers, fixtureLogLine, fixtureStatus } from "./src/fixture.ts";
+import { publicDeploys, type Deploys } from "./src/deploys.ts";
+import {
+  fixtureCommittedWorkers,
+  fixtureDeploys,
+  fixtureLogLine,
+  fixtureNextDeploy,
+  fixtureStatus,
+} from "./src/fixture.ts";
 import type { LogTarget } from "./src/feed.ts";
-import { decodeSubscribe, shownFor, type Snapshot } from "./src/messages.ts";
+import { decodeSubscribe, decodeWatchDeploys, shownFor, type Snapshot } from "./src/messages.ts";
 import { appHealth } from "./src/status.ts";
 
 // A snapshot frame saved from a real console, shown when it exists, except in
@@ -20,8 +27,8 @@ const savedSnapshot = (): Snapshot | undefined =>
 
 /**
  * Serves the production WebSocket protocol from fixtures during vite dev,
- * so the SPA runs without organismd: snapshots, and sample log
- * lines for the App a socket subscribes to.
+ * so the SPA runs without organismd: snapshots, sample log lines for the App
+ * a socket subscribes to, and sample deploys for the one it asks about.
  */
 const fixtureFeed = (): Plugin => ({
   name: "console-fixture-feed",
@@ -79,9 +86,39 @@ const fixtureFeed = (): Plugin => ({
         lines: lines.map((line, index) => ({ ...line, ts: now - (count - index) * 1_000 })),
       });
     };
+    const deploys = (app: string, raw: unknown) =>
+      JSON.stringify({
+        type: "deploys",
+        app,
+        state: raw === undefined ? "unsupported" : "ready",
+        deploys: raw === undefined ? [] : Effect.runSync(publicDeploys(app, raw)),
+      } satisfies Deploys);
+    // The timer each socket's next sample deploy waits on.
+    const arriving = new Map<import("ws").WebSocket, ReturnType<typeof setTimeout>>();
+    const watch = (socket: import("ws").WebSocket, app: string | null) => {
+      clearTimeout(arriving.get(socket));
+      arriving.delete(socket);
+      if (app === null) return;
+      const opened = Date.now();
+      socket.send(deploys(app, fixtureDeploys(app, opened)));
+      // One more deploy arrives while the page is open.
+      if (app !== "sample") return;
+      arriving.set(
+        socket,
+        setTimeout(
+          () => socket.send(deploys(app, fixtureNextDeploy(app, opened, Date.now()))),
+          4_000,
+        ),
+      );
+    };
     sockets.on("connection", (socket) => {
       socket.send(snapshot());
       socket.on("message", (data) => {
+        const wanted = decodeWatchDeploys(String(data));
+        if (wanted !== undefined) {
+          watch(socket, wanted.app);
+          return;
+        }
         const subscription = decodeSubscribe(String(data));
         if (subscription === undefined) {
           socket.close(1008, "Read-only feed");
@@ -95,7 +132,10 @@ const fixtureFeed = (): Plugin => ({
         following.set(socket, follow);
         socket.send(logs(follow, true, 12));
       });
-      socket.on("close", () => following.delete(socket));
+      socket.on("close", () => {
+        following.delete(socket);
+        watch(socket, null);
+      });
       socket.on("error", () => socket.terminate());
     });
     const timer = setInterval(() => {

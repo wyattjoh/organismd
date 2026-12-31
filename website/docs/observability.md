@@ -99,8 +99,8 @@ There is no unauthenticated health endpoint and no Prometheus endpoint.
 
 ## The console
 
-The web console in `packages/console` is an app you deploy to Organism. It shows each app's health, memory, workers and bindings live, and cannot change anything. Before you deploy it:
+The web console in `packages/console` is an app you deploy to Organism. It shows each app's health, memory, workers, bindings and [recent deploys](/docs/deploys) live, and cannot change anything. Before you deploy it:
 
-- **It has no login.** Anyone who can open its address sees your apps, their workers, and the names (not values) of their bindings, variables and secrets. Keep it on your tailnet and use grants to choose who can reach it.
+- **It has no login.** Anyone who can open its address sees your apps, their workers, the names (not values) of their bindings, variables and secrets, and the commit and repository address of each deploy. Keep it on your tailnet and use grants to choose who can reach it.
 - **It needs to reach the API.** Set `api.listen` to a specific address, not `0.0.0.0`, and add `"console"` to `sandbox.apiApps`.
 - **It runs on a token of its own.** Set `ORGANISM_RUNTIME_TOKEN` to an [observer token](/docs/api-tokens). The token you deploy with stays on your machine, and the deploy is refused if the two are the same or the runtime token is missing.

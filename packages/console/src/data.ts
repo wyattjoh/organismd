@@ -7,6 +7,7 @@ import * as Stream from "effect/Stream";
 import { UiSchema } from "effect/ui";
 import { AppWorkers } from "./config.ts";
 import { createConnection, type ConnectionState } from "./connection.ts";
+import { Deploy, DeploysStatus } from "./deploys.ts";
 import type { LogTarget } from "./feed.ts";
 import { LogLine, Snapshot } from "./messages.ts";
 import { sameArtifacts, type AppStatus } from "./status.ts";
@@ -40,6 +41,19 @@ export const LogWindow = Schema.Struct({
  * Decoded type of {@link LogWindow}.
  */
 export type LogWindow = typeof LogWindow.Type;
+
+/**
+ * A followed App's deploy history.
+ */
+export const DeploysState = Schema.Struct({
+  state: DeploysStatus,
+  deploys: Schema.Array(Deploy),
+});
+
+/**
+ * Decoded type of {@link DeploysState}.
+ */
+export type DeploysState = typeof DeploysState.Type;
 
 /**
  * An App's committed Workers from the live snapshot: pending until one
@@ -78,6 +92,8 @@ export class Live extends Context.Service<
      * the first logs frame for them.
      */
     readonly logs: (target: LogTarget) => Stream.Stream<LogWindow>;
+    /** Follows an App's deploy history for as long as the stream runs. */
+    readonly deploys: (app: string) => Stream.Stream<DeploysState>;
   }
 >()("@wyattjoh/organism-console/data/Live") {
   /**
@@ -106,6 +122,11 @@ export class Live extends Context.Service<
         Effect.sync(() => connection.followLogs(target)),
         (unfollow) => Effect.sync(unfollow),
       );
+    const followDeploys = (app: string) =>
+      Effect.acquireRelease(
+        Effect.sync(() => connection.followDeploys(app)),
+        (unfollow) => Effect.sync(unfollow),
+      );
     return Layer.succeed(
       Live,
       Live.of({
@@ -128,6 +149,16 @@ export class Live extends Context.Service<
             ),
             Stream.changesWith((a, b) => a === b),
             Stream.map((logs) => ({ lines: logs?.lines ?? [], offset: logs?.offset ?? 0 })),
+          ),
+        deploys: (app) =>
+          Stream.unwrap(Effect.as(followDeploys(app), states)).pipe(
+            Stream.map(({ deploys }) => deploys),
+            Stream.changesWith((a, b) => a === b),
+            Stream.filter((history) => history !== undefined && history.app === app),
+            Stream.map((history) => ({
+              state: history!.state,
+              deploys: history!.deploys,
+            })),
           ),
       }),
     );

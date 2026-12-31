@@ -51,7 +51,7 @@ Operator updates and deletion do not edit Alchemy state. For an App managed by A
 
 ## Deploy history
 
-`GET /apps/{name}/deploys` answers `{"app", "deploys": [...]}`, newest first, at most 50, `[]` when there are none and 404 for an unknown App. Admin and observer tokens read any App's; a deploy token only an App its Scope reaches. There is no `organismctl` command.
+`GET /apps/{name}/deploys` answers `{"app", "deploys": [...]}`, newest first, at most 50, `[]` when there are none and 404 for an unknown App. Admin and observer tokens read any App's; a deploy token only an App its Scope reaches. There is no `organismctl` command; the console's Deploys page shows each entry's time, Version, stage, changed Workers and commit, linked only when the repository is an `https` address without credentials.
 
 Each entry has `time` (Unix ms at acknowledgment), `generation`, `version`, `stack` and `stage` when the App has them, `workers` (`script`, `role`, `artifact`), `changed` (scripts added, removed or with another Artifact), `recovered` (only when true) and `source` (`{"commit", "repository"?}`, when the deploy named one; never on a recovered entry). It holds no var, Access data or secret. A Commit identical to the previous one (Workers, exposure, Access, vars, default script, App settings, secret values) adds nothing, and neither do settings changes or restarts. An App's view carries `lastDeployGeneration`, the newest entry organismd knows is written.
 

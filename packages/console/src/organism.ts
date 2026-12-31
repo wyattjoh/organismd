@@ -15,8 +15,8 @@ import { CommittedWorkers } from "./config.ts";
 import type { LogTarget } from "./feed.ts";
 
 /**
- * A client for organismd's `GET /events`, `GET /apps/{name}/workers` and
- * `GET /apps/{name}/logs`.
+ * A client for organismd's `GET /events`, and `GET /apps/{name}/workers`,
+ * `/logs` and `/deploys`.
  */
 export const Organism = Effect.gen(function* () {
   const env = Option.getOrUndefined(
@@ -104,6 +104,17 @@ export const Organism = Effect.gen(function* () {
         );
         return "ended" as const;
       }).pipe(Effect.scoped),
+    /**
+     * An App's deploy history as organismd sends it, or `undefined` for a
+     * 404, as an organismd from before the route answers.
+     */
+    deploys: (name: string) =>
+      Effect.gen(function* () {
+        const response = yield* (yield* client).get(`/apps/${encodeURIComponent(name)}/deploys`);
+        if (response.status === 404) return undefined;
+        const ok = yield* HttpClientResponse.filterStatusOk(response);
+        return yield* ok.json;
+      }).pipe(Effect.timeout("10 seconds")),
     /**
      * Every Worker of an App's last Commit with its config, or `undefined`
      * when no such App exists.

@@ -198,3 +198,48 @@ test("following a Worker's logs subscribes on every connection and on each new s
     await server.stop(true);
   }
 }, 8_000);
+
+test("following an App's deploys subscribes on every connection and ignores other Apps", async () => {
+  let accepted = Promise.withResolvers<ServerWebSocket<undefined>>();
+  let received = Promise.withResolvers<string>();
+  const server = Bun.serve<undefined>({
+    port: 0,
+    fetch(request, server) {
+      if (server.upgrade(request)) return;
+      return new Response("upgrade required", { status: 426 });
+    },
+    websocket: {
+      open: (socket) => accepted.resolve(socket),
+      message: (_, message) => received.resolve(String(message)),
+    },
+  });
+  const connection = createConnection(() => new WebSocket(`ws://127.0.0.1:${server.port}`));
+  let changed = Promise.withResolvers<void>();
+  const unfollow = connection.followDeploys("blog");
+  const unsubscribe = connection.subscribe(() => changed.resolve());
+  const frame = (app: string) =>
+    JSON.stringify({ type: "deploys", app, state: "ready", deploys: [] });
+  try {
+    const socket = await deadline(accepted.promise);
+    const watch = { type: "deploys", app: "blog" };
+    expect(JSON.parse(await deadline(received.promise))).toEqual(watch);
+    changed = Promise.withResolvers<void>();
+    socket.send(frame("shop"));
+    socket.send(frame("blog"));
+    await deadline(changed.promise);
+    expect(connection.getSnapshot().deploys).toEqual({ app: "blog", state: "ready", deploys: [] });
+    accepted = Promise.withResolvers<ServerWebSocket<undefined>>();
+    received = Promise.withResolvers<string>();
+    socket.close();
+    const replacement = await deadline(accepted.promise);
+    expect(JSON.parse(await deadline(received.promise))).toEqual(watch);
+    received = Promise.withResolvers<string>();
+    unfollow();
+    expect(JSON.parse(await deadline(received.promise))).toEqual({ type: "deploys", app: null });
+    expect(connection.getSnapshot().deploys).toBeUndefined();
+    replacement.close();
+  } finally {
+    unsubscribe();
+    await server.stop(true);
+  }
+}, 8_000);

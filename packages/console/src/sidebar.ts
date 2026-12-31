@@ -19,6 +19,7 @@ import { HEALTH, StatusDot, Tag } from "./ui/ui.ts";
  */
 export const APP_PAGES = {
   AppOverview: { label: "Overview", icon: "overview" },
+  AppDeploys: { label: "Deploys", icon: "deploys" },
   AppMetrics: { label: "Metrics", icon: "metrics" },
   AppLogs: { label: "Logs", icon: "logs" },
   AppInstances: { label: "Instances", icon: "instances" },
@@ -95,6 +96,7 @@ const PageLinks = <M>(h: Html.H<M>, page: AppPage, app: AppStatus | undefined) =
             .children(page.params.app),
         ),
       link("AppOverview"),
+      link("AppDeploys"),
       SHOWS_METRICS && link("AppMetrics"),
       SHOWS_LOGS && link("AppLogs"),
       link("AppInstances", app?.instances.length ?? 0),

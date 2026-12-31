@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import type { Deploys } from "./deploys.ts";
 import type { LogTarget } from "./feed.ts";
 import {
   keepRecent,
@@ -6,6 +7,7 @@ import {
   type LogLine,
   type Snapshot,
   type Subscribe,
+  type WatchDeploys,
 } from "./messages.ts";
 
 /**
@@ -25,13 +27,17 @@ export type ConnectionState = {
    * plus its index, stays the same as lines come and go.
    */
   logs: (LogTarget & { lines: readonly LogLine[]; offset: number }) | undefined;
+  /**
+   * The followed App's deploy history, once a frame for it arrived.
+   */
+  deploys: Omit<Deploys, "type"> | undefined;
 };
 
 /**
  * Owns a single reconnecting WebSocket for all subscribers. The transport
  * factory is injected to test disconnects, malformed frames and cleanup.
- * It also follows at most one App's (or Worker's) logs, subscribing on
- * every connection.
+ * It also follows at most one App's (or Worker's) logs and one App's deploys,
+ * asking again on every connection.
  */
 export const createConnection = (open: () => WebSocket) => {
   let state: ConnectionState = {
@@ -40,6 +46,7 @@ export const createConnection = (open: () => WebSocket) => {
     connected: false,
     updatedAt: 0,
     logs: undefined,
+    deploys: undefined,
   };
   const listeners = new Set<() => void>();
   let socket: WebSocket | undefined;
@@ -58,6 +65,13 @@ export const createConnection = (open: () => WebSocket) => {
       worker: followed?.worker ?? null,
     };
     target.send(JSON.stringify(subscription));
+  };
+
+  let wanted: string | undefined;
+  const watchDeploys = (target: WebSocket) => {
+    if (target.readyState !== WebSocket.OPEN) return;
+    const watch: WatchDeploys = { type: "deploys", app: wanted ?? null };
+    target.send(JSON.stringify(watch));
   };
 
   const update = (next: ConnectionState) => {
@@ -95,8 +109,9 @@ export const createConnection = (open: () => WebSocket) => {
     };
     armDeadline();
     current.onopen = () => {
-      if (socket !== current || followed === undefined) return;
-      subscribeLogs(current);
+      if (socket !== current) return;
+      if (followed !== undefined) subscribeLogs(current);
+      if (wanted !== undefined) watchDeploys(current);
     };
     current.onmessage = (event) => {
       if (socket !== current) return;
@@ -105,6 +120,12 @@ export const createConnection = (open: () => WebSocket) => {
         armDeadline();
         if (message.type === "error") {
           failed(message.message);
+          return;
+        }
+        if (message.type === "deploys") {
+          const { app, state: read, deploys } = message;
+          if (app !== wanted) return;
+          update({ ...state, deploys: { app, state: read, deploys } });
           return;
         }
         if (message.type === "logs") {
@@ -162,6 +183,23 @@ export const createConnection = (open: () => WebSocket) => {
         followed = undefined;
         update({ ...state, logs: undefined });
         if (socket !== undefined) subscribeLogs(socket);
+      };
+    },
+    /**
+     * Follows `app`'s deploy history in place of any App before; the returned
+     * function stops, unless another App is followed by then.
+     */
+    followDeploys(app: string) {
+      if (wanted !== app) {
+        wanted = app;
+        update({ ...state, deploys: undefined });
+        if (socket !== undefined) watchDeploys(socket);
+      }
+      return () => {
+        if (wanted !== app) return;
+        wanted = undefined;
+        update({ ...state, deploys: undefined });
+        if (socket !== undefined) watchDeploys(socket);
       };
     },
     subscribe(listener: () => void) {

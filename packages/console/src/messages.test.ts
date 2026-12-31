@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { decodeSubscribe } from "./messages.ts";
+import { decodeSubscribe, decodeWatchDeploys, MAX_CLIENT_FRAME } from "./messages.ts";
 
 const frame = (app: unknown, worker: unknown) => JSON.stringify({ type: "subscribe", app, worker });
 
@@ -33,4 +33,15 @@ test("a subscribe frame names an App and Worker only by valid script names", () 
   ]) {
     expect(decodeSubscribe(frame(app, worker))).toBeUndefined();
   }
+});
+
+test("a deploys frame names an App only by a valid name, never a path, and is small", () => {
+  const watch = (app: unknown) => JSON.stringify({ type: "deploys", app });
+  expect(decodeWatchDeploys(watch("store-4b7e"))).toEqual({ type: "deploys", app: "store-4b7e" });
+  expect(decodeWatchDeploys(watch(null))).toEqual({ type: "deploys", app: null });
+  for (const app of ["../events", "a/deploys", "a?x=1", "a%2F", "A", "", "a".repeat(64), 1]) {
+    expect(decodeWatchDeploys(watch(app))).toBeUndefined();
+  }
+  const padded = JSON.stringify({ type: "deploys", app: "a", pad: "x".repeat(MAX_CLIENT_FRAME) });
+  expect(decodeWatchDeploys(padded)).toBeUndefined();
 });

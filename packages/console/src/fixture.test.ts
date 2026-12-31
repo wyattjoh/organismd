@@ -63,8 +63,29 @@ test("vite fixtures speak the production snapshot and logs protocol over WebSock
     expect(new Set(all.lines.map((line) => line.worker))).toEqual(
       new Set(["store-api", "store-email", "store-4b7e", null]),
     );
+    const deploys = async (app: string) => {
+      socket!.send(JSON.stringify({ type: "deploys", app }));
+      const frame = await receive(socket!);
+      if (frame.type !== "deploys") throw new Error("expected deploys");
+      return frame;
+    };
+    socket.send(JSON.stringify({ type: "subscribe", app: null, worker: null }));
+    expect((await deploys("scratch-e2b9")).deploys).toEqual([]);
+    expect((await deploys("legacy-3310")).state).toBe("unsupported");
+    const before = await deploys("sample");
+    const entries = before.deploys;
+    expect(entries.some((entry) => entry.recovered)).toBe(true);
+    expect(entries.some((entry) => entry.source === undefined)).toBe(true);
+    expect(entries.some((entry) => entry.source && !entry.source.repository)).toBe(true);
+    expect(entries.some((entry) => entry.changed.length === 0)).toBe(true);
+    expect(entries.some((entry) => entry.changed.some((worker) => worker.removed))).toBe(true);
+    // One more deploy arrives while the page is open.
+    const after = await receive(socket);
+    if (after.type !== "deploys") throw new Error("expected deploys");
+    // The entries before it are the same, so their rows stay.
+    expect(after.deploys.slice(1)).toEqual([...entries]);
   } finally {
     socket?.close();
     await server.close();
   }
-}, 15_000);
+}, 20_000);

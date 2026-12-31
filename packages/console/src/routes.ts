@@ -17,6 +17,7 @@ const appPage = {
 export const AppRoute = Route.union({
   Apps: Route.make("/"),
   AppOverview: Route.make("/apps/:app", appPage),
+  AppDeploys: Route.make("/apps/:app/deploys", appPage),
   AppMetrics: Route.make("/apps/:app/metrics", appPage),
   AppLogs: Route.make("/apps/:app/logs", appPage),
   AppInstances: Route.make("/apps/:app/instances", appPage),
