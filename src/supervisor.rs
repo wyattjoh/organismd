@@ -7,9 +7,11 @@ mod commit;
 mod convert;
 mod events;
 mod exposure;
+mod metrics;
 pub use commit::{CommitSecrets, CommitWorker, WorkerView};
 pub(crate) use commit::{WorkerRole, worker_views};
 pub use convert::Unsettled;
+pub use metrics::Range as MetricsRange;
 pub(crate) mod d1;
 mod deploys;
 pub(crate) mod operator;
@@ -26,6 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 
+use crate::metrics::Metrics;
 use crate::storage::StorageAccess;
 use object_store::UpdateVersion;
 use serde::Serialize;
@@ -108,6 +111,8 @@ pub struct Supervisor {
     /// The identity for native Commit bindings, also used by State and storage.
     sealer: Option<Sealer>,
     apps: Mutex<BTreeMap<String, Entry>>,
+    /// Every App's request metrics, in memory alone.
+    metrics: Metrics,
     events: watch::Sender<Option<Arc<str>>>,
     events_started: AtomicBool,
     changed: Arc<tokio::sync::Notify>,
@@ -419,6 +424,7 @@ impl Supervisor {
             registry,
             sealer,
             apps: Mutex::new(BTreeMap::new()),
+            metrics: Metrics::default(),
             events: watch::channel(None).0,
             events_started: AtomicBool::new(false),
             changed: Arc::new(tokio::sync::Notify::new()),
@@ -1273,6 +1279,7 @@ impl Supervisor {
             lease::guard(self.registry.fence(), removed).await?;
             secrets::delete_app_sets(&self.bucket, name).await?;
             self.delete_deploys(name).await?;
+            self.metrics.remove(name, tombstone.created);
             // The App is no longer live, so the tailnet node has stopped
             // taking its service up; only the lease holder changes it.
             if let Some(tailscale) = &self.tailscale {

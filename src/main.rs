@@ -13,6 +13,7 @@ mod http;
 mod layout;
 mod lease;
 mod log;
+mod metrics;
 mod process;
 mod public;
 mod registry;

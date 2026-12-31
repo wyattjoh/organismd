@@ -60,6 +60,7 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
         .route("/apps/{name}/workers", get(app_workers))
         .route("/apps/{name}/logs", get(app_logs))
         .route("/apps/{name}/deploys", get(app_deploys))
+        .route("/apps/{name}/metrics", get(app_metrics))
         .route(
             "/apps/{name}/kv/{namespace}/keys/{key}",
             get(forward)
@@ -525,6 +526,49 @@ async fn app_deploys(
 ) -> Response {
     let deploys = supervisor.deploys(&name, scope_of(&principal)).await;
     respond(deploys.map(|deploys| serde_json::json!({ "app": name, "deploys": deploys })))
+}
+
+/// `GET /apps/{name}/metrics`'s query.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetricsQuery {
+    range: Option<String>,
+    worker: Option<String>,
+}
+
+/// The App's request metrics over `?range=`, `24h` unless it says otherwise,
+/// of `?worker=<script>` alone when one is named (404 when the App has no such
+/// Worker).
+async fn app_metrics(
+    State(supervisor): State<Arc<Supervisor>>,
+    Extension(principal): Extension<Principal>,
+    Path(name): Path<String>,
+    uri: Uri,
+) -> Response {
+    // The Scope check comes before the query is read, as for the logs.
+    let metrics = match supervisor.metrics_for(&name, scope_of(&principal)) {
+        Ok(metrics) => metrics,
+        Err(failure) => return failure.into_response(),
+    };
+    let Query(MetricsQuery { range, worker }) = match Query::try_from_uri(&uri) {
+        Ok(query) => query,
+        Err(rejection) => {
+            let why = format!("query: {}", rejection.body_text());
+            return supervisor::Error::Invalid(why).into_response();
+        }
+    };
+    let range = range.as_deref().unwrap_or("24h");
+    let Some(range) = supervisor::MetricsRange::parse(range) else {
+        let why = format!("query: range {range:?} is not 24h");
+        return supervisor::Error::Invalid(why).into_response();
+    };
+    if let Some(worker) = worker.as_deref()
+        && !metrics.knows(worker)
+    {
+        let why = format!("App {name} has no Worker {worker}");
+        return supervisor::Error::NotFound(why).into_response();
+    }
+    Json(metrics.answer(range, worker.as_deref())).into_response()
 }
 
 /// `GET /apps/{name}/workers`'s body.

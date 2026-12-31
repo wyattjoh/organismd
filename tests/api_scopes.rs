@@ -806,6 +806,13 @@ fn a_deploy_token_reaches_only_its_scopes_apps() {
         [ADMIN, observer.as_str(), shop.as_str(), blog.as_str()].map(history),
         [200, 200, 200, 403]
     );
+    // So do the metrics, whose Scope is checked before the query is read.
+    let metrics = |path: &str| {
+        [ADMIN, observer.as_str(), shop.as_str(), blog.as_str()]
+            .map(|token| daemon.remote_request("GET", path, Some(token), None).0)
+    };
+    assert_eq!(metrics("/apps/shop/metrics"), [200, 200, 200, 403]);
+    assert_eq!(metrics("/apps/shop/metrics?range=1y"), [400, 400, 400, 403]);
     for path in ["/apps/shop", "/apps/shop/workers"] {
         assert_eq!(
             daemon.remote_request("GET", path, Some(&observer), None).0,

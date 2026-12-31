@@ -4,7 +4,7 @@ Organism shows whether each app is running, which version it serves and how much
 
 ## Logs
 
-**Worker output is discarded.** `console.log` lines and uncaught exceptions are not recorded anywhere. The `GET /apps/{name}/logs` endpoint exists but stays empty, so the console hides its Logs page. There are no traces, request metrics or per-request logs either.
+**Worker output is discarded.** `console.log` lines and uncaught exceptions are not recorded anywhere. The `GET /apps/{name}/logs` endpoint exists but stays empty, so the console hides its Logs page. There are no traces or per-request logs either. Requests are only [counted](#request-metrics).
 
 Until then, record what you need yourself:
 
@@ -82,6 +82,7 @@ organismctl token create --name monitoring --observer
 | `GET /apps/{name}` | One app. |
 | `GET /apps/{name}/workers` | The workers in its last deploy, with their configuration. |
 | `GET /apps/{name}/deploys` | Its last 50 deploys, newest first. |
+| `GET /apps/{name}/metrics` | Its [request counts](#request-metrics) over 24 hours. |
 | `GET /events` | A live feed of status. |
 
 This lists apps that need attention, and makes a reasonable alert:
@@ -95,6 +96,20 @@ There is no unauthenticated health endpoint and no Prometheus endpoint.
 
 <!-- agents -->
 `GET /events` sends one full status document per line (newline-delimited JSON), after each change and at least every 5 seconds. It keeps no history.
+<!-- /agents -->
+
+## Request metrics
+
+`GET /apps/{name}/metrics` returns how many requests each of an app's workers handled in the last 24 hours, minute by minute: how many failed, how they were triggered, their status classes and how long they took. `?worker=<script>` narrows it to one worker.
+
+Only these numbers are stored, never a URL, header, body, error message or address. They are kept in memory, so restarting organismd clears them, and deleting an app removes its own. They are exact only while the app keeps up: a saturated app drops records before they are counted.
+
+<!-- agents -->
+Admin and observer tokens read any App; a deploy token only one its Scope reaches (403). `range` is `24h`, the default; any other value or parameter is 400, and an unknown App or `worker` 404.
+
+The reply is `{"app", "range", "stepSeconds": 60, "start", "end", "recording": true, "histogram": {"scale": 3, "unit": "us"}, "dropped": {"batches", "exporter"}, "series": [{"worker", "version", "points": [...]}], "instances": []}`. A point is `{"t", "count", "errors", "triggers", "statuses", "duration": {"zero", "buckets": [[i, count]]}}`; times are Unix milliseconds. A missing minute means nothing was counted, and zero entries of `triggers` and `statuses` are left out. Triggers are `http`, `service`, `queue`, `cron`, `other`; statuses `1xx` to `5xx` and `none`. An error is an outcome other than `ok`, or a 5xx. Bucket `i` holds durations in (2^(i/8), 2^((i+1)/8)] microseconds, and `zero` those of 0, so histograms merge by adding.
+
+Stored for each App, Worker, Version and minute: those counts and the histogram, and for each App and minute the drops. Beyond 8 Versions in an hour the rest are `other`. All Apps together have about 64 MiB; past it, new figures are refused. `dropped.batches` counts the batches not counted in whole or in part, and `dropped.exporter` is true when workerd reported dropping spans; both cover the whole App. `instances` is empty.
 <!-- /agents -->
 
 ## The console
