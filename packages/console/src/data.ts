@@ -1,59 +1,169 @@
-import { useEffect, useSyncExternalStore } from "react";
-import { createConnection } from "./connection.ts";
-import type { AppWorkers } from "./config.ts";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import { UiSchema } from "effect/ui";
+import { AppWorkers } from "./config.ts";
+import { createConnection, type ConnectionState } from "./connection.ts";
 import type { LogTarget } from "./feed.ts";
-import type { LogLine } from "./messages.ts";
-import { sameArtifacts, type AppStatus, type Status } from "./status.ts";
+import { LogLine, Snapshot } from "./messages.ts";
+import { sameArtifacts, type AppStatus } from "./status.ts";
 
-const connection = createConnection(() => {
-  const url = new URL("/api/live", window.location.href);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  return new WebSocket(url);
+/**
+ * What the shared WebSocket has shown so far: the last snapshot, kept while
+ * offline, and why there is none or why it is stale.
+ */
+export const Feed = Schema.Struct({
+  snapshot: Schema.NullOr(Snapshot),
+  error: Schema.NullOr(Schema.String),
+  connected: Schema.Boolean,
+  updatedAt: Schema.Number,
 });
 
-const useConnection = () => useSyncExternalStore(connection.subscribe, connection.getSnapshot);
+/**
+ * Decoded type of {@link Feed}.
+ */
+export type Feed = typeof Feed.Type;
 
 /**
- * Data from the live snapshot: pending until the first snapshot, failed
- * while there is none and the connection failed, else the data.
+ * The lines kept of a followed App or Worker, oldest first, and the position
+ * of the first since the view started over.
  */
-export type DataState<T> =
-  | { isPending: true; isError: false; data: undefined; error: undefined }
-  | { isPending: false; isError: true; data: undefined; error: Error }
-  | { isPending: false; isError: false; data: T; error: undefined };
-
-const dataState = <T>(data: T | undefined, error: Error | undefined): DataState<T> => {
-  if (data !== undefined) return { isPending: false, isError: false, data, error: undefined };
-  if (error !== undefined) return { isPending: false, isError: true, data: undefined, error };
-  return { isPending: true, isError: false, data: undefined, error: undefined };
-};
+export const LogWindow = Schema.Struct({
+  lines: Schema.Array(LogLine),
+  offset: Schema.Number,
+});
 
 /**
- * Status from the shared WebSocket, retaining the last snapshot offline.
+ * Decoded type of {@link LogWindow}.
  */
-export const useStatus = (): DataState<Status> & { dataUpdatedAt: number; connected: boolean } => {
-  const state = useConnection();
-  return {
-    ...dataState(state.snapshot?.status, state.error),
-    dataUpdatedAt: state.updatedAt,
-    connected: state.connected,
+export type LogWindow = typeof LogWindow.Type;
+
+/**
+ * An App's committed Workers from the live snapshot: pending until one
+ * matches the App's status, failed while there is none and the connection
+ * failed, else the Workers, or `null` when none were committed.
+ */
+export const ConfigState = UiSchema.TaggedEnum({
+  Pending: {},
+  Failed: { error: Schema.String },
+  Ready: { data: Schema.NullOr(AppWorkers) },
+});
+
+/**
+ * Decoded type of {@link ConfigState}.
+ */
+export type ConfigState = typeof ConfigState.Type;
+
+const feedOf = (state: ConnectionState): Feed => ({
+  snapshot: state.snapshot ?? null,
+  error: state.error === undefined ? null : String(state.error),
+  connected: state.connected,
+  updatedAt: state.updatedAt,
+});
+
+/**
+ * The browser's one connection to `/api/live`, open while either stream
+ * runs. No HTTP fetch occurs.
+ */
+export class Live extends Context.Service<
+  Live,
+  {
+    /** The feed now, then each change of it. */
+    readonly feed: Stream.Stream<Feed>;
+    /**
+     * Follows `target`'s logs for as long as the stream runs, starting with
+     * the first logs frame for them.
+     */
+    readonly logs: (target: LogTarget) => Stream.Stream<LogWindow>;
+  }
+>()("@wyattjoh/organism-console/data/Live") {
+  /**
+   * Serves a connection's state as streams.
+   *
+   * @param connection - The reconnecting WebSocket to share.
+   * @returns The Layer providing it.
+   */
+  static readonly layerConnection = (connection: ReturnType<typeof createConnection>) => {
+    // Only the latest state matters, so a slow reader skips the ones between.
+    const states = Stream.callback<ConnectionState>(
+      (queue) =>
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            const offer = () => Queue.offerUnsafe(queue, connection.getSnapshot());
+            const unsubscribe = connection.subscribe(offer);
+            offer();
+            return unsubscribe;
+          }),
+          (unsubscribe) => Effect.sync(unsubscribe),
+        ),
+      { bufferSize: 1, strategy: "sliding" },
+    );
+    const follow = (target: LogTarget) =>
+      Effect.acquireRelease(
+        Effect.sync(() => connection.followLogs(target)),
+        (unfollow) => Effect.sync(unfollow),
+      );
+    return Layer.succeed(
+      Live,
+      Live.of({
+        feed: states.pipe(
+          Stream.map(feedOf),
+          Stream.changesWith(
+            (a, b) =>
+              a.snapshot === b.snapshot &&
+              a.error === b.error &&
+              a.connected === b.connected &&
+              a.updatedAt === b.updatedAt,
+          ),
+        ),
+        logs: (target) =>
+          Stream.unwrap(Effect.as(follow(target), states)).pipe(
+            Stream.map(({ logs }) => logs),
+            Stream.filter(
+              (logs) =>
+                logs !== undefined && logs.app === target.app && logs.worker === target.worker,
+            ),
+            Stream.changesWith((a, b) => a === b),
+            Stream.map((logs) => ({ lines: logs?.lines ?? [], offset: logs?.offset ?? 0 })),
+          ),
+      }),
+    );
   };
-};
+
+  /**
+   * Connects to the `/api/live` of the page's own origin.
+   */
+  static readonly layer = Layer.suspend(() =>
+    Live.layerConnection(
+      createConnection(() => {
+        const url = new URL("/api/live", window.location.href);
+        url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+        return new WebSocket(url);
+      }),
+    ),
+  );
+}
 
 /**
  * Every Worker of an App's last Commit with its config, from the same
- * snapshot as status, while it matches the Workers `app` lists. No HTTP
- * fetch occurs.
+ * snapshot as status, while it matches the Workers `app` lists.
  */
-export const useAppWorkers = (app: AppStatus): DataState<AppWorkers | null> => {
-  const state = useConnection();
-  const workers = state.snapshot?.workers[app.name];
-  const current =
-    workers === null || (workers !== undefined && sameArtifacts(workers.workers, app.workers))
-      ? workers
-      : undefined;
-  return dataState(current, state.error);
+export const configState = (feed: Feed, app: AppStatus): ConfigState => {
+  const workers = feed.snapshot?.workers[app.name];
+  if (workers === null || (workers !== undefined && sameArtifacts(workers.workers, app.workers))) {
+    return ConfigState.Ready({ data: workers });
+  }
+  return feed.error === null ? ConfigState.Pending() : ConfigState.Failed({ error: feed.error });
 };
+
+/**
+ * The Workers a {@link ConfigState} holds, if any.
+ */
+export const workersIn = (config: ConfigState): AppWorkers["workers"] =>
+  config._tag === "Ready" ? (config.data?.workers ?? []) : [];
 
 /**
  * What to show in place of an App's config while it loads, fails, or was
@@ -61,32 +171,12 @@ export const useAppWorkers = (app: AppStatus): DataState<AppWorkers | null> => {
  * config to draw.
  */
 export const configNotice = (
-  workers: DataState<AppWorkers | null>,
+  config: ConfigState,
   wording: { loading: string; failed: string; none: string },
 ): { text: string; failed: boolean } | undefined => {
-  if (workers.isPending) return { text: wording.loading, failed: false };
-  if (workers.isError) return { text: `${wording.failed}: ${String(workers.error)}`, failed: true };
-  if (workers.data === null) return { text: wording.none, failed: false };
-  return undefined;
-};
-
-/**
- * Follows `target`'s logs over the shared WebSocket while mounted, nothing
- * while it is `undefined`: the recent lines, oldest first, and the
- * position of the first, or `undefined` until the first logs frame for
- * them arrives.
- */
-export const useAppLogs = (
-  target: LogTarget | undefined,
-): { lines: readonly LogLine[]; offset: number } | undefined => {
-  const state = useConnection();
-  const app = target?.app;
-  const worker = target?.worker;
-  useEffect(() => {
-    if (app === undefined || worker === undefined) return;
-    return connection.followLogs({ app, worker });
-  }, [app, worker]);
-  const logs = state.logs;
-  const current = logs !== undefined && logs.app === app && logs.worker === worker;
-  return current ? logs : undefined;
+  if (config._tag === "Pending") return { text: wording.loading, failed: false };
+  if (config._tag === "Failed") {
+    return { text: `${wording.failed}: ${config.error}`, failed: true };
+  }
+  return config.data === null ? { text: wording.none, failed: false } : undefined;
 };

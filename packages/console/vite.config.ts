@@ -1,12 +1,20 @@
+import { existsSync, readFileSync } from "node:fs";
 import tailwindcss from "@tailwindcss/vite";
-import react from "@vitejs/plugin-react";
 import * as Effect from "effect/Effect";
 import { defineConfig, type Plugin } from "vite";
 import { WebSocketServer } from "ws";
 import { publicAppWorkers, publicStatus, snapshotFrame } from "./src/api.ts";
 import { fixtureCommittedWorkers, fixtureLogLine, fixtureStatus } from "./src/fixture.ts";
 import type { LogTarget } from "./src/feed.ts";
-import { decodeSubscribe, shownFor } from "./src/messages.ts";
+import { decodeSubscribe, shownFor, type Snapshot } from "./src/messages.ts";
+
+// A snapshot frame saved from a real console, shown in place of the fixtures
+// when it exists, except in tests. Git ignores it: it names real Apps.
+const SAVED = new URL("./.scratch/live.json", import.meta.url);
+const savedSnapshot = (): Snapshot | undefined =>
+  process.env.NODE_ENV !== "test" && existsSync(SAVED)
+    ? JSON.parse(readFileSync(SAVED, "utf8"))
+    : undefined;
 
 /**
  * Serves the production WebSocket protocol from fixtures during vite dev,
@@ -18,6 +26,8 @@ const fixtureFeed = (): Plugin => ({
   configureServer(server) {
     const sockets = new WebSocketServer({ noServer: true });
     const snapshot = () => {
+      const saved = savedSnapshot();
+      if (saved !== undefined) return snapshotFrame(saved.status, saved.workers);
       const status = Effect.runSync(publicStatus(fixtureStatus));
       return snapshotFrame(
         status,
@@ -49,8 +59,9 @@ const fixtureFeed = (): Plugin => ({
     // The next `count` sample lines `follow` shows, from its `next` on.
     const logs = (follow: Following, replace: boolean, count: number) => {
       const lines = [];
+      const workers = savedSnapshot()?.workers[follow.app]?.workers;
       while (lines.length < count) {
-        const line = fixtureLogLine(follow.app, follow.next++, 0);
+        const line = fixtureLogLine(follow.app, follow.next++, 0, workers);
         if (shownFor(line, follow.worker)) lines.push(line);
       }
       const now = Date.now();
@@ -105,5 +116,5 @@ const fixtureFeed = (): Plugin => ({
 });
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), fixtureFeed()],
+  plugins: [tailwindcss(), fixtureFeed()],
 });

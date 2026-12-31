@@ -121,22 +121,33 @@ test("one stream broadcasts redacted status and every Worker's config", async ()
       expect(app).not.toHaveProperty("managedBy");
     }
     expect(message.status.apps.find((app) => app.name === "store-4b7e")?.workers).toEqual([
-      { role: "member", script: "store-api", artifact: "a7a7a7a70b0b0b0b" },
+      {
+        role: "member",
+        script: "store-api",
+        artifact: "a7a7a7a70b0b0b0b",
+        service: { url: "https://store-api.example.ts.net" },
+      },
       { role: "member", script: "store-email", artifact: "e3e3e3e34f4f4f4f" },
-      { role: "anchor", script: "store-4b7e", artifact: "b5b5b5b56c6c6c6c" },
+      {
+        role: "primary",
+        script: "store-4b7e",
+        artifact: "b5b5b5b56c6c6c6c",
+        service: { url: "https://store-4b7e.example.ts.net" },
+        public: { hostnames: ["store.example"] },
+      },
       { role: "router", script: "organism-router", artifact: "f00df00d12121212" },
     ]);
     const store = message.workers["store-4b7e"];
     expect(store?.workers.map((worker) => [worker.role, worker.script])).toEqual([
       ["member", "store-api"],
       ["member", "store-email"],
-      ["anchor", "store-4b7e"],
+      ["primary", "store-4b7e"],
       ["router", "organism-router"],
     ]);
     expect(store?.workers[1]?.config.r2).toEqual([
       { binding: "TEMPLATES", resource: "store-email-templates" },
     ]);
-    expect(message.workers["blog-91be"]?.workers.map((worker) => worker.role)).toEqual(["anchor"]);
+    expect(message.workers["blog-91be"]?.workers.map((worker) => worker.role)).toEqual(["primary"]);
     expect(message.workers["scratch-e2b9"]).toBeNull();
     await h.emit({ ...fixtureStatus, apps: [] });
     expect(JSON.parse(h.messages.at(-1)!).workers).toEqual({});
@@ -152,10 +163,12 @@ test("every Worker's service bindings reach viewers", async () => {
     await h.emit(fixtureStatus);
     const message = decodeSnapshot(h.messages.at(-1)!);
     const listed = message.status.apps.find((app) => app.name === "store-4b7e")?.workers;
-    expect(listed?.find((worker) => worker.role === "anchor")).toEqual({
-      role: "anchor",
+    expect(listed?.find((worker) => worker.role === "primary")).toEqual({
+      role: "primary",
       script: "store-4b7e",
       artifact: "b5b5b5b56c6c6c6c",
+      service: { url: "https://store-4b7e.example.ts.net" },
+      public: { hostnames: ["store.example"] },
     });
     const store = message.workers["store-4b7e"]!.workers;
     expect(store.map(({ config }) => config.services)).toEqual([
@@ -510,7 +523,7 @@ test("selecting another Worker resubscribes and closes the old Worker's stream",
       replace: false,
       lines: [line("api says", "log", "store-api"), line("node says")],
     });
-    // The first viewer moves to the member: the anchor's stream closes, and it
+    // The first viewer moves to the member: the primary Worker's stream closes, and it
     // joins the member's, starting from its lines so far.
     h.feed.subscribe(h.viewer, { app: "store-4b7e", worker: "store-api" });
     expect(h.follows.map((follow) => follow.signal.aborted)).toEqual([true, false]);

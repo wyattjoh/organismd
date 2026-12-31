@@ -10,20 +10,12 @@
     "lint": "oxlint --deny-warnings",
     "format": "oxfmt --write",
     "format:check": "oxfmt --check",
-    "typecheck": "tsc -p .",
+    "typecheck": "tsc -p . && tsc -p tsconfig.worker.json",
     "test": "bun test src"
   },
   "dependencies": {
-    "@fontsource-variable/inter": "5.3.0",
-    "@tanstack/react-router": "1.170.46",
-    "class-variance-authority": "0.7.1",
-    "clsx": "2.1.1",
-    "effect": "4.2.1",
-    "lucide-react": "1.73.0",
-    "radix-ui": "1.8.1",
-    "react": "19.3.1",
-    "react-dom": "19.3.1",
-    "tailwind-merge": "3.7.0"
+    "@fontsource/paper-mono": "6.0.0",
+    "effect": "4.2.1"
   },
   "devDependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.88",
@@ -31,11 +23,8 @@
     "@effect/platform-bun": "4.2.1",
     "@tailwindcss/vite": "4.3.5",
     "@types/bun": "1.4.4",
-    "@types/react": "19.3.0",
-    "@types/react-dom": "19.3.0",
     "@types/ws": "8.18.2",
     "@varlock/1password-plugin": "2.0.7",
-    "@vitejs/plugin-react": "6.3.0",
     "@wyattjoh/organism-alchemy": "workspace:*",
     "alchemy": "2.0.0-beta.88",
     "oxfmt": "0.78.0",
