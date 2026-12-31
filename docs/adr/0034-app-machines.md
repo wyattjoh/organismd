@@ -1,0 +1,59 @@
+---
+status: accepted
+---
+
+# Give each App its own Tailscale machine
+
+The tailnet policy can say who may reach an App, but not what an App may reach: a Worker's call to the tailnet leaves through the host's own connection, so a grant for one App is a grant for all of them. Inbound, every Service of an App leads to one listener where the Router picks the Worker by `Host`, so a grant to one Worker reaches its siblings ([ADR 0019](0019-app-workers-share-one-trust-boundary.md)).
+
+_Amends [ADR 0009](0009-managed-tailscaled.md), [ADR 0010](0010-services-proxy-to-one-node.md), [ADR 0019](0019-app-workers-share-one-trust-boundary.md) and [ADR 0022](0022-worker-access-policies.md), for an Organism that turns App machines on. Without the setting nothing changes._
+
+## Decision
+
+- **One machine per App**, run by its own `tailscaled` with the App's tags. It is the address of the Primary Worker and the source of the App's tailnet calls. Every other Worker keeps a Tailscale Service on the shared Tailnet node. An App's machine never hosts a Service: such a machine sends some calls from the Service's address and loses the replies (tailscale/tailscale#21511).
+- **Opt-in** for the Organism; each App converts at its next Commit.
+- **Machines are ephemeral**, so logging out frees the name and organismd needs no new Tailscale scope. The identity is kept in the data directory and, sealed as in [ADR 0017](0017-seal-redacted-values-in-alchemy-state.md), in the bucket, restored from there only under the Bucket lease. Without a secrets identity there is no copy.
+- **One loopback listener per address.** organismd binds it, workerd inherits it, and it leads to one Worker behind that Worker's Access gate, whatever `Host` the caller sends. The Router keeps the public port, for public hostnames.
+- **Outbound calls go through the Outbound filter**, a sandboxed process per App, reached over a private Unix socket. It refuses every tailnet destination the App did not declare. organismd refuses declarations while the Sandbox is off.
+- **The filter calls the tailnet with LocalAPI `dial`** over the machine's private socket, so no proxy port is open. **Its own check is the boundary, not `dial`'s.** Before every dial, including the second attempt it makes when a connection gets no answer, it reads the machine's status again and dials only a literal IP address listed under `Peer`, or one of an approved Service. It never dials `Self` or 100.100.100.100. Only a protocol upgrade is a success; "dial it yourself" is a refusal.
+- **Two things guard the sockets.** The machines' and filters' sockets lie in a folder only organismd's user can enter, since `tailscaled` leaves its own open to everyone. Landlock keeps Instances, which run as that user, off every `tailscaled` and every other App's filter: of these sockets an Instance is granted its own filter's, and a filter its own machine's.
+
+### Ports
+
+An App's Port block stays as it is: four ports, two for each Slot. An App with machines on also owns **address blocks**, whole blocks of the same size from the same `portRange`, one for every two addresses. Address `i` (counted from 0 in the Commit's Worker order) of the Instance in a Slot has port `i % 2` of that Slot's half of address block `i / 2`.
+
+- **The Registry record lists the address blocks**, beside `port`. The list is absent when empty, so existing records restore unchanged. Blocks need not be adjacent.
+- **A Roll** keeps the blocks the App has and takes the other half of each, so the two Instances never share a port. The old Instance stops only once neither the App's machine nor the shared node uses it. A Commit that needs more blocks reserves them while its candidate is private and records them with the Commit; a refused one releases them. One that needs fewer drops the last ones, which stay taken until the old Instance is gone.
+- **A crash restart and a daemon restart** find the same ports from the record and the generation. A block whose ports something else took is replaced alone, by the next free one, and never during a Roll, as with the Port block; the record names the new one before the Instance is published.
+- **No one else takes them.** Every check that keeps Apps and reserved ports apart works on whole blocks, and now counts address blocks too. A new or replacement block is never one the App itself already holds, which today's checks leave out. The blocks lie in `portRange`, so the Sandbox already refuses every Instance a connection to them, its own included.
+
+## Evidence
+
+Measured on Linux 7.3.9 with stock `tailscaled` 1.104.6 and workerd 1.20261201.1, against a local headscale 0.29.4.
+
+- **Serve refuses a Unix socket target from an unprivileged user**, as organismd is: LocalAPI answers 401, `must be root, or be an operator and able to run 'sudo tailscale' to serve a path or Unix socket`. 1.98.9 has the same check (`ipn/localapi/serve.go:93-103`), and 1.106.7 accepts only root (`ipn/localapi/serve.go:98-120`, `ipn/ipnserver/actor.go:239-248`). Both were read, not run. As root the path worked, but Serve then sends `Host: localhost`.
+- **Loopback targets work.** HTTPS and WebSocket from a second machine reached a Worker on an inherited listener. A false `Host` reached the address's own Worker, and Serve replaced forged `X-Forwarded-*` headers and removed a forged `Tailscale-User-Login`. In 30 switches to a new workerd under load, on one address of one machine, 0 of 78,297 requests failed. An open WebSocket stays with the old Instance.
+- **`dial` carries HTTPS, WebSocket and raw TCP.** It answered "dial it yourself" and connected nowhere for loopback, LAN, 169.254.169.254, and public addresses, an unassigned tailnet IPv4 address and a hidden peer's.
+- **`dial` connected from the host, and answered as for a success,** for a hidden peer's and an unassigned tailnet IPv6 address, 100.100.100.100 and the machine's own address, which leads to the host's loopback. Hence the filter's own check. Status listed none of these under `Peer`.
+- **Landlock keeps a process of the same user to its granted sockets.** The `RESOLVE_UNIX` right (ABI 9) covers sockets with a path, reached directly, by symlink or through `/proc`; read and write rights don't. The abstract socket scope covers those without one, and the domain itself refuses to take a descriptor from another process. The Sandbox already uses all three.
+
+## Considered Options
+
+- **Unix sockets for the listeners.** Nothing but organismd's user could connect, and no ports would be needed. Rejected for the 401 above: organismd would have to run as root or be allowed `sudo tailscale`, and from 1.106.7 only root would do.
+- **A larger Port block.** Every App would pay for the largest one, and recorded ports would fall in the wrong place of the new blocks.
+- **Ports outside `portRange`, or picked by the kernel.** They would not survive a restart, and the Sandbox would not deny them.
+- **A network namespace per App.** The likely next step for hard isolation; not needed for this boundary.
+
+## Consequences
+
+- **Unconfined local processes can connect to an address's port** and choose the `Host` and identity headers, as they can at the public port today. ADR 0022's rule stands: the host is trusted, and operators fence these ports from other local users.
+- **Grant 443 only.** `tailscaled` passes a permitted connection to a port it does not serve on to the same port of the host's loopback, so a grant to a machine on every port reaches every listener there, other Apps' included. This holds for the shared node too.
+- An App with `n` addresses holds `1 + ceil(n / 2)` blocks: 33 at the limit of 64 Services, of the default range's 2,500. A range with none left refuses the Commit.
+- An organismd from before this skips a Registry record that lists address blocks: its App is neither served nor shown. To go back, turn the setting off and Commit each App first.
+- A grant to one Worker's address reaches only that Worker from outside. Workers of one App still call each other and share its data.
+- An App whose machine was offline long enough, 30 to 60 minutes by Tailscale's documentation, comes back under its name with new addresses.
+- Each machine is one more `tailscaled` to run and one more tagged device in the tailnet.
+
+## Not proven
+
+On a real tailnet: `dial`, and `dial` to an approved Service. Tailscale's own certificates and policy, a tag change that keeps the identity, logout, and restoring an identity on another host. The stand-in has no Services, so the second address was a second port of one machine, and a Roll that switches both a machine and the shared node was not tried. The filter's check itself is still to be built and tested.

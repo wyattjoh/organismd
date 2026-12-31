@@ -12,6 +12,8 @@ For stock workerd the Commit carries the compiled V1 IR as the `policy` JSON str
 
 _Amended by [ADR 0029](0029-generated-router-service.md) (2026-12-14): the router that runs this gate is the generated `__organism-router` service in the App Config, not a router Artifact._
 
+_Amended by [ADR 0034](0034-app-machines.md) (2026-12-31): with App machines on, the gate also runs at each Worker's own listener, and every handler that reaches a gated Worker requests the capability. A capability grant for the Primary Worker names the App's machine as the receiving node; for any other Worker it stays the Tailnet node._
+
 ## Policy and ingress contract
 
 The Worker accepts `access: { policies, name? }`, with inline policies or references to stack-local Policy declarations. Group references resolve only to declared Groups or `cap-group:<slug>` labels. Policies are allow-only. V1 supports `email`, `emailDomain`, `everyone`, `group`, and `serviceToken` with `cap-service:<slug>` IDs. `everyone` still requires a proven principal. Email predicates accept only ASCII email-shaped Serve logins: local parts match exactly, and domains match the complete DNS name case-insensitively. Standalone or shared Applications, remote lookups, session and identity-provider options, and other selectors are not supported.
