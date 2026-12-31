@@ -59,6 +59,12 @@ Each entry has `time` (Unix ms at acknowledgment), `generation`, `version`, `sta
 
 The history is written after the Commit, without delaying it, and retried while the bucket refuses. If organismd stops first, the next start adds the current Commit with `recovered: true` when its Artifacts differ from the newest entry's; other lost entries stay lost ([ADR 0031](https://github.com/wyattjoh/organismd/blob/main/docs/adr/0031-deploy-history.md)). It is stored at `_organism/deploys/<app>.json` and deleted with the App. A 500 naming a newer format means a newer organismd wrote it: upgrade. organismd never overwrites a document it can't read.
 
+## Request metrics
+
+`GET /apps/{name}/metrics?range=24h&worker=<script>` counts an App's invocations by Worker, Version and minute over the last 24 hours. Both parameters are optional; another `range` or an unknown parameter is 400, an unknown App or Worker 404. Admin and observer tokens read any App's; a deploy token only an App its Scope reaches. There is no `organismctl` command.
+
+Each point has `count`, `errors` (outcome not `ok`, or a 5xx), `triggers`, `statuses` and a duration histogram: bucket `i` holds durations in (2^(i/8), 2^((i+1)/8)] microseconds. Stored are those numbers, the minute, the Worker and Version, and the drops, never a URL, header, body, message or stack trace. All of it is in organismd's memory: nothing is written to the bucket or disk, a restart of organismd clears it, and deleting the App removes it. Counts are exact only below saturation, since workerd drops spans when its export queue is full (`dropped.exporter`); `dropped.batches` counts batches organismd did not count ([ADR 0036](https://github.com/wyattjoh/organismd/blob/main/docs/adr/0036-request-metrics-from-workerd-spans.md)).
+
 ## Work with an App's data
 
 Use `organismctl d1`, `organismctl kv`, and `organismctl r2` on the daemon host. They connect to organismd's management socket (`--socket` or `ORGANISM_SOCKET`), not to the App's public URL. Use the deployed database identity, KV namespace ID (the binding name if the Artifact has no `id`), or R2 bucket name. The same names in another App refer to different storage.
