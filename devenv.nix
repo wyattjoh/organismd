@@ -34,6 +34,10 @@ let
       }
     ];
   });
+  # Tests run organismd on the pinned workerd and on the release after it.
+  workerd = pkgs.callPackage ./nix/workerd.nix { };
+  nextRelease = import ./nix/workerd-next.nix;
+  nextWorkerd = pkgs.callPackage ./nix/workerd.nix { workerdRelease = nextRelease; };
   sccacheId = builtins.substring 0 12 (builtins.hashString "sha256" "${pkgs.sccache}");
   seaweedStart = pkgs.writeShellScript "seaweedfs-start" ''
     test_port_range=${lib.escapeShellArg testPortRange}
@@ -126,7 +130,7 @@ in
   packages = [
     pkgs.capnproto
     pkgs.sccache
-    (pkgs.callPackage ./nix/workerd.nix { })
+    workerd
     pkgs.bun
     # Alchemy's Vite/Astro children need Node's module.registerHooks, absent in Bun.
     pkgs.nodejs
@@ -158,6 +162,10 @@ in
     period = 1;
     timeout = 60;
   };
+  env.ORGANISM_TEST_WORKERD = "${workerd}/bin";
+  env.ORGANISM_TEST_NEXT_WORKERD = "${nextWorkerd}/bin";
+  env.ORGANISM_TEST_NEXT_WORKERD_VERSION = nextRelease.version;
+
   env.ORGANISM_TEST_S3_PORT = lib.mkForce s3Port;
   env.ORGANISM_TEST_S3_ENDPOINT = lib.mkForce "http://${storeAddress s3Port}";
   env.ORGANISM_TEST_S3_REGION = lib.mkForce "us-east-1";

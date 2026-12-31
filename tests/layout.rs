@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, Harness, TestBucket, counter, greeter, http_get, only_worker, wait_until,
+    Daemon, DaemonConfig, Harness, TestBucket, Workerd, counter, greeter, http_get, only_worker,
+    wait_until,
 };
 use serde_json::{Value, json};
 
@@ -236,4 +237,43 @@ fn a_tombstone_in_an_unknown_layout_deletes_nothing() {
         record(&bucket)
     );
     assert!(app(&daemon, "shop")["startError"].is_null());
+}
+
+#[test]
+fn a_newer_workerd_serves_a_fresh_app_and_refuses_an_older_ones() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let identity = identity();
+
+    let mut daemon = harness.daemon_with(&bucket, config(&identity));
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", counter());
+    assert_eq!(
+        http_get(&serving(&daemon, "shop"), "/?name=a"),
+        (200, "1".into())
+    );
+    daemon.stop();
+    let before = stored(&bucket);
+
+    let next = DaemonConfig {
+        workerd: Workerd::Next,
+        ..config(&identity)
+    };
+    let mut daemon = harness.daemon_with(&bucket, next);
+    daemon.create_app("blog");
+    daemon.commit_artifact("blog", counter());
+    let address = serving(&daemon, "blog");
+    for count in ["1", "2"] {
+        assert_eq!(http_get(&address, "/?name=a"), (200, count.into()));
+    }
+    let blog: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/blog.json").unwrap()).unwrap();
+    assert_eq!(blog["layout"]["number"], 2, "{blog}");
+
+    let view = app(&daemon, "shop");
+    let reason = view["startError"].as_str().expect("a startError");
+    assert!(reason.contains("has not been converted"), "{reason}");
+    assert!(view["instances"].as_array().unwrap().is_empty(), "{view}");
+    daemon.stop();
+    assert_eq!(stored(&bucket), before, "{}", daemon.logs());
 }

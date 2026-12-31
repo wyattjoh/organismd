@@ -3,6 +3,7 @@ paths:
   - "src/workerd-version"
   - "src/workerd.rs"
   - "nix/workerd.nix"
+  - "nix/workerd-next.nix"
   - "nix/tests/package-eval.nix"
   - "nix/tests/versions.nix"
   - ".claude/references/workerd"
@@ -26,8 +27,9 @@ Bump workerd in one change, so `organismd` never refuses to start against its ow
 - Before anything else, start the new release on a scratch bucket the pinned one wrote (Durable Object, D1, KV and a pending alarm), read it all back, write more, and start the pinned release on it again. Stop if either direction loses anything: a running Organism needs a way back.
 - Run the suites on a Landlock host with `ORGANISM_REQUIRE_SANDBOX=1`: a release may read a host path at start that `HOST_READ` in `src/sandbox.rs` doesn't grant, and nothing without the sandbox shows it.
 - `src/workerd.rs` `layout_of`: add the release, after comparing its storage format with the pinned one's. The same number as before only if stored data is read and written the same way both ways.
-- `src/workerd-version`: the single source. `src/workerd.rs` embeds it (`VERSION`) and `nix/workerd.nix` reads it, so the daemon and the package cannot disagree. Keep the `1.<yyyymmdd>.<n>` shape: the release date is derived from it.
+- `src/workerd-version`: the single source. `src/workerd.rs` embeds it (read it through `version()`) and `nix/workerd.nix` reads it, so the daemon and the package cannot disagree. Keep the `1.<yyyymmdd>.<n>` shape: the release date is derived from it.
 - `nix/workerd.nix`: replace each platform's `sha512` with the npm registry's integrity value of the matching package (`dist.integrity` of `https://registry.npmjs.org/@cloudflare/workerd-linux-64/<version>` and `workerd-darwin-arm64`), without its `sha512-` prefix.
+- `nix/workerd-next.nix`: the release after the pinned one, which tests run organismd on (`integration-tests.md`) and no package holds. Move it on, or point the tests that use it elsewhere, once the pin reaches it.
 - `src/workerd/workerd.capnp`: replace it with the release's `src/workerd/server/workerd.capnp`, unchanged.
 - Leave `packages/bun.lock` and `website/bun.lock` alone. `workerd` resolves there through `@alchemy.run/cloudflare-runtime`, which pins one exact version for `alchemy dev`; it may differ from `src/workerd-version`, and no override forces it.
 - `nix/tests/package-eval.nix` (`package.workerd.version`) and `nix/tests/versions.nix` (`workerd <yyyy-mm-dd>`): update both assertions.

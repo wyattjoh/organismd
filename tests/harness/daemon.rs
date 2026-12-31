@@ -23,8 +23,21 @@ const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(90);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The workerd release organismd runs on.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Workerd {
+    /// The pinned one, on the test's PATH.
+    #[default]
+    Pinned,
+    /// The one after it (`nix/workerd-next.nix`).
+    Next,
+}
+
 /// The parts of the daemon config a test can vary.
 pub struct DaemonConfig {
+    /// `Next` puts that release first on PATH, ahead of one in `env`, and
+    /// tells organismd to expect it.
+    pub workerd: Workerd,
     /// Override the host budget for tests of a specific budget boundary.
     pub budget_memory_mb: Option<u64>,
     /// Enable only in a test-owned delegated Linux cgroup.
@@ -92,6 +105,7 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
+            workerd: Workerd::Pinned,
             budget_memory_mb: None,
             limits_mode: None,
             request_timeout: None,
@@ -322,6 +336,7 @@ impl Harness {
             .env_remove("ORGANISM_SECRETS_IDENTITY")
             .env_remove("ORGANISM_TAILSCALE_CLIENT_SECRET")
             .env_remove("CREDENTIALS_DIRECTORY")
+            .env_remove("ORGANISM_TEST_WORKERD_VERSION")
             .stdin(Stdio::null());
         if let Some(dir) = &config.current_dir {
             command.current_dir(dir);
@@ -333,6 +348,20 @@ impl Harness {
             command.env("CREDENTIALS_DIRECTORY", &credentials);
         }
         command.envs(config.env.iter().map(|(key, value)| (key, value)));
+        if config.workerd == Workerd::Next {
+            let devenv = |name: &str| {
+                std::env::var(name)
+                    .unwrap_or_else(|_| panic!("{name} is unset; run inside `devenv shell`"))
+            };
+            let path = (config.env.iter().rev())
+                .find(|(key, _)| key == "PATH")
+                .map_or_else(|| devenv("PATH"), |(_, path)| path.clone());
+            let next = devenv("ORGANISM_TEST_NEXT_WORKERD");
+            command.env("PATH", format!("{next}:{path}")).env(
+                "ORGANISM_TEST_WORKERD_VERSION",
+                devenv("ORGANISM_TEST_NEXT_WORKERD_VERSION"),
+            );
+        }
         if let Some((soft, hard)) = config.open_files {
             let limit = libc::rlimit {
                 rlim_cur: soft,

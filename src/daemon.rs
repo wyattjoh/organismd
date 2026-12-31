@@ -368,7 +368,7 @@ async fn serve(
         });
         println!(
             "organismd: workerd {} on bucket {}, API on {}",
-            workerd::VERSION,
+            workerd::version(),
             config.bucket,
             config.api.socket.display()
         );

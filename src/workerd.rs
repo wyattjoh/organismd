@@ -8,13 +8,39 @@ pub mod cgroup;
 pub mod config;
 pub mod launcher;
 
+use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::LazyLock;
 
 use anyhow::{Context, bail};
 
-pub const VERSION: &str = include_str!("workerd-version").trim_ascii();
+const VERSION: &str = include_str!("workerd-version").trim_ascii();
+const TEST_VERSION_ENV: &str = "ORGANISM_TEST_WORKERD_VERSION";
+
+/// The workerd release organismd runs on: the pinned one. A debug build takes
+/// `ORGANISM_TEST_WORKERD_VERSION` instead, so that tests can run it on the
+/// next release. A release build ignores the variable, since it would let the
+/// environment start a workerd the package was not built and tested with, and
+/// change the storage layout organismd expects of each App.
+pub fn version() -> &'static str {
+    static SELECTED: LazyLock<String> = LazyLock::new(|| {
+        selected_release(
+            VERSION,
+            std::env::var_os(TEST_VERSION_ENV),
+            cfg!(debug_assertions),
+        )
+    });
+    &SELECTED
+}
+
+fn selected_release(pinned: &str, test: Option<OsString>, debug: bool) -> String {
+    match test {
+        Some(release) if debug => release.to_string_lossy().into_owned(),
+        _ => pinned.to_owned(),
+    }
+}
 
 /// The layout of an App's stored data that workerd `version` needs
 /// (ADR 0032), or `None` when nobody has compared that release's storage
@@ -38,16 +64,17 @@ fn needed_layout(version: &str) -> anyhow::Result<u32> {
         .with_context(|| format!("organismd doesn't know the storage layout of workerd {version}"))
 }
 
-/// The layout the pinned workerd needs; an App in another one is not served.
+/// The layout [`version`] needs; an App in another one is not served.
 /// [`check_version`] refuses the start of an organismd that has none.
 pub fn layout() -> u32 {
-    needed_layout(VERSION).expect("the pinned workerd release has a layout")
+    needed_layout(version()).expect("check_version accepted this release")
 }
 
-/// Refuses to start against a workerd other than the one packaged with organismd.
+/// Refuses to start against a workerd other than [`version`], or one whose
+/// storage layout organismd doesn't know.
 pub fn check_version() -> anyhow::Result<()> {
-    needed_layout(VERSION)?;
-    check_program_version("workerd", VERSION)
+    needed_layout(version())?;
+    check_program_version("workerd", version())
 }
 
 /// Resolve the executable before granting it to the sandbox or spawning it.
@@ -110,7 +137,23 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{VERSION, check_program_version, layout_of, needed_layout};
+    use super::{VERSION, check_program_version, layout_of, needed_layout, selected_release};
+
+    #[test]
+    fn only_a_debug_build_takes_the_test_release() {
+        let next = || Some("1.20261229.1".into());
+        assert_eq!(
+            selected_release("1.20261201.1", next(), true),
+            "1.20261229.1"
+        );
+        assert_eq!(
+            selected_release("1.20261201.1", next(), false),
+            "1.20261201.1"
+        );
+        assert_eq!(selected_release("1.20261201.1", None, true), "1.20261201.1");
+        // Kept as given, so that an unknown release refuses the start.
+        assert_eq!(selected_release("1.20261201.1", Some("".into()), true), "");
+    }
 
     #[test]
     fn the_pinned_release_has_a_known_layout() {
