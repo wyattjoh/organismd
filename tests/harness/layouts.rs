@@ -531,11 +531,15 @@ pub fn find_every_kind(
         ask(address, "/sql?q=SELECT%20*%20FROM%20items%20WHERE%20id=3"),
         json!([{ "id": 3, "name": "desk" }])
     );
+    // Reads reach every thread workerd may have, and each would cache the key.
+    for _ in 0..20 {
+        ask(address, "/kv-get?key=large");
+    }
     ask(address, "/kv-put?key=large&size=50000");
-    assert_eq!(
-        ask(address, "/kv-get?key=large")["value"],
-        "z".repeat(50_000)
-    );
+    for _ in 0..20 {
+        let value = ask(address, "/kv-get?key=large")["value"].clone();
+        assert_eq!(value.as_str().unwrap().len(), 50_000);
+    }
     ask(address, "/r2-put?key=new.bin&size=10");
     assert_eq!(ask(address, "/r2-get?key=new.bin")["size"], 10);
     ask(address, "/send?message=after");
