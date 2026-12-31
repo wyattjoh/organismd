@@ -324,7 +324,7 @@ pub struct CommittedConfig {
 }
 
 /// The part a Worker plays in its App's last Commit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkerRole {
     /// The Worker `defaultScript` names, which Hosts naming no Worker reach:

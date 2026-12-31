@@ -27,6 +27,14 @@ Ready means that workerd loaded the configuration and is running. Organism does 
 
 There is no rollback command. To go back, deploy the earlier code again. This does not undo D1 migrations or changes that the newer code made to stored data.
 
+## Deploy history
+
+Organism keeps each app's last 50 deploys: when, from which stack and stage, and which workers changed. A deploy that changes nothing is not listed. `GET /apps/{name}/deploys` on [the API](/docs/observability#the-api) returns them, newest first.
+
+<!-- agents -->
+Each entry has `time` (Unix milliseconds), `generation`, `version`, `stack` and `stage` (when the app has them), `workers` (`script`, `role`, `artifact`), `changed` (scripts added, removed or with new code; empty when only variables, secrets or settings changed) and, after a restart found a deploy that was never written, `recovered: true`. Variables, secrets and access rules are never in it. The history is written after the deploy succeeds, so it can trail it by a moment.
+<!-- /agents -->
+
 ## Requests during a roll
 
 - **Long requests can be cut.** A request to a Durable Object has about one second to finish, and other connections have just under two. Long downloads, streams and WebSockets are closed, so clients should reconnect.

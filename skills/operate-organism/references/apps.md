@@ -49,6 +49,14 @@ All App commands accept `--socket PATH` (or `ORGANISM_SOCKET`) and `--timeout-se
 
 Operator updates and deletion do not edit Alchemy state. For an App managed by Alchemy, change or destroy its Stack for lasting desired-state changes.
 
+## Deploy history
+
+`GET /apps/{name}/deploys` answers `{"app", "deploys": [...]}`, newest first, at most 50, `[]` when there are none and 404 for an unknown App. Admin and observer tokens read any App's; a deploy token only an App its Scope reaches. There is no `organismctl` command.
+
+Each entry has `time` (Unix ms at acknowledgment), `generation`, `version`, `stack` and `stage` when the App has them, `workers` (`script`, `role`, `artifact`), `changed` (scripts added, removed or with another Artifact) and `recovered` (only when true). It holds no var, Access data or secret. A Commit identical to the previous one (Workers, exposure, Access, vars, default script, App settings, secret values) adds nothing, and neither do settings changes or restarts. An App's view carries `lastDeployGeneration`, the newest entry organismd knows is written.
+
+The history is written after the Commit, without delaying it, and retried while the bucket refuses. If organismd stops first, the next start adds the current Commit with `recovered: true` when its Artifacts differ from the newest entry's; other lost entries stay lost ([ADR 0031](https://github.com/wyattjoh/organismd/blob/main/docs/adr/0031-deploy-history.md)). It is stored at `_organism/deploys/<app>.json` and deleted with the App. A 500 naming a newer format means a newer organismd wrote it: upgrade. organismd never overwrites a document it can't read.
+
 ## Work with an App's data
 
 Use `organismctl d1`, `organismctl kv`, and `organismctl r2` on the daemon host. They connect to organismd's management socket (`--socket` or `ORGANISM_SOCKET`), not to the App's public URL. Use the deployed database identity, KV namespace ID (the binding name if the Artifact has no `id`), or R2 bucket name. The same names in another App refer to different storage.

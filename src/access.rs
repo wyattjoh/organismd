@@ -341,6 +341,7 @@ pub const ROUTES: &[(&str, &str, Reach)] = &[
     ("GET", "/apps/{name}/config", Reach::Deployers),
     ("GET", "/apps/{name}/workers", Reach::Everyone),
     ("GET", "/apps/{name}/logs", Reach::Everyone),
+    ("GET", "/apps/{name}/deploys", Reach::Everyone),
     (
         "POST",
         "/apps/{name}/d1/{database}/query",

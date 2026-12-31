@@ -794,6 +794,16 @@ fn a_deploy_token_reaches_only_its_scopes_apps() {
     );
     let (_, full) = daemon.remote_request("GET", "/status", Some(&observer), None);
     assert_eq!(names(&full), ["blog", "shop"]);
+    // The deploy history reaches who the App's view does.
+    let history = |token: &str| {
+        daemon
+            .remote_request("GET", "/apps/shop/deploys", Some(token), None)
+            .0
+    };
+    assert_eq!(
+        [ADMIN, observer.as_str(), shop.as_str(), blog.as_str()].map(history),
+        [200, 200, 200, 403]
+    );
     for path in ["/apps/shop", "/apps/shop/workers"] {
         assert_eq!(
             daemon.remote_request("GET", path, Some(&observer), None).0,

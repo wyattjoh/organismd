@@ -7,7 +7,9 @@ mod commit;
 mod events;
 mod exposure;
 pub use commit::{CommitSecrets, CommitWorker, WorkerView};
+pub(crate) use commit::{WorkerRole, worker_views};
 pub(crate) mod d1;
+mod deploys;
 pub(crate) mod operator;
 mod resources;
 mod status;
@@ -204,6 +206,8 @@ struct Entry {
     /// The App's recent Instance output, across its Instances; closed when the
     /// entry goes, so followers' streams end with the App.
     logs: Arc<AppLogs>,
+    /// Writes the App's deploy history.
+    deploys: Arc<deploys::Track>,
     /// Cancels the App's Operator requests. The receiver lives with the Roll hold.
     operators: watch::Sender<bool>,
     /// How long the next cleanup retry waits. Only the Registry tombstone
@@ -262,6 +266,10 @@ pub struct AppView {
     /// Every Worker of the App's last Commit, in deploy order, without
     /// configs; empty when nothing is recorded, as for an adopted Version.
     pub workers: Vec<WorkerView>,
+    /// The generation of the newest entry known to be in the App's deploy
+    /// history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_deploy_generation: Option<u64>,
     /// The script of the Worker serving the Hosts naming no Worker, when
     /// the App's last Commit was one of `workers`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -655,6 +663,7 @@ impl Supervisor {
             let mut apps = self.apps.lock().unwrap();
             for record in &records {
                 let entry = Entry::new(record.clone());
+                self.check_deploys(record, &entry.deploys);
                 apps.insert(record.app.name.clone(), entry);
             }
             // A budget lowered since they were created. Apps with limits
@@ -1224,6 +1233,7 @@ impl Supervisor {
             let removed = credentials.remove_bucket(name, &self.bucket);
             lease::guard(self.registry.fence(), removed).await?;
             secrets::delete_app_sets(&self.bucket, name).await?;
+            self.delete_deploys(name).await?;
             // The App is no longer live, so the tailnet node has stopped
             // taking its service up; only the lease holder changes it.
             if let Some(tailscale) = &self.tailscale {
@@ -1673,6 +1683,7 @@ impl Entry {
             stored: record.stored,
             roll_lock: Arc::default(),
             logs,
+            deploys: Arc::default(),
             operators: watch::Sender::new(false),
             retry: Backoff::default(),
             cleanup_failures: 0,
@@ -1763,6 +1774,7 @@ impl Entry {
             version: self.version.clone(),
             artifact: self.artifact.clone(),
             workers: self.worker_views(),
+            last_deploy_generation: self.deploys.written(),
             default_script: (self.deployed.as_ref())
                 .and_then(|deployed| deployed.default_script.clone()),
             port: self.public_port(),

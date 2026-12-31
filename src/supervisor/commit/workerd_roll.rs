@@ -139,6 +139,12 @@ impl Supervisor {
         // One that already died may still hold its databases' leases.
         let needs_handoff = old.is_some() && !migrations.is_empty();
         let mut leases_lapse = None;
+        let repeat = match &change {
+            RollChange::Commit(secrets) => {
+                Some(self.deploy_repeat(&fallback, &next.app, &commit, secrets))
+            }
+            RollChange::Settings(_) => None,
+        };
         self.reserve_exposure(name, &commit)?;
         let candidate_generation = next.generation;
         let mut acknowledged = false;
@@ -279,6 +285,9 @@ impl Supervisor {
             }
 
             acknowledged = true;
+            if let Some(repeat) = repeat && record.migration_error.is_none() {
+                self.record_deploy(&fallback, &record, repeat);
+            }
             // A first Commit keeps its Config even on migration failure. A
             // timeout may have left SQL running: don't publish that child.
             let restart_first = !settings_roll && record.migration_error.is_some();

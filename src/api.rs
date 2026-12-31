@@ -59,6 +59,7 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
         .route("/apps/{name}/config", get(app_config))
         .route("/apps/{name}/workers", get(app_workers))
         .route("/apps/{name}/logs", get(app_logs))
+        .route("/apps/{name}/deploys", get(app_deploys))
         .route(
             "/apps/{name}/kv/{namespace}/keys/{key}",
             get(forward)
@@ -513,6 +514,16 @@ async fn app_workers(
                 .collect(),
         }
     }))
+}
+
+/// The App's deploy history, newest first.
+async fn app_deploys(
+    State(supervisor): State<Arc<Supervisor>>,
+    Extension(principal): Extension<Principal>,
+    Path(name): Path<String>,
+) -> Response {
+    let deploys = supervisor.deploys(&name, scope_of(&principal)).await;
+    respond(deploys.map(|deploys| serde_json::json!({ "app": name, "deploys": deploys })))
 }
 
 /// `GET /apps/{name}/workers`'s body.

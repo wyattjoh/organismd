@@ -7,6 +7,7 @@ mod bucket;
 mod client;
 mod config;
 mod daemon;
+mod deploys;
 mod http;
 mod lease;
 mod log;

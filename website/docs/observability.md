@@ -81,6 +81,7 @@ organismctl token create --name monitoring --observer
 | `GET /status` | The whole Organism, as JSON. |
 | `GET /apps/{name}` | One app. |
 | `GET /apps/{name}/workers` | The workers in its last deploy, with their configuration. |
+| `GET /apps/{name}/deploys` | Its last 50 deploys, newest first. |
 | `GET /events` | A live feed of status. |
 
 This lists apps that need attention, and makes a reasonable alert:

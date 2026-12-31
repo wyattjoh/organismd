@@ -110,6 +110,10 @@ _Avoid_: revision, tag, build number
 Generating an App Config from every member's staged Artifact and making it the one the App serves. The first Commit starts an Instance; later Commits Roll. Only a ready Config whose Registry record is acknowledged replaces the previous one.
 _Avoid_: publish, promote, release, apply
 
+**Deploy**:
+An entry of an App's deploy history: one acknowledged Commit that changed something, with when it happened and what each member's Artifact became. A Commit that changes nothing is not one, and neither is a settings change or a restart.
+_Avoid_: release, revision, rollout, Commit (for the history entry)
+
 **Replacement**:
 Alchemy recreating an App under a new name, which gives it a fresh, empty Prefix. An App's name is fixed once deployed, so a stack no longer replaces one.
 _Avoid_: redeploy, recreate, migration
