@@ -51,6 +51,10 @@ The limit covers the whole process, and swap is off. When an app goes over it:
 
 [Durable Objects](/docs/durable-objects) can stay unavailable for about 20 seconds after the kill. [Guarantees](/docs/guarantees) covers recent writes.
 
+<!-- agents -->
+Under a limit below 2048 MB, V8 is started with a smaller young generation (`--max-semi-space-size`, `--initial-old-space-size`), so garbage from steady traffic is collected before it fills the limit. The flags don't cap the heap: an app is killed only when its process passes the limit.
+
+<!-- /agents -->
 There is no warning as an app approaches its limit. Watch `MEMORY` against `CEILING` in [`organismctl status`](/docs/observability).
 
 ### Turning limits off

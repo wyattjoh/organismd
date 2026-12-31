@@ -78,6 +78,8 @@ pub struct ClusterSettings {
     pub(crate) r2_store: Option<R2Store>,
     /// The daemon-owned authenticated TCP listener, only for a granted App.
     pub(crate) console_api: Option<SocketAddr>,
+    /// V8 flags for the Instance's Ceiling (`heap_flags`). They never change the Version.
+    pub(crate) v8_flags: Vec<String>,
 }
 
 impl Default for ClusterSettings {
@@ -89,8 +91,30 @@ impl Default for ClusterSettings {
             storage_root: "/var/lib/organism/shop".into(),
             r2_store: None,
             console_api: None,
+            v8_flags: Vec::new(),
         }
     }
+}
+
+/// A Ceiling below this many megabytes gets `heap_flags`.
+const HEAP_FLAGS_BELOW_MB: u64 = 2048;
+
+/// V8 flags that keep an Instance with a small Ceiling from outgrowing it under steady load.
+///
+/// workerd frees a request's native memory only when V8 collects the objects that hold it, and
+/// V8 sizes its young generation and its first full collection for a far larger heap. The flags
+/// shrink the young generation (a semi-space of a megabyte for every 128 MB of Ceiling, rounded
+/// down to a power of two) and bring the first full collection forward (at four times that in
+/// the old generation). Neither caps the heap, so an App that needs the memory still gets it.
+pub(crate) fn heap_flags(ceiling_mb: u64) -> Vec<String> {
+    if ceiling_mb >= HEAP_FLAGS_BELOW_MB {
+        return Vec::new();
+    }
+    let semi_space_mb = 1u64 << (ceiling_mb / 128).max(1).ilog2();
+    vec![
+        format!("--max-semi-space-size={semi_space_mb}"),
+        format!("--initial-old-space-size={}", semi_space_mb * 4),
+    ]
 }
 
 /// The exact encoded Config and its content hash. Encoded bytes can contain secrets.
@@ -204,6 +228,15 @@ fn encode_config(
 ) -> Result<Vec<u8>, String> {
     let mut message = Builder::new(HeapAllocator::new());
     let mut config = message.init_root::<crate::workerd_capnp::config::Builder<'_>>();
+    // The flags follow the Instance's Ceiling, which is no part of the App Config's Version.
+    if !redact_secrets {
+        let mut v8_flags = config
+            .reborrow()
+            .init_v8_flags(cluster.v8_flags.len() as u32);
+        for (index, flag) in cluster.v8_flags.iter().enumerate() {
+            v8_flags.set(index as u32, flag.as_str());
+        }
+    }
     let workers = input.workers;
     let bundle_plan = AppBundlePlan::build(workers)?;
     let worker_service_count = workers
@@ -2212,6 +2245,68 @@ mod tests {
     }
 
     #[test]
+    fn a_small_ceiling_shrinks_the_young_generation() {
+        let flags = |semi: u64, old: u64| {
+            vec![
+                format!("--max-semi-space-size={semi}"),
+                format!("--initial-old-space-size={old}"),
+            ]
+        };
+        assert_eq!(heap_flags(1), flags(1, 4));
+        assert_eq!(heap_flags(128), flags(1, 4));
+        assert_eq!(heap_flags(255), flags(1, 4));
+        assert_eq!(heap_flags(256), flags(2, 8));
+        assert_eq!(heap_flags(300), flags(2, 8));
+        assert_eq!(heap_flags(512), flags(4, 16));
+        assert_eq!(heap_flags(1024), flags(8, 32));
+        assert_eq!(heap_flags(2047), flags(8, 32));
+        assert!(heap_flags(2048).is_empty());
+        assert!(heap_flags(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn v8_flags_reach_the_config_without_changing_version() {
+        let artifact = artifact();
+        let workers = [WorkerInput {
+            script: "shop",
+            artifact: &artifact,
+        }];
+        let input = AppConfigInput {
+            workers: &workers,
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+        };
+        let small = ClusterSettings {
+            v8_flags: vec![
+                "--max-semi-space-size=2".into(),
+                "--initial-old-space-size=8".into(),
+            ],
+            ..ClusterSettings::default()
+        };
+        let plain = encode_app_config(&input).unwrap();
+        let flagged =
+            encode_app_config_with_runtime(&input, &SocketBindings::default(), &small).unwrap();
+        let read = |bytes: &[u8]| {
+            let message = capnp::serialize::read_message(bytes, ReaderOptions::new()).unwrap();
+            let config = message
+                .get_root::<crate::workerd_capnp::config::Reader<'_>>()
+                .unwrap();
+            config
+                .get_v8_flags()
+                .unwrap()
+                .iter()
+                .map(|flag| flag.unwrap().to_string().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(&plain.bytes), Vec::<String>::new());
+        assert_eq!(
+            read(&flagged.bytes),
+            ["--max-semi-space-size=2", "--initial-old-space-size=8"]
+        );
+        assert_eq!(plain.version, flagged.version);
+    }
+
+    #[test]
     fn refuses_workflow_names_duplicated_across_app_workers() {
         let mut first = artifact();
         first.config.insert(
@@ -2509,6 +2604,7 @@ mod tests {
             key: "first-secret-cluster-key-long-enough".into(),
             r2_store: None,
             console_api: None,
+            v8_flags: Vec::new(),
         };
         let two_cluster = ClusterSettings {
             storage_root: PathBuf::from("/another-instance/apps/shop"),
@@ -2520,6 +2616,7 @@ mod tests {
             key: "second-secret-cluster-key-long-enough".into(),
             r2_store: None,
             console_api: None,
+            v8_flags: Vec::new(),
         };
         let one = encode_app_config_with_runtime(&input, &sockets, &one_cluster).unwrap();
         let two = encode_app_config_with_runtime(&input, &sockets, &two_cluster).unwrap();

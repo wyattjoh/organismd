@@ -335,6 +335,12 @@ impl Supervisor {
                 storage_root: data_dir.clone(),
                 r2_store: Some(r2_store),
                 console_api,
+                // Without a cgroup there is no kill line to stay under.
+                v8_flags: self
+                    .cgroup_parent
+                    .as_ref()
+                    .map(|_| workerd::config::heap_flags(ceiling))
+                    .unwrap_or_default(),
             },
             class_plan,
             secrets,
