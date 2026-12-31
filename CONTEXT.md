@@ -61,7 +61,7 @@ The four consecutive loopback ports of `portRange` an App owns, holding the two 
 _Avoid_: port range, port pair, allocation
 
 **Address block**:
-Four more consecutive ports of `portRange`, which an App owns for every two of its addresses while each address leads to a loopback listener of its own. The App's Registry record lists them (ADR 0034).
+Four more consecutive ports of `portRange`, which an App owns for every two of its addresses while each address leads to a loopback listener of its own. The App's Registry record lists them (ADR 0035).
 _Avoid_: second Port block, listener range
 
 **Slot**:
@@ -188,11 +188,11 @@ The tagged Tailscale device an Organism appears as, run by organismd's own `tail
 _Avoid_: sidecar, Tailscale instance, machine
 
 **App machine**:
-The tagged, ephemeral Tailscale device of one App, on an Organism that turns App machines on, run by a `tailscaled` of its own. It is the address of the App's Primary Worker and the source of the App's tailnet calls, and never hosts a Tailscale Service (ADR 0034).
+The tagged, ephemeral Tailscale device of one App, on an Organism that turns App machines on, run by a `tailscaled` of its own. It is the address of the App's Primary Worker and the source of the App's tailnet calls, and never hosts a Tailscale Service (ADR 0035).
 _Avoid_: App node, sidecar, tailnet App
 
 **Outbound filter**:
-The sandboxed process of one App that answers its Workers' outbound calls. It refuses tailnet destinations the App did not declare, and makes the allowed ones through the App machine (ADR 0034).
+The sandboxed process of one App that answers its Workers' outbound calls. It refuses tailnet destinations the App did not declare, and makes the allowed ones through the App machine (ADR 0035).
 _Avoid_: egress proxy, gateway, firewall
 
 **Client secret**:

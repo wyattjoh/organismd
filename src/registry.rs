@@ -178,7 +178,7 @@ pub struct Record {
     /// starts the Instance on it again unless something else took it.
     pub port: u16,
     /// The first port of each address block the App holds, in address order
-    /// (ADR 0034); empty while its Services proxy to `port`.
+    /// (ADR 0035); empty while its Services proxy to `port`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub address_blocks: Vec<u16>,
     /// A tombstone: the App's delete began, so a restarted daemon finishes
