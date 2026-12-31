@@ -150,18 +150,7 @@ impl Lease {
                 if lease.check().is_err() {
                     return;
                 }
-                let version = lease.state.borrow().version.clone();
-                let written = tokio::time::timeout(
-                    interval,
-                    lease.write(PutMode::Update(version), lease.ttl),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(WriteError::Failed(anyhow::anyhow!(
-                        "timed out after {interval:?}"
-                    )))
-                });
-                match written {
+                match lease.replace(lease.ttl, interval).await {
                     Ok(()) => {}
                     Err(WriteError::Lost) => {
                         lease.lose(format!(
@@ -225,14 +214,7 @@ impl Lease {
             eprintln!("organismd: the Bucket lease was not released: {error:#}");
             return;
         }
-        let released = tokio::time::timeout(self.ttl, self.hand_back())
-            .await
-            .unwrap_or_else(|_| {
-                Err(WriteError::Failed(anyhow::anyhow!(
-                    "timed out after {:?}",
-                    self.ttl
-                )))
-            });
+        let released = self.replace(Duration::ZERO, self.ttl).await;
         self.lose("released the Bucket lease".to_string());
         match released {
             Ok(()) => {}
@@ -246,39 +228,48 @@ impl Lease {
         }
     }
 
-    /// Writes the release over the version organismd last wrote. A renewal
-    /// stopped before its answer came may have replaced that version, so a
-    /// lost write is repeated over what is stored, but only while that is
-    /// one of organismd's own unanswered writes.
-    async fn hand_back(&self) -> Result<(), WriteError> {
-        let mut version = self.state.borrow().version.clone();
-        loop {
-            match self.write(PutMode::Update(version), Duration::ZERO).await {
-                Err(WriteError::Lost) => {}
-                written => return written,
+    /// Replaces the lease organismd last wrote: renews it for `ttl`, or
+    /// releases it when that is zero. Gives up after `timeout`. A write that
+    /// got no answer may have landed, so a lost one is repeated over what is
+    /// stored, but only while that is one of organismd's own unanswered
+    /// writes.
+    async fn replace(&self, ttl: Duration, timeout: Duration) -> Result<(), WriteError> {
+        let replaced = async {
+            let mut version = self.state.borrow().version.clone();
+            loop {
+                match self.write(PutMode::Update(version), ttl).await {
+                    Err(WriteError::Lost) => {}
+                    written => return written,
+                }
+                let stored = (self.bucket.get_versioned(&Path::from(LEASE)).await)
+                    .context("read the Bucket lease")
+                    .map_err(WriteError::Failed)?;
+                let Some((body, stored_version)) = stored else {
+                    return Err(WriteError::Lost);
+                };
+                let Ok(record) = serde_json::from_slice::<Record>(&body) else {
+                    return Err(WriteError::Lost);
+                };
+                // The holder alone proves nothing, since process ids are reused.
+                let own = record.holder == self.holder
+                    && self.state.borrow().unanswered.contains(&record.expires_at);
+                if !own {
+                    return Err(WriteError::Lost);
+                }
+                // The release itself landed unanswered.
+                if ttl.is_zero() && record.expires_at == 0 {
+                    return Ok(());
+                }
+                version = stored_version;
             }
-            let stored = (self.bucket.get_versioned(&Path::from(LEASE)).await)
-                .context("read the Bucket lease")
-                .map_err(WriteError::Failed)?;
-            let Some((body, stored_version)) = stored else {
-                return Ok(());
-            };
-            let record = serde_json::from_slice::<Record>(&body)
-                .context("decode the Bucket lease")
-                .map_err(WriteError::Failed)?;
-            // Free already: the release itself landed, but its answer was
-            // lost and the store client sent it again.
-            if record.expires_at == 0 {
-                return Ok(());
-            }
-            // The holder alone proves nothing, since process ids are reused.
-            let own = record.holder == self.holder
-                && self.state.borrow().unanswered.contains(&record.expires_at);
-            if !own {
-                return Err(WriteError::Lost);
-            }
-            version = stored_version;
-        }
+        };
+        tokio::time::timeout(timeout, replaced)
+            .await
+            .unwrap_or_else(|_| {
+                Err(WriteError::Failed(anyhow::anyhow!(
+                    "timed out after {timeout:?}"
+                )))
+            })
     }
 
     /// What to say when the lease is left to run out instead of released, since

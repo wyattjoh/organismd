@@ -172,6 +172,8 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     };
     let served = serve(&config, checked, bucket, lease.clone()).await;
     renewal.abort();
+    // It may still be recording the lease's version, which the release needs.
+    let _ = renewal.await;
     if unsettled.any() && lease.check().is_ok() {
         eprintln!(
             "organismd: {}",
