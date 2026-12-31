@@ -556,17 +556,18 @@ fn the_history_holds_no_var_access_program_or_secret() {
     let generation = commit(&daemon, "shop", &body);
     let answer = json!(recorded(&daemon, "shop", generation)).to_string();
     let stored = bucket.get(&document("shop")).unwrap();
-    for text in [&answer, &stored] {
-        for secret in [
-            "PLAINVARNAME",
-            "plain-var-value",
-            "SECRETNAME",
-            "secret-value",
-            "everyone",
-            "policies",
-            digest,
+    // A failure says what leaked and where, never the text itself.
+    for (place, text) in [("answer", &answer), ("document", &stored)] {
+        for (what, needle) in [
+            ("a var's name", "PLAINVARNAME"),
+            ("a var's value", "plain-var-value"),
+            ("a secret's name", "SECRETNAME"),
+            ("a secret's value", "secret-value"),
+            ("an Access rule", "everyone"),
+            ("an Access policy", "policies"),
+            ("an Access digest", digest),
         ] {
-            assert!(!text.contains(secret), "{secret} in {text}");
+            assert!(!text.contains(needle), "the {place} holds {what}");
         }
     }
 }
