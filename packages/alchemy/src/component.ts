@@ -53,6 +53,9 @@ export const createBody = (name: string, owner: string, settings: AppSettings) =
   owner,
   ...(settings.memoryMb === undefined ? {} : { memoryMb: settings.memoryMb }),
   ...(Object.keys(settings.nodeEnv).length === 0 ? {} : { env: settings.nodeEnv }),
+  ...((settings.recordRequests ?? true) === true
+    ? {}
+    : { recordRequests: settings.recordRequests }),
 });
 
 /**
@@ -284,6 +287,26 @@ const settingsOf = Effect.fn(function* (members: readonly Member[]) {
     return yield* new UnsupportedWorkerError({ message: `Organism: ${refusal}` });
   }
   return appSettingsOf(declaring);
+});
+
+/**
+ * Refuses to turn recording off on an organismd that doesn't take the setting.
+ * Only then is it sent to one: otherwise it is sent to turn back on what a
+ * daemon reports off.
+ */
+export const refuseRecordRequests = Effect.fn(function* (
+  client: Client.Client,
+  app: string,
+  settings: AppSettings,
+) {
+  if (
+    (settings.recordRequests ?? true) !== true &&
+    (yield* client.status()).workerdRecordRequests !== true
+  ) {
+    return yield* new UnsupportedWorkerError({
+      message: `Organism: App ${app} sets \`organism.recordRequests: false\`, which this organismd is too old for; upgrade it, or remove the setting`,
+    });
+  }
 });
 
 /** Native bindings belong to each Worker's script, not a shared app-wide env. */
@@ -792,6 +815,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   // The primary Worker owns the App it names; it Commits on a first deploy.
   const owner = rootOf(primary.fqn) ?? committing[0]!;
   const settings = yield* settingsOf(members);
+  yield* refuseRecordRequests(client, app, settings);
   const committer = {
     id: memberOf(owner.fqn)!.id,
     fqn: owner.fqn,

@@ -56,6 +56,7 @@ mod tests {
         App {
             name: name.to_string(),
             memory_mb,
+            record_requests: true,
             placement_weight: weight,
             env: Default::default(),
             tailscale: None,

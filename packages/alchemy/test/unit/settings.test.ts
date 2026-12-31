@@ -17,6 +17,7 @@ describe("the `organism` key on Worker props", () => {
       organism: {
         memoryMb: 512,
         nodeEnv: { RUST_LOG: "info" },
+        recordRequests: false,
         tailscale: { tags: ["tag:web"] },
       },
     });
@@ -45,15 +46,16 @@ describe("appSettingsOf", () => {
       appSettingsOf([
         { id: "Greeter", options: { memoryMb: 512, tailscale: { tags: ["tag:web"] } } },
         { id: "Api", options: { nodeEnv: { RUST_LOG: "info" } } },
-        { id: "Front", options: undefined },
+        { id: "Front", options: { recordRequests: false } },
       ]),
-    ).toEqual({ memoryMb: 512, nodeEnv: { RUST_LOG: "info" } });
+    ).toEqual({ memoryMb: 512, nodeEnv: { RUST_LOG: "info" }, recordRequests: false });
   });
 
   test("leaves every setting to organismd when no member sets one", () => {
     expect(appSettingsOf([{ id: "Api", options: undefined }])).toEqual({
       memoryMb: undefined,
       nodeEnv: {},
+      recordRequests: undefined,
     });
   });
 });
@@ -84,19 +86,42 @@ describe("appSettingsRefusal", () => {
         { id: "Api", options: { nodeEnv: { A: "2" } } },
       ]),
     ).toContain('Workers Greeter and Api set `organism.nodeEnv` to {"A":"1"} and {"A":"2"}');
+    expect(
+      appSettingsRefusal([
+        { id: "Greeter", options: { recordRequests: false } },
+        { id: "Api", options: { recordRequests: true } },
+      ]),
+    ).toContain("Workers Greeter and Api set `organism.recordRequests` to false and true");
   });
 });
 
 describe("an App's settings update", () => {
   test("ignores the removed setting in an older daemon's view", () => {
     const view = { name: "api", version: null, port: 20000, instances: [], placementWeight: 2 };
-    expect(settingsChange({ memoryMb: undefined, nodeEnv: {} }, view)).toBeUndefined();
+    expect(
+      settingsChange({ memoryMb: undefined, nodeEnv: {}, recordRequests: undefined }, view),
+    ).toBeUndefined();
+  });
+
+  test("turns recording off, and back on when the App's differs from what is declared", () => {
+    const view = { name: "api", version: null, port: 20000, instances: [] };
+    const declaring = (recordRequests: boolean | undefined) => ({
+      memoryMb: undefined,
+      nodeEnv: {},
+      recordRequests,
+    });
+    expect(settingsChange(declaring(false), view)).toEqual({ recordRequests: false });
+    const off = { ...view, recordRequests: false };
+    expect(settingsChange(declaring(false), off)).toBeUndefined();
+    expect(settingsChange(declaring(undefined), off)).toEqual({ recordRequests: true });
+    // A daemon without the setting is never sent it unasked.
+    expect(settingsChange(declaring(true), view)).toBeUndefined();
   });
 
   test("clears an unset memory limit and only sends supported settings", () => {
     expect(
       settingsChange(
-        { memoryMb: undefined, nodeEnv: { RUST_LOG: "info" } },
+        { memoryMb: undefined, nodeEnv: { RUST_LOG: "info" }, recordRequests: undefined },
         { name: "api", version: null, port: 20000, instances: [], memoryMb: 256 },
       ),
     ).toEqual({ memoryMb: null, env: { RUST_LOG: "info" } });

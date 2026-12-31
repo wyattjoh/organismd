@@ -50,6 +50,8 @@ export type AppView = {
   instances: unknown[];
   memoryMb?: number | null | undefined;
   env?: Record<string, string> | undefined;
+  /** Absent from a daemon without the setting, which records nothing. */
+  recordRequests?: boolean | undefined;
   /**
    * The Workers of the App's last Commit, in deploy order; empty before
    * any Commit or once a Version was adopted.
@@ -100,6 +102,8 @@ export type Status = {
    * Whether a Commit can acknowledge App settings alongside its Workers.
    */
   workerdCommitSettings?: boolean | undefined;
+  /** Whether an App takes the `recordRequests` setting. */
+  workerdRecordRequests?: boolean | undefined;
   /** Whether a Commit can name the git commit it was made from. */
   workerdCommitSource?: boolean | undefined;
   /** Absent on a daemon predating Worker Access Commits. */
@@ -144,6 +148,7 @@ export type CommittedWorkers = {
 export type CommitSettings = {
   memoryMb?: number | null | undefined;
   env?: Record<string, string> | undefined;
+  recordRequests?: boolean | undefined;
 };
 
 /** The git commit a deploy was made from. */

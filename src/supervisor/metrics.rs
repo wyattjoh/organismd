@@ -15,6 +15,8 @@ use crate::metrics::{Counts, Metrics, Read, SCALE};
 pub struct AppMetrics {
     app: String,
     created: u64,
+    /// The App's `recordRequests` setting.
+    recording: bool,
     metrics: Metrics,
     /// Knows the App's Workers.
     logs: Arc<AppLogs>,
@@ -163,7 +165,7 @@ impl AppMetrics {
             step_seconds: range.step_seconds,
             start,
             end,
-            recording: true,
+            recording: self.recording,
             histogram: Edges {
                 scale: SCALE,
                 unit: "us",
@@ -194,6 +196,7 @@ impl Supervisor {
         Ok(AppMetrics {
             app: name.to_owned(),
             created: entry.created,
+            recording: entry.app.record_requests,
             metrics: self.metrics.clone(),
             logs: entry.logs.clone(),
         })

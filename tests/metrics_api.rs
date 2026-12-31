@@ -5,8 +5,8 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{Harness, greeter, now_ms, wait_until};
-use serde_json::json;
+use harness::{Daemon, Harness, greeter, now_ms, wait_until};
+use serde_json::{Value, json};
 
 #[test]
 fn an_app_nothing_was_counted_for_answers_an_empty_range() {
@@ -57,6 +57,78 @@ fn an_app_nothing_was_counted_for_answers_an_empty_range() {
         assert_eq!(status, expected, "{path}: {body}");
         assert!(body["error"].is_string(), "{path}: {body}");
     }
+}
+
+fn metrics(daemon: &Daemon) -> Value {
+    let (status, body) = daemon.request("GET", "/apps/shop/metrics", None);
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+/// Requests counted over every series.
+fn counted(body: &Value) -> u64 {
+    (body["series"].as_array().unwrap().iter())
+        .flat_map(|series| series["points"].as_array().unwrap())
+        .map(|point| point["count"].as_u64().unwrap())
+        .sum()
+}
+
+fn wait_counted(daemon: &Daemon, count: u64) {
+    wait_until("the request to be counted", Duration::from_secs(30), || {
+        (counted(&metrics(daemon)) == count).then_some(())
+    });
+}
+
+fn view(daemon: &Daemon) -> Value {
+    let (status, body) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+/// Turns recording on or off, which Rolls the App.
+fn record_requests(daemon: &Daemon, on: bool) {
+    let pid = view(daemon)["instances"][0]["pid"].clone();
+    let (status, body) = daemon.request("PATCH", "/apps/shop", Some(json!({"recordRequests": on})));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["recordRequests"], on, "{body}");
+    assert_ne!(body["instances"][0]["pid"], pid, "{body}");
+}
+
+#[test]
+fn an_app_can_turn_recording_off_and_on() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
+    assert_eq!(view(&daemon)["recordRequests"], true);
+    assert_eq!(daemon.app_get("shop", "/").0, 200);
+    wait_counted(&daemon, 1);
+
+    record_requests(&daemon, false);
+    assert_eq!(daemon.app_get("shop", "/").0, 200);
+    // Longer than workerd's export delay: nothing more is coming.
+    std::thread::sleep(Duration::from_secs(2));
+    let body = metrics(&daemon);
+    assert_eq!(body["recording"], false, "{body}");
+    assert_eq!(counted(&body), 1, "what was counted before: {body}");
+
+    daemon.stop();
+    let daemon = harness.daemon(&bucket);
+    assert_eq!(view(&daemon)["recordRequests"], false);
+    wait_until("the App to answer", Duration::from_secs(30), || {
+        (view(&daemon)["instances"][0]["ready"] == true).then_some(())
+    });
+    assert_eq!(daemon.app_get("shop", "/").0, 200);
+    std::thread::sleep(Duration::from_secs(2));
+    let body = metrics(&daemon);
+    assert_eq!(body["recording"], false, "{body}");
+    assert_eq!(counted(&body), 0, "{body}");
+
+    record_requests(&daemon, true);
+    assert_eq!(metrics(&daemon)["recording"], true);
+    assert_eq!(daemon.app_get("shop", "/").0, 200);
+    wait_counted(&daemon, 1);
 }
 
 /// The whole way: workerd's export, the Instance's receiver, the counts and

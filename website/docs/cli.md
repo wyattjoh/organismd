@@ -45,6 +45,7 @@ Shows every app and the state of the host. [Observability](/docs/observability) 
 organismctl app show shop [--json]
 organismctl app config shop [--json]
 organismctl app update shop --memory-mb 512 [--json]
+organismctl app update shop --record-requests off
 organismctl app rotate-storage-credentials shop [--json]
 organismctl app delete shop [--yes]
 ```
@@ -58,6 +59,7 @@ organismctl app delete shop [--yes]
 | Flag | Effect |
 | --- | --- |
 | `--memory-mb <n>` | Set the [memory limit](/docs/resources) and start a new process. `auto` returns to an even share. |
+| `--record-requests on\|off` | Record the app's [request counts](/docs/observability#request-metrics), on by default, and start a new process. |
 | `--env KEY=VALUE` | Replace all stored entries. Repeat it for every entry to keep. |
 | `--clear-env` | Remove all entries. Cannot be combined with `--env`. |
 

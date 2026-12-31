@@ -268,7 +268,8 @@ impl Supervisor {
                     app::log_warnings(&warnings);
                     if entry.is_workerd()
                         && entry.deployed.is_some()
-                        && app.memory_mb != entry.app.memory_mb
+                        && (app.memory_mb != entry.app.memory_mb
+                            || app.record_requests != entry.app.record_requests)
                     {
                         return Ok(Some(app));
                     }

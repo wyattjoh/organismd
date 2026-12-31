@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import type { AppView, Client } from "../../src/client.ts";
-import { createBody, deployMember, type OwnApp, ownAppChanged } from "../../src/component.ts";
+import {
+  createBody,
+  deployMember,
+  type OwnApp,
+  ownAppChanged,
+  refuseRecordRequests,
+} from "../../src/component.ts";
 
 /**
  * A member's `organism` attribute as a deploy that named its App records it.
@@ -78,6 +85,7 @@ describe("deployMember", () => {
 const settings = (overrides: Partial<Parameters<typeof createBody>[2]> = {}) => ({
   memoryMb: undefined,
   nodeEnv: {},
+  recordRequests: undefined,
   ...overrides,
 });
 
@@ -95,5 +103,28 @@ describe("an App's create", () => {
       memoryMb: 512,
       env: { RUST_LOG: "info" },
     });
+  });
+
+  test("sends recordRequests only when it turns recording off", () => {
+    expect(createBody("shop", "owner", settings({ recordRequests: true }))).not.toHaveProperty(
+      "recordRequests",
+    );
+    expect(createBody("shop", "owner", settings({ recordRequests: false }))).toMatchObject({
+      recordRequests: false,
+    });
+  });
+
+  test("refuses to turn recording off on a daemon too old for it", async () => {
+    const run = (status: object, recordRequests: boolean | undefined) =>
+      Effect.runPromiseExit(
+        refuseRecordRequests(
+          { status: () => Effect.succeed(status) } as unknown as Client,
+          "shop",
+          settings({ recordRequests }),
+        ),
+      );
+    expect(String((await run({}, false)) as unknown)).toContain("too old");
+    expect(Exit.isSuccess(await run({ workerdRecordRequests: true }, false))).toBe(true);
+    expect(Exit.isSuccess(await run({}, undefined))).toBe(true);
   });
 });

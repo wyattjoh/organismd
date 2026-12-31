@@ -59,6 +59,9 @@ pub struct Update {
     /// The Instance's memory limit in MB, or auto to restore automatic sharing.
     #[arg(long, value_name = "MB|auto", value_parser = parse_limit)]
     memory_mb: Option<Limit>,
+    /// Record the App's requests (ADR 0036). Changing it Rolls the App.
+    #[arg(long, value_name = "on|off", value_parser = parse_switch)]
+    record_requests: Option<bool>,
     /// Replace the whole App environment; repeat for each variable to keep.
     #[arg(long, value_name = "KEY=VALUE", value_parser = parse_env, conflicts_with = "clear_env")]
     env: Vec<(String, String)>,
@@ -83,6 +86,14 @@ fn parse_limit(value: &str) -> Result<Limit, String> {
     }
 }
 
+fn parse_switch(value: &str) -> Result<bool, String> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("use on or off".into()),
+    }
+}
+
 fn parse_env(value: &str) -> Result<(String, String), String> {
     let Some((key, value)) = value.split_once('=') else {
         return Err("use KEY=VALUE".into());
@@ -102,6 +113,9 @@ impl Update {
                 Limit::Explicit(value) => json!(value),
             };
             patch.insert("memoryMb".into(), value);
+        }
+        if let Some(record) = self.record_requests {
+            patch.insert("recordRequests".into(), json!(record));
         }
         if self.clear_env || !self.env.is_empty() {
             let mut env = Map::new();
@@ -204,6 +218,10 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
             "MEMORY MB / NODE".into(),
             app.memory_mb
                 .map_or_else(|| "auto".into(), |value| value.to_string()),
+        ],
+        [
+            "RECORD REQUESTS".into(),
+            super::optional(app.record_requests.map(|on| if on { "on" } else { "off" })),
         ],
         [
             "ENV KEYS".into(),

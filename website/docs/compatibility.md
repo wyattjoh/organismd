@@ -79,7 +79,7 @@ yield* Cloudflare.Worker("Api", {
 });
 ```
 
-The accepted keys are `memoryMb`, `nodeEnv` and `tailscale.tags`. An unknown key is refused.
+The accepted keys are `memoryMb`, `nodeEnv`, `recordRequests` and `tailscale.tags`. An unknown key is refused. `recordRequests: false` stops [counting the app's requests](/docs/observability#request-metrics).
 
 ## Check your stack
 

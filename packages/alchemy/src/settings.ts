@@ -26,6 +26,12 @@ export type OrganismWorkerOptions = {
    */
   nodeEnv?: Record<string, string> | undefined;
   /**
+   * Whether organismd records the App's requests, on unless `false`.
+   * Recording costs an App some memory and throughput. App-wide, as
+   * `memoryMb` is.
+   */
+  recordRequests?: boolean | undefined;
+  /**
    * The Worker's own Tailscale Service, which it has unless `workersDev` is
    * off. Refused on an Organism without Tailscale.
    */
@@ -53,7 +59,7 @@ declare module "@alchemy.run/cloudflare" {
 /**
  * The keys of {@link OrganismWorkerOptions}.
  */
-export const OPTION_KEYS = ["memoryMb", "nodeEnv", "tailscale"] as const;
+export const OPTION_KEYS = ["memoryMb", "nodeEnv", "recordRequests", "tailscale"] as const;
 
 /**
  * The App-wide settings of an App, as its members set them.
@@ -61,9 +67,10 @@ export const OPTION_KEYS = ["memoryMb", "nodeEnv", "tailscale"] as const;
 export type AppSettings = {
   memoryMb: number | undefined;
   nodeEnv: Record<string, string>;
+  recordRequests: boolean | undefined;
 };
 
-const APP_WIDE = ["memoryMb", "nodeEnv"] as const;
+const APP_WIDE = ["memoryMb", "nodeEnv", "recordRequests"] as const;
 
 /**
  * One member of an App with the settings it declares.
@@ -118,6 +125,7 @@ export const appSettingsOf = (members: readonly Declaring[]): AppSettings => {
   return {
     memoryMb: of("memoryMb"),
     nodeEnv: of("nodeEnv") ?? {},
+    recordRequests: of("recordRequests"),
   };
 };
 
@@ -129,7 +137,9 @@ export type SettingsChange = Client.CommitSettings;
 /**
  * Returns the changed fields to send, or undefined when no settings changed.
  * A missing desired limit clears a previously set one; a missing env clears
- * a previously nonempty map. Do not send fields already at their desired value.
+ * a previously nonempty map, and a missing `recordRequests` turns recording
+ * back on. Do not send fields already at their desired value, so an organismd
+ * without `recordRequests` is never sent it unless a deploy turns it off.
  */
 export const settingsChange = (
   settings: AppSettings,
@@ -138,6 +148,10 @@ export const settingsChange = (
   const changed: SettingsChange = {};
   if ((view.memoryMb ?? undefined) !== settings.memoryMb) {
     changed.memoryMb = settings.memoryMb ?? null;
+  }
+  const recordRequests = settings.recordRequests ?? true;
+  if ((view.recordRequests ?? true) !== recordRequests) {
+    changed.recordRequests = recordRequests;
   }
   if (keyOf(view.env ?? {}) !== keyOf(settings.nodeEnv)) {
     changed.env = settings.nodeEnv;

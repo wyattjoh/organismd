@@ -316,14 +316,15 @@ impl Supervisor {
                 .iter()
                 .any(|worker| worker.artifact.module.is_some())
         });
-        // An App is better served unrecorded than not at all.
-        let metrics = self
-            .receivers
-            .bind()
-            .inspect_err(|error| {
+        // No socket leaves out everything recording costs: the Config's
+        // tracing, the router's `test` entrypoint and the receiver. An App is
+        // better served unrecorded than not at all.
+        let metrics = record.app.record_requests.then(|| {
+            self.receivers.bind().inspect_err(|error| {
                 eprintln!("organismd: {app}: this Instance's requests are not recorded: {error}");
             })
-            .ok();
+        });
+        let metrics = metrics.and_then(Result::ok);
         let scripts: Vec<String> = workers
             .iter()
             .map(|worker| worker.script.to_owned())

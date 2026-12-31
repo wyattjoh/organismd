@@ -269,6 +269,8 @@ async fn updates_only_supplied_settings_and_can_clear_automatic_limits_and_env()
         Reply::new(200, shop()),
         Reply::new(200, shop()),
         Reply::new(200, shop()),
+        Reply::new(200, shop()),
+        Reply::new(200, shop()),
     ]);
     let output = server
         .run(&["app", "update", "shop", "--memory-mb", "256", "--json"])
@@ -306,6 +308,12 @@ async fn updates_only_supplied_settings_and_can_clear_automatic_limits_and_env()
         ])
         .await;
     assert!(output.status.success(), "{output:?}");
+    for switch in ["off", "on"] {
+        let output = server
+            .run(&["app", "update", "shop", "--record-requests", switch])
+            .await;
+        assert!(output.status.success(), "{output:?}");
+    }
     assert_eq!(
         server.requests(),
         [
@@ -327,6 +335,16 @@ async fn updates_only_supplied_settings_and_can_clear_automatic_limits_and_env()
                 "/apps/shop".into(),
                 json!({ "memoryMb": null, "env": {} })
             ),
+            (
+                "PATCH".into(),
+                "/apps/shop".into(),
+                json!({ "recordRequests": false })
+            ),
+            (
+                "PATCH".into(),
+                "/apps/shop".into(),
+                json!({ "recordRequests": true })
+            ),
         ]
     );
 }
@@ -338,11 +356,17 @@ async fn shows_readable_settings_instances_and_pending_cleanup_without_env_value
     app["deleting"] = json!(true);
     app["cleanupError"] = json!("bucket unavailable");
     app["cleanupRetryRemainingMs"] = json!(2500);
+    app["recordRequests"] = json!(false);
     let server = Server::new(vec![Reply::new(200, app)]);
     let output = server.run(&["app", "show", "shop"]).await;
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.starts_with("APP "), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("RECORD REQUESTS") && line.ends_with("off")),
+        "{text}"
+    );
     for value in [
         "shop",
         "PORT",
