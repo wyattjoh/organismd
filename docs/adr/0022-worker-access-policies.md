@@ -12,7 +12,7 @@ For stock workerd the Commit carries the compiled V1 IR as the `policy` JSON str
 
 _Amended by [ADR 0029](0029-generated-router-service.md) (2026-12-14): the router that runs this gate is the generated `__organism-router` service in the App Config, not a router Artifact._
 
-_Amended by [ADR 0034](0034-app-machines.md) (2026-12-31): with App machines on, the gate also runs at each Worker's own listener, and every handler that reaches a gated Worker requests the capability. A capability grant for the Primary Worker names the App's machine as the receiving node; for any other Worker it stays the Tailnet node._
+_Amended by [ADR 0035](0035-app-machines.md) (2026-12-31): with App machines on, the gate also runs at each Worker's own listener, and every handler that reaches a gated Worker requests the capability. A capability grant for the Primary Worker names the App's machine as the receiving node; for any other Worker it stays the Tailnet node._
 
 ## Policy and ingress contract
 

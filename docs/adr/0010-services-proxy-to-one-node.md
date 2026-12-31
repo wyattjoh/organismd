@@ -8,7 +8,7 @@ Ingress kept organismd in every App request to do Host routing and round-robin a
 
 _Amended by [ADR 0027](0027-commit-rolls-the-app-config.md) (2026-12-14): under workerd an App has one Instance, Rolled onto a generated App Config, and the Roll's health gate is `/ready`. Node reads as Instance, Fleet as Cluster, and the celld write-latency details below are history. `rollTimeoutSeconds` stays a top-level setting (default 120)._
 
-_Amended by [ADR 0034](0034-app-machines.md) (2026-12-31): with App machines on, each Worker's address proxies to a loopback port of its own on the Instance, not to the public port, and the Primary Worker's address is the App's machine instead of a Service._
+_Amended by [ADR 0035](0035-app-machines.md) (2026-12-31): with App machines on, each Worker's address proxies to a loopback port of its own on the Instance, not to the public port, and the Primary Worker's address is the App's machine instead of a Service._
 
 ## Considered Options
 

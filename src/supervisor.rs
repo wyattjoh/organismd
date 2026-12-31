@@ -2074,7 +2074,7 @@ fn slot(block: u16, generation: u64) -> u16 {
 const ADDRESSES_PER_BLOCK: usize = 2;
 
 /// The port of each address of the Instance of `generation` in `blocks`, in
-/// address order (ADR 0034).
+/// address order (ADR 0035).
 fn address_ports(blocks: &[u16], generation: u64) -> impl Iterator<Item = u16> {
     (blocks.iter()).flat_map(move |block| {
         let first = slot(*block, generation);
