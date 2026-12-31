@@ -1,0 +1,7 @@
+interface:
+  display_name: "Host Organism"
+  short_description: "Set up organismd on your own Linux server"
+  default_prompt: "Use $host-organism to set up organismd on my server."
+
+policy:
+  allow_implicit_invocation: false

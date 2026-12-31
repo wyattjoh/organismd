@@ -40,6 +40,7 @@ It is released from GitHub to public npm; see [CI and releases](ci.md#releases).
 
 ## Agent skills
 
+- [`skills/host-organism`](../skills/host-organism/SKILL.md) provides `/host-organism` (Codex: `$host-organism`), an opt-in workflow that sets up organismd as a service on a Linux server: host checks, bucket and credentials, install, and a verified API. It links to the published docs for commands and config, so keep the two in step.
 - [`skills/setup-organism`](../skills/setup-organism/SKILL.md) provides `/setup-organism` (Codex: `$setup-organism`), an opt-in setup workflow that inventories an Alchemy project's Cloudflare dependencies, proposes compatible provider swaps, and configures the approved target without deploying or migrating data.
 - [`skills/organismd`](../skills/organismd/SKILL.md) guides agents through deploying an App, including local provider integration, plan approval, verifying the App at its URL, and safe recovery. Its bundled references cover daemon prerequisites and optional features.
 

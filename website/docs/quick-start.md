@@ -85,7 +85,7 @@ Alchemy prints the worker's address: its Tailscale URL, or a local port on the h
 
 ## Use a coding agent
 
-With the Organism skills, your agent can set up a project and deploy it.
+With the Organism skills, your agent can set up a host, set up a project and deploy it.
 
 ```sh
 bunx skills add https://organismd.dev

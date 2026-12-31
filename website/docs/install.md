@@ -2,6 +2,8 @@
 
 Organism needs an x86_64 Linux host, an S3 bucket, and the `organismctl` and `workerd` programs from its [Nix](https://nixos.org/download) flake. You can also run it [on a Mac](/docs/macos) for development.
 
+With a coding agent, run `bunx skills add https://organismd.dev`, then `/host-organism` to be walked through this page on your server.
+
 ## The Nix flake
 
 | Output | Use |
