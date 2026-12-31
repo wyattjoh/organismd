@@ -2,13 +2,22 @@
 
 let
   rootHash = builtins.hashString "sha256" config.devenv.root;
-  storeBasePort = 20000 + lib.mod (lib.fromHexString (builtins.substring 0 8 rootHash)) 10000;
+  # SeaweedFS's eight ports, a block of 10000-17999 picked by the checkout path:
+  # below organismd's default `portRange` (20000-29999), the test harness's ports
+  # (30000-32767) and the kernel's ephemeral range (from 32768), any of which could
+  # otherwise share a port with it, and below the gRPC ports a SeaweedFS on its
+  # default ports takes (18080-19333).
+  storeBasePort = 10000 + 8 * lib.mod (lib.fromHexString (builtins.substring 0 8 rootHash)) 1000;
   s3Override = builtins.getEnv "ORGANISM_TEST_S3_PORT";
   testPortRange = builtins.getEnv "ORGANISM_TEST_PORT_RANGE";
   s3Port = if s3Override != "" then lib.toInt s3Override else storeBasePort + 3;
   masterPort = s3Port - 3;
   volumePort = s3Port - 2;
   filerPort = s3Port - 1;
+  # Named explicitly, since SeaweedFS otherwise adds 10000 to each HTTP port.
+  grpcPort = port: port + 4;
+  httpPorts = [ masterPort volumePort filerPort s3Port ];
+  storePorts = lib.concatMapStringsSep " " toString (httpPorts ++ map grpcPort httpPorts);
   storeAddress = port: "127.0.0.1:${toString port}";
   storeDir = "${config.devenv.state}/seaweedfs";
   storeConfig = pkgs.writeText "organism-test-seaweedfs-s3.json" (builtins.toJSON {
@@ -35,15 +44,15 @@ let
       fi
       test_port_first=''${BASH_REMATCH[1]}
       test_port_last=''${BASH_REMATCH[2]}
-      for port in ${toString masterPort} ${toString volumePort} ${toString filerPort} ${toString s3Port}; do
+      for port in ${storePorts}; do
         if ((port >= test_port_first && port <= test_port_last)); then
           echo "SeaweedFS port $port overlaps ORGANISM_TEST_PORT_RANGE=$test_port_range." >&2
-          echo "Set ORGANISM_TEST_S3_PORT so its four ports are outside that range and retry." >&2
+          echo "Set ORGANISM_TEST_S3_PORT so its eight ports (three before it to four after) are outside that range and retry." >&2
           exit 1
         fi
       done
     fi
-    for port in ${toString masterPort} ${toString volumePort} ${toString filerPort} ${toString s3Port}; do
+    for port in ${storePorts}; do
       if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
         echo "SeaweedFS cannot start: port $port on 127.0.0.1 is already in use." >&2
         echo "Set ORGANISM_TEST_S3_PORT to an available S3 port and retry." >&2
@@ -60,15 +69,22 @@ let
       "-ip=127.0.0.1"
       "-ip.bind=127.0.0.1"
       "-master.port=${toString masterPort}"
+      "-master.port.grpc=${toString (grpcPort masterPort)}"
       "-master.telemetry=false"
       "-master.volumeSizeLimitMB=128"
       "-volume.port=${toString volumePort}"
+      "-volume.port.grpc=${toString (grpcPort volumePort)}"
       "-volume.max=4096"
       "-filer"
       "-filer.port=${toString filerPort}"
+      "-filer.port.grpc=${toString (grpcPort filerPort)}"
       "-filer.localSocket=${storeDir}/filer.sock"
       "-s3"
       "-s3.port=${toString s3Port}"
+      "-s3.port.grpc=${toString (grpcPort s3Port)}"
+      # Unused, and on fixed ports every checkout would share.
+      "-s3.port.iceberg=0"
+      "-s3.port.lance=0"
       "-s3.config=${storeConfig}"
       "-s3.iam=true"
       "-s3.iam.readOnly=false"
@@ -149,7 +165,7 @@ in
   env.ORGANISM_TEST_S3_SECRET_ACCESS_KEY = lib.mkForce "organism-test-admin-secret";
   env.ORGANISM_TEST_S3_OBJECT_ACCESS_KEY_ID = lib.mkForce "organism-test-object-only";
   env.ORGANISM_TEST_S3_OBJECT_SECRET_ACCESS_KEY = lib.mkForce "organism-test-object-only-secret";
-  env.ORGANISM_TEST_STORE_MASTER = lib.mkForce "${storeAddress masterPort}";
+  env.ORGANISM_TEST_STORE_MASTER = lib.mkForce "${storeAddress masterPort}.${toString (grpcPort masterPort)}";
   env.ORGANISM_TEST_WEED = lib.mkForce "${pkgs.seaweedfs}/bin/weed";
 
   enterTest = ''
