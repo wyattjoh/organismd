@@ -1143,7 +1143,7 @@ fn each_service_proxies_to_its_own_apps_instance() {
 }
 
 /// A router sending a request whose Host starts with `greeter.` to the
-/// Worker `greeter`, and every other request to the anchor `api`.
+/// Worker `greeter`, and every other request to the primary Worker `api`.
 /// One Worker of a Commit of `workers`, with its own Service when
 /// `service` is set.
 fn exposed(artifact: &str, script: &str, service: Value) -> Value {

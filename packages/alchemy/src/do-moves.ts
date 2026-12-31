@@ -124,7 +124,7 @@ export const planClassMoves = Effect.fn(function* (client: Client, supported: bo
           snapshot?.owner === `alchemy:${stack.name}/${stack.stage}/${fqn}/${instanceId}`,
       );
       const scope = snapshot?.managedBy;
-      // The App outlives its original anchor. After that State row is gone,
+      // The App outlives its original primary Worker. After that State row is gone,
       // the daemon's Stack claim and a surviving acknowledged member still
       // tie this component to the current App for exact replay only. They
       // don't establish continuity across App deletion and recreation.

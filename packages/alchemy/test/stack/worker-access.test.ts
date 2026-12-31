@@ -117,7 +117,7 @@ test.skipIf(skipAccess)(
       const app = (
         body.apps as { name: string; workers: { role: string; access?: unknown }[] }[]
       ).find((app) => app.name === name)!;
-      expect(app.workers.map((worker) => worker.role)).toEqual(["anchor"]);
+      expect(app.workers.map((worker) => worker.role)).toEqual(["primary"]);
       return app.workers[0]?.access;
     };
     const reach = async (headers?: Record<string, string>) =>
@@ -203,7 +203,7 @@ test.skipIf(skipAccess)(
     const roles = (view: { workers: { role: string }[] }) => view.workers.map((row) => row.role);
     const initial = await topology();
     const { artifact, script } = initial.workers[0] as { artifact: string; script: string };
-    expect(roles(initial)).toEqual(["anchor"]);
+    expect(roles(initial)).toEqual(["primary"]);
     const reach = async (init?: RequestInit, route = "/") =>
       fetch(`http://${await nodeAddress(name)}${route}`, {
         ...init,
@@ -221,7 +221,7 @@ test.skipIf(skipAccess)(
     const added = await commit([{ ...worker, access }]);
     expect(added.status, JSON.stringify(added.body)).toBe(200);
     const gated = await topology();
-    expect(roles(gated)).toEqual(["anchor"]);
+    expect(roles(gated)).toEqual(["primary"]);
     expect(gated.version).not.toBe(initial.version);
     const refused = await reach({
       headers: { "Cf-Access-Authenticated-User-Email": "spoof@example.com" },
@@ -292,14 +292,14 @@ test.skipIf(skipAccess)(
     expect(failedRemoval.status, JSON.stringify(failedRemoval.body)).toBe(400);
     expect(failedRemoval.body.error).toContain("defaultScript");
     const stillGated = await topology();
-    expect(roles(stillGated)).toEqual(["anchor"]);
+    expect(roles(stillGated)).toEqual(["primary"]);
     expect(stillGated.version).toBe(gated.version);
     expect((await reach()).status).toBe(403);
 
     const removed = await commit([worker]);
     expect(removed.status, JSON.stringify(removed.body)).toBe(200);
     const open = await topology();
-    expect(roles(open)).toEqual(["anchor"]);
+    expect(roles(open)).toEqual(["primary"]);
     expect(open.version).toBe(initial.version);
     expect((await reach()).status).toBe(200);
   },
@@ -315,11 +315,11 @@ test.skipIf(skipAccess)(
     const topology = await api("GET", `${path}/workers`);
     expect(topology.status, JSON.stringify(topology.body)).toBe(200);
     const workers = topology.body.workers as { role: string; script: string; artifact: string }[];
-    expect(workers.map(({ role }) => role).sort()).toEqual(["anchor", "member"]);
+    expect(workers.map(({ role }) => role).sort()).toEqual(["member", "primary"]);
     const files = workers.find((worker) => worker.role === "member")!.script;
     const access = scopedPolicy();
     const gated = await api("POST", `${path}/commit`, {
-      defaultScript: workers.find((worker) => worker.role === "anchor")!.script,
+      defaultScript: workers.find((worker) => worker.role === "primary")!.script,
       workers: workers.map(({ artifact, script }) => ({
         artifact,
         script,

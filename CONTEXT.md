@@ -86,12 +86,12 @@ _Avoid_: Co-hosted Worker, sidecar, dependency
 A member no other member binds. A root reconciles after every member it reaches, so a root Commits its App; when an App has several, the roots a deploy reconciles meet and the last to arrive Commits for all.
 _Avoid_: entry worker, top-level worker
 
-**Anchor Worker**:
+**Primary Worker**:
 The member an App is named after: its single root, or else the root whose logical ID sorts first. Its script is the App's name and the Commit's default script, which gets every request no other Worker's Host names.
-_Avoid_: Primary Worker, main worker, entry worker
+_Avoid_: anchor, main worker, entry worker
 
 **Router**:
-The `__organism-router` service organismd generates into every App Config; it is no Worker and no staged script. The public socket reaches it first: it routes by Host (an exact public hostname, then a Worker Service label, then the anchor Worker), applies the Access gate and enforces `limits.maxRequestBodyBytes`. It does not fan out crons: each Worker's crons come from the App Config.
+The `__organism-router` service organismd generates into every App Config; it is no Worker and no staged script. The public socket reaches it first: it routes by Host (an exact public hostname, then a Worker Service label, then the primary Worker), applies the Access gate and enforces `limits.maxRequestBodyBytes`. It does not fan out crons: each Worker's crons come from the App Config.
 _Avoid_: gateway, proxy, dispatcher, `organism-router` script
 
 **Artifact**:

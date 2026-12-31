@@ -829,11 +829,11 @@ const crossWorkerClassRefusal = (stack: Declared, fqn: string) => {
 };
 
 /**
- * How a component's App is named in messages: by its anchor, else its first
+ * How a component's App is named in messages: by its primary Worker, else its first
  * Worker.
  */
 const componentLabel = (component: Component) =>
-  `App of Worker ${component.anchor ?? component.workers[0]}`;
+  `App of Worker ${component.primary ?? component.workers[0]}`;
 
 /**
  * Describes the target of a service binding that names no Worker of the

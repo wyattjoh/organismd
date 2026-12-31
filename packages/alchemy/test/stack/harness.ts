@@ -230,7 +230,7 @@ export type AppStatus = {
 
 /**
  * Every App the test stack's Worker `id` (default `Api`) created in `stage`
- * as its anchor, oldest name first, found by the owner tag the provider
+ * as its primary Worker, oldest name first, found by the owner tag the provider
  * records.
  */
 export const appsFor = async (stage: string, id = "Api") => {

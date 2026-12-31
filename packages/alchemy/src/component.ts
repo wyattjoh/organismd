@@ -1,10 +1,10 @@
 // Workers as their own App: the Workers a stack joins through service
 // bindings, a component (`componentOf` in `graph.ts`), are one App, as a
 // Cloudflare Worker and the Workers it binds share one account. The App is
-// named once, after its anchor's script name, and keeps that name, which
+// named once, after its primary Worker's script name, and keeps that name, which
 // every member records. Each member's provider stages its Artifact; a
 // component's root, which reconciles after every Worker it binds, creates
-// the App, owned by its anchor, and Commits every member at once, each under
+// the App, owned by its primary Worker, and Commits every member at once, each under
 // its own script with its own exposure, behind a router when there is more
 // than one. With several roots, those a deploy reconciles meet and one
 // Commits for all (`coordinator.ts`). A member removed from the stack is
@@ -77,16 +77,16 @@ const stackOwner = Effect.gen(function* () {
  */
 export type OrganismAttributes = {
   /**
-   * The App's name, which is also its Prefix: its anchor's script name when
+   * The App's name, which is also its Prefix: its primary Worker's script name when
    * the App was created. A member that reconciled before its App was named
    * on a first deploy records it on its next reconcile.
    */
   app: string | undefined;
   /**
-   * Whether this Worker is its App's anchor: its script answers Hosts naming
-   * no Worker. Once the anchor is removed, the root that Commits the App is.
+   * Whether this Worker is its App's primary Worker: its script answers Hosts naming
+   * no Worker. Once the primary Worker is removed, the root that Commits the App is.
    */
-  anchor: boolean;
+  primary: boolean;
   /**
    * The App's Version after its last Commit, as this Worker last saw it:
    * a member that doesn't Commit its App reads it before the Commit.
@@ -120,9 +120,14 @@ export type OrganismAttributes = {
 export type OwnApp = OrganismAttributes & {
   /**
    * Whether this Worker Commits its App. State from before components lacks
-   * it, and there the anchor Committed.
+   * it, and there the primary Worker Committed.
    */
   commits?: boolean | undefined;
+  /**
+   * What State from before the rename calls `primary`; read it through
+   * {@link isPrimary}. The Worker's next reconcile drops it.
+   */
+  anchor?: boolean | undefined;
   /**
    * Whether the Worker has its own Service (`workersDev`).
    */
@@ -219,9 +224,15 @@ const sameHostnames = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((hostname, index) => hostname === b[index]);
 
 /**
+ * Whether `own` records its App's primary Worker, in State from before the
+ * rename too.
+ */
+const isPrimary = (own: OwnApp | undefined) => own?.primary ?? own?.anchor ?? false;
+
+/**
  * Whether the Worker last Committed its App.
  */
-const committed = (own: OwnApp | undefined) => own !== undefined && (own.commits ?? own.anchor);
+const committed = (own: OwnApp | undefined) => own !== undefined && (own.commits ?? isPrimary(own));
 
 /**
  * Whether a member of its own App needs a reconcile beside any change to its
@@ -307,14 +318,14 @@ export const memberSecrets = (secrets: unknown): Record<string, Client.NativeBin
  * `hostnames`, with their URLs as the view reports them, else
  * `https://<hostname>`; its `url` and `urls`: every public URL, then the
  * Service's URL (`serviceUrl` when given, else the view's), then, for the
- * `anchor` alone, the Node's loopback URL, since a request there reaches
+ * `primary` alone, the Node's loopback URL, since a request there reaches
  * the App's default script; and its stock `domain`.
  */
 const exposureIn = (
   view: Client.AppView | undefined,
   script: string,
   hostnames: readonly string[],
-  { anchor, serviceUrl }: { anchor: boolean; serviceUrl?: string | undefined },
+  { primary, serviceUrl }: { primary: boolean; serviceUrl?: string | undefined },
 ) => {
   const own = view?.workers?.find((worker) => worker.script === script);
   const service = oneServiceOf(own?.service);
@@ -326,7 +337,7 @@ const exposureIn = (
           urls: own?.public?.urls ?? hostnames.map((hostname) => `https://${hostname}`),
         };
   const loopback =
-    !anchor || view?.port === undefined ? undefined : `http://127.0.0.1:${view.port}`;
+    !primary || view?.port === undefined ? undefined : `http://127.0.0.1:${view.port}`;
   const urls = [...(endpoint?.urls ?? []), serviceUrl ?? service?.url, loopback].filter(
     (url) => url !== undefined,
   );
@@ -476,7 +487,7 @@ export const recordedAppOf = (members: readonly Member[]) =>
  * its Artifact after it. It records the App's name when one is known, and
  * reads its Service from the App as it stands, which a first deploy hasn't
  * created yet. Its URLs come from its props: its public hostnames, then its
- * own Service URL as the Organism's status gives it, then, for the anchor
+ * own Service URL as the Organism's status gives it, then, for the primary Worker
  * alone, the Node's loopback URL.
  *
  * @param client - The organismd client.
@@ -500,16 +511,16 @@ export const deployMember = Effect.fn("Organism.deployMember")(function* (
 ) {
   const app = previous?.app ?? recordedAppOf(others);
   const view = app === undefined ? undefined : yield* client.getApp(app);
-  const anchor = previous?.anchor ?? false;
+  const primary = isPrimary(previous);
   const { service, endpoint, url, urls, domain } = exposureIn(
     view,
     worker.script,
     worker.hostnames,
-    { anchor, serviceUrl: worker.serviceUrl },
+    { primary, serviceUrl: worker.serviceUrl },
   );
   const own: OwnApp = {
     app,
-    anchor,
+    primary,
     commits: false,
     version: view?.version ?? undefined,
     port: view?.port,
@@ -628,7 +639,7 @@ export const ownedApp = Effect.fn(function* (
 
 /**
  * Whether a resource of this stack and stage owns the App: any of them, since
- * the App keeps the owner its first anchor gave it once that one is removed.
+ * the App keeps the owner its first primary Worker gave it once that one is removed.
  */
 export const ownedByStack = Effect.fn(function* (view: Client.AppView) {
   return view.owner?.startsWith(yield* stackOwner) ?? false;
@@ -742,17 +753,17 @@ const committedOfRoots = (roots: readonly (OwnApp | undefined)[]): Committed | u
 
 /**
  * Deploys a component as its own App from the roots Committing it now:
- * creates the App under the anchor's script name unless a member already
+ * creates the App under the primary Worker's script name unless a member already
  * records one, with the App-wide settings its members' `organism` keys give
  * and Commits every member under
  * its own script with its own Service, tagged as its
  * `organism.tailscale.tags` say, when `workersDev` is on and its public
- * hostnames from `domain`, the anchor's script as the default, behind a
+ * hostnames from `domain`, the primary Worker's script as the default, behind a
  * router when there is more than one, and reads each root's Service and
  * Node port back once every Service settled.
  *
  * @param client - The organismd client.
- * @param component - The component's anchor and roots, by FQN.
+ * @param component - The component's primary Worker and roots, by FQN.
  * @param members - Every member, in Commit order: the roots Committing with
  *   what they staged now, the others as Alchemy recorded them.
  * @param committing - The roots Committing now.
@@ -761,7 +772,7 @@ const committedOfRoots = (roots: readonly (OwnApp | undefined)[]): Committed | u
  */
 export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   client: Client.Client,
-  component: { anchor: string | undefined; roots: readonly string[] },
+  component: { primary: string | undefined; roots: readonly string[] },
   members: readonly Member[],
   committing: readonly Root[],
 ) {
@@ -770,15 +781,14 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   const recorded =
     committing.find((root) => root.previous?.app !== undefined)?.previous?.app ??
     recordedAppOf(members);
-  // The anchor stays the anchor while it is a member; once it is removed,
+  // The primary Worker stays the primary Worker while it is a member; once it is removed,
   // the root whose logical ID sorts first takes its place, and the Hosts
   // naming no Worker with it.
-  const anchor =
-    members.find((member) => member.own?.anchor === true) ?? memberOf(component.anchor)!;
-  const app = recorded ?? anchor.script;
+  const primary = members.find((member) => isPrimary(member.own)) ?? memberOf(component.primary)!;
+  const app = recorded ?? primary.script;
   const stack = yield* Stack;
-  // The anchor owns the App it names; it Commits on a first deploy.
-  const owner = rootOf(anchor.fqn) ?? committing[0]!;
+  // The primary Worker owns the App it names; it Commits on a first deploy.
+  const owner = rootOf(primary.fqn) ?? committing[0]!;
   const settings = yield* settingsOf(members);
   const committer = {
     id: memberOf(owner.fqn)!.id,
@@ -792,7 +802,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     : recorded === undefined
       ? yield* client.getApp(app)
       : yield* recordedApp(client, committer, app);
-  const defaultScript = anchor.script;
+  const defaultScript = primary.script;
   const workers = yield* commitEntries(stack, members);
   const digests = yield* memberDigests(client, members, workers);
   const policies = workers.flatMap(({ script, access }) =>
@@ -842,13 +852,13 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   );
   const view = yield* settledView(client, app, (view) =>
     members.flatMap(
-      (member) => exposureIn(view, member.script, [], { anchor: false }).service ?? [],
+      (member) => exposureIn(view, member.script, [], { primary: false }).service ?? [],
     ),
   );
   for (const member of members) {
     const notice = serviceNotice(
       member.id,
-      exposureIn(view, member.script, [], { anchor: false }).service,
+      exposureIn(view, member.script, [], { primary: false }).service,
     );
     if (notice !== undefined) {
       yield* Effect.logWarning(notice);
@@ -863,14 +873,14 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
         view,
         self.script,
         pending ? (previous?.public?.hostnames ?? []) : self.hostnames,
-        { anchor: self.script === defaultScript },
+        { primary: self.script === defaultScript },
       );
       return [
         fqn,
         {
           organism: {
             app,
-            anchor: fqn === anchor.fqn,
+            primary: fqn === primary.fqn,
             commits: true,
             version: result.version,
             port: view?.port,

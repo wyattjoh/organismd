@@ -119,8 +119,8 @@ fn migrations_apply_once_per_database_across_an_apps_workers() {
     let daemon = harness.daemon(&bucket);
     daemon.create_app("shop");
 
-    // The member and the anchor both bind `shop-db` with the same
-    // migrations; the anchor also binds `logs-db`, whose migrations live in
+    // The member and the primary Worker both bind `shop-db` with the same
+    // migrations; the primary Worker also binds `logs-db`, whose migrations live in
     // their own directory and table.
     let comment = ("migrations/10_comment.sql", "-- no schema change\n");
     let shared = [comment, CREATE_ITEMS];
@@ -139,8 +139,8 @@ fn migrations_apply_once_per_database_across_an_apps_workers() {
             &[comment, CREATE_ITEMS, logs_file],
         )
     };
-    let anchor = daemon.stage(shop("v1"));
-    committed(&daemon, &[(&store, "store"), (&anchor, "shop")]);
+    let primary = daemon.stage(shop("v1"));
+    committed(&daemon, &[(&store, "store"), (&primary, "shop")]);
     // Applied once for both Workers: the daemon would skip a second run, so
     // only its log tells one run from two.
     assert_eq!(applied_lines(&daemon, "0001_items.sql", "shop-db"), 1);
@@ -164,8 +164,8 @@ fn migrations_apply_once_per_database_across_an_apps_workers() {
 
     // A repeat Commit with the same migrations applies nothing: a second
     // run of the INSERT would add a row, and of the CREATE fail.
-    let anchor = daemon.stage(shop("v2"));
-    committed(&daemon, &[(&store, "store"), (&anchor, "shop")]);
+    let primary = daemon.stage(shop("v2"));
+    committed(&daemon, &[(&store, "store"), (&primary, "shop")]);
     assert_eq!(daemon.app_get("shop", "/"), (200, "v2".to_string()));
     assert_eq!(json_at(&daemon, "/rows?table=items"), json!([1]));
     assert_eq!(
@@ -235,8 +235,8 @@ fn conflicting_migrations_are_refused_before_any_deploy() {
     let mut other_table = d1_worker("v1", &[("DB", "shop-db", None)], &[CREATE_ITEMS]);
     other_table["config"]["d1_databases"][0]["migrations_table"] = "other_log".into();
     let other_table = daemon.stage(other_table);
-    for anchor in [&other_content, &other_table] {
-        let (status, body) = commit(&daemon, &[(&store, "store"), (anchor, "shop")]);
+    for primary in [&other_content, &other_table] {
+        let (status, body) = commit(&daemon, &[(&store, "store"), (primary, "shop")]);
         assert_eq!(status, 400, "{body}");
         let error = body["error"].as_str().unwrap();
         for named in ["store", "shop", "shop-db"] {

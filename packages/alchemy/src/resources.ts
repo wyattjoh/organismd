@@ -71,7 +71,7 @@ type Spec<Props, Attributes> = {
 
 /**
  * Warns when the resource is bound from Workers of more than one App, the
- * Workers of one component, named by its anchor. Each App resolves the name inside its own
+ * Workers of one component, named by its primary Worker. Each App resolves the name inside its own
  * Prefix, so those Apps don't share the data.
  */
 const warnShared = Effect.fn(function* (id: string, kind: string, binding: string) {
@@ -91,7 +91,7 @@ const warnShared = Effect.fn(function* (id: string, kind: string, binding: strin
   );
   const apps = componentsOf(stack)
     .filter((component) => component.workers.some((fqn) => binders.has(fqn)))
-    .map((component) => component.anchor ?? component.workers[0])
+    .map((component) => component.primary ?? component.workers[0])
     .sort();
   if (apps.length > 1) {
     yield* planWarning(

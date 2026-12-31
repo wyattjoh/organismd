@@ -258,7 +258,7 @@ describe("an App another owner deployed, as `Organism.App` did", () => {
         .body;
       expect(primary.attr.workerName).toBe(name);
       expect(primary.attr.organism.app).toBe(name);
-      expect(primary.attr.organism.anchor).toBe(true);
+      expect(primary.attr.organism.primary).toBe(true);
       // The `Organism.App` row is gone, and its App stayed.
       expect(
         (await api("GET", `/state/stacks/OrganismTest/stages/${stage}/resources/Shop`)).body,

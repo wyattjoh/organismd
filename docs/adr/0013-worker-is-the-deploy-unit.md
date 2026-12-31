@@ -6,6 +6,8 @@ status: accepted
 
 Supersedes [ADR 0003](0003-alchemy-provider-swap.md) and amends ADRs [0010](0010-services-proxy-to-one-node.md), [0011](0011-landlock-node-sandbox-and-public-endpoint.md) and [0012](0012-worker-services-through-a-router.md).
 
+The anchor is now called the **primary Worker**, Cloudflare's own term for it, in the code, the API's Worker `role` (`primary`), the provider's `organism.primary` attribute and `CONTEXT.md`. This record and the older ones keep the name they were written with.
+
 ADR 0003 let a stack swap Cloudflare's providers for an Organism's, but only by adding `Organism.App`, an organism-only resource that Committed its Workers and carried the App's URLs, exposure and settings. A stack written for Cloudflare therefore didn't deploy unchanged: it had to declare an App, read URLs from it, and re-express `domain`, `workersDev` and `Worker.URL` in organism-only props. We removed `Organism.App`. As on Cloudflare, the Worker is now the deploy unit, and a stack targets an Organism by swapping only `providers` and `state`.
 
 - **Grouping.** Each connected component of the stack's service-binding graph (bindings in either direction, transitively) is one App: one Fleet, Node and Prefix. A lone Worker is a component of one. Workers that bind each other keep sharing a Node, Prefix and data, as Co-hosted Workers did, with nothing to declare.

@@ -8,7 +8,7 @@ import { createBody, deployMember, type OwnApp, ownAppChanged } from "../../src/
  */
 const recorded: OwnApp = {
   app: "api",
-  anchor: false,
+  primary: false,
   commits: false,
   version: "v1",
   port: 20000,
@@ -51,15 +51,27 @@ describe("deployMember", () => {
     expect(urls).toEqual(["https://greeter.tailnet.ts.net"]);
   });
 
-  test("reports no loopback URL, which serves the anchor, unless it is the anchor", async () => {
+  test("reports no loopback URL, which serves the primary Worker, unless it is the primary Worker", async () => {
     const own = { ...worker, serviceUrl: undefined };
     const member = await Effect.runPromise(deployMember(clientWith(view), own, [], recorded));
     expect(member.url).toBeUndefined();
     expect(member.urls).toEqual([]);
-    const anchor = await Effect.runPromise(
-      deployMember(clientWith(view), own, [], { ...recorded, anchor: true }),
+    const primary = await Effect.runPromise(
+      deployMember(clientWith(view), own, [], { ...recorded, primary: true }),
     );
-    expect(anchor.url).toBe("http://127.0.0.1:20000");
+    expect(primary.url).toBe("http://127.0.0.1:20000");
+  });
+
+  test("still reads the primary Worker from State saved before the rename", async () => {
+    const { primary: _, commits: __, ...saved } = recorded;
+    const before = { ...saved, anchor: true } as OwnApp;
+    expect(ownAppChanged({}, before, true)).toBe(false);
+    const { organism, url } = await Effect.runPromise(
+      deployMember(clientWith(view), { ...worker, serviceUrl: undefined }, [], before),
+    );
+    expect(url).toBe("http://127.0.0.1:20000");
+    expect(organism.primary).toBe(true);
+    expect("anchor" in organism).toBe(false);
   });
 });
 

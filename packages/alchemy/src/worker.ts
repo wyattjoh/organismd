@@ -435,7 +435,7 @@ const ownComponentOf = Effect.fn(function* (fqn: string) {
 
 /**
  * Refuses, as {@link refuseForeignApp} does, to let the Worker create
- * its App under `script` when it is its component's anchor and someone else
+ * its App under `script` when it is its component's primary Worker and someone else
  * owns an App of that name.
  */
 const refuseForeignAppOf = Effect.fn(function* (
@@ -443,7 +443,7 @@ const refuseForeignAppOf = Effect.fn(function* (
   worker: { id: string; fqn: string; instanceId: string },
   script: string,
 ) {
-  if ((yield* ownComponentOf(worker.fqn))?.anchor !== worker.fqn) {
+  if ((yield* ownComponentOf(worker.fqn))?.primary !== worker.fqn) {
     return;
   }
   yield* refuseForeignApp(client, worker, script);
@@ -776,7 +776,7 @@ export const WorkerLive = () =>
       const deletedApps = new Set<string>();
       // For the roots of a component with several: those this command's plan
       // leaves unchanged, which won't reconcile, and their meeting, keyed by
-      // the component's anchor.
+      // the component's primary Worker.
       const unchanged = new Set<string>();
       const roots = makeCoordinator<{ member: Member; root: Root }, Map<string, Deployed>>();
       /**
@@ -937,7 +937,7 @@ export const WorkerLive = () =>
         // arrive Commits the App with what each staged, and the rest of the
         // members as Alchemy recorded them.
         const deployed = yield* roots.meet(
-          component.anchor!,
+          component.primary!,
           fqn,
           { member, root: { fqn, instanceId, previous } },
           component.roots.filter((root) => root === fqn || !unchanged.has(root)),
@@ -977,7 +977,7 @@ export const WorkerLive = () =>
         // plan-time checks and build happen here too, against the bindings
         // the stack has registered so far. There is no cloud script to
         // adopt, so it always reports whatever state already exists; an App
-        // someone else owns under the name a component's anchor would create
+        // someone else owns under the name a component's primary Worker would create
         // is refused here unless the deploy adopts, and the root's
         // reconcile then takes the App over. A
         // destroy recovering an interrupted create also calls `read`; the
@@ -1165,7 +1165,7 @@ export const WorkerLive = () =>
               Effect.gen(function* () {
                 const component = yield* ownComponentOf(fqn);
                 if (component !== undefined && component.roots.length > 1) {
-                  yield* roots.abandon(component.anchor!, fqn);
+                  yield* roots.abandon(component.primary!, fqn);
                 }
               }),
             ),

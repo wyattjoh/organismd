@@ -657,7 +657,7 @@ async fn status_keeps_its_existing_node_and_cleanup_output() {
 
 #[tokio::test]
 async fn status_and_show_report_each_apps_tailscale_service() {
-    let worker = |script: &str, service: Value| json!([{ "role": "anchor", "script": script, "artifact": "a1", "service": service }]);
+    let worker = |script: &str, service: Value| json!([{ "role": "primary", "script": script, "artifact": "a1", "service": service }]);
     let mut served = shop();
     served["workers"] = worker(
         "shop",
@@ -717,7 +717,7 @@ async fn app_show_reports_committed_access_in_text_and_json_and_omits_removed_ac
     let access = json!({ "mode": "tailnet", "policyCount": 2, "digest": "a".repeat(64) });
     let mut gated = shop();
     gated["workers"] = json!([
-        { "role": "anchor", "script": "shop", "artifact": "a1", "access": access },
+        { "role": "primary", "script": "shop", "artifact": "a1", "access": access },
         { "role": "router", "script": "organism-router", "artifact": "r1" }
     ]);
     let server = Server::new(vec![

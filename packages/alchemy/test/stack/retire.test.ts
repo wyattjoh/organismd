@@ -193,7 +193,7 @@ const transferStack = (
   from: string | readonly string[] | undefined,
   live = from === undefined,
   includeFormer = true,
-  includeAnchor = false,
+  includePrimary = false,
 ) => `
 import * as Alchemy from "alchemy";
 import * as Cloudflare from "@alchemy.run/cloudflare";
@@ -205,7 +205,7 @@ export default Alchemy.Stack(
   "OrganismTest",
   { providers: Organism.providers(), state: Organism.state() },
   Effect.gen(function* () {
-    const foreign = yield* Cloudflare.Worker(${JSON.stringify(includeAnchor ? SOURCE_SCRIPT : "ForeignHost")}, {
+    const foreign = yield* Cloudflare.Worker(${JSON.stringify(includePrimary ? SOURCE_SCRIPT : "ForeignHost")}, {
       main: "./foreign.js",
       compatibility: { date: "2026-09-01" },
       env: { ${COUNTER} },
@@ -226,9 +226,9 @@ export default Alchemy.Stack(
       env: { ${includeFormer ? "OLD: old," : ""} ${from === undefined ? "" : `COUNTER: Cloudflare.DurableObject("Counter", { transferredFrom: ${JSON.stringify(from)} })`} },
     });
     ${
-      includeAnchor
-        ? `yield* Cloudflare.Worker("Anchor", {
-      main: "./anchor.js",
+      includePrimary
+        ? `yield* Cloudflare.Worker("Primary", {
+      main: "./primary.js",
       compatibility: { date: "2026-09-01" },
       env: { OLD: api },
     });`
@@ -248,19 +248,19 @@ for (const from of ["FormerHost", SOURCE_SCRIPT]) {
   test(
     `transfers SQLite objects from ${from} and keeps the move on a later Roll`,
     async () => {
-      const includeAnchor = from === "FormerHost";
+      const includePrimary = from === "FormerHost";
       const component = (source?: string | readonly string[], live = source === undefined) =>
-        transferStack(source, live, true, includeAnchor);
+        transferStack(source, live, true, includePrimary);
       const shop = stack({
         "alchemy.run.ts": component(),
-        "anchor.js": forwarding,
+        "primary.js": forwarding,
         "api.js": forwarding,
         "former.js": counterWorker(),
         "foreign.js": counterWorker(),
       });
       try {
         expectSuccess("initial deploy", await shop.deploy());
-        const name = (await appFor(shop.stage, includeAnchor ? "Anchor" : "Api"))!.name;
+        const name = (await appFor(shop.stage, includePrimary ? "Primary" : "Api"))!.name;
         const destination = (await attributes(shop.stage, "Api")).workerName;
         const view = async () => (await api("GET", `/apps/${name}`)).body;
         const request = (route?: string) => fetchApp(name, route);
@@ -324,7 +324,7 @@ for (const from of ["FormerHost", SOURCE_SCRIPT]) {
         ).artifact;
         expectSuccess("exact redeploy", await shop.deploy());
         expect((await view()).instances[0].generation).toBe(committed.instances[0].generation);
-        if (includeAnchor) {
+        if (includePrimary) {
           // A replacement App could hold the original class under the same
           // script and Stack claim, but its owner and accepted Config differ.
           const proxy = Bun.serve({
@@ -371,15 +371,18 @@ for (const from of ["FormerHost", SOURCE_SCRIPT]) {
           expect((await view()).instances[0].generation).toBe(rolled.instances[0].generation);
 
           shop.write("alchemy.run.ts", transferStack(from, false, false));
-          expectSuccess("remove the former host and original anchor", await shop.deploy());
+          expectSuccess("remove the former host and original primary Worker", await shop.deploy());
           const removed = await view();
           expect(removed.owner).toBe(before.owner);
           expect(removed.defaultScript).toBe(destination);
           expect(removed.workers.map((member: { script: string }) => member.script)).toEqual([
             destination,
           ]);
-          expectSuccess("plan after former host and anchor State were removed", await shop.plan());
-          expectSuccess("repeat unchanged after anchor removal", await shop.deploy());
+          expectSuccess(
+            "plan after former host and primary Worker State were removed",
+            await shop.plan(),
+          );
+          expectSuccess("repeat unchanged after primary Worker removal", await shop.deploy());
           expect((await view()).instances[0].generation).toBe(removed.instances[0].generation);
           shop.write("api.js", transferring.replace("count ", "updated count "));
           expectSuccess("Roll surviving destination", await shop.deploy());

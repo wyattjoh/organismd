@@ -898,12 +898,12 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       expect(componentOf(declare([workerOf("Api")]), "Api")).toEqual({
         workers: ["Api"],
         roots: ["Api"],
-        anchor: "Api",
+        primary: "Api",
         deploys: true,
       });
     });
 
-    test("joins a caller and its callees, anchored and Committed by the single root", () => {
+    test("joins a caller and its callees, named and Committed by the single root", () => {
       const stack = declare([workerOf("Api"), workerOf("B"), workerOf("C")], {
         Api: [bindsTo(b)],
         B: [bindsTo(c)],
@@ -911,7 +911,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       const expected = {
         workers: ["C", "B", "Api"],
         roots: ["Api"],
-        anchor: "Api",
+        primary: "Api",
         deploys: true,
       };
       // Every member finds the same component.
@@ -919,7 +919,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       expect(componentOf(stack, "C")).toEqual(expected);
     });
 
-    test("anchors two roots sharing a callee on the first by logical ID, both Committing", () => {
+    test("names two roots sharing a callee after the first by logical ID, both Committing", () => {
       const stack = declare([workerOf("D"), workerOf("Api"), workerOf("C")], {
         D: [bindsTo(c)],
         Api: [bindsTo(c)],
@@ -927,7 +927,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       expect(componentOf(stack, "C")).toEqual({
         workers: ["C", "Api", "D"],
         roots: ["Api", "D"],
-        anchor: "Api",
+        primary: "Api",
         deploys: true,
       });
     });
@@ -943,11 +943,11 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       expect(componentOf(stack, "C")).toMatchObject({ roots: ["Api"], deploys: false });
     });
 
-    test("has no anchor for a cycle with no root", () => {
+    test("has no primary Worker for a cycle with no root", () => {
       const stack = declare([workerOf("C"), workerOf("D")], { C: [bindsTo(d)], D: [bindsTo(c)] });
       expect(componentOf(stack, "C")).toMatchObject({
         roots: [],
-        anchor: undefined,
+        primary: undefined,
         deploys: false,
       });
     });
@@ -1616,8 +1616,8 @@ describe("refuseUnsupported for Workers moving between Apps", () => {
       [workerOf("Api"), workerOf("Mail")],
       { Api: [declaredBinding("MAIL", "Mail")] },
       {
-        ...deployed("Api", { app: "api", anchor: true, commits: true }),
-        ...deployed("Mail", { app: "mail", anchor: true, commits: true }),
+        ...deployed("Api", { app: "api", primary: true, commits: true }),
+        ...deployed("Mail", { app: "mail", primary: true, commits: true }),
       },
     );
     expect(refusal).toContain("Workers Api and Mail");
@@ -1637,11 +1637,11 @@ describe("refuseUnsupported for Workers moving between Apps", () => {
       {
         ...deployed(
           "Api",
-          { app: "api", anchor: true, commits: true, members: ["Greeter", "Api"] },
+          { app: "api", primary: true, commits: true, members: ["Greeter", "Api"] },
           { GREETER: "Greeter" },
         ),
-        ...deployed("Greeter", { app: undefined, anchor: false, commits: false }),
-        ...deployed("Mail", { app: "mail", anchor: true, commits: true }),
+        ...deployed("Greeter", { app: undefined, primary: false, commits: false }),
+        ...deployed("Mail", { app: "mail", primary: true, commits: true }),
       },
     );
     expect(refusal).toContain("Apps api and mail");
@@ -1655,10 +1655,10 @@ describe("refuseUnsupported for Workers moving between Apps", () => {
       {
         ...deployed(
           "Api",
-          { app: "api", anchor: true, commits: true, members: ["Greeter", "Api"] },
+          { app: "api", primary: true, commits: true, members: ["Greeter", "Api"] },
           { GREETER: "Greeter" },
         ),
-        ...deployed("Greeter", { app: "api", anchor: false, commits: false }),
+        ...deployed("Greeter", { app: "api", primary: false, commits: false }),
       },
     );
     expect(refusal).toContain("App api");
@@ -1673,11 +1673,11 @@ describe("refuseUnsupported for Workers moving between Apps", () => {
       {
         ...deployed(
           "Front",
-          { app: "front", anchor: true, commits: true, members: ["Api", "Greeter", "Front"] },
+          { app: "front", primary: true, commits: true, members: ["Api", "Greeter", "Front"] },
           { API: "Api", GREETER: "Greeter" },
         ),
-        ...deployed("Api", { app: "front", anchor: false, commits: false }),
-        ...deployed("Greeter", { app: "front", anchor: false, commits: false }),
+        ...deployed("Api", { app: "front", primary: false, commits: false }),
+        ...deployed("Greeter", { app: "front", primary: false, commits: false }),
       },
     );
     expect(refusal).toContain("App front");
@@ -1685,15 +1685,15 @@ describe("refuseUnsupported for Workers moving between Apps", () => {
     expect(refusal).toContain("removing Worker Front");
   });
 
-  test("allows removing a leaf or the anchor, and a new Worker joining a deployed App", async () => {
+  test("allows removing a leaf or the primary Worker, and a new Worker joining a deployed App", async () => {
     const front = deployed(
       "Front",
-      { app: "front", anchor: true, commits: true, members: ["Api", "Leaf", "Front"] },
+      { app: "front", primary: true, commits: true, members: ["Api", "Leaf", "Front"] },
       { API: "Api", LEAF: "Leaf" },
     );
     const members = {
-      ...deployed("Api", { app: "front", anchor: false, commits: false }),
-      ...deployed("Leaf", { app: undefined, anchor: false, commits: false }),
+      ...deployed("Api", { app: "front", primary: false, commits: false }),
+      ...deployed("Leaf", { app: undefined, primary: false, commits: false }),
     };
     // Leaf goes; Front and Api stay joined.
     expect(
@@ -1703,7 +1703,7 @@ describe("refuseUnsupported for Workers moving between Apps", () => {
         { ...front, ...members },
       ),
     ).toBeUndefined();
-    // The anchor goes; Api and Leaf stay joined through Api.
+    // The primary Worker goes; Api and Leaf stay joined through Api.
     expect(
       await sweep(
         [workerOf("Api"), workerOf("Leaf")],

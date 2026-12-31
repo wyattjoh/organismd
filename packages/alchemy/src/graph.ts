@@ -313,11 +313,11 @@ export type Component = {
    */
   roots: string[];
   /**
-   * The Worker a new App is anchored on, whose script name it takes: the
+   * The Worker a new App is named after, whose script name it takes: the
    * single root, else the root whose logical ID sorts first; none for a
    * cycle without a root.
    */
-  anchor: string | undefined;
+  primary: string | undefined;
   /**
    * Whether organism deploys it as an App: its roots together reach every
    * other Worker through service bindings, so each Worker reconciles before
@@ -364,7 +364,7 @@ export const componentOf = (stack: Declared, fqn: string): Component => {
   return {
     workers: deploys ? reached : byLogicalId,
     roots,
-    anchor: roots[0],
+    primary: roots[0],
     deploys,
   };
 };
