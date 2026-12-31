@@ -28,4 +28,4 @@ Never cite a cap on the number of Tailscale Services as a constraint or motivati
 
 | Dependency | Version | Path |
 | ---------- | ------- | ---- |
-| workerd | 1.20261117.1 | `.claude/references/workerd` |
+| workerd | 1.20261201.1 | `.claude/references/workerd` |

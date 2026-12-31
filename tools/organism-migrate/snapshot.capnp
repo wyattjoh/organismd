@@ -1,4 +1,4 @@
-# Wire-compatible excerpt of workerd 1.20261117.1 server/cluster/frames.capnp.
+# Wire-compatible excerpt of workerd 1.20261201.1 server/cluster/frames.capnp.
 # Copyright (c) 2026 Cloudflare, Inc. Apache-2.0.
 @0xf699edadaece33b7;
 

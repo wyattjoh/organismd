@@ -14,7 +14,7 @@ assert package.sourceInfo.revision == null;
 assert
   (package.override { sourceRevision = "0123456789abcdef"; }).sourceInfo.revision
   == "0123456789abcdef";
-assert package.workerd.version == "1.20261117.1";
+assert package.workerd.version == "1.20261201.1";
 assert package.workerd.meta.sourceProvenance == [ pkgs.lib.sourceTypes.binaryNativeCode ];
 assert
   package.workerd.meta.platforms == [

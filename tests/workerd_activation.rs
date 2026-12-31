@@ -180,10 +180,14 @@ fn app_workers_cannot_reach_link_local_addresses() {
     ] {
         let body = probe(target);
         assert!(body.starts_with("failed"), "{target}: {body}");
-        // workerd hides the filter's reason ("blocked by restrictPeers()")
-        // behind "internal error". Without the deny, 169.254.169.254 hangs
-        // until the 5 s abort, so a refusal is told apart from a timeout.
-        assert!(body.contains("internal error"), "{target}: {body}");
+        // workerd names its filter's refusal. Without the deny,
+        // 169.254.169.254 hangs until the 5 s abort, so a refusal is told
+        // apart from a timeout and from a host that is merely unreachable.
+        assert!(
+            body.contains("Network connection failed: connecting to ")
+                && body.contains(" is not allowed"),
+            "{target}: {body}"
+        );
         assert!(
             !body.contains("imeout") && !body.contains("bort"),
             "{target}: {body}"

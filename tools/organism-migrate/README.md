@@ -312,7 +312,7 @@ manual DELETE, recursive Prefix removal, or batch delete as a fallback.
 
 ## Disposable fixtures
 
-With `capnp`, pinned celld v0.6.3, workerd 1.20261117.1 and SeaweedFS on `PATH`, run:
+With `capnp`, pinned celld v0.6.3, workerd 1.20261201.1 and SeaweedFS on `PATH`, run:
 
 ```sh
 cargo test --locked --manifest-path tools/organism-migrate/Cargo.toml --test export -- --ignored --test-threads=1

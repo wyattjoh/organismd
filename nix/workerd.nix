@@ -1,6 +1,6 @@
 # workerd is not in nixpkgs. Repackage Cloudflare's per-platform npm binary;
-# hashes are the npm integrity values for the matching optional dependency in
-# packages/bun.lock. Keep the runtime version and every hash together here.
+# hashes are the npm registry integrity values of the matching
+# @cloudflare/workerd-* package. Keep the runtime version and every hash together here.
 {
   lib,
   stdenv,
@@ -14,11 +14,11 @@ let
   targets = {
     x86_64-linux = {
       package = "workerd-linux-64";
-      sha512 = "gZLA8X11m/luZwn+YA3+mDu61vdxNJzpksP/QZqjydKTQ+VUCulsK5gtn9Bqst1p3KJu2kafQpJ1nDQv4B23jA==";
+      sha512 = "Y+ON1Pd7EFHZXu82kSHC+8/+tcBuSxGPEW0jGU6YC0xk4iY3iieHcDYe9vQDD/NulBZDNqN4eOKJHj8SVR5plQ==";
     };
     aarch64-darwin = {
       package = "workerd-darwin-arm64";
-      sha512 = "cInx5Cr9O27oW+ujyI49lTRQZra/lMgWUFiKmGY3jxDncATSxzfQ6udXHkVvK4//1/PfxQTDyMjdQUIN8m6Aqg==";
+      sha512 = "oc6uK56CE/VktpEU+cCIKg/o25GwWXPgJjzab7kKUss23Gu3Xqw1y5XKoXnozx40rDmceF4dPXslFGH4dTEtRw==";
     };
   };
   target =

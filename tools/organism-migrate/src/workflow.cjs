@@ -1,5 +1,5 @@
 // celld 0.6.3 stores ordinary V8 wire v15 values in __wf.*. Workerd
-// 1.20261117.1 reads wire v15 in Durable Object KV. Use the base V8 codec,
+// 1.20261201.1 reads wire v15 in Durable Object KV. Use the base V8 codec,
 // NOT node:v8 serialize(), which uses Node-only tags for ArrayBuffer views.
 // Only envelope validation and routing cross JSON; user values stay V8.
 const { readFileSync } = require("node:fs");

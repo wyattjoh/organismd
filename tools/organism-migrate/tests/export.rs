@@ -2434,8 +2434,8 @@ async fn workerd_readback(
         std::env::var_os("ORGANISM_MIGRATE_TEST_WORKERD").unwrap_or_else(|| "workerd".into());
     let version = output(command(&workerd).arg("--version")).await;
     assert!(
-        version.status.success() && version.stdout == b"workerd 2026-11-17\n",
-        "fixture requires workerd 1.20261117.1: {version:?}"
+        version.status.success() && version.stdout == b"workerd 2026-12-01\n",
+        "fixture requires workerd 1.20261201.1: {version:?}"
     );
     let disk = root.join("workerd-disk");
     fs::create_dir(&disk).unwrap();

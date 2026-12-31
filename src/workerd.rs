@@ -109,25 +109,25 @@ mod tests {
     fn accepts_the_pinned_workerd_version() {
         let directory = tempdir().unwrap();
         let program = directory.path().join("workerd");
-        std::fs::write(&program, "#!/bin/sh\nprintf 'workerd 2026-11-17\\n'\n").unwrap();
+        std::fs::write(&program, "#!/bin/sh\nprintf 'workerd 2026-12-01\\n'\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert!(check(&program, "1.20261117.1").is_ok());
+        assert!(check(&program, "1.20261201.1").is_ok());
     }
 
     #[test]
     fn refuses_a_mismatched_workerd_version() {
         let directory = tempdir().unwrap();
         let program = directory.path().join("workerd");
-        std::fs::write(&program, "#!/bin/sh\nprintf 'workerd 2026-11-16\\n'\n").unwrap();
+        std::fs::write(&program, "#!/bin/sh\nprintf 'workerd 2026-11-30\\n'\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let error = check(&program, "1.20261117.1").unwrap_err();
-        assert!(error.to_string().contains("version 2026-11-16"));
+        let error = check(&program, "1.20261201.1").unwrap_err();
+        assert!(error.to_string().contains("version 2026-11-30"));
         assert!(
             error
                 .to_string()
-                .contains("requires release 2026-11-17 (1.20261117.1)")
+                .contains("requires release 2026-12-01 (1.20261201.1)")
         );
     }
 }
