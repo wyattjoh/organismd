@@ -26,7 +26,7 @@ pub const LIMIT: u64 = 1 << 30;
 const HEADER_LIMIT: usize = 1 << 17;
 
 /// Only an alarm index is replayed, which is one database.
-const SECOND_LANE: &str = "it holds other databases than the index";
+pub const SECOND_LANE: &str = "it holds other databases than the index";
 
 /// One file of a session's log: a batch up to frame `frame`, or a snapshot
 /// the log continues from at `frame`.

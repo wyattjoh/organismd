@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 const TIMEOUT: Duration = Duration::from_secs(90);
 /// Cuts tried at once each way.
 const CUT_LANES: u16 = 6;
-const LEASE: &str = "_organism/lease.json";
 
 /// A config whose Bucket lease soon runs out.
 fn brief(workerd: Workerd) -> DaemonConfig {
@@ -148,15 +147,17 @@ fn cut_way_back(harness: &Harness, bucket: &TestBucket, app: &Stored, at: usize,
     true
 }
 
+/// Those of `objects` that are in shop's Prefix.
+fn in_prefix<V>(objects: impl IntoIterator<Item = (String, V)>) -> BTreeMap<String, V> {
+    (objects.into_iter())
+        .filter(|(key, _)| key.starts_with("shop/"))
+        .collect()
+}
+
 /// A way back that was cut short changed nothing in shop's Prefix, once
 /// `app`, unless the record says that one is under way or done.
 fn assert_marked(bucket: &TestBucket, app: &Stored, context: &str) {
-    let prefix = |objects: &Stored| -> BTreeMap<String, Vec<u8>> {
-        let mut objects: BTreeMap<_, _> = objects.iter().cloned().collect();
-        objects.retain(|key, _| key.starts_with("shop/v1/"));
-        objects
-    };
-    if prefix(&every_object(bucket)) == prefix(app) {
+    if in_prefix(every_object(bucket)) == in_prefix(app.iter().cloned()) {
         return;
     }
     let (_, before) = (app.iter())
@@ -273,19 +274,21 @@ fn one_that_cannot_go_back_holds_up_no_other(harness: &Harness) {
     assert!(output.contains("leased by another organismd"), "{output}");
     assert_eq!(record(&bucket, "good")["layout"], json!({ "number": 2 }));
     assert_eq!(daemon.request("DELETE", "/apps/gone", None).0, 204);
+    // An Instance that stops in time takes its record with it.
+    let (node, mut lease) = wait_until("App held's node record", INSTANCE_TIMEOUT, || {
+        (bucket.keys("held/v1/nodes").into_iter())
+            .filter(|key| key.ends_with(".json"))
+            .find_map(|key| {
+                let lease: Value = serde_json::from_str(&bucket.get(&key)?).ok()?;
+                Some((key, lease))
+            })
+    });
     daemon.stop();
 
     let (code, output) = way_back(harness, &bucket, &["--app", "shop"]);
     assert_eq!(code, 1, "{output}");
     assert!(output.contains("there is no App shop"), "{output}");
 
-    let (node, mut lease) = (bucket.keys("held/v1/nodes").into_iter())
-        .filter(|key| key.ends_with(".json"))
-        .find_map(|key| {
-            let lease: Value = serde_json::from_str(&bucket.get(&key)?).ok()?;
-            Some((key, lease))
-        })
-        .expect("the Instance's node record");
     lease["expires_ms"] = json!(now_ms() + 600_000);
     bucket.put(&node, &lease.to_string());
     let leader = (bucket.keys("odd/v1/do").into_iter())
@@ -403,15 +406,16 @@ fn alarms_set_before_a_crash_go_back(harness: &Harness) {
         }
     });
     daemon.kill();
+    wait_lease_out();
     // S3 stores nothing of a PUT that its client's death cut short. SeaweedFS
-    // stores an empty object, which neither workerd nor the way back reads.
+    // stores an empty object, maybe a moment later, which neither workerd nor
+    // the way back reads.
     let log = bucket.sizes("shop/v1/system/alarms/log");
     let (cut, log): (Vec<_>, Vec<_>) = log.into_iter().partition(|(_, size)| *size == 0);
     for (key, _) in cut {
         bucket.delete(&key);
     }
     assert!(!log.is_empty());
-    wait_lease_out();
 
     let output = take_back(harness, &bucket, "shop");
     let armed = (0..ROOMS).filter(|room| room % 4 != 0);
@@ -467,12 +471,7 @@ fn a_marker_that_is_refused_changes_nothing_and_one_that_lands_unheard_counts() 
         record(&bucket, "shop")["layout"],
         json!({ "number": 2, "convertingTo": 1 })
     );
-    let prefix = |stored: &BTreeMap<String, (Vec<u8>, String)>| {
-        let mut stored = stored.clone();
-        stored.retain(|key, _| key.starts_with("shop/"));
-        stored
-    };
-    assert_untouched(&prefix(&before), &prefix(&stored(&bucket, "shop")));
+    assert_untouched(&in_prefix(before), &in_prefix(stored(&bucket, "shop")));
     proxy.drop_held_response();
     let (code, output) = run.wait(TIMEOUT);
     assert_eq!(code, 0, "{output}");
@@ -533,8 +532,7 @@ fn a_run_told_to_stop_or_without_its_lease_leaves_the_rest_to_the_next() {
     }
     assert_eq!(proxy.writes(), 1, "{output}");
     assert_eq!(record(&bucket, "blog")["layout"], marker);
-    let lease: Value = serde_json::from_str(&bucket.get(LEASE).unwrap()).unwrap();
-    assert!(lease["expiresAt"].as_u64().unwrap() > now_ms(), "{lease}");
+    assert!(lease_end(&bucket) > now_ms(), "{output}");
     wait_lease_out();
     take_back(&harness, &bucket, "blog");
 

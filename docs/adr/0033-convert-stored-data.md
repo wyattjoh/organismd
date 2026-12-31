@@ -23,6 +23,7 @@ The layouts differ in two places of the App's Prefix. `own.json`, which says who
 - **`own.json` is retired, not deleted.** An old workerd that finds no `own.json` starts the object empty and accepts writes that nobody sees again. It can't parse the retired body, so it closes the connection.
 - **A conversion deletes nothing before step 6.** The bucket could carry out a delete late and remove what a later run wrote. The index of a run cut short is written over in place.
 - **Traces of a newer workerd are refused for good**: a `leader.json` or an alarm index in an App not marked as converting, or an index that no conversion wrote. A failed request, or a lease still held, is tried again with the crash backoff.
+- **A stop during a conversion lets the Bucket lease run out** instead of releasing it, and says so: a request without an answer could otherwise land on what a way back has already finished. This holds for step 6's deletes too, and at any later stop while the last attempt had failed after its first write. An App refused before the first write doesn't count.
 - **organismd converts only from layout 1 to 2.** An App on its way back is refused until `organismctl` finishes it.
 
 ## The way back
@@ -40,14 +41,15 @@ An earlier organismd refuses an App in layout 2. To return to one, an operator s
 - **A conversion to layout 2 that was cut short is undone.** The marker is then `{number: 1, convertingTo: 1}`, and `alarms/`, still whole, stays.
 - **Either marker keeps every organismd away** from an unfinished App until the command is run again. It starts over from step 1. Nothing in the Prefix changes before the marker is known to be stored; a write without an answer is settled by reading the record again.
 - **The App can write its Prefix**, so an App whose records take more than 1 GiB of memory is refused, and at most 1 GiB is read, unpacked and held of the index, which may be one database only.
-- **One risk is left.** The bucket could carry out a delete of a `leader.json` after its answer was lost, a later run finished and a newer organismd converted the App again. To make that unlikely, a run with an unfinished App lets the lease run out instead of releasing it. The client never sends a delete without an answer again; it does so only after the store answered with an error, such as 503.
+- **A run with an unfinished App lets the lease run out** instead of releasing it, as an unfinished conversion does.
+- **One risk is left, in both directions:** a request got no answer, and the bucket carries it out only after the lease has run out and a later run has finished. A request of a failed attempt also counts, when organismd's next attempt succeeded: then organismd releases the lease at its next stop as usual. A late write can retire an `own.json` that a way back restored, because the same bytes have the same ETag, or create a `leader.json` that it deleted. A late delete can take away a `leader.json` after a newer organismd converted the App again, or an entry in `alarms/` that a second way back wrote again under the same key. Nothing here can tell. The client never sends a delete without an answer again; it does so only after the store answered with an error, such as 503.
 
 ## Consequences
 
 - **Nothing converts yet**: the pinned workerd is still 1.20261201.1, which reads layout 1.
 - After step 2 an older organismd refuses the App.
 - An App is down while it converts. In a local test 10,000 objects took 12 seconds.
-- A stop waits up to 5 s for the requests under way; the next start goes on.
+- A stop waits up to 5 s for the requests under way. The next start goes on, but if an App was unfinished it first has to wait until the lease has run out, 35 s by default.
 - **"changed during the conversion"** means that an old workerd ran on the App meanwhile. It needs a repair by hand, described in [the operating skill](../../skills/operate-organism/references/daemon.md).
 - The end-to-end tests run `storageCredentials` `shared`, and `prefix` on SeaweedFS. They can't run `prefix` on MinIO or AWS, or `bucketPerApp` on R2, here.
 - An unfinished delete is not converted but finished, in layout 1 or half-way between the two.

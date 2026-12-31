@@ -9,6 +9,7 @@ mod events;
 mod exposure;
 pub use commit::{CommitSecrets, CommitWorker, WorkerView};
 pub(crate) use commit::{WorkerRole, worker_views};
+pub use convert::Unsettled;
 pub(crate) mod d1;
 mod deploys;
 pub(crate) mod operator;
@@ -129,6 +130,8 @@ pub struct Supervisor {
     /// Each workerd launch/Commit and child holds a receiver until finished.
     /// Admission and close both take the apps lock.
     workerd_tasks: watch::Sender<()>,
+    /// Shared with `daemon::run`, which holds the Bucket lease back for them.
+    unsettled: Arc<Unsettled>,
     /// Numbers each App incarnation as it is created, so work begun for a
     /// deleted App never applies to one created again under its name.
     created: AtomicU64,
@@ -425,6 +428,7 @@ impl Supervisor {
             workerd_tasks: watch::Sender::new(()),
             publishing: Mutex::new(()),
             cleanup_stop: CancellationToken::new(),
+            unsettled: Arc::default(),
             created: AtomicU64::new(0),
             tailscale: None,
             sandbox: None,
@@ -436,6 +440,13 @@ impl Supervisor {
             public: None,
             reseal: None,
         }
+    }
+
+    /// Remembers in `unsettled` the Apps whose conversion may still have a
+    /// request under way.
+    pub fn with_unsettled(mut self, unsettled: Arc<Unsettled>) -> Self {
+        self.unsettled = unsettled;
+        self
     }
 
     /// Picks every App's block of ports from `range`.

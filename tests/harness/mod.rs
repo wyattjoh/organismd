@@ -107,7 +107,12 @@ impl Harness {
     pub fn bucket(&self) -> TestBucket {
         let name = unique_bucket_name();
         store::create_bucket(&name);
-        TestBucket { name }
+        let bucket = TestBucket { name };
+        // SeaweedFS can take seconds over the first body it stores in a new
+        // bucket, longer than organismd's short Bucket lease here lasts.
+        bucket.put("first-write", "x");
+        bucket.delete("first-write");
+        bucket
     }
 }
 

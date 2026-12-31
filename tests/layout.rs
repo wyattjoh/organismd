@@ -4,16 +4,14 @@
 mod harness;
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
+use harness::layouts::{app, record, serving};
 use harness::{
     Daemon, DaemonConfig, Harness, TestBucket, Workerd, counter, greeter, http_get, only_worker,
-    wait_until,
 };
 use serde_json::{Value, json};
 
-const INSTANCE_TIMEOUT: Duration = Duration::from_secs(30);
 const RECORD: &str = "_organism/apps/shop.json";
 
 fn identity() -> String {
@@ -31,13 +29,9 @@ fn config(identity: &str) -> DaemonConfig {
     }
 }
 
-fn record(bucket: &TestBucket) -> Value {
-    serde_json::from_str(&bucket.get(RECORD).expect("shop's record")).unwrap()
-}
-
 /// Edits shop's record in the bucket while organismd is stopped.
 fn edit_record(bucket: &TestBucket, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) {
-    let mut record = record(bucket);
+    let mut record = record(bucket, "shop");
     edit(record.as_object_mut().unwrap());
     bucket.put(RECORD, &serde_json::to_string_pretty(&record).unwrap());
 }
@@ -53,21 +47,6 @@ fn stored(bucket: &TestBucket) -> BTreeMap<String, (Vec<u8>, String)> {
             .filter(|(key, _)| key == RECORD),
     );
     stored
-}
-
-fn app(daemon: &Daemon, name: &str) -> Value {
-    let (status, app) = daemon.request("GET", &format!("/apps/{name}"), None);
-    assert_eq!(status, 200, "{app}\n{}", daemon.logs());
-    app
-}
-
-/// Waits until the App serves, and returns the address it serves on.
-fn serving(daemon: &Daemon, name: &str) -> String {
-    wait_until(&format!("App {name} to be ready"), INSTANCE_TIMEOUT, || {
-        let app = app(daemon, name);
-        (app["instances"][0]["ready"] == true)
-            .then(|| format!("127.0.0.1:{}", app["port"].as_u64().unwrap()))
-    })
 }
 
 fn assert_refused(daemon: &Daemon, reason: &str, version: &str) {
@@ -115,9 +94,9 @@ fn an_app_in_an_unknown_layout_is_refused_and_left_untouched() {
         (200, "1".into())
     );
     assert!(
-        record(&bucket).get("layout").is_none(),
+        record(&bucket, "shop").get("layout").is_none(),
         "{}",
-        record(&bucket)
+        record(&bucket, "shop")
     );
     daemon.stop();
 
@@ -131,7 +110,7 @@ fn an_app_in_an_unknown_layout_is_refused_and_left_untouched() {
         // A secret set no record names, which the sweep would delete.
         let set = format!(
             "_organism/secrets/shop/{}/sets/{}.age",
-            record(&bucket)["created"],
+            record(&bucket, "shop")["created"],
             "0".repeat(32)
         );
         bucket.put(&set, "unreferenced");
@@ -182,9 +161,9 @@ fn an_app_in_an_unknown_layout_is_refused_and_left_untouched() {
     let (status, response) = daemon.request("PATCH", "/apps/shop", Some(json!({ "owner": null })));
     assert!(status < 300, "{response}\n{}", daemon.logs());
     assert!(
-        record(&bucket).get("layout").is_none(),
+        record(&bucket, "shop").get("layout").is_none(),
         "{}",
-        record(&bucket)
+        record(&bucket, "shop")
     );
 }
 
@@ -229,9 +208,9 @@ fn a_tombstone_in_an_unknown_layout_deletes_nothing() {
     let daemon = harness.daemon_with(&bucket, config(&identity));
     daemon.create_app("shop");
     assert!(
-        record(&bucket).get("layout").is_none(),
+        record(&bucket, "shop").get("layout").is_none(),
         "{}",
-        record(&bucket)
+        record(&bucket, "shop")
     );
     assert!(app(&daemon, "shop")["startError"].is_null());
 }
@@ -266,8 +245,7 @@ fn a_newer_workerd_serves_a_fresh_app_and_refuses_one_on_its_way_back() {
     for count in ["1", "2"] {
         assert_eq!(http_get(&address, "/?name=a"), (200, count.into()));
     }
-    let blog: Value =
-        serde_json::from_str(&bucket.get("_organism/apps/blog.json").unwrap()).unwrap();
+    let blog = record(&bucket, "blog");
     assert_eq!(blog["layout"]["number"], 2, "{blog}");
 
     let view = app(&daemon, "shop");

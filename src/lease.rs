@@ -231,6 +231,17 @@ impl Lease {
         }
     }
 
+    /// What to say when the lease is left to run out instead of released, since
+    /// another process may only start once a request without an answer has
+    /// landed or never will; `next` is what can be done then.
+    pub fn left_to_run_out(&self, next: &str) -> String {
+        let wait = self.ttl + clock_skew_margin(self.ttl);
+        format!(
+            "The Bucket lease is not released, because a request may still reach the bucket. It runs out by itself; {next} in {} seconds.",
+            wait.as_secs_f64().ceil()
+        )
+    }
+
     fn lose(&self, reason: String) {
         self.state.send_modify(|state| {
             state.lost.get_or_insert(reason);

@@ -660,6 +660,26 @@ async fn write_index(store: &Store<'_>, rows: Vec<Row>) -> Result<(Vec<Row>, u64
     Ok((rows, size))
 }
 
+/// Lists the objects again and checks that they are those of `records`, each
+/// with the keys and sizes that `expected` gives for its record's size.
+async fn check_records<'a>(
+    store: &Store<'_>,
+    records: impl Iterator<Item = (&'a Id, &'a Bytes)> + Clone,
+    expected: impl Fn(u64) -> Listed,
+) -> Result<()> {
+    let (mut listed, _) = list_objects(store, &mut Budget::of(records.clone())).await?;
+    let mut ids = records.map(|(id, record)| (id, expected(record.len() as u64)));
+    let changed = ids.find(|(id, expected)| listed.remove(*id).as_ref() != Some(expected));
+    let wrong = changed.map(|(id, _)| id).or(listed.keys().next());
+    if let Some(id) = wrong {
+        Err(anyhow::anyhow!(
+            "{} is not as the conversion left it",
+            key(id, "")
+        ))?;
+    }
+    Ok(())
+}
+
 /// Checks that the bucket holds `objects`, all converted, and `rows` in a
 /// snapshot of `size` bytes.
 async fn check(
@@ -669,21 +689,11 @@ async fn check(
     size: u64,
 ) -> Result<()> {
     let records = objects.iter().map(|(id, object)| (id, &object.record));
-    let (mut listed, _) = list_objects(store, &mut Budget::of(records)).await?;
-    let changed = objects.iter().find(|(id, object)| {
-        let converted = Listed {
-            own: Some(RETIRED.len() as u64),
-            leader: Some(object.record.len() as u64),
-        };
-        listed.remove(*id) != Some(converted)
-    });
-    let wrong = changed.map(|(id, _)| id).or(listed.keys().next());
-    if let Some(id) = wrong {
-        Err(anyhow::anyhow!(
-            "{} is not as the conversion left it",
-            key(id, "")
-        ))?;
-    }
+    check_records(store, records, |size| Listed {
+        own: Some(RETIRED.len() as u64),
+        leader: Some(size),
+    })
+    .await?;
     let leader = store.get(INDEX_LEADER).await?;
     if leader.is_none_or(|(leader, _)| leader != INDEX_RECORD) {
         Err(anyhow::anyhow!(

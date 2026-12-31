@@ -38,6 +38,16 @@ const UNDO_MARKER: Layout = Layout {
     converting_to: Some(1),
 };
 
+impl Run {
+    /// The record's layout while this run is unfinished.
+    fn marker(self) -> Layout {
+        match self {
+            Run::Undo => UNDO_MARKER,
+            Run::First | Run::Resumed => MARKER,
+        }
+    }
+}
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Take stored data from layout 2 back to layout 1, for an earlier
@@ -93,12 +103,7 @@ pub async fn run(command: Command) -> anyhow::Result<i32> {
     if let Err(error) = lease.check() {
         eprintln!("error: {error:#}");
     } else if ended.as_ref().is_ok_and(|ended| ended.unsettled) {
-        // Another process may only start once that request has landed or never
-        // will.
-        eprintln!(
-            "The bucket's lease is not released, because a request may still reach the bucket. It runs out by itself; run this command again in {} seconds.",
-            config.lease.ttl_seconds + config.lease.ttl_seconds.div_ceil(6)
-        );
+        eprintln!("{}", lease.left_to_run_out("run this command again"));
     } else {
         // Past the TTL it has run out.
         let ttl = Duration::from_secs(config.lease.ttl_seconds);
@@ -264,13 +269,9 @@ async fn take_back(
         (record, Report::default())
     } else {
         let plan = back::inspect(bucket, &name, run, stop).await?;
-        let marker = match run {
-            Run::Undo => UNDO_MARKER,
-            Run::First | Run::Resumed => MARKER,
-        };
-        let record = match record.layout == marker {
+        let record = match record.layout == run.marker() {
             true => record,
-            false => record_layout(registry, record, marker, stop).await?,
+            false => record_layout(registry, record, run.marker(), stop).await?,
         };
         // A refusal may come while a request beside it got no answer.
         let converted = back::convert(bucket, &name, plan, stop).await;

@@ -26,7 +26,7 @@ use crate::sandbox::{self, Sandbox, SandboxView};
 use crate::secrets;
 use crate::state::Stacks;
 use crate::storage::{self, AppCredentials, StorageAccess};
-use crate::supervisor::Supervisor;
+use crate::supervisor::{Supervisor, Unsettled};
 use crate::tailscale::{self, Tailscaled};
 use crate::workerd;
 
@@ -158,7 +158,9 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     // Issued credentials are kept under the lease in the App's secrets namespace.
     let app_credentials = Arc::new(app_credentials.stored_in(bucket.clone()));
     let storage = StorageAccess::new(&config, app_credentials.clone());
+    let unsettled = Arc::new(Unsettled::default());
     let checked = Checked {
+        unsettled: unsettled.clone(),
         cgroup_parent,
         storage,
         workerd_path,
@@ -170,7 +172,14 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     };
     let served = serve(&config, checked, bucket, lease.clone()).await;
     renewal.abort();
-    lease.release().await;
+    if unsettled.any() && lease.check().is_ok() {
+        eprintln!(
+            "organismd: {}",
+            lease.left_to_run_out("start organismd again")
+        );
+    } else {
+        lease.release().await;
+    }
     served?;
     println!("organismd: stopped");
     Ok(())
@@ -178,6 +187,8 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
 
 /// What [`run`] checked and built before it took the Bucket lease.
 struct Checked {
+    /// The Apps for which [`run`] keeps the lease from being released.
+    unsettled: Arc<Unsettled>,
     cgroup_parent: Option<PathBuf>,
     storage: StorageAccess,
     /// The resolved workerd executable the sandbox grants.
@@ -202,6 +213,7 @@ async fn serve(
     lease: Arc<Lease>,
 ) -> anyhow::Result<()> {
     let Checked {
+        unsettled,
         cgroup_parent,
         storage,
         workerd_path,
@@ -257,6 +269,7 @@ async fn serve(
             sealer,
         )
         .with_organism_id(config.organism_id())
+        .with_unsettled(unsettled)
         .with_cgroup_parent(cgroup_parent)
         .with_port_range(config.port_range)
         .with_reserved_ports(reserved)

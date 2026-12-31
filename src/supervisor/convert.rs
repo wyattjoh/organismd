@@ -2,7 +2,8 @@
 //! organismd needs layout 2, in the background, and then starts the App
 //! (ADR 0033). [`crate::layout`] holds the steps in the App's Prefix.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
@@ -65,6 +66,32 @@ fn finished(name: &str, report: &Report, took: Duration) -> String {
         ));
     }
     line
+}
+
+/// The Apps whose Prefix a conversion's request may still change after
+/// organismd stopped: a way back that began at once could finish, and the
+/// request then land on what it left.
+#[derive(Default)]
+pub struct Unsettled(Mutex<BTreeSet<String>>);
+
+impl Unsettled {
+    pub fn any(&self) -> bool {
+        !self.0.lock().unwrap().is_empty()
+    }
+
+    /// Runs `step`, which changes App `name`'s Prefix, and remembers the App
+    /// until such a step returned `Ok`: one given up or failed may have left a
+    /// request without an answer.
+    async fn settle<T>(
+        &self,
+        name: &str,
+        step: impl Future<Output = layout::Result<T>>,
+    ) -> layout::Result<T> {
+        self.0.lock().unwrap().insert(name.to_string());
+        let done = step.await?;
+        self.0.lock().unwrap().remove(name);
+        Ok(done)
+    }
 }
 
 fn retry(error: Error) -> layout::Error {
@@ -150,7 +177,8 @@ impl Supervisor {
             if credentials.bucket(&name).is_some() && bucket.missing().await? {
                 return Ok(0);
             }
-            layout::delete_old_alarms(&bucket, &name, &self.cleanup_stop).await
+            let deleting = layout::delete_old_alarms(&bucket, &name, &self.cleanup_stop);
+            self.unsettled.settle(&name, deleting).await
         });
         if let Some(Err(error)) = deleted.await
             && !self.cleanup_stop.is_cancelled()
@@ -212,7 +240,8 @@ impl Supervisor {
                 true => record,
                 false => self.record_layout(record, MARKER).await?,
             };
-            let report = layout::convert(&bucket, name, plan, stop).await?;
+            let converting = layout::convert(&bucket, name, plan, stop);
+            let report = self.unsettled.settle(name, converting).await?;
             (record, report)
         };
         let record = self.record_layout(record, Layout::of(2)).await?;
@@ -306,6 +335,26 @@ mod tests {
         ] {
             assert!(!converts(stored, needed), "{stored:?} to {needed}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_app_is_unsettled_until_a_step_of_it_succeeds() {
+        let unsettled = Unsettled::default();
+        let step = |result: layout::Result<()>| unsettled.settle("shop", async { result });
+        step(Ok(())).await.unwrap();
+        assert!(!unsettled.any());
+        for error in [stopping(), layout::Error::Refused("changed".into())] {
+            step(Err(error)).await.unwrap_err();
+            assert!(unsettled.any());
+            unsettled.settle("blog", async { Ok(()) }).await.unwrap();
+            assert!(unsettled.any());
+            step(Ok(())).await.unwrap();
+            assert!(!unsettled.any());
+        }
+        let given_up = unsettled.settle("shop", std::future::pending::<layout::Result<()>>());
+        let given_up = tokio::time::timeout(Duration::from_millis(1), given_up);
+        assert!(given_up.await.is_err());
+        assert!(unsettled.any());
     }
 
     #[test]

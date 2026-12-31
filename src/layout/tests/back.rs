@@ -789,6 +789,45 @@ async fn records_that_layout_2_does_not_leave_are_refused() {
     assert_kept(&store, Run::First, "an older workerd ran on it").await;
 }
 
+/// SQLite's messages quote the schema, which the App can write.
+#[tokio::test]
+async fn a_damaged_index_is_refused_without_a_word_from_its_database() {
+    let whole = newer().await;
+    let file = File {
+        snapshot: true,
+        session: 3,
+        frame: 3,
+    };
+    for (sql, reason) in [
+        (
+            "CREATE TABLE private (a CHECK (a > 0));
+            PRAGMA ignore_check_constraints = ON;
+            INSERT INTO private VALUES (-1);",
+            "its database is damaged",
+        ),
+        (
+            "CREATE TABLE private (a);
+            PRAGMA writable_schema = ON;
+            UPDATE sqlite_schema SET sql = 'CREATE TABLE private (';",
+            "SQLite can't read its database",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.sqlite");
+        let private = rusqlite::Connection::open(&path).unwrap();
+        private.execute_batch(sql).unwrap();
+        drop(private);
+        let snapshot = log::snapshot(file, &std::fs::read(path).unwrap()).unwrap();
+        let store = Arc::new(whole.fork());
+        put(&store, "shop/v1/system/alarms/snapshot/zc/zc", snapshot).await;
+        let error = back(&store, Run::First).await.unwrap_err();
+        assert!(matches!(error, Error::Refused(_)), "{error:?}");
+        let error = error.to_string();
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("private"), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn an_index_that_cannot_be_read_whole_is_refused() {
     let whole = newer().await;

@@ -32,8 +32,8 @@ use super::log;
 use super::store::{MAX_RECORD, Requests, Store};
 use super::{
     Budget, INDEX, INDEX_LEADER, LEASE_WAIT, Listed, MAX_KEYS, RETIRED, Record, Result, Wait,
-    blocking, delete_entries, each, epoch, foreign_index, key, list_objects, refused,
-    wait_for_leases,
+    blocking, check_records, delete_entries, each, epoch, foreign_index, key, list_objects,
+    refused, wait_for_leases,
 };
 use crate::bucket::Bucket;
 
@@ -329,11 +329,15 @@ pub(super) async fn replay_index(
             // Nothing was committed.
             [] => Ok(Vec::new()),
             [lane] if lane.name == log::DB => alarms::sound_rows(&lane.database),
-            _ => Err(anyhow::anyhow!("it holds other databases than the index")),
+            _ => Err(anyhow::anyhow!(log::SECOND_LANE)),
         };
         match rows {
             // This machine's disk, not the index.
             Err(error) if alarms::is_local(&error) => Err(error),
+            // SQLite's messages quote the schema, which the App can write.
+            Err(error) if error.is::<rusqlite::Error>() => {
+                Ok(Err(anyhow::anyhow!("SQLite can't read its database")))
+            }
             rows => Ok(rows),
         }
     });
@@ -480,21 +484,11 @@ async fn delete_index(store: &Store<'_>) -> Result<()> {
 /// layout 2, and answers how many entries `alarms/` has.
 async fn check(store: &Store<'_>, objects: &BTreeMap<Id, Object>) -> Result<usize> {
     let records = objects.iter().map(|(id, object)| (id, &object.record));
-    let (mut listed, _) = list_objects(store, &mut Budget::of(records)).await?;
-    let changed = objects.iter().find(|(id, object)| {
-        let back = Listed {
-            own: Some(object.record.len() as u64),
-            leader: None,
-        };
-        listed.remove(*id) != Some(back)
-    });
-    let wrong = changed.map(|(id, _)| id).or(listed.keys().next());
-    if let Some(id) = wrong {
-        Err(anyhow::anyhow!(
-            "{} is not as the conversion left it",
-            key(id, "")
-        ))?;
-    }
+    check_records(store, records, |size| Listed {
+        own: Some(size),
+        leader: None,
+    })
+    .await?;
     let mut left = None;
     (store.list(INDEX, |key, _| left = Some(key.to_string()))).await?;
     if let Some(key) = left {

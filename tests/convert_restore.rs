@@ -6,14 +6,12 @@ mod harness;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use harness::{
-    Daemon, DaemonConfig, Harness, Proxy, TestBucket, Workerd, counter, http_get, wait_until,
-};
+use harness::layouts::*;
+use harness::{DaemonConfig, Harness, Proxy, TestBucket, Workerd, http_get, now_ms, wait_until};
 use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const RECORD: &str = "_organism/apps/shop.json";
-const CONVERTING: &str = "converting its stored data to layout 2";
 
 /// A Worker that counts in a Durable Object and in D1, and whose Durable
 /// Object adds a row to D1 for each alarm it got.
@@ -69,13 +67,6 @@ export default {
     })
 }
 
-fn next() -> DaemonConfig {
-    DaemonConfig {
-        workerd: Workerd::Next,
-        ..DaemonConfig::default()
-    }
-}
-
 fn through(proxy: &Proxy) -> DaemonConfig {
     DaemonConfig {
         endpoint: Some(proxy.endpoint.clone()),
@@ -83,36 +74,19 @@ fn through(proxy: &Proxy) -> DaemonConfig {
     }
 }
 
-fn record(bucket: &TestBucket) -> Value {
-    serde_json::from_str(&bucket.get(RECORD).expect("shop's record")).unwrap()
-}
-
-fn app(daemon: &Daemon, name: &str) -> Value {
-    let (status, app) = daemon.request("GET", &format!("/apps/{name}"), None);
-    assert_eq!(status, 200, "{app}\n{}", daemon.logs());
-    app
-}
-
-/// Waits until the App serves, and returns the address it serves on.
-fn serving(daemon: &Daemon, name: &str) -> String {
-    wait_until(&format!("App {name} to be ready"), TIMEOUT, || {
-        let app = app(daemon, name);
-        (app["instances"][0]["ready"] == true)
-            .then(|| format!("127.0.0.1:{}", app["port"].as_u64().unwrap()))
-    })
-}
-
-/// Runs each App of `names`, a [`counter`] asked once, under the pinned
-/// release, and stops it.
-fn counted(harness: &Harness, bucket: &TestBucket, names: &[&str]) {
-    let mut daemon = harness.daemon(bucket);
-    for name in names {
-        daemon.create_app(name);
-        daemon.commit_artifact(name, counter());
-        let address = serving(&daemon, name);
-        assert_eq!(http_get(&address, "/?name=a"), (200, "1".into()));
+/// [`through`] with a lease that a test can wait out.
+fn brief(proxy: &Proxy) -> DaemonConfig {
+    DaemonConfig {
+        lease_ttl_seconds: Some(FINISHING_LEASE_TTL.as_secs()),
+        ..through(proxy)
     }
-    daemon.stop();
+}
+
+/// Waits until another organismd with a [`brief`] lease may take the one that
+/// the last did not release.
+fn outlast_lease(bucket: &TestBucket) {
+    let margin = FINISHING_LEASE_TTL / 6 + Duration::from_millis(500);
+    sleep_until(lease_end(bucket) + margin.as_millis() as u64);
 }
 
 /// The converted App's objects as `own.json` names them, with their ETags.
@@ -140,12 +114,12 @@ fn an_app_is_converted_once_and_serves_what_it_stored() {
     assert_eq!(http_get(&address, "/d1"), (200, "1".into()));
     assert_eq!(http_get(&address, "/arm?ms=20000"), (200, "armed".into()));
     daemon.stop();
-    assert!(record(&bucket).get("layout").is_none());
+    assert!(record(&bucket, "shop").get("layout").is_none());
     assert!(!bucket.keys("shop/v1/alarms").is_empty());
 
     let mut daemon = harness.daemon_with(&bucket, next());
     let address = serving(&daemon, "shop");
-    assert_eq!(record(&bucket)["layout"], json!({ "number": 2 }));
+    assert_eq!(record(&bucket, "shop")["layout"], json!({ "number": 2 }));
     assert!(app(&daemon, "shop")["startError"].is_null());
     assert_eq!(http_get(&address, "/d1"), (200, "2".into()));
     // By itself, from the new index: nothing has opened the object yet.
@@ -162,6 +136,7 @@ fn an_app_is_converted_once_and_serves_what_it_stored() {
     let logs = daemon.logs();
     assert_eq!(logs.matches("converted App shop").count(), 1, "{logs}");
     daemon.stop();
+    assert_eq!(lease_end(&bucket), 0, "{}", daemon.logs());
 
     let (objects, stored) = (retired(&bucket), bucket.versions(RECORD_DIR));
     let mut daemon = harness.daemon_with(&bucket, next());
@@ -183,37 +158,37 @@ fn a_deleted_apps_record_has_no_layout_and_the_next_app_of_its_name_gets_one() {
     let bucket = harness.bucket();
     let daemon = harness.daemon_with(&bucket, next());
     daemon.create_app("shop");
-    assert_eq!(record(&bucket)["layout"], json!({ "number": 2 }));
+    assert_eq!(record(&bucket, "shop")["layout"], json!({ "number": 2 }));
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{response}");
-    let deleted = record(&bucket);
+    let deleted = record(&bucket, "shop");
     assert_eq!(deleted["deleted"], true, "{deleted}");
     assert!(deleted.get("layout").is_none(), "{deleted}");
     daemon.create_app("shop");
-    assert_eq!(record(&bucket)["layout"], json!({ "number": 2 }));
+    assert_eq!(record(&bucket, "shop")["layout"], json!({ "number": 2 }));
 }
 
 #[test]
 fn a_stop_during_a_conversion_is_prompt_and_the_next_start_finishes_it() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    counted(&harness, &bucket, &["shop", "blog"]);
+    counted(&harness, &bucket, Workerd::Pinned, &["shop", "blog"]);
     let mut own = bucket.keys("shop/v1/do").into_iter();
     let own = (own.find(|key| key.ends_with("/own.json"))).expect("an own.json");
 
     let proxy = harness.proxy();
     proxy.hold_matching(&own.replace("own.json", "leader.json"));
-    let mut daemon = harness.daemon_with(&bucket, through(&proxy));
+    let mut daemon = harness.daemon_with(&bucket, brief(&proxy));
     // Neither the API nor another App waits for shop.
     assert_eq!(
         http_get(&serving(&daemon, "blog"), "/?name=a"),
-        (200, "2".into())
+        (200, "3".into())
     );
     wait_until("the conversion's first write", TIMEOUT, || {
         proxy.holding().then_some(())
     });
     assert_eq!(
-        record(&bucket)["layout"],
+        record(&bucket, "shop")["layout"],
         json!({ "number": 1, "convertingTo": 2 })
     );
     let view = app(&daemon, "shop");
@@ -236,27 +211,85 @@ fn a_stop_during_a_conversion_is_prompt_and_the_next_start_finishes_it() {
         "{took:?}\n{}",
         daemon.logs()
     );
+    // The write may still land, so nothing may take over the App yet.
+    let logs = daemon.logs();
+    assert!(logs.contains("Bucket lease is not released"), "{logs}");
+    assert!(lease_end(&bucket) > now_ms(), "{logs}");
+    let run = harness.way_back(&bucket, &brief(&proxy), &["--app", "shop"]);
+    let (code, output) = run.wait(TIMEOUT);
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains("leased by another organismd"), "{output}");
+    outlast_lease(&bucket);
 
-    let mut daemon = harness.daemon_with(&bucket, next());
+    let config = DaemonConfig {
+        endpoint: None,
+        ..brief(&proxy)
+    };
+    let mut daemon = harness.daemon_with(&bucket, config);
     let address = serving(&daemon, "shop");
-    assert_eq!(http_get(&address, "/?name=a"), (200, "2".into()));
+    assert_eq!(http_get(&address, "/?name=a"), (200, "3".into()));
     // The stopped organismd's write arrives after all.
     proxy.forward_held();
     wait_until("the late write's answer", TIMEOUT, || {
         (proxy.forwarded_answers() > 0).then_some(())
     });
-    assert_eq!(http_get(&address, "/?name=a"), (200, "3".into()));
+    assert_eq!(http_get(&address, "/?name=a"), (200, "4".into()));
     daemon.stop();
     let daemon = harness.daemon_with(&bucket, next());
     let address = serving(&daemon, "shop");
-    assert_eq!(http_get(&address, "/?name=a"), (200, "4".into()));
+    assert_eq!(http_get(&address, "/?name=a"), (200, "5".into()));
+}
+
+#[test]
+fn a_stop_with_an_old_alarm_entry_still_being_deleted_lets_the_lease_run_out() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", worker());
+    let address = serving(&daemon, "shop");
+    assert_eq!(http_get(&address, "/arm?ms=600000"), (200, "armed".into()));
+    daemon.stop();
+    assert!(!bucket.keys("shop/v1/alarms").is_empty());
+
+    let proxy = harness.proxy();
+    proxy.hold_matching(&format!("POST /{}?delete", bucket.name));
+    let mut daemon = harness.daemon_with(&bucket, brief(&proxy));
+    serving(&daemon, "shop");
+    wait_until("the delete", TIMEOUT, || proxy.holding().then_some(()));
+    assert_eq!(record(&bucket, "shop")["layout"], json!({ "number": 2 }));
+    daemon.stop();
+    let logs = daemon.logs();
+    assert!(logs.contains("Bucket lease is not released"), "{logs}");
+    assert!(lease_end(&bucket) > now_ms(), "{logs}");
+    assert!(!bucket.keys("shop/v1/alarms").is_empty());
+    // It lands after all.
+    proxy.forward_held();
+    wait_until("the late delete", TIMEOUT, || {
+        bucket.keys("shop/v1/alarms").is_empty().then_some(())
+    });
+}
+
+#[test]
+fn an_app_refused_before_any_write_does_not_keep_the_lease() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    counted(&harness, &bucket, Workerd::Pinned, &["shop"]);
+    bucket.put(&own_json(&bucket, "shop"), "not a leader record");
+    let mut daemon = harness.daemon_with(&bucket, next());
+    let reason = refused(&daemon, "shop");
+    assert!(reason.contains("own.json"), "{reason}");
+    daemon.stop();
+    let logs = daemon.logs();
+    assert_eq!(lease_end(&bucket), 0, "{logs}");
+    assert!(!logs.contains("lease is not released"), "{logs}");
 }
 
 #[test]
 fn a_record_write_without_an_answer_is_settled_before_the_conversion_goes_on() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    counted(&harness, &bucket, &["shop"]);
+    counted(&harness, &bucket, Workerd::Pinned, &["shop"]);
     let before = bucket.versions("shop");
 
     let proxy = harness.proxy();
@@ -266,7 +299,7 @@ fn a_record_write_without_an_answer_is_settled_before_the_conversion_goes_on() {
     wait_until("the marker's answer", TIMEOUT, || {
         proxy.holding_response().then_some(())
     });
-    assert_eq!(record(&bucket)["layout"]["convertingTo"], 2);
+    assert_eq!(record(&bucket, "shop")["layout"]["convertingTo"], 2);
     // Nor can organismd undo it, so nothing may change in the Prefix.
     proxy.refuse_matching(Some(RECORD));
     proxy.drop_held_response();
@@ -292,8 +325,8 @@ fn a_record_write_without_an_answer_is_settled_before_the_conversion_goes_on() {
     assert!(view["instances"].as_array().unwrap().is_empty(), "{view}");
     proxy.drop_held_response();
     let address = serving(&daemon, "shop");
-    assert_eq!(record(&bucket)["layout"], json!({ "number": 2 }));
-    assert_eq!(http_get(&address, "/?name=a"), (200, "2".into()));
+    assert_eq!(record(&bucket, "shop")["layout"], json!({ "number": 2 }));
+    assert_eq!(http_get(&address, "/?name=a"), (200, "3".into()));
 }
 
 /// A delete cut short before the newer workerd needs no conversion: it is
@@ -307,7 +340,12 @@ fn an_unfinished_delete_in_a_known_layout_is_finished_without_a_conversion() {
         ("blog", Some(json!({ "number": 1, "convertingTo": 2 }))),
         ("news", Some(json!({ "number": 2, "convertingTo": 1 }))),
     ];
-    counted(&harness, &bucket, &["shop", "blog", "news"]);
+    counted(
+        &harness,
+        &bucket,
+        Workerd::Pinned,
+        &["shop", "blog", "news"],
+    );
     let stored = |name: &str| -> Value {
         let key = format!("{RECORD_DIR}/{name}.json");
         serde_json::from_str(&bucket.get(&key).expect("the App's record")).unwrap()
@@ -347,5 +385,5 @@ fn an_unfinished_delete_in_a_known_layout_is_finished_without_a_conversion() {
     assert!(!logs.contains("convert"), "{logs}");
 
     daemon.create_app("shop");
-    assert_eq!(record(&bucket)["layout"], json!({ "number": 2 }));
+    assert_eq!(record(&bucket, "shop")["layout"], json!({ "number": 2 }));
 }

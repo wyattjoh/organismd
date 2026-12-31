@@ -111,24 +111,19 @@ pub fn sound_rows(database: &[u8]) -> anyhow::Result<Vec<Row>> {
     if database.is_empty() {
         return Ok(Vec::new());
     }
-    {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("alarms.sqlite");
-        std::fs::write(&path, database)?;
-        let connection = open(&path, TIME_LIMIT)?;
-        let found: String =
-            connection.query_row("PRAGMA integrity_check(1)", (), |row| row.get(0))?;
-        anyhow::ensure!(found == "ok", "its database is damaged: {found}");
-        let tables: i64 = connection.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'cluster_alarms'",
-            (),
-            |row| row.get(0),
-        )?;
-        if tables == 0 {
-            return Ok(Vec::new());
-        }
+    let (_dir, connection) = open_copy(database)?;
+    let found: String = connection.query_row("PRAGMA integrity_check(1)", (), |row| row.get(0))?;
+    // What it found can quote the schema, which the App can write.
+    anyhow::ensure!(found == "ok", "its database is damaged");
+    let tables: i64 = connection.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'cluster_alarms'",
+        (),
+        |row| row.get(0),
+    )?;
+    if tables == 0 {
+        return Ok(Vec::new());
     }
-    rows(database)
+    read_rows(&connection, log::LIMIT)
 }
 
 /// The longest that SQLite may be at work on an index: one of 1 GiB takes far
@@ -143,6 +138,16 @@ pub fn open(path: &Path, limit: Duration) -> rusqlite::Result<Connection> {
     connection.progress_handler(100_000, Some(move || Instant::now() > deadline));
     connection.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1 << 20);
     Ok(connection)
+}
+
+/// [`open`]s `database` as a file in a directory of its own, which has to
+/// outlive the connection.
+fn open_copy(database: &[u8]) -> anyhow::Result<(tempfile::TempDir, Connection)> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("alarms.sqlite");
+    std::fs::write(&path, database)?;
+    let connection = open(&path, TIME_LIMIT)?;
+    Ok((dir, connection))
 }
 
 /// Whether [`sound_rows`] failed for want of disk or memory here, which says
@@ -166,10 +171,11 @@ pub fn rows(database: &[u8]) -> anyhow::Result<Vec<Row>> {
 /// [`rows`], refusing them once they take more than `limit` bytes: a computed
 /// column can be far larger than the database.
 pub fn rows_within(database: &[u8], limit: u64) -> anyhow::Result<Vec<Row>> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("alarms.sqlite");
-    std::fs::write(&path, database)?;
-    let connection = open(&path, TIME_LIMIT)?;
+    let (_dir, connection) = open_copy(database)?;
+    read_rows(&connection, limit)
+}
+
+fn read_rows(connection: &Connection, limit: u64) -> anyhow::Result<Vec<Row>> {
     let mut select =
         connection.prepare("SELECT namespace, actor, due_ms, name, epoch FROM cluster_alarms")?;
     let rows = select.query_map((), |row| {

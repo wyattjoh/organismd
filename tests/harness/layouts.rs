@@ -647,6 +647,15 @@ pub fn cut_conversion(
     None
 }
 
+/// The key of the Bucket lease.
+pub const LEASE: &str = "_organism/lease.json";
+
+/// When the Bucket lease runs out, in Unix milliseconds; 0 once it is released.
+pub fn lease_end(bucket: &TestBucket) -> u64 {
+    let lease: Value = serde_json::from_str(&bucket.get(LEASE).expect("the lease")).unwrap();
+    lease["expiresAt"].as_u64().unwrap()
+}
+
 /// Waits until a killed holder's lease of [`LEASE_TTL`] is free: organismd
 /// waits a sixth of its own TTL past its expiry.
 pub fn wait_lease_out() {
