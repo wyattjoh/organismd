@@ -279,18 +279,24 @@ async fn an_index_larger_than_the_limit_is_refused_before_any_is_read() {
     assert!(matches!(error, Err(Error::Refused(_))), "{error:?}");
 }
 
-/// A column can be computed, and so far larger than what is stored of it.
+/// The file of a database made by `statements`.
+fn made_by(statements: &str) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("made.sqlite");
+    let made = rusqlite::Connection::open(&path).unwrap();
+    made.execute_batch(statements).unwrap();
+    drop(made);
+    std::fs::read(path).unwrap()
+}
+
 #[test]
 fn an_index_with_rows_larger_than_the_limit_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("large.sqlite");
-    let large = rusqlite::Connection::open(&path).unwrap();
-    let create = "CREATE TABLE cluster_alarms (namespace, actor, due_ms, epoch,
-        name BLOB GENERATED ALWAYS AS (zeroblob(100000)));
-        INSERT INTO cluster_alarms VALUES ('ns', 'a', 1, 1), ('ns', 'b', 1, 1);";
-    large.execute_batch(create).unwrap();
-    drop(large);
-    let large = std::fs::read(path).unwrap();
+    let name = vec![0; 100_000];
+    let large = [
+        row("ns", "a", 1, Some(&name)),
+        row("ns", "b", 1, Some(&name)),
+    ];
+    let large = alarms::database(&large).unwrap();
     assert_eq!(alarms::rows_within(&large, 201_000).unwrap().len(), 2);
     let error = alarms::rows_within(&large, 150_000).unwrap_err();
     assert!(error.to_string().contains("over the limit"), "{error}");
@@ -309,21 +315,83 @@ fn an_index_that_keeps_sqlite_busy_is_given_up() {
     assert!(!alarms::is_local(&error));
 }
 
-/// Refused by SQLite, before the value is made.
+/// One step of SQLite can take minutes on what a schema computes, and it looks
+/// at its deadline only between two. So no other schema than workerd's gets
+/// to run.
 #[test]
-fn an_index_with_a_huge_computed_value_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("huge.sqlite");
-    let huge = rusqlite::Connection::open(&path).unwrap();
-    let create = "CREATE TABLE cluster_alarms (namespace, actor, due_ms, epoch,
-        name BLOB GENERATED ALWAYS AS (zeroblob(2000000)));
-        INSERT INTO cluster_alarms VALUES ('ns', 'a', 1, 1);";
-    huge.execute_batch(create).unwrap();
-    drop(huge);
-    let huge = std::fs::read(path).unwrap();
-    let error = alarms::rows_within(&huge, log::LIMIT).unwrap_err();
-    assert!(error.to_string().contains("too big"), "{error}");
-    assert!(!alarms::is_local(&error));
+fn an_index_with_a_schema_of_its_own_is_refused_at_once() {
+    let slow = "instr(printf('%.*c', 1000000, 'a'), printf('%.*c', 500000, 'a') || 'b')";
+    let table = |name: &str, more: &str| {
+        format!(
+            "PRAGMA ignore_check_constraints = ON;
+            CREATE TABLE cluster_alarms (namespace TEXT NOT NULL, actor TEXT NOT NULL,
+                due_ms INTEGER NOT NULL, name BLOB {name}, epoch INTEGER NOT NULL {more});
+            INSERT INTO cluster_alarms (namespace, actor, due_ms, epoch)
+                VALUES ('ns', 'a', 1, 1);"
+        )
+    };
+    let own = alarms::SCHEMA.concat();
+    let many: String = (0..500)
+        .map(|n| format!("CREATE TABLE t{n} (id);"))
+        .collect();
+    let long = format!("CREATE TABLE other (id DEFAULT '{}');", "x".repeat(100_000));
+    for (what, statements) in [
+        ("a computed column", table(&format!("AS ({slow})"), "")),
+        ("a CHECK", table("", &format!(", CHECK ({slow} = 0)"))),
+        ("a huge computed value", table("AS (zeroblob(2000000))", "")),
+        (
+            "a view",
+            format!("CREATE VIEW cluster_alarms AS SELECT {slow} AS namespace;"),
+        ),
+        ("one more table", format!("{own} CREATE TABLE other (id);")),
+        (
+            "a trigger",
+            "CREATE TABLE cluster_alarms (id);
+            CREATE TRIGGER other AFTER INSERT ON cluster_alarms BEGIN SELECT 1; END;"
+                .into(),
+        ),
+        (
+            "an index of another kind",
+            format!(
+                "{} CREATE INDEX cluster_alarms_due ON cluster_alarms (due_ms + 1);",
+                alarms::SCHEMA[0]
+            ),
+        ),
+        ("a long statement", long),
+        ("many tables", many),
+    ] {
+        let database = made_by(&statements);
+        for read in [alarms::sound_rows, alarms::rows] {
+            let started = std::time::Instant::now();
+            let error = read(&database).expect_err(what);
+            let took = started.elapsed();
+            assert!(took < std::time::Duration::from_secs(2), "{what}: {took:?}");
+            assert_eq!(error.to_string(), "its schema is not workerd's", "{what}");
+            assert!(!alarms::is_local(&error), "{what}");
+        }
+    }
+}
+
+#[test]
+fn an_index_does_not_choose_how_much_memory_sqlite_keeps() {
+    let mut database = alarms::database(&[row("ns", "a", 1, None)]).unwrap();
+    // The header's default cache size, in pages.
+    database[48..52].copy_from_slice(&i32::MAX.to_be_bytes());
+    let (_dir, connection) = alarms::open_copy(&database).unwrap();
+    let cache = connection.query_row("PRAGMA cache_size", (), |row| row.get(0));
+    assert_eq!(cache, Ok(-65_536));
+}
+
+/// workerd creates the table and its indexes one after the other.
+#[test]
+fn an_index_whose_schema_was_cut_short_is_read() {
+    for made in 0..=alarms::SCHEMA.len() {
+        let database = made_by(&format!(
+            "CREATE TABLE gone (id); DROP TABLE gone; {}",
+            alarms::SCHEMA[..made].concat()
+        ));
+        assert_eq!(alarms::sound_rows(&database).unwrap(), [], "{made}");
+    }
 }
 
 #[test]
@@ -798,26 +866,26 @@ async fn a_damaged_index_is_refused_without_a_word_from_its_database() {
         session: 3,
         frame: 3,
     };
-    for (sql, reason) in [
+    let other = "its schema is not workerd's";
+    let mut torn = made_by(&format!(
+        "{} INSERT INTO cluster_alarms VALUES ('private', 'a', 1, NULL, 1, 0, NULL);",
+        alarms::SCHEMA.concat()
+    ));
+    // The table's one page.
+    torn[4096..4200].fill(0xee);
+    for (database, reason) in [
+        (made_by("CREATE TABLE private (a CHECK (a > 0));"), other),
         (
-            "CREATE TABLE private (a CHECK (a > 0));
-            PRAGMA ignore_check_constraints = ON;
-            INSERT INTO private VALUES (-1);",
-            "its database is damaged",
+            made_by(
+                "CREATE TABLE private (a);
+                PRAGMA writable_schema = ON;
+                UPDATE sqlite_schema SET sql = 'CREATE TABLE private (';",
+            ),
+            other,
         ),
-        (
-            "CREATE TABLE private (a);
-            PRAGMA writable_schema = ON;
-            UPDATE sqlite_schema SET sql = 'CREATE TABLE private (';",
-            "SQLite can't read its database",
-        ),
+        (torn, "its database is damaged"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("private.sqlite");
-        let private = rusqlite::Connection::open(&path).unwrap();
-        private.execute_batch(sql).unwrap();
-        drop(private);
-        let snapshot = log::snapshot(file, &std::fs::read(path).unwrap()).unwrap();
+        let snapshot = log::snapshot(file, &database).unwrap();
         let store = Arc::new(whole.fork());
         put(&store, "shop/v1/system/alarms/snapshot/zc/zc", snapshot).await;
         let error = back(&store, Run::First).await.unwrap_err();
@@ -893,21 +961,13 @@ async fn an_index_that_cannot_be_read_whole_is_refused() {
 
 #[tokio::test]
 async fn an_index_with_nothing_committed_is_empty() {
-    // Nobody finished opening one, a session without a log, and a database
-    // without the table.
+    // Nobody finished opening one, and a session without a log.
     for leader in [record(1, 0), record(4, 4)] {
         let store = newer().await;
         put(&store, LEADER, leader).await;
         let report = back(&store, Run::First).await.unwrap();
         assert_eq!((report.alarms, report.rows_left_out), (0, 0));
     }
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("other.sqlite");
-    let other = rusqlite::Connection::open(&path).unwrap();
-    other.execute_batch("CREATE TABLE other (id)").unwrap();
-    drop(other);
-    let other = std::fs::read(path).unwrap();
-    assert_eq!(alarms::sound_rows(&other).unwrap(), []);
 }
 
 /// A cut run's delete may land late, so an entry that is kept must never be
