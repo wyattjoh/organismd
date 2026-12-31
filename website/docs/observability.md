@@ -105,7 +105,7 @@ There is no unauthenticated health endpoint and no Prometheus endpoint.
 Only these numbers are stored, never a URL, header, body, error message or address. They are kept in memory, so restarting organismd clears them, and deleting an app removes its own. They are exact only while the app keeps up: a saturated app drops records before they are counted.
 
 <!-- agents -->
-Admin and observer tokens read any App; a deploy token only one its Scope reaches (403). `range` is `24h`, the default; any other value or parameter is 400, and an unknown App or `worker` 404.
+Admin and observer tokens read any App; a deploy token only one its Scope reaches (403). `range` is `24h`, the default; any other value or parameter is 400, and an unknown App or `worker` 404. Two reads are answered at once, one for each API token (the Unix socket's callers count as one); a read waits up to 10 s for its turn and is then refused with 503 and `Retry-After`. A reply has 30 s to be read, after which it is cut short of its `Content-Length`.
 
 The reply is `{"app", "range", "stepSeconds": 60, "start", "end", "recording": true, "histogram": {"scale": 3, "unit": "us"}, "dropped": {"batches", "exporter"}, "series": [{"worker", "version", "points": [...]}], "instances": []}`. A point is `{"t", "count", "errors", "triggers", "statuses", "duration": {"zero", "buckets": [[i, count]]}}`; times are Unix milliseconds. A missing minute means nothing was counted, and zero entries of `triggers` and `statuses` are left out. Triggers are `http`, `service`, `queue`, `cron`, `other`; statuses `1xx` to `5xx` and `none`. An error is an outcome other than `ok`, or a 5xx. Bucket `i` holds durations in (2^(i/8), 2^((i+1)/8)] microseconds, and `zero` those of 0, so histograms merge by adding.
 

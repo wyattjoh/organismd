@@ -28,6 +28,21 @@ const SEND: Duration = Duration::from_secs(30);
 /// connection never keeps the whole of it alive.
 const PIECE_BYTES: usize = 32 * 1024;
 
+/// Who a request's reads are counted against, set where it is authenticated:
+/// its bearer token's hash, or nothing for the Unix socket, whose callers are
+/// one. Never a header the listener didn't check.
+#[derive(Clone, Default)]
+pub struct Caller(pub String);
+
+/// Ends a body's deadline task with it.
+struct Timer(tokio::task::AbortHandle);
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The places reads are answered in. Clones share them.
 #[derive(Clone)]
 pub struct Reads {
@@ -64,7 +79,7 @@ impl Reads {
     }
 
     /// A place for `caller`, or `None` if none came free in time.
-    pub async fn place(&self, caller: String) -> Option<Place> {
+    pub async fn place(&self, Caller(caller): Caller) -> Option<Place> {
         let own = {
             let mut callers = self.callers.lock().unwrap();
             callers.retain(|_, own| own.strong_count() > 0);
@@ -96,24 +111,27 @@ impl Reads {
         // A task of its own: a connection whose caller reads nothing doesn't
         // poll the body.
         let (held, deadline) = (Arc::downgrade(&unsent), self.send);
-        tokio::spawn(async move {
+        // Ended with the body, so none waits out a deadline it can't use.
+        let task = tokio::spawn(async move {
             tokio::time::sleep(deadline).await;
             if let Some(unsent) = held.upgrade() {
                 unsent.lock().unwrap().take();
             }
         });
-        let pieces = futures::stream::unfold((unsent, 0), |(unsent, sent)| async move {
-            let piece = match &*unsent.lock().unwrap() {
-                Some((body, _)) if sent == body.len() => return None,
-                Some((body, _)) => {
-                    let end = body.len().min(sent + PIECE_BYTES);
-                    Ok(Bytes::copy_from_slice(&body[sent..end]))
-                }
-                None => Err(io::Error::from(io::ErrorKind::TimedOut)),
-            };
-            let sent = sent + piece.as_ref().map_or(0, Bytes::len);
-            Some((piece, (unsent, sent)))
-        });
+        let timer = Timer(task.abort_handle());
+        let pieces =
+            futures::stream::unfold((unsent, 0, timer), |(unsent, sent, timer)| async move {
+                let piece = match &*unsent.lock().unwrap() {
+                    Some((body, _)) if sent == body.len() => return None,
+                    Some((body, _)) => {
+                        let end = body.len().min(sent + PIECE_BYTES);
+                        Ok(Bytes::copy_from_slice(&body[sent..end]))
+                    }
+                    None => Err(io::Error::from(io::ErrorKind::TimedOut)),
+                };
+                let sent = sent + piece.as_ref().map_or(0, Bytes::len);
+                Some((piece, (unsent, sent, timer)))
+            });
         let headers = [
             (header::CONTENT_TYPE, "application/json".to_string()),
             (header::CONTENT_LENGTH, length.to_string()),
@@ -126,10 +144,10 @@ impl Reads {
 mod tests {
     use std::time::Instant;
 
-    use axum::Router;
     use axum::extract::{Path, State};
     use axum::http::StatusCode;
     use axum::routing::get;
+    use axum::{Extension, Router};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -140,7 +158,7 @@ mod tests {
     const BODY_BYTES: usize = 32 * 1024 * 1024;
 
     async fn answer(State(reads): State<Reads>, Path(caller): Path<String>) -> Response {
-        match reads.place(caller).await {
+        match reads.place(Caller(caller)).await {
             Some(place) => reads.send(vec![b' '; BODY_BYTES], place),
             None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
@@ -150,6 +168,10 @@ mod tests {
         let router = Router::new()
             .route("/{caller}", get(answer))
             .with_state(Reads::new(wait, send));
+        listen(router).await
+    }
+
+    async fn listen(router: Router) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(axum::serve(listener, router).into_future());
@@ -174,6 +196,23 @@ mod tests {
         let _ = stream.read_to_end(&mut rest).await;
         let head = rest.windows(4).position(|end| end == b"\r\n\r\n").unwrap();
         rest.len() - head - 4
+    }
+
+    #[tokio::test]
+    async fn the_socket_takes_no_callers_word_for_who_it_is() {
+        let router = Router::new().route(
+            "/",
+            get(|Extension(Caller(caller)): Extension<Caller>| async { caller }),
+        );
+        let address = listen(super::super::local(router)).await;
+        for token in ["one", "two"] {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let request = format!(
+                "GET / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            assert_eq!(rest(stream).await, 0, "{token}");
+        }
     }
 
     #[tokio::test]
