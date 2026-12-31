@@ -1486,40 +1486,43 @@ impl Supervisor {
     /// `addresses` addresses, whose public port is `public`: those
     /// `recorded`, in order, each replaced alone by the next free block when
     /// it can't be used, and further ones as needed. None is a block the App
-    /// already holds for something else. While a Roll runs (`rolling`) a
-    /// recorded block is never replaced, since the old Instance is in it, and
-    /// is refused while Serve still leads to the slot: the slot's ports may
-    /// now belong to other Workers of the App.
+    /// already holds for something else. A recorded block can't be used
+    /// either while Serve still leads a port of the slot to another Worker
+    /// than the one of `addresses` that would listen there; an Instance
+    /// starting again as itself keeps its ports, since Serve leads them to the
+    /// same Workers. While a Roll runs (`rolling`) a recorded block is never
+    /// replaced, since the old Instance is in it, but the start is refused.
     fn address_blocks(
         &self,
         apps: &BTreeMap<String, Entry>,
         app: &str,
         generation: u64,
         public: u16,
-        addresses: usize,
+        addresses: &[&str],
         (recorded, rolling): (&[u16], bool),
     ) -> anyhow::Result<Vec<u16>> {
         let others = self.allocated_blocks(apps, app);
         let port_block = self.port_range.block_of(public);
         let mut held = self.own_blocks(apps, app);
         held.extend(port_block);
-        let proxied = self.proxied();
         let mut blocks: Vec<u16> = Vec::new();
-        for index in 0..addresses.div_ceil(ADDRESSES_PER_BLOCK) {
+        for (index, scripts) in addresses.chunks(ADDRESSES_PER_BLOCK).enumerate() {
             let recorded = recorded.get(index).copied();
             let block = recorded.and_then(|port| self.port_range.block_of(port));
-            let kept = block.filter(|block| {
+            let mut kept = block.filter(|block| {
                 self.usable(*block, &others)
                     // A `portRange` with another `first` moves the blocks.
                     && Some(*block) != port_block
                     && !blocks.contains(block)
                     && free_slot(slot(*block, generation)).is_some()
             });
-            if let Some(block) = kept.filter(|_| rolling) {
-                let slot = slot(block, generation);
-                if (slot..slot + ADDRESSES_PER_BLOCK as u16).any(|port| proxied.contains(&port)) {
-                    return Err(SlotTaken::Proxied(slot).into());
+            if let Some(block) = kept
+                && self.leads_another(scripts, block, generation)
+            {
+                if rolling {
+                    return Err(SlotTaken::Proxied(slot(block, generation)).into());
                 }
+                kept = None;
             }
             let block = match (kept, recorded) {
                 (Some(block), _) => block,
@@ -1605,6 +1608,34 @@ impl Supervisor {
     /// Every port Serve proxies to, or may.
     fn proxied(&self) -> BTreeSet<u16> {
         (self.tailscale.as_ref()).map_or_else(BTreeSet::new, |tailscale| tailscale.proxied())
+    }
+
+    /// Whether Serve leads, or may lead, another service than its own to the
+    /// port one of `scripts` would have in address block `block`. A port that
+    /// none would listen on reaches no Worker, so it doesn't count.
+    fn leads_another(&self, scripts: &[&str], block: u16, generation: u64) -> bool {
+        (self.tailscale.as_ref()).is_some_and(|tailscale| {
+            (scripts.iter())
+                .zip(address_ports(&[block], generation))
+                .any(|(script, port)| tailscale.leads_another(script, port))
+        })
+    }
+
+    /// The refusal of App `app`'s blocks for `addresses` because of `error`,
+    /// naming what keeps Serve where it is when that is the reason.
+    async fn addresses_refused(
+        &self,
+        app: &str,
+        addresses: &[&str],
+        error: anyhow::Error,
+    ) -> Error {
+        let proxied = matches!(error.downcast_ref(), Some(SlotTaken::Proxied(_)));
+        match (start_failed(app, error), &self.tailscale) {
+            (Error::Conflict(refused), Some(tailscale)) if proxied => {
+                Error::Conflict(format!("{refused}: {}", tailscale.cause(addresses).await))
+            }
+            (refused, _) => refused,
+        }
     }
 
     /// The Port block and address blocks App `app` itself holds.
@@ -2061,7 +2092,7 @@ enum SlotTaken {
     /// The slot of one of its address blocks.
     Address(u16),
     /// The slot of one of its address blocks, by Serve: nothing listens there,
-    /// but a service still leads to it.
+    /// but another Worker's service still leads to it.
     Proxied(u16),
 }
 
@@ -2080,7 +2111,7 @@ impl std::fmt::Display for SlotTaken {
             ),
             Self::Proxied(port) => write!(
                 f,
-                "Tailscale Serve still leads to port {port} or {}, the Instance's slot of one of the App's address blocks; try again once it has moved on",
+                "Tailscale Serve still leads to port {port} or {}, the Instance's slot of one of the App's address blocks, for another Worker; try again once it has moved on. The tailnet is behind, not the App",
                 port.wrapping_add(1)
             ),
         }
@@ -2345,7 +2376,8 @@ mod port_tests {
         let blocks = |generation, addresses, recorded: &[u16], rolling| {
             let public = slot(second, generation);
             let recorded = (recorded, rolling);
-            supervisor.address_blocks(&apps, "shop", generation, public, addresses, recorded)
+            let scripts = &["a", "b", "c", "d", "e"][..addresses];
+            supervisor.address_blocks(&apps, "shop", generation, public, scripts, recorded)
         };
         assert_eq!(blocks(0, 0, &[], false).unwrap(), [0u16; 0]);
         assert_eq!(blocks(0, 1, &[], false).unwrap(), [third]);
@@ -2367,7 +2399,8 @@ mod port_tests {
         let _squatter = TcpListener::bind(loopback(second + 3)).unwrap();
         let blocks = |generation, rolling| {
             let public = slot(first, generation);
-            supervisor.address_blocks(&apps, "shop", generation, public, 2, (&[second], rolling))
+            let recorded: (&[u16], bool) = (&[second], rolling);
+            supervisor.address_blocks(&apps, "shop", generation, public, &["a", "b"], recorded)
         };
         assert_eq!(blocks(0, false).unwrap(), [second]);
         assert_eq!(blocks(1, false).unwrap(), [third]);
@@ -2412,7 +2445,7 @@ mod port_tests {
         let kept = public(kept);
         assert_eq!(kept, first + 3);
         let recorded: (&[u16], bool) = (&[first + 4], false);
-        let blocks = supervisor.address_blocks(&apps, "shop", 1, kept, 1, recorded);
+        let blocks = supervisor.address_blocks(&apps, "shop", 1, kept, &["a"], recorded);
         assert_eq!(blocks.unwrap(), [first + 5]);
     }
 

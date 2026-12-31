@@ -216,7 +216,7 @@ impl Supervisor {
             candidate.instance,
             InstancePorts {
                 public: candidate.port,
-                addresses: candidate.address_ports,
+                addresses: candidate.addresses,
             },
             candidate.ceiling_mb,
             candidate.version.clone(),
