@@ -3,7 +3,6 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as Client from "./client.ts";
 import { secretsDigest } from "./env.ts";
-import { readSource } from "./git.ts";
 import type { SettingsChange } from "./settings.ts";
 import { type AccessClause, type WorkerAccess, WORKER_ACCESS_VERSION } from "./worker-access.ts";
 
@@ -100,7 +99,8 @@ export const isCommitted = (
   );
 };
 
-const sources = new WeakMap<Client.Client, Promise<Client.CommitSource | undefined>>();
+/** Whether each client's organismd takes a source, asked once. */
+const takesSource = new WeakMap<Client.Client, Effect.Effect<boolean>>();
 
 /**
  * The source to name in a Commit through `client`, if there is one and its
@@ -110,19 +110,20 @@ const sourceFor = Effect.fnUntraced(function* (
   client: Client.Client,
   read: () => Promise<Client.CommitSource | undefined>,
 ) {
-  let pending = sources.get(client);
-  if (pending === undefined) {
-    pending = read().catch(() => undefined);
-    sources.set(client, pending);
+  let asked = takesSource.get(client);
+  if (asked === undefined) {
+    // A refused token dies rather than fails, and neither may stop the Commit.
+    asked = yield* Effect.cached(
+      client.status().pipe(
+        Effect.timeout("3 seconds"),
+        Effect.map((status) => status.workerdCommitSource === true),
+        Effect.catchCause(() => Effect.succeed(false)),
+      ),
+    );
+    takesSource.set(client, asked);
   }
-  const source = yield* Effect.promise(() => pending);
-  if (source === undefined) return undefined;
-  // A refused token dies rather than fails, and neither may stop the Commit.
-  const status = yield* client.status().pipe(
-    Effect.timeout("3 seconds"),
-    Effect.catchCause(() => Effect.succeed(undefined)),
-  );
-  return status?.workerdCommitSource === true ? source : undefined;
+  if (!(yield* asked)) return undefined;
+  return yield* Effect.promise(() => read().catch(() => undefined));
 });
 
 /**
@@ -140,8 +141,8 @@ const sourceFor = Effect.fnUntraced(function* (
  * @param previous - What the App last Committed; `undefined` for a new App.
  * @param onFailedFirstCommit - Runs when the App's first Commit fails, such
  *   as deleting the App just created for it.
- * @param commitSource - Reads the git commit to name with the Commit, at most
- *   once per client, and only for a Commit that is sent.
+ * @param commitSource - Names the git commit the Commit was built from, asked
+ *   right before a Commit that is sent, such as what `sourceSince` (`git.ts`) returns.
  * @returns What the App has Committed now.
  */
 export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
@@ -156,7 +157,7 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
   },
   previous: Committed | undefined,
   onFailedFirstCommit: Effect.Effect<void> = Effect.void,
-  commitSource: () => Promise<Client.CommitSource | undefined> = readSource,
+  commitSource: () => Promise<Client.CommitSource | undefined> = async () => undefined,
 ) {
   if (want.workers.some((worker) => "access" in worker && worker.access !== undefined)) {
     const status = yield* client.status();

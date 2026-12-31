@@ -39,13 +39,18 @@ export const repositoryOf = (remote: string): string | undefined => {
   if (!URL.canParse(address)) return undefined;
   const { protocol, hostname, port, pathname } = new URL(address);
   if (!["https:", "ssh:", "git:"].includes(protocol) || hostname === "") return undefined;
+  // A name without a dot is an alias from the user's SSH config, and GitHub's
+  // SSH endpoint on port 443 isn't where its web answers.
+  if (protocol === "ssh:" && !hostname.includes(".")) return undefined;
+  const web =
+    protocol === "ssh:" && hostname.toLowerCase() === "ssh.github.com" ? "github.com" : hostname;
   const path = pathname
     .replace(/\/+$/, "")
     .replace(/\.git$/, "")
     .replace(/\/+$/, "");
   if (path === "") return undefined;
   // Only an https remote's port is where the web answers.
-  const host = protocol === "https:" && port !== "" ? `${hostname}:${port}` : hostname;
+  const host = protocol === "https:" && port !== "" ? `${hostname}:${port}` : web;
   const url = `https://${host}${path}`;
   return URL.canParse(url) && url.length <= MAX_REPOSITORY_BYTES ? new URL(url).href : undefined;
 };
@@ -90,4 +95,19 @@ export const readSource = async (cwd = process.cwd()): Promise<CommitSource | un
   // Out of time, the remote found may not be the one the branch names.
   const repository = remote === undefined || deadline.aborted ? undefined : repositoryOf(remote);
   return repository === undefined ? { commit } : { commit, repository };
+};
+
+/**
+ * Reads the checkout now, before anything is built, and returns what names the
+ * source of each Commit: it reads again, and answers only when both reads found
+ * the same clean commit, since what was built may otherwise not be from it.
+ */
+export const sourceSince = (read: () => Promise<CommitSource | undefined> = readSource) => {
+  const first = read().catch(() => undefined);
+  return async (): Promise<CommitSource | undefined> => {
+    const before = await first;
+    if (before === undefined) return undefined;
+    const now = await read().catch(() => undefined);
+    return now?.commit === before.commit ? now : undefined;
+  };
 };

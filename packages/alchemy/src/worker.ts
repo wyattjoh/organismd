@@ -87,6 +87,7 @@ import {
   recordedWorkersOf,
   WORKER_STABLES,
 } from "./graph.ts";
+import { sourceSince } from "./git.ts";
 import { legacyPrimaryAlias } from "./legacy.ts";
 import { defaultScriptName } from "./name.ts";
 import { tagsRefusal } from "./settings.ts";
@@ -736,6 +737,8 @@ export const WorkerLive = () =>
   Provider.effect(
     Cloudflare.Worker,
     Effect.gen(function* () {
+      // Reads git now, before anything is built, without waiting for it.
+      const commitSource = sourceSince();
       const client = yield* Client.fromEnv().pipe(Effect.orDie);
       // Alchemy resolves the live provider during planning even when a Worker's
       // props are unresolved and it skips `read`. Reuse this status for URLs.
@@ -960,6 +963,7 @@ export const WorkerLive = () =>
                 component,
                 members,
                 [...arrived.values()].map((arrival) => arrival.root),
+                commitSource,
               );
             }),
         );

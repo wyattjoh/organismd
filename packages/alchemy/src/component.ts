@@ -767,6 +767,7 @@ const committedOfRoots = (roots: readonly (OwnApp | undefined)[]): Committed | u
  * @param members - Every member, in Commit order: the roots Committing with
  *   what they staged now, the others as Alchemy recorded them.
  * @param committing - The roots Committing now.
+ * @param commitSource - Names the git commit the Workers were built from.
  * @returns Each Committing root's new `organism` attribute, `url`, `urls`
  *   and `domain`, by FQN.
  */
@@ -775,6 +776,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   component: { primary: string | undefined; roots: readonly string[] },
   members: readonly Member[],
   committing: readonly Root[],
+  commitSource: () => Promise<Client.CommitSource | undefined>,
 ) {
   const memberOf = (fqn: string | undefined) => members.find((member) => member.fqn === fqn);
   const rootOf = (fqn: string | undefined) => committing.find((root) => root.fqn === fqn);
@@ -849,6 +851,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     // A first Commit that fails leaves no App behind, so a retry can create
     // it again under the same name.
     created ? client.deleteApp(app).pipe(Effect.ignore) : Effect.void,
+    commitSource,
   );
   const view = yield* settledView(client, app, (view) =>
     members.flatMap(

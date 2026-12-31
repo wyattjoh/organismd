@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { readSource, repositoryOf } from "../../src/git.ts";
+import { readSource, repositoryOf, sourceSince } from "../../src/git.ts";
 
 const root = mkdtempSync(path.join(tmpdir(), "organism-git-"));
 const isolated = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
@@ -113,6 +113,49 @@ describe("readSource", () => {
   });
 });
 
+describe("sourceSince", () => {
+  const change = (dir: string) => {
+    write(dir, "file", "two");
+    git(dir, "commit", "--quiet", "-am", "two");
+  };
+  /** A reader whose first read of `dir` is over before the test goes on. */
+  const since = async (dir: string) => {
+    const first = readSource(dir);
+    let reads = 0;
+    const read = sourceSince(() => (reads++ === 0 ? first : readSource(dir)));
+    await first;
+    return read;
+  };
+
+  test("names the commit both reads found", async () => {
+    const dir = repository();
+    const read = await since(dir);
+    expect(await read()).toEqual({ commit: head(dir) });
+  });
+
+  test("names nothing when the commit changed between them", async () => {
+    const dir = repository();
+    const read = await since(dir);
+    change(dir);
+    expect(await read()).toBeUndefined();
+  });
+
+  test("names nothing when the checkout is dirty at the second read", async () => {
+    const dir = repository();
+    const read = await since(dir);
+    write(dir, "file", "two");
+    expect(await read()).toBeUndefined();
+  });
+
+  test("names nothing when the checkout was dirty at the first", async () => {
+    const dir = repository();
+    write(dir, "file", "two");
+    const read = await since(dir);
+    git(dir, "checkout", "--quiet", "--", "file");
+    expect(await read()).toBeUndefined();
+  });
+});
+
 describe("repositoryOf", () => {
   test.each([
     ["git@example.test:owner/repo.git", "https://example.test/owner/repo"],
@@ -120,6 +163,9 @@ describe("repositoryOf", () => {
     ["git@example.test:/owner/repo.git/", "https://example.test/owner/repo"],
     ["ssh://git@example.test:2222/owner/repo.git", "https://example.test/owner/repo"],
     ["git://example.test/owner/repo.git", "https://example.test/owner/repo"],
+    ["git@ssh.github.com:owner/repo.git", "https://github.com/owner/repo"],
+    ["ssh://git@ssh.github.com:443/owner/repo.git", "https://github.com/owner/repo"],
+    ["https://forge/owner/repo.git", "https://forge/owner/repo"],
     ["https://example.test/owner/repo.git", "https://example.test/owner/repo"],
     ["https://example.test:8443/owner/repo", "https://example.test:8443/owner/repo"],
     ["https://user:secret@example.test/o/r.git?token=secret#x", "https://example.test/o/r"],
@@ -137,6 +183,9 @@ describe("repositoryOf", () => {
     "file:srv/repo",
     "https://example.test",
     "not a url",
+    "git@github-work:me/app.git",
+    "github-work:me/app.git",
+    "ssh://git@github-work/me/app.git",
     "",
   ])("%s names none", (remote) => {
     expect(repositoryOf(remote)).toBeUndefined();

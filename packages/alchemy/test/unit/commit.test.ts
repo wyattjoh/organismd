@@ -305,6 +305,13 @@ describe("commitWorkers and the git commit", () => {
       return commit(...args);
     };
     let reads = 0;
+    let asked = 0;
+    const answer = organism.client.status;
+    organism.client.status = () =>
+      Effect.suspend(() => {
+        asked += 1;
+        return answer();
+      });
     const submit = (previous: Committed | undefined, read = source, artifact = "a1") =>
       Effect.runPromiseExit(
         commitWorkers(
@@ -324,7 +331,7 @@ describe("commitWorkers and the git commit", () => {
           },
         ),
       );
-    return { sent, submit, reads: () => reads };
+    return { sent, submit, reads: () => reads, asked: () => asked };
   };
 
   test("names no commit to a daemon that doesn't advertise it", async () => {
@@ -333,12 +340,13 @@ describe("commitWorkers and the git commit", () => {
     expect(sent).toEqual([undefined]);
   });
 
-  test("names it to a daemon that does, reading it once", async () => {
-    const { sent, submit, reads } = recording({ id: "new", workerdCommitSource: true });
+  test("names it to a daemon that does, reading it for each Commit and asking once", async () => {
+    const { sent, submit, reads, asked } = recording({ id: "new", workerdCommitSource: true });
     const first = succeeded(await submit(undefined));
     succeeded(await submit(first, source, "a2"));
     expect(sent).toEqual([source, source]);
-    expect(reads()).toBe(1);
+    expect(reads()).toBe(2);
+    expect(asked()).toBe(1);
   });
 
   test("Commits nothing when only the git commit changed", async () => {
@@ -350,28 +358,35 @@ describe("commitWorkers and the git commit", () => {
     expect(reads()).toBe(1);
   });
 
-  test("Commits when the status can't be read", async () => {
+  test("Commits without a source, asking once, when the status can't be read", async () => {
     const organism = fakeOrganism();
+    let asked = 0;
     organism.client.status = () =>
-      Effect.fail(
-        new OrganismApiError({ method: "GET", path: "/status", status: 500, message: "x" }),
+      Effect.suspend(() => {
+        asked += 1;
+        return Effect.fail(
+          new OrganismApiError({ method: "GET", path: "/status", status: 500, message: "x" }),
+        );
+      });
+    for (const artifact of ["a1", "a2"]) {
+      const result = await Effect.runPromiseExit(
+        commitWorkers(
+          organism.client,
+          "shop",
+          {
+            workers: [worker(artifact, "api")],
+            secrets: {},
+            defaultScript: "api",
+            exposureChanged: false,
+          },
+          undefined,
+          Effect.void,
+          async () => source,
+        ),
       );
-    const result = await Effect.runPromiseExit(
-      commitWorkers(
-        organism.client,
-        "shop",
-        {
-          workers: [worker("a1", "api")],
-          secrets: {},
-          defaultScript: "api",
-          exposureChanged: false,
-        },
-        undefined,
-        Effect.void,
-        async () => source,
-      ),
-    );
-    succeeded(result);
-    expect(organism.commits).toHaveLength(1);
+      succeeded(result);
+    }
+    expect(organism.commits).toHaveLength(2);
+    expect(asked).toBe(1);
   });
 });
