@@ -427,7 +427,7 @@ const TopBar = <M>(
   const health = app && HEALTH[appHealth(app)];
   return h.header
     .class(
-      "gutter sticky top-0 z-20 flex h-14 shrink-0 items-center gap-3 border-b border-hair bg-canvas",
+      "sticky top-0 z-20 flex h-14 shrink-0 items-center gap-3 border-b border-hair bg-canvas px-4 sm:px-5",
     )
     .children(
       NavigationMenu(h, { apps: status.apps, page }),
@@ -448,11 +448,6 @@ const TopBar = <M>(
               section && Crumb(h, section, undefined),
             ),
         ),
-      // Narrow screens keep the room for the breadcrumb.
-      health &&
-        h.span
-          .class("hidden shrink-0 sm:flex")
-          .children(Tag(h, health.tone).children(health.label)),
       h.div.class("ml-auto flex shrink-0 items-center gap-3").children(
         // Wide screens say so in the sidebar.
         !feed.connected &&
@@ -466,6 +461,9 @@ const TopBar = <M>(
                   .class("text-[13px] text-muted")
                   .children("Organism ID ", h.span.class("text-ink").children(status.id)),
           ),
+        // Narrow screens keep the room for the breadcrumb.
+        health &&
+          h.span.class("hidden sm:flex").children(Tag(h, health.tone).children(health.label)),
       ),
     );
 };
@@ -534,7 +532,7 @@ export const Console = Html.component({
       Sidebar(h, { apps: status.apps, page, feed }),
       column.children(
         TopBar(h, { status, app, page, feed }),
-        h.main.class("gutter flex min-h-0 flex-1 flex-col gap-7 py-6").children(
+        h.main.class("flex min-h-0 flex-1 flex-col gap-5 p-4 sm:p-5").children(
           // The breadcrumb shows the page's name; the heading names it to
           // assistive technology.
           h.h1.class("sr-only").children(headingOf(page)),
