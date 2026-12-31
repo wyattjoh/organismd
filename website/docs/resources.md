@@ -63,7 +63,7 @@ There is no per-request CPU limit, and the `cpuMs` limit of a dynamically loaded
 2. It logs `workerd Instance <pid> failed its readiness probe for 30s; killing it`.
 3. It starts the app again after 1 second, or later if the app keeps hanging, as after running out of memory.
 
-An app that is starting, being deployed or running D1 migrations is not affected. An app that is only busy, with a long computation or D1 query, looks the same as one that hangs. If yours can block for that long, raise [`unreadyRestartSeconds`](/docs/configuration#resources), which applies to every app.
+An app that is starting, being deployed or running D1 migrations is not affected. An app that is only busy, with a long computation or D1 query, looks the same as one that hangs. If yours can block for that long, raise [`unreadyRestartSeconds`](/docs/configuration#resources), which applies to every app. Values above 60 have no further effect on a blocked app: workerd ends itself after about 60 seconds without progress.
 
 ## Request size
 

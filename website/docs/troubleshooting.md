@@ -120,7 +120,7 @@ Run `organismctl status` and read the daemon's log, `journalctl -u organism` on 
 
 **Cause:** the app stopped answering, usually because a worker is in an endless loop or a long computation. The daemon [restarts it](/docs/resources#cpu).
 
-**Fix:** correct the worker. If the work is legitimate, raise `unreadyRestartSeconds`.
+**Fix:** correct the worker. If the work is legitimate, raise `unreadyRestartSeconds`, up to 60: workerd ends a blocked app after about 60 seconds itself.
 
 ## Every app stopped
 

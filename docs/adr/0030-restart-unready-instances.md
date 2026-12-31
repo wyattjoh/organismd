@@ -26,7 +26,7 @@ The migrations wait because a request for the database fails (`Network connectio
 
 ## Considered Options
 
-- **Limit CPU time in workerd.** Not possible with the pinned release (1.20261117.1). Its `LimitEnforcer` interface has the hooks, but the server always installs `NullLimitEnforcer` and `NullIsolateLimitEnforcer` (`src/workerd/server/factory/worker-factory.c++`), whose `enterJs` does nothing, and its Config has no field for a limit. Worker Loader accepts `limits: { cpuMs, subRequests }` for a loaded Worker or an entrypoint, but nothing in the open-source server enforces them, so setting `cpuMs` does not stop a loop. Enforcing it means maintaining a fork of the runtime.
+- **Limit CPU time in workerd.** Not possible with the pinned release (1.20261201.1). Its `LimitEnforcer` interface has the hooks, but the server always installs `NullLimitEnforcer` and `NullIsolateLimitEnforcer` (`src/workerd/server/factory/worker-factory.c++`), whose `enterJs` does nothing, and its Config has no field for a limit. Worker Loader accepts `limits: { cpuMs, subRequests }` for a loaded Worker or an entrypoint, but nothing in the open-source server enforces them, so setting `cpuMs` does not stop a loop. Enforcing it means maintaining a fork of the runtime.
 - **`cpu.max` on the Instance's cgroup.** Rejected: it slows a hung thread but never frees it.
 - **Report only.** Rejected: one bad request takes the App down indefinitely.
 - **Go on refusing the deploy, with a clearer message.** Rejected: the data is safe, and the deploy is often the fix for the loop.
@@ -36,4 +36,5 @@ The migrations wait because a request for the database fails (`Network connectio
 - An App is down for at most about `unreadyRestartSeconds` plus the crash backoff per hang, and the requests in flight when it is killed fail. Its Durable Objects, KV and D1 become available to the replacement once the killed Instance's ownership lease expires, up to about 20 s later.
 - A request that hangs every time it runs restarts the App each time; the backoff grows while restarts come within a minute of each other.
 - An Instance that is merely busy for longer than `unreadyRestartSeconds` is killed too, a long synchronous computation or D1 query included; raise the setting for such Apps. It applies to the whole Organism.
+- Raising it helps only up to about 60 s. Since workerd 1.20261121.1 an Instance keeps its cluster lease on a thread of its own, and that thread ends the process once the event loop has made no progress for 60 s (`stall_ms` in `src/workerd/server/cluster/logic/lease.rs`), so that peers can take over its objects. That limit is fixed in workerd. With a higher setting organismd sees a crash instead of `unready` and restarts the Instance under the same backoff.
 - A deploy with D1 migrations onto a hung App takes about 35 s longer: 10 s for the drain that never comes, then the leases.
