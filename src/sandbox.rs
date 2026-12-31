@@ -102,6 +102,9 @@ const HOST_READ: &[&str] = &[
     "/proc/sys/vm/overcommit_memory",
     "/sys/fs/cgroup",
     "/sys/devices/system/cpu",
+    // tcmalloc's per-CPU caches look up the NUMA nodes, and abort workerd
+    // when the lookup is denied rather than the directory missing.
+    "/sys/devices/system/node",
     // jemalloc's transparent huge page setting.
     "/sys/kernel/mm/transparent_hugepage",
     "/dev/urandom",
@@ -627,6 +630,7 @@ mod tests {
             assert!(plan.contains(&Grant::new(path, READ)), "{path}");
         }
         assert!(plan.contains(&Grant::new("/proc/meminfo", READ)));
+        assert!(plan.contains(&Grant::new("/sys/devices/system/node", READ)));
         assert!(plan.contains(&Grant::new("/run/nscd/socket", ACCESS_FS_RESOLVE_UNIX)));
         assert!(plan.contains(&Grant::new(
             "/dev/null",
