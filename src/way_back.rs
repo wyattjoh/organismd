@@ -100,6 +100,8 @@ pub async fn run(command: Command) -> anyhow::Result<i32> {
     let given_up = way_back.stop.is_cancelled() || lease.check().is_err();
     // Until here, so that the lease never lapses while an App is under way.
     renewal.abort();
+    // It may still be recording the lease's version, which the release needs.
+    let _ = renewal.await;
     if let Err(error) = lease.check() {
         eprintln!("error: {error:#}");
     } else if ended.as_ref().is_ok_and(|ended| ended.unsettled) {
