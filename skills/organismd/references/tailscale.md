@@ -1,6 +1,6 @@
 # Tailscale Services
 
-Read this when the target Organism has Tailscale enabled (`GET /status` reports `"tailscale": {"enabled": true, …}`) or the user wants its Apps on a tailnet. The organismd checkout's `docs/networking.md` section "Join a tailnet" is authoritative; this is the operator checklist.
+Read this when the target Organism has Tailscale enabled (`GET /status` reports `"tailscale": {"enabled": true, …}`) or the user wants its Apps on a tailnet. The `operate-organism` skill's Tailscale reference is authoritative; this is the operator checklist.
 
 ## What a stack gets
 

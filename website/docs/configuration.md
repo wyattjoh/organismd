@@ -70,7 +70,9 @@ Without this section, an Organism that already has apps runs as `shared` and log
 | `rollTimeoutSeconds` | `120` | How long a new version may take to become ready. |
 | `unreadyRestartSeconds` | `30` | How long a serving app may fail every health check before it is [killed and restarted](/docs/resources#cpu). A blocked app is ended after about 60 seconds whatever the value. |
 | `d1.migrationTimeoutSeconds` | `120` | Time limit for [D1](/docs/d1) migrations in a deploy. |
+<!-- agents -->
 | `operator.maxBodyBytes` | `104857600` | Largest body for the D1, KV and R2 management commands. |
+<!-- /agents -->
 
 ## Sandbox
 
@@ -94,7 +96,9 @@ An empty section, `{}`, turns [Tailscale](/docs/tailscale) on with the defaults.
 | `tailscale.apiService` | unset | Publishes the API as a service of this name. Needs `api.listen`. |
 | `tailscale.apiServiceTags` | none | Tags for the API's service. Required with `apiService`. |
 | `tailscale.port` | `0`, a random one | UDP port for direct connections. |
+<!-- agents -->
 | `tailscale.apiUrl` | `"https://api.tailscale.com"` | For testing only. |
+<!-- /agents -->
 
 ## Public hostnames
 
@@ -118,6 +122,8 @@ Credentials come from the daemon's environment, never from the file. They are no
 | `ORGANISM_API_TOKEN` | Optional emergency administrator token for the TCP API. |
 | `ORGANISM_CONFIG` | Path of the config file. |
 
+<!-- agents -->
 ## Keys that were removed
 
 The daemon refuses to start if it finds a `containers` section, `secrets.listen` or `budget.placementWeight`. Delete them.
+<!-- /agents -->

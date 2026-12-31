@@ -32,13 +32,14 @@ Run organismd as a supervised service on the user's Linux server, backed by thei
 The published docs hold the exact commands, unit file, and config keys. Read [install](https://organismd.dev/docs/install.md) and [the secrets identity](https://organismd.dev/docs/secrets.md) before planning, and these when they apply:
 
 - [Configuration](https://organismd.dev/docs/configuration.md): any key beyond the install example.
-- [Operator guide](https://github.com/wyattjoh/organismd/blob/main/docs/operating.md#scope-storage-credentials): the permissions the admin identity needs for `prefix` or `bucketPerApp` on each store.
 - [Tailscale](https://organismd.dev/docs/tailscale.md): private HTTPS addresses for Workers and the API.
 - [Public hostnames](https://organismd.dev/docs/public-hostnames.md): serving Workers on the internet through a Cloudflare Tunnel.
 - [Troubleshooting](https://organismd.dev/docs/troubleshooting.md): the daemon refuses to start; its log names the setting.
 - [State and recovery](https://organismd.dev/docs/state-and-recovery.md): moving an Organism that already has Apps to this host.
 
 In an organismd checkout, the same pages are under `website/docs/`.
+
+Call the Skill tool with "operate-organism" for the detail behind them. Its storage credentials reference is required reading for this task: it gives the permissions the admin identity needs on each store. Its NixOS, Tailscale and public hostnames references apply when the plan includes them.
 
 ## Check the host
 

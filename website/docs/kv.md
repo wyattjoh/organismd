@@ -14,7 +14,7 @@ yield* Cloudflare.Worker("Api", {
 });
 ```
 
-`title` names the namespace. If you leave it out, Alchemy generates a name, which is harder to use in operator commands. A name can hold up to 255 ASCII letters, digits and the characters `_`, `-`, `.`, `:` and `$`.
+`title` names the namespace. If you leave it out, Alchemy generates a name, which is harder to use in operator commands.<!-- agents --> A name can hold up to 255 ASCII letters, digits and the characters `_`, `-`, `.`, `:` and `$`.<!-- /agents -->
 
 > Changing the name gives the app a new, empty namespace. The old data stays in the bucket under the old name.
 
@@ -36,9 +36,13 @@ KV has no transactions or conditional writes. For counters, locks and read-then-
 | Value | 25 MiB |
 | Metadata | 1,024 bytes |
 | Keys in one `list()` page | 1,000 |
+<!-- agents -->
 | Keys in one bulk `get()` | 100, with 25 MiB of values in total |
+<!-- /agents -->
 | Shortest expiration | 60 seconds |
+<!-- agents -->
 | `cacheTtl` | 30 seconds minimum, 60 by default |
+<!-- /agents -->
 
 One object handles all writes to a namespace, so the write rate also depends on the latency of your bucket. Split a namespace that becomes too busy.
 
@@ -54,13 +58,17 @@ organismctl kv shop delete cache user:42
 echo '{"keys":["a","b"],"type":"text"}' | organismctl kv shop bulk get cache
 ```
 
+<!-- agents -->
 A bulk put or delete takes up to 1,000 entries, and a bulk get up to 100 keys. Bulk writes are not transactions, so some keys can fail while others succeed. The [CLI](/docs/cli#kv) page has the other options and the bulk formats.
+<!-- /agents -->
 
+<!-- agents -->
 ## Copy data
 
 There is no export command. Page through `list` with `--cursor`, read values with `bulk get`, and write them with `bulk put`. Carry over metadata and expiration yourself. For binary values, use single `get` and `put` commands.
 
 Don't edit KV's files in the bucket. They are in workerd's internal format.
+<!-- /agents -->
 
 ## Differences from Cloudflare
 

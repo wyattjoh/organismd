@@ -16,7 +16,7 @@ organismctl token create --name <repo>-ci --stack <Stack> --stage prod  # a depl
 
 `organismctl` orchestrates [workerd](https://github.com/cloudflare/workerd) to run more than one application at once. Use the vocabulary in `CONTEXT.md` (App, Instance, Cluster, Prefix, Artifact, Commit, …) in code, docs, and discussion. Read the relevant decisions in `docs/adr/` before changing how Apps are isolated, deployed, or configured.
 
-Keep `README.md` to installation, the shortest getting-started guide and pointers; everything else belongs in `docs/`.
+Keep `README.md` to installation, the shortest getting-started guide and pointers; everything else belongs in `docs/`. Write `docs/` and `website/docs/` for people, briefly; put exact behavior, edge cases and internals in `skills/*/references/` or a website page's `<!-- agents -->` blocks (`docs/contributing.md`, "Agent skills").
 
 Detailed, file-scoped guidance lives in `.claude/rules/`: `tooling.md`, `integration-tests.md`, `access.md`, `daemon.md`, `alchemy.md`, `console.md`, `assets.md`, `state.md`, `secrets.md`, `tailscale.md`, `sandbox.md`, `public.md`, `storage.md`, and `workerd-version.md`. Load the rules matching the paths you touch.
 

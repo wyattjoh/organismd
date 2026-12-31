@@ -149,6 +149,11 @@ export const Docs = Html.component({
           },
         }),
       ),
+      h.p.class("docs-more").children(
+        "Limits, edge cases and rare errors are in ",
+        h.a.attr("href", `${docPath(page.slug)}.md`).children("this page's Markdown version"),
+        ", which is also the one for coding agents.",
+      ),
       h.nav.class("docs-steps").attr("aria-label", "Next and previous page").children(
         Step(h, pages[at - 1], "Previous"),
         Step(h, pages[at + 1], "Next"),

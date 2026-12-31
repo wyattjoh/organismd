@@ -38,7 +38,7 @@ Bind a Worker Loader with `LOADER: Cloudflare.Workers.WorkerLoader()` in `Cloudf
 
 ## Worker Access
 
-A stock Worker's `access: { policies: [...] }` narrows existing tailnet grants after the App Router selects the destination Worker. Use allow policies with local Access Policy and Group declarations; this does not manage Cloudflare Access Applications, issue JWTs, enable public login or restrict internal service bindings. Worker Access is separate from daemon API tokens. See [ADR 0022](../../../docs/adr/0022-worker-access-policies.md) for supported selectors and capability claims.
+A stock Worker's `access: { policies: [...] }` narrows existing tailnet grants after the App Router selects the destination Worker. Use allow policies with local Access Policy and Group declarations; this does not manage Cloudflare Access Applications, issue JWTs, enable public login or restrict internal service bindings. Worker Access is separate from daemon API tokens. See [ADR 0022](https://github.com/wyattjoh/organismd/blob/main/docs/adr/0022-worker-access-policies.md) for supported selectors and capability claims.
 
 Gated Instances require Landlock and a loopback origin. Landlock confines Instances, not other host processes. Any process on the host that can connect to an Instance port can forge `Tailscale-User-*`; trust the host and use firewall rules to fence Instance ports from other local users.
 

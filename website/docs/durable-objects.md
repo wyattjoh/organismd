@@ -54,7 +54,9 @@ After a crash there is no handover. Requests to objects that were in use can fai
 
 Alarms run at least once and survive restarts, so write handlers that can safely run twice. If a handler throws, workerd retries it up to six times, with a growing delay that starts at two seconds. An alarm that falls due while Organism is stopped runs after it starts again.
 
+<!-- agents -->
 Organism's test suite does not yet exercise a user-defined alarm directly, though queues, cron triggers and workflows all depend on them.
+<!-- /agents -->
 
 ## WebSockets
 
@@ -70,13 +72,15 @@ Change the class name in code, and tell the stack the old name:
 env: { TALLY: Cloudflare.DurableObject("Tally", { renamedFrom: "Counter" }) },
 ```
 
-IDs and stored data stay the same. If you keep the binding name and change only `className`, you do not need `renamedFrom`:
+IDs and stored data stay the same.<!-- agents --> If you keep the binding name and change only `className`, you do not need `renamedFrom`:
 
 ```ts
 env: { COUNTER: Cloudflare.DurableObject("Counter", { className: "Tally" }) },
-```
+```<!-- /agents -->
 
+<!-- agents -->
 You can leave `renamedFrom` in place after the deploy. If you remove it and later add it back, the deploy is refused.
+<!-- /agents -->
 
 ## Move a class to another worker
 
@@ -98,8 +102,10 @@ const api = yield* Cloudflare.Worker("Api", {
 
 - Both workers must already belong to the same app.
 - A class cannot be renamed and moved in one step.
+<!-- agents -->
 - If you list several former hosts, exactly one must match.
 - `transferredFrom` is refused on a fresh stage. Add it only to stages that hold the data.
+<!-- /agents -->
 
 Renames and moves [stop the old process first](/docs/deploys), so expect a short interruption.
 

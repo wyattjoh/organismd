@@ -18,7 +18,7 @@ Run `organismctl status` and read the daemon's log, `journalctl -u organism` on 
 
 ### `read the secrets identity from …`
 
-**Cause:** the daemon cannot use the identity file; the rest of the message says why. A file named by `secrets.identityFile` must be a regular file that belongs to the daemon's user and gives group and others no access. The systemd credential must be a regular file that belongs to root or the daemon's user and gives others no access. Either one must exist, be readable by the daemon and hold exactly one age identity.
+**Cause:** the daemon cannot use the identity file;<!-- agents --> the rest of the message says why. A file named by `secrets.identityFile` must be a regular file that belongs to the daemon's user and gives group and others no access. The systemd credential must be a regular file that belongs to root or the daemon's user and gives others no access. Either one must exist, be readable by the daemon and hold exactly one age identity.<!-- /agents -->
 
 **Fix:** for `secrets.identityFile`, point it at the identity file itself, `chown` that file to the daemon's user, `chmod 600` it, and make sure the user can traverse its directory. For a credential, pass it with `LoadCredential=` or `LoadCredentialEncrypted=`, which set a safe owner and mode. If other users could read the file, treat the identity as [leaked](/docs/secrets#rotating-the-identity).
 
@@ -54,11 +54,13 @@ Run `organismctl status` and read the daemon's log, `journalctl -u organism` on 
 
 **Fix:** let it finish, or wait for the lease to expire, 60 seconds by default.
 
+<!-- agents -->
 ### `portRange … has no free port block: other Apps hold or other processes bind every one`
 
 **Cause:** each app needs four consecutive ports, and none are free.
 
 **Fix:** widen `portRange` and restart the daemon, or free some ports.
+<!-- /agents -->
 
 ### `wait for workerd candidate readiness: …`
 
@@ -78,11 +80,13 @@ Run `organismctl status` and read the daemon's log, `journalctl -u organism` on 
 
 **Fix:** correct that file and deploy again. If the message says `its SQL may have run`, inspect the [database](/docs/d1) first.
 
+<!-- agents -->
 ### `the old Instance could not be confirmed stopped, so no D1 migration ran; deploy again`
 
 **Cause:** the daemon could not tell whether the app's old process had ended, so it did not touch the database.
 
 **Fix:** deploy again.
+<!-- /agents -->
 
 ### `Unable to get redacted value`
 
@@ -104,11 +108,13 @@ Run `organismctl status` and read the daemon's log, `journalctl -u organism` on 
 
 **Fix:** approve it in the admin console, or set `autoApprovers` as shown in [Tailscale](/docs/tailscale).
 
+<!-- agents -->
 ### An empty `403`
 
 **Cause:** the worker's [access policy](/docs/tailscale#limit-who-can-reach-a-worker) does not admit the caller. It never admits public requests.
 
 **Fix:** change the policy, or connect through your tailnet as an allowed user.
+<!-- /agents -->
 
 ### `502` from a Tailscale address
 

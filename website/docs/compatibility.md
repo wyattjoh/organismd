@@ -49,7 +49,9 @@ Every other binding type is refused by name. That includes Containers, Hyperdriv
 | `logpush`, `observability`, `cache`, `placement`, `codeUpdateStrategy` | Ignored | Warns |
 | `routes` | Refused | Use `domain` |
 | `version`, `preview` | Refused | No previews or gradual rollouts |
+<!-- agents -->
 | `script`, `rules`, `bundle: false`, `namespace`, `tailConsumers`, `streamingTailConsumers` | Refused | |
+<!-- /agents -->
 
 ## Storage settings
 

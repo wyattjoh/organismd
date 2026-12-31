@@ -10,7 +10,7 @@ These promises hold only if all of these are true:
 
 - **The bucket keeps what it accepts.** Organism adds no copy of its own.
 - **The bucket supports conditional writes and strongly consistent reads and lists.**
-- **Clocks are synchronized.** Two hosts that use the same bucket must agree within 5 seconds with the default lease. workerd also exits if its clock differs from the bucket's by more than about 2 seconds.
+- **Clocks are synchronized.** Two hosts that use the same bucket must agree within 5 seconds with the default lease.<!-- agents --> workerd also exits if its clock differs from the bucket's by more than about 2 seconds.<!-- /agents -->
 - **Nothing else changes the bucket.** This includes manual edits and lifecycle rules, except one that aborts incomplete multipart uploads.
 - **You still have the [secrets identity](/docs/secrets),** if you use secrets.
 
@@ -38,7 +38,7 @@ There is no transaction across two Durable Objects, two databases or two apps. I
 ## Delivery of background work
 
 - **Queues deliver at least once.** A message that was being processed when an instance stopped is delivered again and counts as a failed attempt. Without a dead letter queue, a message that uses up its attempts is deleted.
-- **Cron triggers run at least once for each occurrence that starts.** An occurrence that comes due while the previous run is still busy is skipped.
+- **Cron triggers run at least once for each occurrence that starts.**<!-- agents --> An occurrence that comes due while the previous run is still busy is skipped.<!-- /agents -->
 - **Workflows continue after a restart** from their stored steps. A step that was running can run again.
 
 Write handlers so that a second run does no harm.
@@ -58,13 +58,17 @@ Each app has one instance on one host. Organism does not run a second copy or mo
 | The host is lost | All apps stop, until you start a daemon on another host |
 | The bucket is unreachable for longer than several seconds | Apps stop. They need the bucket back and a running daemon |
 
+<!-- agents -->
 A daemon started after a crash waits up to 35 seconds for the old lease to expire. The apps then start one by one.
+<!-- /agents -->
 
+<!-- agents -->
 ## Requests in flight
 
 A deploy or clean shutdown gives a running request only [a second or two](/docs/deploys#requests-during-a-roll). A crash or a lost lease cuts it at once.
 
 A cancelled Durable Object request is not sent again, because it may already have had an effect. The client has to decide whether to retry. Every deploy or restart closes WebSockets, and clients must reconnect.
+<!-- /agents -->
 
 ## Deploys
 
@@ -72,14 +76,18 @@ A cancelled Durable Object request is not sent again, because it may already hav
 - **D1 migrations are not undone.** After a failed deploy, the old code can run against a newer schema.
 - **A deploy can report an error after it succeeded.** Run it again. The result is the same.
 
+<!-- agents -->
 ## Isolation
 
 A crash or a memory limit in one app does not stop another. The apps still share the host's CPU, disk and network, and by default they share the bucket's credentials. See [Security](/docs/security).
+<!-- /agents -->
 
 ## Not provided
 
 - High availability, a warm standby or automatic failover between hosts.
 - Backups, point-in-time restore or an export command.
+<!-- agents -->
 - Recovery of a deleted app.
 - A health check of your own code, or an automatic rollback when it returns errors.
 - Recovery of a lost secrets identity.
+<!-- /agents -->

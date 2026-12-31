@@ -61,6 +61,7 @@
 .d-arrow.d-soft .d-head { fill: var(--soft); }
 .d-cross { stroke: var(--removed); stroke-width: 2; }
 .table td:last-child { min-width: 15rem; }
+.docs-page .docs-more { margin-top: 3.5rem; color: var(--muted); font-size: 0.875rem; }
 .docs-steps { display: flex; justify-content: space-between; gap: 1rem; margin-top: 4rem; padding-top: 1.5rem; border-top: 1px solid var(--hair); }
 .docs-step { display: grid; text-decoration: none; font-weight: 600; }
 .docs-step:last-child { text-align: right; }

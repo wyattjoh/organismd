@@ -15,7 +15,7 @@ Organism is built for one operator running their own apps on their own Linux hos
 | An app | Its own data, its own secrets, and the network described below |
 | Visitors | Whatever your ingress and the worker allow |
 
-Workers joined by service bindings are one [app](/docs/architecture#apps-and-workers), so they share a process, data and a storage key. A Tailscale grant that reaches one of an app's services can reach every routed worker in that app. Put workers that need separate trust in separate apps.
+Workers joined by service bindings are one [app](/docs/architecture#apps-and-workers), so they share a process, data and a storage key.<!-- agents --> A Tailscale grant that reaches one of an app's services can reach every routed worker in that app. Put workers that need separate trust in separate apps.<!-- /agents -->
 
 ## What the sandbox allows
 
@@ -24,13 +24,21 @@ workerd isolates each worker in V8, but isolates can have bugs. Organism therefo
 | Resource | Allowed | Denied |
 | --- | --- | --- |
 | Files | Its own data directory; read-only system paths such as `/usr`, `/lib` and `/nix/store` | Other apps' data and everything else, unless listed in `readPaths` |
+<!-- agents -->
 | Running programs | Programs in the system paths | Files the app wrote |
+<!-- /agents -->
 | TCP listen | One internal port of its own | Every other port |
 | TCP connect | Ports outside `portRange`, except the API and Pingap ports | Other apps, the API and Pingap |
+<!-- agents -->
 | Other internet sockets | UDP | Every other protocol, such as MPTCP and SCTP, plus `io_uring` and TCP Fast Open, which could get around the TCP rules |
+<!-- /agents -->
+<!-- agents -->
 | Signals and Unix sockets | Its own processes, and the host's name resolver | Everything else |
+<!-- /agents -->
 
+<!-- agents -->
 If the bucket endpoint is on loopback, its port is always allowed.
+<!-- /agents -->
 
 ```jsonc
 {
@@ -46,7 +54,7 @@ If the bucket endpoint is on loopback, its port is always allowed.
 
 ## Kernel requirements
 
-The sandbox needs Linux 7.1 or newer with Landlock enabled (ABI 9). The daemon refuses to start without it. It also refuses if `portRange` overlaps the kernel's ephemeral ports, or if a path that apps may read would expose `dataDir`, the secrets identity, the Cloudflare Tunnel token or the API socket.
+The sandbox needs Linux 7.1 or newer with Landlock enabled (ABI 9). The daemon refuses to start without it.<!-- agents --> It also refuses if `portRange` overlaps the kernel's ephemeral ports, or if a path that apps may read would expose `dataDir`, the secrets identity, the Cloudflare Tunnel token or the API socket.<!-- /agents -->
 
 On macOS or an older kernel you must turn the sandbox off:
 
@@ -60,14 +68,16 @@ On macOS or an older kernel you must turn the sandbox off:
 
 ## Network egress
 
-Workers can connect to the public internet, loopback, your LAN and your tailnet. A server-side request forgery bug can therefore reach your local services, so put authentication on them.
+Workers can connect to the public internet, loopback, your LAN and your tailnet. A server-side request forgery bug can therefore reach your local services, so put authentication on them. Link-local and cloud metadata addresses are blocked, and so are other apps, the API and the Pingap port. There is no per-app egress allowlist.
 
+<!-- agents -->
 Two limits apply:
 
 - workerd denies link-local addresses and known cloud metadata addresses: `169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `fd20:ce::254`, `fd00:c1::a9fe:a9fe`, `fd00:42::42`, `100.100.100.200` and `168.63.129.16`. This does not hold for native code after an escape.
 - Landlock denies the TCP ports in `portRange`, the API port and the [Pingap](/docs/public-hostnames) port, on every host.
 
 Landlock does not filter by address, and UDP is not filtered. There is no per-app egress allowlist.
+<!-- /agents -->
 
 ## Storage credentials
 
@@ -90,7 +100,9 @@ Use a scoped mode whenever your store supports one. In `shared` mode, an escaped
 
 Organism tests that each new key works inside its own area and is refused outside it. A new app whose key fails does not start.
 
+<!-- agents -->
 > When you switch an existing installation from `shared` to `prefix`, an app whose new key fails keeps running on the daemon's credentials. Look for a storage credential state of `error` in `organismctl status`, fix the cause, and run the command below.
+<!-- /agents -->
 
 ```sh
 organismctl app rotate-storage-credentials shop

@@ -45,15 +45,19 @@ Each hostname must be exactly one label under a listed domain, so `apps.example.
 
 The worker keeps its [Tailscale](/docs/tailscale) service as well. Set `workersDev: false` to have only the public name.
 
+<!-- agents -->
 ## What your worker sees
 
 - `X-Forwarded-For` is the visitor's address as Cloudflare saw it. A value sent by the client is overwritten.
 - `X-Forwarded-Proto` is `https`.
 - Tailscale identity headers, such as `Tailscale-User-Login`, are present but empty. Treat an empty value as "not signed in".
+<!-- /agents -->
 
 ## Security
 
 - **There is no login, rate limiting, bot protection or firewall** in front of a public hostname. Add those at Cloudflare's edge.
 - **A worker with an [access policy](/docs/tailscale#limit-who-can-reach-a-worker) refuses public requests**, because they carry no tailnet identity.
+<!-- agents -->
 - **Other workers in the same app share a process with the public one.** Requests through the tunnel normally reach only workers with public names, but keep private workers in a separate app if that matters to you. See [security](/docs/security).
+<!-- /agents -->
 - **A [deploy token](/docs/api-tokens) does not limit hostnames.** Anyone who can deploy an app can take any free name under your listed domains.

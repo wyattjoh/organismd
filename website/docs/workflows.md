@@ -43,7 +43,7 @@ export default {
 
 Effect-native workflows, declared by extending `Cloudflare.Workflow`, work too.
 
-Instances can be paused, resumed, restarted and terminated. Batch creation of up to 100 instances, instance deletion and per-instance retention come from workerd, but Organism's tests do not cover them.
+Instances can be paused, resumed, restarted and terminated.<!-- agents --> Batch creation of up to 100 instances, instance deletion and per-instance retention come from workerd, but Organism's tests do not cover them.<!-- /agents -->
 
 ## Write steps that can repeat
 
@@ -58,7 +58,9 @@ A step runs **at least once**. If the process stops before the result is saved, 
 | Retries | 5, after the first attempt |
 | Delay | 10 seconds, growing exponentially |
 | Timeout | 10 minutes for each attempt |
+<!-- agents -->
 | Steps in one instance | 10,000 |
+<!-- /agents -->
 | Retention after the end | 30 days |
 
 Set `retries` and `timeout` on a step to change them. Throw `NonRetryableError` to stop at once. These defaults come from the bundled engine and can change with an Organism upgrade.
@@ -67,9 +69,13 @@ Set `retries` and `timeout` on a step to change them. Throw `NonRetryableError` 
 
 On every deploy, a waiting or sleeping instance keeps its deadline. A running step has about one second to finish. After that, the attempt counts as failed and is retried, and a step with a retry limit of 0 fails.
 
+<!-- agents -->
 An interrupted step can take about ten minutes to resume. Any call to the instance, such as `status()`, wakes it sooner.
+<!-- /agents -->
 
+<!-- agents -->
 After a crash, calls to existing instances can fail for up to 20 seconds, for example with `Network connection lost`. Reading the status again is safe. Be careful when repeating `sendEvent()`, because the first call may have arrived.
+<!-- /agents -->
 
 A resumed instance uses your **new** code with its **old** saved results, matched by step name and order. If you rename or reorder steps, running instances may repeat work. Add steps instead, or give the new version a new workflow name.
 
@@ -83,6 +89,8 @@ Changing `workflowName` has the same effect. Its default is built from the worke
 
 - `limits`, `schedules` and `jurisdiction` are refused. In place of a schedule, create instances from a [cron trigger](/docs/queues-and-cron).
 - A binding to another worker's workflow is refused, including one found with `Workflow.lookup`. Expose an RPC method on the host and call it through a service binding.
+<!-- agents -->
 - A workflow name has 1 to 64 letters, digits, hyphens or underscores, cannot start with a hyphen, and must be unique in the app.
 - Workers with workflows in one app must have compatibility dates on the same side of 2026-05-14, when the reporting of `NonRetryableError` messages changed.
+<!-- /agents -->
 - There is no dashboard for instances. Use the binding's API to inspect them.
