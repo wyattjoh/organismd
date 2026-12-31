@@ -7,9 +7,11 @@ import { publicAppWorkers, publicStatus, snapshotFrame } from "./src/api.ts";
 import { fixtureCommittedWorkers, fixtureLogLine, fixtureStatus } from "./src/fixture.ts";
 import type { LogTarget } from "./src/feed.ts";
 import { decodeSubscribe, shownFor, type Snapshot } from "./src/messages.ts";
+import { appHealth } from "./src/status.ts";
 
-// A snapshot frame saved from a real console, shown in place of the fixtures
-// when it exists, except in tests. Git ignores it: it names real Apps.
+// A snapshot frame saved from a real console, shown when it exists, except in
+// tests, with the fixtures in a state or shape its Apps may not have. Git
+// ignores it: it names real Apps.
 const SAVED = new URL("./.scratch/live.json", import.meta.url);
 const savedSnapshot = (): Snapshot | undefined =>
   process.env.NODE_ENV !== "test" && existsSync(SAVED)
@@ -27,19 +29,23 @@ const fixtureFeed = (): Plugin => ({
     const sockets = new WebSocketServer({ noServer: true });
     const snapshot = () => {
       const saved = savedSnapshot();
-      if (saved !== undefined) return snapshotFrame(saved.status, saved.workers);
       const status = Effect.runSync(publicStatus(fixtureStatus));
+      const workers = Object.fromEntries(
+        status.apps.map((app) => {
+          const committed = fixtureCommittedWorkers(app.name);
+          return [
+            app.name,
+            committed === undefined ? null : Effect.runSync(publicAppWorkers(committed)),
+          ];
+        }),
+      );
+      if (saved === undefined) return snapshotFrame(status, workers);
+      const samples = status.apps.filter(
+        (app) => appHealth(app) !== "healthy" || app.workers.length > 1,
+      );
       return snapshotFrame(
-        status,
-        Object.fromEntries(
-          status.apps.map((app) => {
-            const committed = fixtureCommittedWorkers(app.name);
-            return [
-              app.name,
-              committed === undefined ? null : Effect.runSync(publicAppWorkers(committed)),
-            ];
-          }),
-        ),
+        { ...saved.status, apps: [...saved.status.apps, ...samples] },
+        { ...workers, ...saved.workers },
       );
     };
     const upgrade = (

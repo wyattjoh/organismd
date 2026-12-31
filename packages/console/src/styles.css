@@ -35,10 +35,6 @@
   --grid-line: color-mix(in srgb, var(--color-hair) 60%, transparent);
 }
 
-@utility gutter {
-  padding-inline: max(clamp(1.25rem, 3vw, 2.5rem), (100% - 1200px) / 2);
-}
-
 @layer base {
   html {
     color-scheme: dark;

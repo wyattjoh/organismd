@@ -157,6 +157,13 @@ const singleWorkerConfigs: Record<string, { artifact: string; config: Record<str
       vars: { RETENTION_DAYS: "30", __ORGANISM_JSON_BUCKETS: "[60,3600,86400]" },
     },
   },
+  "docs-6b1f": {
+    artifact: "d0c5d0c5a1a1b2b2",
+    config: {
+      assets: { binding: "ASSETS" },
+      kv_namespaces: [{ binding: "SEARCH", id: "docs-search" }],
+    },
+  },
   "legacy-3310": {
     artifact: "11aa22bb33cc44dd",
     config: {
@@ -449,6 +456,15 @@ export const fixtureStatus = {
           {},
           "v3e0b7d55",
         ),
+      ],
+    }),
+    // A Roll: the new Instance is ready beside the one it replaces.
+    app("docs-6b1f", {
+      version: "v6b1f0c22",
+      converged: false,
+      instances: [
+        instance("docs-6b1f", 7, {}, {}, "v5a0e9b11"),
+        instance("docs-6b1f", 8, { uptimeSeconds: 12 }, {}, "v6b1f0c22"),
       ],
     }),
     app("chat-07aa", {
