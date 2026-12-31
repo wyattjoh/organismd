@@ -4,6 +4,14 @@ import * as Schema from "effect/Schema";
 import { publicAppWorkers, publicStatus, snapshotFrame } from "./api.ts";
 import type { CommittedWorkers } from "./config.ts";
 import { publicDeploys, type Deploys } from "./deploys.ts";
+import {
+  publicMetrics,
+  readMetrics,
+  type Metrics,
+  type MetricsRange,
+  type MetricsReading,
+  type MetricsTarget,
+} from "./metrics.ts";
 import { sameArtifacts, workerArtifacts, type AppStatus } from "./status.ts";
 import { keepRecent, LogLine, type FeedError, type Logs, type Snapshot } from "./messages.ts";
 
@@ -37,6 +45,11 @@ export type FeedSource = {
    * as an organismd without the route answers.
    */
   deploys: (app: string, signal: AbortSignal) => Promise<unknown>;
+  /**
+   * organismd's `GET /apps/{name}/metrics` body over `range`, or `undefined`
+   * for a 404, as an organismd without the route answers.
+   */
+  metrics: (app: string, range: MetricsRange, signal: AbortSignal) => Promise<unknown>;
 };
 
 /**
@@ -44,6 +57,17 @@ export type FeedSource = {
  * viewer; a viewer follows one target at a time.
  */
 export const MAX_LOG_FOLLOWS = 8;
+
+/**
+ * The most Apps and ranges whose figures the feed reads at once, across every
+ * viewer; each read may be large.
+ */
+export const MAX_METRICS_FOLLOWS = 8;
+
+/**
+ * How often figures are read again while a viewer watches them.
+ */
+export const METRICS_EVERY_MS = 60_000;
 
 const failure = JSON.stringify({
   type: "error",
@@ -85,6 +109,37 @@ export const deploysFrame = (
   state: Deploys["state"],
   deploys: Deploys["deploys"] = [],
 ) => JSON.stringify({ type: "deploys", app, state, deploys } satisfies Deploys);
+
+// What a read of an App's figures over a range last showed.
+type MetricsRead =
+  | { state: "ready"; reading: MetricsReading }
+  | { state: "unsupported" }
+  | { state: "failed" };
+
+// An App's figures over a range, read while any viewer wants them.
+type MetricsFollow = {
+  app: string;
+  range: MetricsRange;
+  viewers: Set<Viewer>;
+  read: MetricsRead | undefined;
+  controller: AbortController;
+};
+
+const metricsKey = ({ app, range }: MetricsTarget) => JSON.stringify([app, range]);
+
+/**
+ * The frame answering `target` with `read`, its figures those of the target's
+ * Worker.
+ */
+export const metricsFrame = ({ app, worker, range }: MetricsTarget, read: MetricsRead) =>
+  JSON.stringify({
+    type: "metrics",
+    app,
+    worker,
+    range,
+    state: read.state,
+    metrics: read.state === "ready" ? publicMetrics(read.reading, worker) : null,
+  } satisfies Metrics);
 
 // The one status figure no viewer sees, read only to know when to read a
 // history again.
@@ -164,12 +219,15 @@ const sameWorkers = (committed: CommittedWorkers, app: AppStatus) =>
  * follow one App's logs, or one Worker's: one upstream log stream per App
  * and Worker, open only while a viewer subscribes to it. A viewer may also
  * want one App's deploy history: it is read once for all its viewers, and
- * again when the App's status says it moved.
+ * again when the App's status says it moved. And one App's metrics: read once
+ * per App and range for all viewers, reduced to each one's Worker, and again
+ * every `metricsEveryMs` while watched.
  */
 export const createFeed = (
   source: FeedSource,
   waitUntil: (work: Promise<void>) => void,
   logError: (error: unknown) => void,
+  { metricsEveryMs = METRICS_EVERY_MS }: { metricsEveryMs?: number } = {},
 ) => {
   const viewers = new Set<Viewer>();
   let latest: string | undefined;
@@ -190,6 +248,25 @@ export const createFeed = (
   let markers = new Map<string, string>();
   // Histories asked for before the first snapshot.
   const pendingDeploys = new Map<Viewer, string>();
+
+  const metricsFollows = new Map<string, MetricsFollow>();
+  // The figures each viewer wants.
+  const measuring = new Map<Viewer, MetricsTarget>();
+  // Figures asked for before the first snapshot.
+  const pendingMetrics = new Map<Viewer, MetricsTarget>();
+
+  const unmeasure = (viewer: Viewer) => {
+    const target = measuring.get(viewer);
+    if (target === undefined) return;
+    measuring.delete(viewer);
+    const key = metricsKey(target);
+    const follow = metricsFollows.get(key);
+    if (follow === undefined) return;
+    follow.viewers.delete(viewer);
+    if (follow.viewers.size !== 0) return;
+    follow.controller.abort();
+    metricsFollows.delete(key);
+  };
 
   const unwatch = (viewer: Viewer) => {
     const app = watching.get(viewer);
@@ -220,6 +297,8 @@ export const createFeed = (
     pending.delete(viewer);
     unwatch(viewer);
     pendingDeploys.delete(viewer);
+    unmeasure(viewer);
+    pendingMetrics.delete(viewer);
     viewers.delete(viewer);
     if (viewers.size !== 0) return;
     controller?.abort();
@@ -426,6 +505,107 @@ export const createFeed = (
     }
   };
 
+  const sendMetrics = (follow: MetricsFollow, read: MetricsRead) => {
+    // Viewers of one Worker share a frame.
+    const frames = new Map<string | null, string>();
+    for (const viewer of follow.viewers) {
+      const target = measuring.get(viewer);
+      if (target === undefined) continue;
+      const frame = frames.get(target.worker) ?? metricsFrame(target, read);
+      frames.set(target.worker, frame);
+      send(viewer, frame);
+    }
+  };
+
+  // Reads an App's figures until no viewer wants them. A read that fails, or
+  // is too slow, leaves the last figures; until one has been read, it says
+  // only that it failed.
+  const runMetrics = async (follow: MetricsFollow) => {
+    const { signal } = follow.controller;
+    const retry = backoff();
+    while (!signal.aborted) {
+      try {
+        const raw = await source.metrics(follow.app, follow.range, signal);
+        if (signal.aborted) return;
+        const read: MetricsRead =
+          raw === undefined
+            ? { state: "unsupported" }
+            : {
+                state: "ready",
+                reading: await Effect.runPromise(readMetrics(follow.app, follow.range, raw), {
+                  signal,
+                }),
+              };
+        if (signal.aborted) return;
+        follow.read = read;
+        sendMetrics(follow, read);
+        retry.reset();
+        await pause(metricsEveryMs, signal);
+      } catch (error) {
+        if (signal.aborted) return;
+        logError(error);
+        if (follow.read === undefined) {
+          follow.read = { state: "failed" };
+          sendMetrics(follow, follow.read);
+        }
+        await retry.wait(signal);
+      }
+    }
+  };
+
+  // Has a connected viewer receive the figures of `target`, in place of any
+  // before, or none with `null`. As with logs it waits for the first snapshot,
+  // which must hold the App. Past MAX_METRICS_FOLLOWS it is told the read
+  // failed.
+  const watchMetrics = (viewer: Viewer, target: MetricsTarget | null) => {
+    if (!viewers.has(viewer)) return;
+    pendingMetrics.delete(viewer);
+    const before = measuring.get(viewer);
+    // Another Worker of the same App and range keeps the read going.
+    if (before !== undefined && (target === null || metricsKey(before) !== metricsKey(target))) {
+      unmeasure(viewer);
+    }
+    if (target === null) return;
+    if (known === undefined) {
+      pendingMetrics.set(viewer, target);
+      return;
+    }
+    if (!known.has(target.app)) {
+      unmeasure(viewer);
+      return;
+    }
+    const key = metricsKey(target);
+    const existing = metricsFollows.get(key);
+    if (existing !== undefined) {
+      measuring.set(viewer, target);
+      existing.viewers.add(viewer);
+      if (existing.read !== undefined) send(viewer, metricsFrame(target, existing.read));
+      return;
+    }
+    if (metricsFollows.size >= MAX_METRICS_FOLLOWS) {
+      send(viewer, metricsFrame(target, { state: "failed" }));
+      return;
+    }
+    measuring.set(viewer, target);
+    const follow: MetricsFollow = {
+      app: target.app,
+      range: target.range,
+      viewers: new Set([viewer]),
+      read: undefined,
+      controller: new AbortController(),
+    };
+    metricsFollows.set(key, follow);
+    waitUntil(runMetrics(follow));
+  };
+
+  // Stops reading the figures of Apps that went.
+  const dropMetrics = () => {
+    for (const follow of metricsFollows.values()) {
+      if (known?.has(follow.app)) continue;
+      for (const viewer of follow.viewers) unmeasure(viewer);
+    }
+  };
+
   const run = async (active: AbortController) => {
     const retry = backoff();
     while (!active.signal.aborted) {
@@ -480,6 +660,8 @@ export const createFeed = (
           for (const [viewer, target] of pending) subscribe(viewer, target);
           refreshDeploys();
           for (const [viewer, app] of pendingDeploys) watchDeploys(viewer, app);
+          dropMetrics();
+          for (const [viewer, target] of pendingMetrics) watchMetrics(viewer, target);
         }, active.signal);
         if (!active.signal.aborted) throw new Error("Organism event stream ended");
       } catch (error) {
@@ -508,5 +690,6 @@ export const createFeed = (
     remove,
     subscribe,
     watchDeploys,
+    watchMetrics,
   };
 };

@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
-import { Organism } from "./organism.ts";
+import { MAX_METRICS_BYTES, Organism } from "./organism.ts";
 
 test("the private API does not redirect or fall back to the configured URL", async () => {
   const visited: string[] = [];
@@ -51,6 +51,47 @@ test("the private API does not redirect or fall back to the configured URL", asy
     expect(await request({ ORGANISM_RUNTIME_URL: url })).toBeUndefined();
     expect(privateCalls).toBe(1);
     expect(visited).toEqual(["/apps/missing/workers", "/gone"]);
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("metrics are read up to a size, and a 404 is an organismd without them", async () => {
+  const visited: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const { pathname, search } = new URL(request.url);
+      visited.push(pathname + search);
+      if (pathname === "/apps/old/metrics") return new Response(null, { status: 404 });
+      if (pathname === "/apps/huge/metrics") {
+        return new Response(new Uint8Array(MAX_METRICS_BYTES + 1));
+      }
+      return Response.json({ app: "shop" });
+    },
+  });
+  const metrics = (app: string) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const organism = yield* Organism;
+        return yield* organism.metrics(app, "24h");
+      }).pipe(
+        Effect.provide(FetchHttpClient.layer),
+        Effect.provideService(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromEnvRecord({
+            ORGANISM_URL: server.url.origin,
+            ORGANISM_API_TOKEN: "fixture-bearer",
+          }),
+        ),
+      ),
+    );
+  try {
+    expect(await metrics("shop")).toEqual({ app: "shop" });
+    expect(await metrics("old")).toBeUndefined();
+    await expect(metrics("huge")).rejects.toThrow();
+    expect(visited[0]).toBe("/apps/shop/metrics?range=24h");
   } finally {
     server.stop(true);
   }

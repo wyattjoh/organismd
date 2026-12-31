@@ -243,3 +243,81 @@ test("following an App's deploys subscribes on every connection and ignores othe
     await server.stop(true);
   }
 }, 8_000);
+
+test("following figures is counted, resent on every connection, and keeps them past a failure", async () => {
+  let accepted = Promise.withResolvers<ServerWebSocket<undefined>>();
+  const received: string[] = [];
+  let arrived = Promise.withResolvers<void>();
+  const server = Bun.serve<undefined>({
+    port: 0,
+    fetch(request, server) {
+      if (server.upgrade(request)) return;
+      return new Response("upgrade required", { status: 426 });
+    },
+    websocket: {
+      open: (socket) => accepted.resolve(socket),
+      message: (_, message) => {
+        received.push(String(message));
+        arrived.resolve();
+      },
+    },
+  });
+  const sent = async () => {
+    await deadline(arrived.promise);
+    arrived = Promise.withResolvers<void>();
+    return JSON.parse(received.at(-1)!);
+  };
+  const connection = createConnection(() => new WebSocket(`ws://127.0.0.1:${server.port}`));
+  const target = { app: "blog", worker: null, range: "24h" } as const;
+  const first = connection.followMetrics(target);
+  const second = connection.followMetrics(target);
+  const deploys = connection.followDeploys("blog");
+  const moreDeploys = connection.followDeploys("blog");
+  let changed = Promise.withResolvers<void>();
+  const unsubscribe = connection.subscribe(() => changed.resolve());
+  const frame = (app: string, state: string) =>
+    JSON.stringify({ type: "metrics", ...target, app, state, metrics: null });
+  try {
+    const socket = await deadline(accepted.promise);
+    await sent();
+    while (received.length < 2) await sent();
+    expect(received.map((message) => JSON.parse(message))).toContainEqual({
+      type: "metrics",
+      ...target,
+    });
+    changed = Promise.withResolvers<void>();
+    socket.send(frame("shop", "failed"));
+    socket.send(frame("blog", "unsupported"));
+    await deadline(changed.promise);
+    expect(connection.getSnapshot().metrics).toEqual({
+      ...target,
+      state: "unsupported",
+      metrics: null,
+    });
+    // Neither is a snapshot.
+    expect(connection.getSnapshot().snapshot).toBeUndefined();
+    // One follower leaving, even twice, ends nothing for the other.
+    const count = received.length;
+    first();
+    first();
+    deploys();
+    await Bun.sleep(50);
+    expect(received).toHaveLength(count);
+    expect(connection.getSnapshot().metrics).toBeDefined();
+    accepted = Promise.withResolvers<ServerWebSocket<undefined>>();
+    received.length = 0;
+    socket.close();
+    const replacement = await deadline(accepted.promise);
+    while (received.length < 2) await sent();
+    arrived = Promise.withResolvers<void>();
+    second();
+    expect(await sent()).toEqual({ type: "metrics", app: null, worker: null, range: "24h" });
+    expect(connection.getSnapshot().metrics).toBeUndefined();
+    moreDeploys();
+    expect(await sent()).toEqual({ type: "deploys", app: null });
+    replacement.close();
+  } finally {
+    unsubscribe();
+    await server.stop(true);
+  }
+}, 8_000);

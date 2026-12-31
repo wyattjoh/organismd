@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import { AppWorkers } from "./config.ts";
 import { Deploys } from "./deploys.ts";
+import { Metrics, MetricsRange } from "./metrics.ts";
 import { Status } from "./status.ts";
 
 /**
@@ -88,7 +89,7 @@ export const Logs = Schema.Struct({
 /**
  * Validated frames shared by production, fixtures and the browser.
  */
-export const ServerMessage = Schema.Union([Snapshot, FeedError, Logs, Deploys]);
+export const ServerMessage = Schema.Union([Snapshot, FeedError, Logs, Deploys, Metrics]);
 
 /**
  * A frame a viewer sends: follow `app`'s logs in place of any App
@@ -108,6 +109,26 @@ export const Subscribe = Schema.Struct({
 export const WatchDeploys = Schema.Struct({
   type: Schema.Literal("deploys"),
   app: Schema.NullOr(Schema.String),
+});
+
+/**
+ * The frame a viewer sends for figures: the App, the range and, with a
+ * `worker`, the one Worker whose figures it wants, in place of any before, or
+ * none with a `null` `app`.
+ */
+export const WatchMetrics = Schema.Struct({
+  type: Schema.Literal("metrics"),
+  app: Schema.NullOr(Schema.String),
+  worker: Schema.NullOr(Schema.String),
+  range: MetricsRange,
+});
+
+// As sent: a frame that stops needs only its `app`.
+const StopMetrics = Schema.Struct({
+  type: Schema.Literal("metrics"),
+  app: Schema.Null,
+  worker: Schema.optionalKey(Schema.Null),
+  range: Schema.optionalKey(MetricsRange),
 });
 
 /**
@@ -156,6 +177,21 @@ export const decodeWatchDeploys = (raw: unknown): WatchDeploys | undefined => {
 };
 
 /**
+ * Decodes a viewer's {@link WatchMetrics} frame, or `undefined` for anything
+ * else, its names held to what {@link decodeSubscribe} takes. A frame that
+ * stops comes back whole.
+ */
+export const decodeWatchMetrics = (raw: unknown): WatchMetrics | undefined => {
+  if (decodeFrame(StopMetrics, raw) !== undefined) {
+    return { type: "metrics", app: null, worker: null, range: "24h" };
+  }
+  const frame = decodeFrame(WatchMetrics, raw);
+  if (frame === undefined || frame.app === null) return undefined;
+  const { app, worker } = frame;
+  return NAME.test(app) && (worker === null || NAME.test(worker)) ? frame : undefined;
+};
+
+/**
  * The decoded public snapshot sent over the WebSocket.
  */
 export type Snapshot = typeof Snapshot.Type;
@@ -184,3 +220,8 @@ export type Subscribe = typeof Subscribe.Type;
  * The decoded frame naming the App whose deploys a viewer wants.
  */
 export type WatchDeploys = typeof WatchDeploys.Type;
+
+/**
+ * The decoded frame naming the figures a viewer wants.
+ */
+export type WatchMetrics = typeof WatchMetrics.Type;

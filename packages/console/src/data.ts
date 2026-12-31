@@ -10,6 +10,7 @@ import { createConnection, type ConnectionState } from "./connection.ts";
 import { Deploy, DeploysStatus } from "./deploys.ts";
 import type { LogTarget } from "./feed.ts";
 import { LogLine, Snapshot } from "./messages.ts";
+import { MetricsFigures, MetricsStatus, type MetricsTarget } from "./metrics.ts";
 import { sameArtifacts, type AppStatus } from "./status.ts";
 
 /**
@@ -56,6 +57,19 @@ export const DeploysState = Schema.Struct({
 export type DeploysState = typeof DeploysState.Type;
 
 /**
+ * The followed figures; `metrics` is `null` unless `state` is `ready`.
+ */
+export const MetricsState = Schema.Struct({
+  state: MetricsStatus,
+  metrics: Schema.NullOr(MetricsFigures),
+});
+
+/**
+ * Decoded type of {@link MetricsState}.
+ */
+export type MetricsState = typeof MetricsState.Type;
+
+/**
  * An App's committed Workers from the live snapshot: pending until one
  * matches the App's status, failed while there is none and the connection
  * failed, else the Workers, or `null` when none were committed.
@@ -94,6 +108,11 @@ export class Live extends Context.Service<
     readonly logs: (target: LogTarget) => Stream.Stream<LogWindow>;
     /** Follows an App's deploy history for as long as the stream runs. */
     readonly deploys: (app: string) => Stream.Stream<DeploysState>;
+    /**
+     * Follows the figures of `target` for as long as the stream runs, starting
+     * with the first frame for them.
+     */
+    readonly metrics: (target: MetricsTarget) => Stream.Stream<MetricsState>;
   }
 >()("@wyattjoh/organism-console/data/Live") {
   /**
@@ -127,6 +146,11 @@ export class Live extends Context.Service<
         Effect.sync(() => connection.followDeploys(app)),
         (unfollow) => Effect.sync(unfollow),
       );
+    const followMetrics = (target: MetricsTarget) =>
+      Effect.acquireRelease(
+        Effect.sync(() => connection.followMetrics(target)),
+        (unfollow) => Effect.sync(unfollow),
+      );
     return Layer.succeed(
       Live,
       Live.of({
@@ -158,6 +182,18 @@ export class Live extends Context.Service<
               (history): history is NonNullable<typeof history> => history?.app === app,
             ),
             Stream.map(({ state, deploys }) => ({ state, deploys })),
+          ),
+        metrics: (target) =>
+          Stream.unwrap(Effect.as(followMetrics(target), states)).pipe(
+            Stream.map(({ metrics }) => metrics),
+            Stream.changesWith((a, b) => a === b),
+            Stream.filter(
+              (read): read is NonNullable<typeof read> =>
+                read?.app === target.app &&
+                read.worker === target.worker &&
+                read.range === target.range,
+            ),
+            Stream.map(({ state, metrics }) => ({ state, metrics })),
           ),
       }),
     );

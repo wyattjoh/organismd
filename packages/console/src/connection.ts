@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import type { Deploys } from "./deploys.ts";
 import type { LogTarget } from "./feed.ts";
+import type { Metrics, MetricsTarget } from "./metrics.ts";
 import {
   keepRecent,
   ServerMessage,
@@ -8,6 +9,7 @@ import {
   type Snapshot,
   type Subscribe,
   type WatchDeploys,
+  type WatchMetrics,
 } from "./messages.ts";
 
 /**
@@ -31,13 +33,17 @@ export type ConnectionState = {
    * The followed App's deploy history, once a frame for it arrived.
    */
   deploys: Omit<Deploys, "type"> | undefined;
+  /**
+   * The followed figures, once a frame for them arrived.
+   */
+  metrics: Omit<Metrics, "type"> | undefined;
 };
 
 /**
  * Owns a single reconnecting WebSocket for all subscribers. The transport
  * factory is injected to test disconnects, malformed frames and cleanup.
- * It also follows at most one App's (or Worker's) logs and one App's deploys,
- * asking again on every connection.
+ * It also follows at most one App's (or Worker's) logs, one App's deploys and
+ * one set of figures, asking again on every connection.
  */
 export const createConnection = (open: () => WebSocket) => {
   let state: ConnectionState = {
@@ -47,6 +53,7 @@ export const createConnection = (open: () => WebSocket) => {
     updatedAt: 0,
     logs: undefined,
     deploys: undefined,
+    metrics: undefined,
   };
   const listeners = new Set<() => void>();
   let socket: WebSocket | undefined;
@@ -67,11 +74,48 @@ export const createConnection = (open: () => WebSocket) => {
     target.send(JSON.stringify(subscription));
   };
 
-  let followedDeploys: string | undefined;
+  // What is followed, and by how many, so that one follower leaving doesn't
+  // end it for the others.
+  type Followed<T> = { target: T; followers: number };
+  let followedDeploys: Followed<string> | undefined;
   const watchDeploys = (target: WebSocket) => {
     if (target.readyState !== WebSocket.OPEN) return;
-    const watch: WatchDeploys = { type: "deploys", app: followedDeploys ?? null };
+    const watch: WatchDeploys = { type: "deploys", app: followedDeploys?.target ?? null };
     target.send(JSON.stringify(watch));
+  };
+
+  let followedMetrics: Followed<MetricsTarget> | undefined;
+  const isMeasured = ({ app, worker, range }: MetricsTarget) =>
+    followedMetrics?.target.app === app &&
+    followedMetrics.target.worker === worker &&
+    followedMetrics.target.range === range;
+  const watchMetrics = (target: WebSocket) => {
+    if (target.readyState !== WebSocket.OPEN) return;
+    const wanted = followedMetrics?.target;
+    const watch: WatchMetrics = {
+      type: "metrics",
+      app: wanted?.app ?? null,
+      worker: wanted?.worker ?? null,
+      range: wanted?.range ?? "24h",
+    };
+    target.send(JSON.stringify(watch));
+  };
+
+  // Counts a follower of `followed`, and returns what ends its following:
+  // `last` runs once the last one of the same selection has.
+  const follower = <T>(
+    followed: Followed<T>,
+    current: () => Followed<T> | undefined,
+    last: () => void,
+  ) => {
+    followed.followers++;
+    let following = true;
+    return () => {
+      if (!following) return;
+      following = false;
+      followed.followers--;
+      if (followed.followers === 0 && current() === followed) last();
+    };
   };
 
   const update = (next: ConnectionState) => {
@@ -112,6 +156,7 @@ export const createConnection = (open: () => WebSocket) => {
       if (socket !== current) return;
       if (followed !== undefined) subscribeLogs(current);
       if (followedDeploys !== undefined) watchDeploys(current);
+      if (followedMetrics !== undefined) watchMetrics(current);
     };
     current.onmessage = (event) => {
       if (socket !== current) return;
@@ -124,8 +169,16 @@ export const createConnection = (open: () => WebSocket) => {
         }
         if (message.type === "deploys") {
           const { app, state: read, deploys } = message;
-          if (app !== followedDeploys) return;
+          if (app !== followedDeploys?.target) return;
           update({ ...state, deploys: { app, state: read, deploys } });
+          return;
+        }
+        if (message.type === "metrics") {
+          const { app, worker, range, state: read, metrics } = message;
+          if (!isMeasured({ app, worker, range })) return;
+          // Figures already shown outlast a failed read, as after a reconnect.
+          if (read === "failed" && state.metrics?.state === "ready") return;
+          update({ ...state, metrics: { app, worker, range, state: read, metrics } });
           return;
         }
         if (message.type === "logs") {
@@ -187,20 +240,45 @@ export const createConnection = (open: () => WebSocket) => {
     },
     /**
      * Follows `app`'s deploy history in place of any App before; the returned
-     * function stops, unless another App is followed by then.
+     * function stops once every follower of it has called its own, unless
+     * another App is followed by then.
      */
     followDeploys(app: string) {
-      if (followedDeploys !== app) {
-        followedDeploys = app;
+      if (followedDeploys?.target !== app) {
+        followedDeploys = { target: app, followers: 0 };
         update({ ...state, deploys: undefined });
         if (socket !== undefined) watchDeploys(socket);
       }
-      return () => {
-        if (followedDeploys !== app) return;
-        followedDeploys = undefined;
-        update({ ...state, deploys: undefined });
-        if (socket !== undefined) watchDeploys(socket);
-      };
+      return follower(
+        followedDeploys,
+        () => followedDeploys,
+        () => {
+          followedDeploys = undefined;
+          update({ ...state, deploys: undefined });
+          if (socket !== undefined) watchDeploys(socket);
+        },
+      );
+    },
+    /**
+     * Follows the figures of `target` in place of any before; the returned
+     * function stops once every follower of them has called its own, unless
+     * others are followed by then.
+     */
+    followMetrics(target: MetricsTarget) {
+      if (followedMetrics === undefined || !isMeasured(target)) {
+        followedMetrics = { target, followers: 0 };
+        update({ ...state, metrics: undefined });
+        if (socket !== undefined) watchMetrics(socket);
+      }
+      return follower(
+        followedMetrics,
+        () => followedMetrics,
+        () => {
+          followedMetrics = undefined;
+          update({ ...state, metrics: undefined });
+          if (socket !== undefined) watchMetrics(socket);
+        },
+      );
     },
     subscribe(listener: () => void) {
       listeners.add(listener);

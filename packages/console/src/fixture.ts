@@ -4,6 +4,7 @@
 import type { CommittedWorkers } from "./config.ts";
 import type { WorkerRole } from "./status.ts";
 import type { LogLine } from "./messages.ts";
+import type { MetricsRange } from "./metrics.ts";
 
 const MiB = 1024 * 1024;
 
@@ -409,6 +410,8 @@ const appBase = (name: string) => ({
   name,
   owner: `{"stack":"${name}","stage":"prod"}`,
   managedBy: { stack: name, stage: "prod" },
+  // `blog-91be` turned it off.
+  recordRequests: name !== "blog-91be",
   env: { OTEL_SERVICE_NAME: name, DATABASE_URL: "postgres://not-for-the-public" },
   deleting: false,
   cleanupError: null,
@@ -673,4 +676,192 @@ export const fixtureLogLine = (
           SAMPLE_LOGS[turn % SAMPLE_LOGS.length]!,
         );
   return { ts, node: `${name}.0`, stream: "stdout", level, worker, message };
+};
+
+// A figure between 0 and 1 that is the same for the same `parts`.
+const noise = (...parts: (string | number)[]) => {
+  let hash = 2_166_136_261;
+  for (const char of parts.join(":")) hash = Math.imul(hash ^ char.charCodeAt(0), 16_777_619);
+  return (hash >>> 0) / 2 ** 32;
+};
+
+// `count` requests split by `shares`, the first taking what rounding leaves.
+const split = (count: number, shares: readonly (readonly [string, number])[]) => {
+  const parts = shares.slice(1).map(([name, share]) => [name, Math.floor(count * share)] as const);
+  const rest = count - parts.reduce((sum, [, part]) => sum + part, 0);
+  const first = shares[0]?.[0] ?? "";
+  return Object.fromEntries([[first, rest] as const, ...parts].filter(([, part]) => part > 0));
+};
+
+type Traffic = {
+  worker: string;
+  /** Versions in turn over the range, oldest first. */
+  versions: readonly string[];
+  perMinute: number;
+  triggers: readonly (readonly [string, number])[];
+  /** The bucket most durations fall around. */
+  bucket: number;
+  errorShare: number;
+};
+
+const traffic = (
+  worker: string,
+  versions: readonly string[],
+  overrides: Partial<Traffic> = {},
+): Traffic => ({
+  worker,
+  versions,
+  perMinute: 30,
+  triggers: [["http", 1]],
+  bucket: 92,
+  errorShare: 0.004,
+  ...overrides,
+});
+
+const fixtureTraffic = (name: string): Traffic[] => {
+  const version = fixtureStatus.apps.find((app) => app.name === name)?.version ?? "v7f3a91c2";
+  // Six Versions, so that the two least used are `other`.
+  const many = ["v0c11d2e3", "v1188aa00", "v40be7c11", "v5510ffd9", "v91c0de44", version];
+  if (name === "sample") {
+    return [
+      traffic("organismsample-api-dev-omk2uz4mog", many, {
+        perMinute: 220,
+        triggers: [
+          ["http", 0.9],
+          ["cron", 0.02],
+          ["queue", 0.08],
+        ],
+        errorShare: 0.03,
+      }),
+      traffic("organismsample-greeter-dev-x81vq0fz3c", many.slice(-2), {
+        perMinute: 90,
+        triggers: [["service", 1]],
+        bucket: 68,
+      }),
+      traffic("organismsample-mailer-dev-p3rr66xq2k", many.slice(-1), {
+        perMinute: 6,
+        triggers: [
+          ["queue", 0.8],
+          ["cron", 0.2],
+        ],
+        bucket: 140,
+        errorShare: 0.12,
+      }),
+      // Never shown.
+      traffic("organism-router", [version], { perMinute: 220 }),
+    ];
+  }
+  if (name === "console-a41f" || name === "scratch-e2b9" || name === "blog-91be") return [];
+  const workers = (fixtureWorkers[name] ?? []).filter(({ role }) => role !== "router");
+  return workers.map(({ script }) =>
+    traffic(script, name === "docs-6b1f" ? ["v5a0e9b11", version] : [version]),
+  );
+};
+
+/**
+ * The fixture's `GET /apps/{name}/metrics` body over `range`, ending at
+ * `now`, or `undefined` for the App standing in for an organismd without the
+ * route. Each App stands for one state:
+ *
+ * - `sample`: busy, several Workers, Versions, triggers and errors.
+ * - `docs-6b1f`: a Roll, with two Instances.
+ * - `console-a41f`: quiet, nothing counted.
+ * - `shop-1c2d`: new, counted since an hour ago.
+ * - `blog-91be`: recording off, its CPU and memory still kept.
+ * - `shop-8f3a`: batches and spans dropped.
+ * - `jobs-2d9c`: no CPU or memory, as under `limits.mode none`.
+ * - `legacy-3310`: an organismd without the route.
+ * - `metrics-55d0`: a read that fails, answering for another App.
+ */
+export const fixtureMetrics = (name: string, range: MetricsRange, now: number) => {
+  if (name === "legacy-3310") return undefined;
+  const app = fixtureStatus.apps.find((candidate) => candidate.name === name);
+  const stepSeconds = range === "24h" ? 60 : 3_600;
+  const step = stepSeconds * 1_000;
+  const length = { "24h": 24, "7d": 7 * 24, "30d": 30 * 24 }[range] * HOUR;
+  const start = now - length;
+  const since = name === "shop-1c2d" ? now - HOUR : start;
+  const times: number[] = [];
+  for (let t = Math.ceil(since / step) * step; t < now; t += step) times.push(t);
+  const series = fixtureTraffic(name).flatMap((spec) =>
+    spec.versions.map((version, turn) => ({
+      worker: spec.worker,
+      version,
+      points: times
+        // Each Version serves its share of the range, the newest the last.
+        .filter(
+          (t) =>
+            Math.min(
+              Math.floor(((t - since) / (now - since)) * spec.versions.length),
+              spec.versions.length - 1,
+            ) === turn,
+        )
+        .map((t) => {
+          const wave = 0.6 + 0.4 * Math.sin((t / HOUR) * (Math.PI / 12));
+          const count = Math.round(
+            spec.perMinute * (stepSeconds / 60) * wave * (0.6 + 0.8 * noise(name, spec.worker, t)),
+          );
+          const errors = Math.round(count * spec.errorShare * 2 * noise("errors", spec.worker, t));
+          const failed = Math.min(errors, count);
+          return {
+            t,
+            count,
+            errors: failed,
+            triggers: split(count, spec.triggers),
+            statuses: split(count, [
+              ["2xx", 1],
+              ["4xx", 0.02],
+              ["3xx", 0.04],
+              ["5xx", count === 0 ? 0 : failed / count],
+            ]),
+            duration: {
+              zero: 0,
+              buckets: Object.entries(
+                split(count, [
+                  [String(spec.bucket), 1],
+                  [String(spec.bucket - 6), 0.25],
+                  [String(spec.bucket + 9), 0.08],
+                  [String(spec.bucket + 26), 0.015],
+                ]),
+              ).map(([bucket, held]) => [Number(bucket), held]),
+            },
+          };
+        })
+        .filter((point) => point.count > 0),
+    })),
+  );
+  const instances =
+    name === "jobs-2d9c"
+      ? []
+      : ((app?.instances ?? []) as ReturnType<typeof instance>[]).map((instance, index) => ({
+          instance: instance.id,
+          version: instance.version,
+          ceilingMb: instance.memoryMb,
+          // A Roll's replacement has only been running a little while.
+          points: times
+            .filter((t) => name !== "docs-6b1f" || index === 0 || t >= now - HOUR / 4)
+            .map((t) => {
+              const cpu = 2 + 30 * noise("cpu", instance.id, t);
+              const memory = (140 + index * 35 + 20 * noise("memory", instance.id, t)) * MiB;
+              return {
+                t,
+                cpu: { mean: cpu, max: cpu * 1.8 },
+                memory: { mean: Math.round(memory), max: Math.round(memory * 1.1) },
+              };
+            }),
+        }));
+  return {
+    app: name === "metrics-55d0" ? "another" : name,
+    range,
+    stepSeconds,
+    start,
+    end: now,
+    since: series.length === 0 && instances.length === 0 ? null : since,
+    recording: name !== "blog-91be",
+    histogram: { scale: 3, unit: "us" },
+    dropped:
+      name === "shop-8f3a" ? { batches: 17, exporter: true } : { batches: 0, exporter: false },
+    series,
+    instances,
+  };
 };

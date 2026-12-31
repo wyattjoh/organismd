@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { decodeSubscribe, decodeWatchDeploys, MAX_CLIENT_FRAME } from "./messages.ts";
+import {
+  decodeSubscribe,
+  decodeWatchDeploys,
+  decodeWatchMetrics,
+  MAX_CLIENT_FRAME,
+} from "./messages.ts";
 
 const frame = (app: unknown, worker: unknown) => JSON.stringify({ type: "subscribe", app, worker });
 
@@ -44,4 +49,42 @@ test("a deploys frame names an App only by a valid name, never a path, and is sm
   }
   const padded = JSON.stringify({ type: "deploys", app: "a", pad: "x".repeat(MAX_CLIENT_FRAME) });
   expect(decodeWatchDeploys(padded)).toBeUndefined();
+});
+
+test("a metrics frame names an App, a Worker and a range only by what organismd takes", () => {
+  const watch = (app: unknown, worker: unknown, range: unknown) =>
+    JSON.stringify({ type: "metrics", app, worker, range });
+  for (const [worker, range] of [
+    [null, "24h"],
+    ["store-api", "7d"],
+    ["store-api", "30d"],
+  ] as const) {
+    expect(decodeWatchMetrics(watch("store-4b7e", worker, range))).toEqual({
+      type: "metrics",
+      app: "store-4b7e",
+      worker,
+      range,
+    });
+  }
+  const stopped = { type: "metrics", app: null, worker: null, range: "24h" } as const;
+  expect(decodeWatchMetrics(JSON.stringify({ type: "metrics", app: null }))).toEqual(stopped);
+  expect(decodeWatchMetrics(watch(null, null, "7d"))).toEqual(stopped);
+  for (const [app, worker, range] of [
+    ["../events", null, "24h"],
+    ["a?range=30d", null, "24h"],
+    ["shop", "a&worker=b", "24h"],
+    ["shop", null, "1h"],
+    ["shop", null, "24h&x=1"],
+    [null, "shop", "24h"],
+    ["shop", null, undefined],
+    ["shop", undefined, "24h"],
+  ]) {
+    expect(decodeWatchMetrics(watch(app, worker, range))).toBeUndefined();
+  }
+  const padded = JSON.stringify({
+    type: "metrics",
+    app: null,
+    pad: "x".repeat(MAX_CLIENT_FRAME),
+  });
+  expect(decodeWatchMetrics(padded)).toBeUndefined();
 });

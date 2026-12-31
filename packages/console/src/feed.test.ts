@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import * as Schema from "effect/Schema";
-import { createFeed, MAX_LOG_FOLLOWS, type Viewer } from "./feed.ts";
+import { createFeed, MAX_LOG_FOLLOWS, MAX_METRICS_FOLLOWS, type Viewer } from "./feed.ts";
 import { fixtureCommittedWorkers, fixtureStatus } from "./fixture.ts";
 import { LOG_BYTES_KEPT, ServerMessage, type LogLine } from "./messages.ts";
 
@@ -20,7 +20,9 @@ type Read = {
   fail: (error: Error) => void;
 };
 
-const harness = () => {
+type Measure = Read & { range: string };
+
+const harness = (metricsEveryMs = 60_000) => {
   const messages: string[] = [];
   const lookups: string[] = [];
   const work: Promise<void>[] = [];
@@ -30,6 +32,8 @@ const harness = () => {
   let workers = fixtureCommittedWorkers;
   // Every upstream history read, newest last.
   const reads: Read[] = [];
+  // Every upstream metrics read, newest last.
+  const measures: Measure[] = [];
   // Every upstream log stream opened, newest last.
   const follows: Follow[] = [];
   const feed = createFeed(
@@ -52,6 +56,12 @@ const harness = () => {
         reads.push({ app, signal: active, answer: answer.resolve, fail: answer.reject });
         return answer.promise;
       },
+      metrics: (app, range, active) => {
+        const answer = Promise.withResolvers<unknown>();
+        active.addEventListener("abort", () => answer.resolve(undefined), { once: true });
+        measures.push({ app, range, signal: active, answer: answer.resolve, fail: answer.reject });
+        return answer.promise;
+      },
       logs: ({ app, worker }, { onOpen, onLines }, active) => {
         const ended = Promise.withResolvers<"ended" | "gone">();
         active.addEventListener("abort", () => ended.resolve("ended"), { once: true });
@@ -62,6 +72,7 @@ const harness = () => {
     },
     (promise) => work.push(promise),
     () => {},
+    { metricsEveryMs },
   );
   const viewer: Viewer = { send: (message) => messages.push(message), close: () => {} };
   feed.add(viewer);
@@ -72,6 +83,7 @@ const harness = () => {
     lookups,
     follows,
     reads,
+    measures,
     work,
     emit: async (raw: unknown) => {
       if (emit === undefined) throw new Error("not watching");
@@ -356,6 +368,7 @@ test("upstream reconnects resynchronize viewers instead of replaying stale snaps
       },
       workers: async (app) => fixtureCommittedWorkers(app),
       deploys: async () => undefined,
+      metrics: async () => undefined,
       logs: async () => "ended" as const,
     },
     (promise) => work.push(promise),
@@ -395,6 +408,7 @@ test("upstream errors expose no address, credentials or raw failure to viewers",
       workers: async () => undefined,
       logs: async () => "ended" as const,
       deploys: async () => undefined,
+      metrics: async () => undefined,
     },
     (promise) => {
       work = promise;
@@ -598,6 +612,7 @@ test("a failing stream retries without starting the view over each time", async 
       },
       workers: async (app) => fixtureCommittedWorkers(app),
       deploys: async () => undefined,
+      metrics: async () => undefined,
       logs: async () => {
         attempts++;
         throw new Error("upstream unreachable");
@@ -923,6 +938,163 @@ test("an entry longer than viewers are sent is cut, not the history lost", async
     expect(entry?.stage).toHaveLength(128);
     expect(entry?.changed).toHaveLength(128);
   } finally {
+    await h.stop();
+  }
+});
+
+// organismd's answer for `app`, with one minute of one Worker ending now.
+const measured = (app: string, count = 3) => {
+  const end = Date.now();
+  return {
+    app,
+    range: "24h",
+    end,
+    recording: true,
+    histogram: { scale: 3, unit: "us" },
+    dropped: { batches: 0, exporter: false },
+    env: { TOKEN: "private-value" },
+    series: ["store-api", "store-email"].map((worker) => ({
+      worker,
+      version: "v1",
+      points: [{ t: end - 60_000, count, secret: "private-value" }],
+    })),
+    instances: [],
+  };
+};
+
+const metricsFrames = (messages: readonly string[]) =>
+  messages.flatMap((message) => {
+    const decoded = Schema.decodeUnknownSync(ServerMessage)(JSON.parse(message));
+    return decoded.type === "metrics" ? [decoded] : [];
+  });
+
+const all = { app: "store-4b7e", worker: null, range: "24h" } as const;
+const api = { ...all, worker: "store-api" } as const;
+
+const recorder = () => {
+  const messages: string[] = [];
+  return { messages, send: (message: string) => messages.push(message), close: () => {} };
+};
+
+test("figures are read once per App and range, and reduced to each viewer's Worker", async () => {
+  const h = harness();
+  const second = recorder();
+  const bystander = recorder();
+  await h.emit(fixtureStatus);
+  h.feed.add(second);
+  h.feed.add(bystander);
+  try {
+    h.feed.watchMetrics(h.viewer, all);
+    h.feed.watchMetrics(second, api);
+    expect(h.measures.map(({ app, range }) => [app, range])).toEqual([["store-4b7e", "24h"]]);
+    h.measures[0]!.answer(measured("store-4b7e"));
+    await Bun.sleep(10);
+    expect(metricsFrames(h.messages)[0]?.metrics?.total.count).toBe(6);
+    expect(metricsFrames(second.messages)[0]?.metrics?.total.count).toBe(3);
+    expect(metricsFrames(second.messages)[0]?.worker).toBe("store-api");
+    expect(metricsFrames(bystander.messages)).toEqual([]);
+    expect(h.messages.join()).not.toContain("private-");
+    // Another Worker, and a late viewer, get what was read without a read.
+    h.feed.watchMetrics(h.viewer, api);
+    h.feed.watchMetrics(bystander, all);
+    expect(metricsFrames(h.messages).at(-1)?.metrics?.total.count).toBe(3);
+    expect(metricsFrames(bystander.messages)[0]?.metrics?.total.count).toBe(6);
+    expect(h.measures).toHaveLength(1);
+    // Another range is another read.
+    h.feed.watchMetrics(bystander, { ...all, range: "7d" });
+    expect(h.measures.map(({ range }) => range)).toEqual(["24h", "7d"]);
+    expect(h.measures[0]!.signal.aborted).toBe(false);
+  } finally {
+    h.feed.remove(second);
+    h.feed.remove(bystander);
+    await h.stop();
+  }
+});
+
+test("figures are read again while watched, and a failed read keeps the last", async () => {
+  const h = harness(20);
+  await h.emit(fixtureStatus);
+  try {
+    h.feed.watchMetrics(h.viewer, all);
+    h.measures[0]!.answer(measured("store-4b7e"));
+    await Bun.sleep(60);
+    expect(h.measures).toHaveLength(2);
+    h.measures[1]!.fail(new Error("http://10.0.0.4:7777 refused"));
+    await Bun.sleep(1_100);
+    expect(metricsFrames(h.messages)).toHaveLength(1);
+    expect(h.measures).toHaveLength(3);
+    h.measures[2]!.answer(measured("store-4b7e", 5));
+    await Bun.sleep(10);
+    expect(metricsFrames(h.messages).at(-1)?.metrics?.total.count).toBe(10);
+    h.feed.watchMetrics(h.viewer, null);
+    const reads = h.measures.length;
+    await Bun.sleep(60);
+    expect(h.measures).toHaveLength(reads);
+  } finally {
+    await h.stop();
+  }
+}, 8_000);
+
+test("a first read that fails says only that, and an older organismd is unsupported", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  try {
+    h.feed.watchMetrics(h.viewer, all);
+    h.measures[0]!.fail(new Error("http://10.0.0.4:7777 refused"));
+    await Bun.sleep(10);
+    expect(metricsFrames(h.messages)).toEqual([
+      { type: "metrics", ...all, state: "failed", metrics: null },
+    ]);
+    expect(h.messages.join()).not.toContain("10.0.0.4");
+    h.feed.watchMetrics(h.viewer, { ...all, app: "blog-91be" });
+    h.measures[1]!.answer(undefined);
+    await Bun.sleep(10);
+    expect(metricsFrames(h.messages).at(-1)).toMatchObject({
+      app: "blog-91be",
+      state: "unsupported",
+      metrics: null,
+    });
+  } finally {
+    await h.stop();
+  }
+});
+
+test("figures wait for a snapshot, name one of its Apps, and stop when no one watches", async () => {
+  const h = harness();
+  try {
+    h.feed.watchMetrics(h.viewer, all);
+    expect(h.measures).toHaveLength(0);
+    await h.emit(fixtureStatus);
+    expect(h.measures).toHaveLength(1);
+    h.feed.watchMetrics(h.viewer, { ...all, app: "nowhere" });
+    expect(h.measures).toHaveLength(1);
+    expect(h.measures[0]!.signal.aborted).toBe(true);
+    // An App that goes takes its read with it.
+    h.feed.watchMetrics(h.viewer, all);
+    await h.emit({ ...fixtureStatus, apps: [] });
+    expect(h.measures[1]!.signal.aborted).toBe(true);
+    await h.emit(fixtureStatus);
+    h.feed.watchMetrics(h.viewer, all);
+  } finally {
+    await h.stop();
+  }
+  expect(h.measures[2]!.signal.aborted).toBe(true);
+});
+
+test("at most MAX_METRICS_FOLLOWS Apps and ranges are read at once", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  const viewers = fixtureStatus.apps.slice(0, MAX_METRICS_FOLLOWS + 1).map((app) => {
+    const viewer = recorder();
+    h.feed.add(viewer);
+    h.feed.watchMetrics(viewer, { ...all, app: app.name });
+    return viewer;
+  });
+  try {
+    expect(h.measures).toHaveLength(MAX_METRICS_FOLLOWS);
+    expect(metricsFrames(viewers.at(-1)!.messages)[0]?.state).toBe("failed");
+  } finally {
+    for (const viewer of viewers) h.feed.remove(viewer);
     await h.stop();
   }
 });
