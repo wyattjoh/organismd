@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="website/public/brand/organism-on-dark.svg">
+  <img src="website/public/brand/organism.svg" alt="The Organism mascot: a round purple cell with one large eye" width="160">
+</picture>
+
 # Organism
 
 Run many Cloudflare Workers apps side by side on one host you own. Organism is a daemon (`organismd`), a CLI (`organismctl`) and an [Alchemy](https://alchemy.run) provider, built on [workerd](https://github.com/cloudflare/workerd).
