@@ -32,7 +32,7 @@ jobs:
       shards: ${{ steps.scope.outputs.shards }}
       nix_package: ${{ steps.scope.outputs.nix_package }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The scope diffs the change against its base, so it needs history.
           fetch-depth: 0
@@ -63,7 +63,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -75,7 +75,7 @@ jobs:
 
       # The store holds the toolchain and the vendored crates. Its key follows
       # what picks them, with no fallback, so it cannot grow across changes.
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
         with:
           path: |
@@ -109,7 +109,7 @@ jobs:
 
       - name: Save Nix store
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.store.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             /nix
@@ -140,7 +140,7 @@ jobs:
       # Smaller links and target/ on a small runner; backtraces keep lines.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The scope diffs the pull request against its base, so it needs history.
           fetch-depth: 0
@@ -171,7 +171,7 @@ jobs:
 
       # devenv points CARGO_HOME and BUN_INSTALL into .devenv/state. Only main
       # saves caches, so pull requests do not evict them.
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cargo
         with:
           path: |
@@ -182,7 +182,7 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-${{ env.CARGO_CACHE }}-
 
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: bun
         with:
           path: .devenv/state/bun/install/cache
@@ -224,7 +224,7 @@ jobs:
       # A narrowed run compiles too little to save for the others.
       - name: Save Cargo cache
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && contains(fromJSON('["rust-1", "rust-3", "stacks-1"]'), matrix.shard) && steps.scope.outputs.narrowed != 'true' && steps.cargo.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             .devenv/state/cargo/registry
@@ -234,14 +234,14 @@ jobs:
 
       - name: Save Bun cache
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.shard == 'stacks-1' && steps.bun.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .devenv/state/bun/install/cache
           key: ${{ steps.bun.outputs.cache-primary-key }}
 
       - name: Save Nix store
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.shard == 'stacks-1' && env.NIX_STORE_CACHE_HIT != 'true' }}
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             /nix
