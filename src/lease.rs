@@ -55,6 +55,9 @@ struct State {
     /// margin after the start of the write that set it, by this host's
     /// monotonic clock.
     fence: Instant,
+    /// The expiries of the writes since `version` that got no answer. One of
+    /// them may have landed, and then the lease is still organismd's.
+    unanswered: Vec<u64>,
     /// Why organismd no longer holds the lease. Once set, it never clears.
     lost: Option<String>,
 }
@@ -107,6 +110,7 @@ impl Lease {
                 version: None,
             },
             fence: Instant::now(),
+            unanswered: Vec::new(),
             lost: None,
         });
         let lease = Arc::new(Self {
@@ -214,20 +218,66 @@ impl Lease {
         }
     }
 
-    /// Hands the lease back so another organismd can take it at once. Does
-    /// nothing if organismd no longer holds it.
+    /// Hands the lease back so another organismd can take it at once, or says
+    /// why it didn't. Gives up after the TTL, when the lease has run out.
     pub async fn release(&self) {
-        if self.check().is_err() {
+        if let Err(error) = self.check() {
+            eprintln!("organismd: the Bucket lease was not released: {error:#}");
             return;
         }
-        let version = self.state.borrow().version.clone();
-        let released = self.write(PutMode::Update(version), Duration::ZERO).await;
+        let released = tokio::time::timeout(self.ttl, self.hand_back())
+            .await
+            .unwrap_or_else(|_| {
+                Err(WriteError::Failed(anyhow::anyhow!(
+                    "timed out after {:?}",
+                    self.ttl
+                )))
+            });
         self.lose("released the Bucket lease".to_string());
-        if let Err(WriteError::Failed(error)) = released {
-            eprintln!(
+        match released {
+            Ok(()) => {}
+            Err(WriteError::Lost) => {
+                eprintln!("organismd: the Bucket lease was not released: another organismd took it")
+            }
+            Err(WriteError::Failed(error)) => eprintln!(
                 "organismd: releasing the Bucket lease failed; it expires in at most {}s: {error:#}",
                 self.ttl.as_secs()
-            );
+            ),
+        }
+    }
+
+    /// Writes the release over the version organismd last wrote. A renewal
+    /// stopped before its answer came may have replaced that version, so a
+    /// lost write is repeated over what is stored, but only while that is
+    /// one of organismd's own unanswered writes.
+    async fn hand_back(&self) -> Result<(), WriteError> {
+        let mut version = self.state.borrow().version.clone();
+        loop {
+            match self.write(PutMode::Update(version), Duration::ZERO).await {
+                Err(WriteError::Lost) => {}
+                written => return written,
+            }
+            let stored = (self.bucket.get_versioned(&Path::from(LEASE)).await)
+                .context("read the Bucket lease")
+                .map_err(WriteError::Failed)?;
+            let Some((body, stored_version)) = stored else {
+                return Ok(());
+            };
+            let record = serde_json::from_slice::<Record>(&body)
+                .context("decode the Bucket lease")
+                .map_err(WriteError::Failed)?;
+            // Free already: the release itself landed, but its answer was
+            // lost and the store client sent it again.
+            if record.expires_at == 0 {
+                return Ok(());
+            }
+            // The holder alone proves nothing, since process ids are reused.
+            let own = record.holder == self.holder
+                && self.state.borrow().unanswered.contains(&record.expires_at);
+            if !own {
+                return Err(WriteError::Lost);
+            }
+            version = stored_version;
         }
     }
 
@@ -260,6 +310,9 @@ impl Lease {
             },
         };
         let body = serde_json::to_vec(&record).expect("a lease record serializes");
+        // Before the write, which can be dropped at any point.
+        self.state
+            .send_modify(|state| state.unanswered.push(record.expires_at));
         let options = PutOptions {
             mode,
             ..PutOptions::default()
@@ -279,6 +332,7 @@ impl Lease {
                         return;
                     }
                     state.version = result.into();
+                    state.unanswered.clear();
                     state.fence = started + ttl.saturating_sub(clock_skew_margin(ttl));
                 });
                 Ok(())

@@ -105,9 +105,7 @@ pub async fn run(command: Command) -> anyhow::Result<i32> {
     } else if ended.as_ref().is_ok_and(|ended| ended.unsettled) {
         eprintln!("{}", lease.left_to_run_out("run this command again"));
     } else {
-        // Past the TTL it has run out.
-        let ttl = Duration::from_secs(config.lease.ttl_seconds);
-        let _ = tokio::time::timeout(ttl, lease.release()).await;
+        lease.release().await;
     }
     let code = i32::from(ended?.failed);
     if given_up {
