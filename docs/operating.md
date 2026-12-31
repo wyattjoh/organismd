@@ -19,7 +19,7 @@ Create `organism.jsonc` (choose your own bucket and addresses):
 }
 ```
 
-`storageCredentials` gives each App's Instances credentials that reach only the App's Prefix; on MinIO or SeaweedFS set `backend` to `minio` or `seaweedfs`, and see [Scope storage credentials](#scope-storage-credentials) for the admin identity each backend needs. `prefix` mode keeps each App's key encrypted to the age identity in `secrets.identityFile` (a 0600 file, from `age-keygen`). A fresh install must choose: with `storageCredentials` unset and no App in its Registry yet, organismd refuses to start, naming `prefix` with each backend, `bucketPerApp` with `r2`, and `shared`.
+`storageCredentials` gives each App's Instances credentials that reach only the App's Prefix; on MinIO or SeaweedFS set `backend` to `minio` or `seaweedfs`, and see [Scope storage credentials](#scope-storage-credentials) for the admin identity each backend needs. `prefix` mode keeps each App's key encrypted to the age identity in `secrets.identityFile` (from `age-keygen`; a regular file owned by organismd's user, mode 0600 or 0400). A fresh install must choose: with `storageCredentials` unset and no App in its Registry yet, organismd refuses to start, naming `prefix` with each backend, `bucketPerApp` with `r2`, and `shared`.
 
 `api.listen` enables the TCP API that Alchemy uses; every TCP request needs an API token as its bearer token (below). The local `organismctl` client uses the API's Unix socket instead (by default under `$XDG_RUNTIME_DIR/organism/`, or under the user's state directory), which is an admin's. Keep tokens and bucket credentials in the environment, not the config file.
 
@@ -56,6 +56,8 @@ curl -H "Authorization: Bearer $ORGANISM_API_TOKEN" "$ORGANISM_URL/apps/APP_NAME
 ```
 
 The daemon's configuration is global; Alchemy supplies each App's settings. An age identity (`secrets.identityFile`, or `"secrets": {}` with the systemd credential `organism-secrets-identity`) seals App secrets, Redacted State and scoped storage credentials. Remove the retired `secrets.listen` setting from older configs. organismd refuses to start with the identity in `ORGANISM_SECRETS_IDENTITY`. It also refuses the retired `celld` and `containers` sections: move `celld.portRange` to `portRange` and `celld.rollTimeoutSeconds` to `rollTimeoutSeconds`, and remove the rest. See [AGENTS.md](../AGENTS.md) for development-specific behavior and constraints.
+
+organismd checks the identity file before reading it and refuses to start on an unsafe one: `secrets.identityFile` must be a regular file owned by organismd's uid with no group or other bits, and the credential a regular file owned by root or that uid with no other bits (systemd gives it mode 0440 or 0400). Before upgrading a daemon whose `identityFile` is more open, or owned by someone else, `chown` that file to organismd's user, `chmod 600` it and make sure the user can traverse its directory.
 
 ## Manage an existing App
 

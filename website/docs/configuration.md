@@ -42,7 +42,7 @@ Access to the socket is administrator access. The TCP listener needs a [token](/
 
 ## Secrets
 
-`secrets.identityFile` is the path of a file that holds one age identity. With `"secrets": {}` the daemon reads the systemd credential `organism-secrets-identity` instead. Without the section, apps cannot have [secrets](/docs/secrets).
+`secrets.identityFile` is the path of a file that holds one age identity, owned by the daemon's user, with no access for group or others (mode `600`). With `"secrets": {}` the daemon reads the systemd credential `organism-secrets-identity` instead, which root or the daemon's user must own and others must not be able to reach. The daemon refuses to start on a file that [breaks its rule](/docs/secrets#the-secrets-identity). Without the section, apps cannot have [secrets](/docs/secrets).
 
 ## Storage credentials
 

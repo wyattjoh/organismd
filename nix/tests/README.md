@@ -11,7 +11,7 @@ From a clean checkout or unpacked distribution archive:
 timeout 60m nix build .#nixosTests.x86_64-linux.organism --option sandbox true --print-build-logs
 ```
 
-The test exercises absent credentials, private Unix socket access, unauthenticated TCP rejection without a break-glass token, App creation/Artifact/Commit APIs, Worker serving, Sandbox status/NoNewPrivs, cross-App and API connection denials, App secret restoration and generated-config/unit secret absence. S3/admin credentials and the age identity are generated at guest runtime, not committed or printed.
+The test exercises absent credentials, the systemd credential's owner and mode, refusal of a group-readable `secrets.identityFile`, private Unix socket access, unauthenticated TCP rejection without a break-glass token, App creation/Artifact/Commit APIs, Worker serving, Sandbox status/NoNewPrivs, cross-App and API connection denials, App secret restoration and generated-config/unit secret absence. S3/admin credentials and the age identity are generated at guest runtime, not committed or printed.
 
 Lifecycle acceptance extends that same installed-service boundary:
 

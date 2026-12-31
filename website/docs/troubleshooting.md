@@ -16,6 +16,12 @@ Run `organismctl status` and read the daemon's log, `journalctl -u organism` on 
 
 **Fix:** check `bucket`, `endpoint`, `region` and the `AWS_*` keys in the [configuration](/docs/configuration).
 
+### `read the secrets identity from …`
+
+**Cause:** the daemon cannot use the identity file; the rest of the message says why. A file named by `secrets.identityFile` must be a regular file that belongs to the daemon's user and gives group and others no access. The systemd credential must be a regular file that belongs to root or the daemon's user and gives others no access. Either one must exist, be readable by the daemon and hold exactly one age identity.
+
+**Fix:** for `secrets.identityFile`, point it at the identity file itself, `chown` that file to the daemon's user, `chmod 600` it, and make sure the user can traverse its directory. For a credential, pass it with `LoadCredential=` or `LoadCredentialEncrypted=`, which set a safe owner and mode. If other users could read the file, treat the identity as [leaked](/docs/secrets#rotating-the-identity).
+
 ### `sandbox: this kernel has Landlock ABI …, but Instances need ABI 9 (Linux 7.1) or newer`
 
 **Cause:** the kernel is too old for the [sandbox](/docs/security).

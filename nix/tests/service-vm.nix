@@ -15,6 +15,9 @@ pkgs.testers.runNixOSTest {
       (pkgs.python3.withPackages (p: [ p.boto3 ]))
       pkgs.jq
       pkgs.age
+      # Some subtests run `organismctl daemon` from the guest shell, which
+      # needs the workerd that nix/module.nix puts only on the unit's path.
+      config.services.organism.package.workerd
     ];
     users.users.outsider.isNormalUser = true;
     services.organism = {
@@ -165,6 +168,26 @@ pkgs.testers.runNixOSTest {
         machine.fail("su -s /bin/sh outsider -c 'curl --fail --max-time 3 --unix-socket " + socket + " http://localhost/status'")
         assert machine.succeed("curl --silent --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/status") == "401"
         assert machine.succeed("curl --silent --max-time 3 -H 'Authorization: Bearer invalid-test-token' -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/status") == "401"
+
+    with subtest("the systemd credential is accepted and a group-readable identityFile is refused"):
+        # The service is up, so organismd accepted the credential as systemd
+        # made it. Check its owner and mode only; never read it here.
+        credential = "/run/credentials/organism.service/organism-secrets-identity"
+        owner_mode = machine.succeed("stat -c '%U %a' " + credential).strip()
+        assert owner_mode in ["root 440", "organism 400"], owner_mode
+        # The module rejects settings.secrets.identityFile, so run the daemon
+        # by hand as its user. /run/fixtures is closed to that user.
+        machine.succeed("install -d -m 0700 -o organism -g organism /run/identity-fixture")
+        machine.succeed("install -m 0640 -o organism -g organism /run/fixtures/identity /run/identity-fixture/identity")
+        machine.succeed("python3 - <<'PY'\nimport json, subprocess\nenv=subprocess.check_output(['systemctl','show','-p','Environment','--value','organism.service']).decode(); path=next(v.split('=',1)[1] for v in env.split() if v.startswith('ORGANISM_CONFIG=')); c=json.load(open(path)); c['dataDir']='/run/identity-fixture/data'; c['api']={'socket':'/run/identity-fixture/api.sock'}; c.pop('tailscale'); c['secrets']={'identityFile':'/run/identity-fixture/identity'}; c['storageCredentials']={'mode':'shared'}; c['limits']={'mode':'none'}; json.dump(c,open('/run/identity-fixture/config.json','w'))\nPY")
+        machine.succeed("chmod 0644 /run/identity-fixture/config.json")
+        by_hand = "set -a; . /run/fixtures/organism.env; unset ORGANISM_SECRETS_IDENTITY; timeout 8 runuser -u organism -- organismctl daemon --config /run/identity-fixture/config.json >/run/identity-fixture.log 2>&1"
+        machine.fail(by_hand)
+        machine.succeed("grep -q 'refusing secrets.identityFile /run/identity-fixture/identity: its mode is 640' /run/identity-fixture.log")
+        # Closed to the group, the same run gets as far as the Bucket lease.
+        machine.succeed("chmod 0600 /run/identity-fixture/identity")
+        machine.fail(by_hand)
+        machine.succeed("grep -q 'leased by another organismd' /run/identity-fixture.log")
 
     unit = machine.succeed("systemctl show -p ControlGroup --value organism.service").strip()
     service_cgroup = "/sys/fs/cgroup" + unit

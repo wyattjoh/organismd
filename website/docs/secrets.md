@@ -38,7 +38,23 @@ install -d -m 700 /etc/organism
 { "secrets": { "identityFile": "/etc/organism/identity" } }
 ```
 
-Only the daemon's user should be able to read the file. The daemon does not check its mode for you. Under systemd, you can set `"secrets": {}` and provide a credential named `organism-secrets-identity` instead. The daemon refuses to start if the key is in the `ORGANISM_SECRETS_IDENTITY` environment variable.
+The daemon checks the file before it reads it, and refuses to start unless it is a regular file, owned by the daemon's user, that gives group and others no access (mode `600` or `400`). The commands above leave it owned by root, so if the daemon runs as another user, give that user the file, and let it into the directory:
+
+```sh
+chown organism /etc/organism /etc/organism/identity
+chmod 600 /etc/organism/identity
+```
+
+Those commands are for the dedicated `/etc/organism` directory. Before you upgrade a daemon whose `secrets.identityFile` is more open than this, or owned by someone else, change only the file, or the daemon will not start:
+
+```sh
+chown organism /path/to/identity
+chmod 600 /path/to/identity
+```
+
+Use your daemon's user and your file's path, and make sure that user can traverse the file's directory. This applies only to `secrets.identityFile`, not to a file that `LoadCredential=` reads. If your `identityFile` names a file in systemd's credential directory, set `"secrets": {}` instead, or the daemon will refuse it.
+
+Under systemd, you can set `"secrets": {}` and provide a credential named `organism-secrets-identity` instead. The file that `LoadCredential=` reads can stay owned by root. The credential systemd makes from it must be a regular file, owned by root or the daemon's user, that gives others no access; group access is allowed. The daemon refuses to start if the key is in the `ORGANISM_SECRETS_IDENTITY` environment variable.
 
 The identity also protects redacted Alchemy state and, in the scoped [storage credential modes](/docs/security#storage-credentials), each app's storage key. Without one, Organism refuses a deploy that carries secrets. It never falls back to plaintext.
 
