@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The scope diffs the pull request against its base, so it needs history.
           fetch-depth: 0
@@ -82,7 +82,7 @@ jobs:
       # Each of these shards runs two of GitHub's; see test-shard.sh.
       ORGANISM_SHARDS_PER_KIND: "3"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The scope diffs the pull request against its base, so it needs history.
           fetch-depth: 0
@@ -110,7 +110,7 @@ jobs:
           agents-token: ${{ secrets.DEVENV_AGENTS_TOKEN }}
 
       # devenv points CARGO_HOME and BUN_INSTALL into .devenv/state.
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ steps.scope.outputs.run != 'false' }}
         with:
           path: |
@@ -123,7 +123,7 @@ jobs:
             cargo-${{ runner.os }}-${{ matrix.shard }}-
             cargo-${{ runner.os }}-
 
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ steps.scope.outputs.run != 'false' }}
         with:
           path: .devenv/state/bun/install/cache
@@ -175,7 +175,7 @@ jobs:
       # it once its shell is built, whatever its tests did.
       - name: Save Nix store
         if: ${{ !cancelled() && matrix.shard == 'stacks-1' && env.NIX_STORE_CACHE_HIT != 'true' && steps.scope.outputs.run != 'false' }}
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             /nix
@@ -189,8 +189,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       # website.yml's version. The scan needs nothing else, so it runs on every change.
