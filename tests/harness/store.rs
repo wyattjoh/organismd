@@ -230,6 +230,16 @@ pub fn put(bucket: &TestBucket, key: &str, body: &str) {
     put_bytes(bucket, key, body.as_bytes());
 }
 
+/// Writes `body` to `key` as it is: `ObjectPath::from` percent-encodes some
+/// characters, and so names another object.
+pub fn put_exact(bucket: &TestBucket, key: &str, body: &str) {
+    let client = admin_store(&bucket.name);
+    let path = ObjectPath::parse(key).expect("a key the store client can name");
+    runtime()
+        .block_on(client.put(&path, body.as_bytes().to_vec().into()))
+        .unwrap_or_else(|error| panic!("write {key:?} to test bucket: {error}"));
+}
+
 pub fn delete(bucket: &TestBucket, key: &str) {
     let access_key = require_env("ORGANISM_TEST_S3_ACCESS_KEY_ID");
     let secret_key = require_env("ORGANISM_TEST_S3_SECRET_ACCESS_KEY");
