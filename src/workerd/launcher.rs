@@ -435,6 +435,11 @@ impl Instance {
         }
     }
 
+    /// Whether the Instance has a socket for its spans.
+    pub fn recorded(&self) -> bool {
+        self._metrics.is_some()
+    }
+
     /// The socket its spans go to.
     #[cfg(test)]
     pub(crate) fn metrics_socket(&self) -> Option<&Path> {

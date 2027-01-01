@@ -26,6 +26,9 @@ fn an_app_nothing_was_counted_for_answers_an_empty_range() {
         assert_eq!(status, 200, "{path}: {body}");
         let end = body["end"].as_u64().expect("an end");
         assert!(before <= end && end <= now_ms(), "{body}");
+        // Figures are kept from when the App was first run.
+        let since = body["since"].as_u64().expect("since when");
+        assert!(end - 120_000 <= since && since <= end, "{body}");
         assert_eq!(
             body,
             json!({
@@ -34,7 +37,7 @@ fn an_app_nothing_was_counted_for_answers_an_empty_range() {
                 "stepSeconds": 60,
                 "start": end - 86_400_000,
                 "end": end,
-                "since": null,
+                "since": since,
                 "recording": true,
                 "histogram": {"scale": 3, "unit": "us"},
                 "dropped": {"batches": 0, "exporter": false},

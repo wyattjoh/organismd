@@ -128,6 +128,9 @@ pub struct Document {
     /// Its hour or day since the Unix epoch.
     pub at: u64,
     pub created: u64,
+    /// The minute the App's figures are kept from, as organismd knew when it
+    /// wrote the object; an older one didn't say.
+    pub since: Option<u64>,
     pub slices: Slices,
 }
 
@@ -201,13 +204,15 @@ struct Body {
     at: u64,
     scale: u32,
     created: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    since: Option<u64>,
     names: Vec<Arc<str>>,
     slices: Vec<Stored>,
 }
 
 /// The object of the period `at`. Cells past what a reader takes are left
 /// out.
-pub fn encode(unit: Unit, at: u64, created: u64, slices: &Slices) -> Vec<u8> {
+pub fn encode(unit: Unit, at: u64, created: u64, since: Option<u64>, slices: &Slices) -> Vec<u8> {
     let mut names = Vec::new();
     let mut ids = BTreeMap::new();
     let mut id = |name: &Arc<str>| {
@@ -278,6 +283,7 @@ pub fn encode(unit: Unit, at: u64, created: u64, slices: &Slices) -> Vec<u8> {
         at,
         scale: SCALE,
         created,
+        since,
         names,
         slices,
     };
@@ -379,6 +385,7 @@ fn document(unit: Unit, body: Body) -> Option<Document> {
     Some(Document {
         at: body.at,
         created: body.created,
+        since: body.since,
         slices,
     })
 }
@@ -451,19 +458,19 @@ pub(super) mod tests {
     fn an_object_reads_back_as_written() {
         for (unit, at, first) in [(Unit::Hour, 500, 30_000), (Unit::Day, 20, 480)] {
             let written = slices(first);
-            let object = encode(unit, at, 7, &written);
+            let object = encode(unit, at, 7, Some(12), &written);
             let read = decode(unit, &object).unwrap();
-            assert_eq!((read.at, read.created), (at, 7));
+            assert_eq!((read.at, read.created, read.since), (at, 7, Some(12)));
             assert_eq!(read.slices, written);
         }
         // Slices outside the period are no part of its object.
-        let outside = encode(Unit::Hour, 1, 7, &slices(30_000));
+        let outside = encode(Unit::Hour, 1, 7, None, &slices(30_000));
         assert!(decode(Unit::Hour, &outside).unwrap().slices.is_empty());
     }
 
     #[test]
     fn a_damaged_or_newer_object_is_told_apart() {
-        let object = encode(Unit::Hour, 500, 7, &slices(30_000));
+        let object = encode(Unit::Hour, 500, 7, None, &slices(30_000));
         let mut newer = object.clone();
         newer[4] = FORMAT + 1;
         assert!(matches!(
