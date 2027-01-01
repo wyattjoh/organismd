@@ -124,7 +124,13 @@ fn day_object(created: u64, hour: u64, count: u64) -> Vec<u8> {
         "scale": 3,
         "created": created,
         "names": ["shop", "sha256:old"],
-        "slices": [[hour % 24, 0, false, [cell]]],
+        "slices": [{
+            "offset": hour % 24,
+            "dropped": 0,
+            "exporter": false,
+            "cells": [cell],
+            "instances": [],
+        }],
     });
     let start = b"OMTR\x01".to_vec();
     let mut encoder = flate2::write::ZlibEncoder::new(start, flate2::Compression::default());

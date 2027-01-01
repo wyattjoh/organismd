@@ -141,15 +141,28 @@ type Cell = (u16, u16, u32, u32, [u32; 5], [u32; 6], u32, Vec<(i16, u32)>);
 /// of CPU and of memory: sums, so minutes and hours add up exactly.
 type Instance = (u64, u16, u32, u32, u64, u32, u64, u64);
 
+/// A minute of the hour or an hour of the day. A slice and the object have
+/// named fields, unlike a cell: one added later, with `serde(default)`, reads
+/// an older object as it is, and an older organismd ignores it (and leaves it
+/// out when it writes the period again).
+#[derive(Deserialize, Serialize)]
+struct Stored {
+    /// Its place in the object's period.
+    offset: u32,
+    dropped: u32,
+    /// workerd dropped spans.
+    exporter: bool,
+    cells: Vec<Cell>,
+    instances: Vec<Instance>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Body {
     at: u64,
     scale: u32,
     created: u64,
     names: Vec<Arc<str>>,
-    /// The minute of the hour or hour of the day, its drops, whether workerd
-    /// dropped spans, its cells and its Instances.
-    slices: Vec<(u32, u32, bool, Vec<Cell>, Vec<Instance>)>,
+    slices: Vec<Stored>,
 }
 
 /// The object of the period `at`. Cells past what a reader takes are left
@@ -211,7 +224,13 @@ pub fn encode(unit: Unit, at: u64, created: u64, slices: &Slices) -> Vec<u8> {
                 })
                 .collect();
             let offset = (key - first) as u32;
-            (offset, slice.dropped, slice.exporter, cells, instances)
+            Stored {
+                offset,
+                dropped: slice.dropped,
+                exporter: slice.exporter,
+                cells,
+                instances,
+            }
         })
         .collect();
     let body = Body {
@@ -256,7 +275,7 @@ pub fn decode(unit: Unit, bytes: &[u8]) -> Result<Document, Unreadable> {
 /// `body` checked, or `None` when anything in it is out of bounds.
 fn document(unit: Unit, body: Body) -> Option<Document> {
     let cells: usize = (body.slices.iter())
-        .map(|slice| slice.3.len() + slice.4.len())
+        .map(|slice| slice.cells.len() + slice.instances.len())
         .sum();
     let names = body.names.iter().all(|name| name.len() <= MAX_NAME_BYTES);
     // Far enough from the end of time that no arithmetic on it overflows.
@@ -265,7 +284,14 @@ fn document(unit: Unit, body: Body) -> Option<Document> {
     }
     let first = body.at * unit.slices();
     let mut slices = Slices::new();
-    for (offset, dropped, exporter, cells, instances) in body.slices {
+    for stored in body.slices {
+        let Stored {
+            offset,
+            dropped,
+            exporter,
+            cells,
+            instances,
+        } = stored;
         if u64::from(offset) >= unit.slices() {
             return None;
         }
@@ -420,14 +446,20 @@ pub(super) mod tests {
             );
             decode(Unit::Hour, &object(json.as_bytes())).is_ok()
         };
+        let slice = |offset: u32, cells: &str, instances: &str| {
+            format!(
+                r#"[{{"offset":{offset},"dropped":0,"exporter":false,"cells":[{cells}],"instances":[{instances}]}}]"#
+            )
+        };
         let cell = |worker: u32, index: i32| {
-            format!("[[0,0,false,[[{worker},0,1,0,[1,0,0,0,0],[0,1,0,0,0,0],0,[[{index},1]]]],[]]]")
+            let cell = format!("[{worker},0,1,0,[1,0,0,0,0],[0,1,0,0,0,0],0,[[{index},1]]]");
+            slice(0, &cell, "")
         };
         assert!(body(SCALE, 1, &cell(0, 511)));
         assert!(!body(SCALE + 1, 1, "[]"));
         assert!(!body(SCALE, 1 << 40, "[]"));
-        assert!(!body(SCALE, 1, "[[60,0,false,[],[]]]"));
-        assert!(!body(SCALE, 1, "[[0,0,false,[],[[1,1,0,1,0,0,0,0]]]]"));
+        assert!(!body(SCALE, 1, &slice(60, "", "")));
+        assert!(!body(SCALE, 1, &slice(0, "", "[1,1,0,1,0,0,0,0]")));
         assert!(!body(SCALE, 1, &cell(1, 0)));
         assert!(!body(SCALE, 1, &cell(0, 512)));
         assert!(!body(SCALE, 1, &cell(0, -2)));
@@ -435,6 +467,14 @@ pub(super) mod tests {
         let bomb = vec![b' '; MAX_INFLATED_BYTES + 1];
         assert!(object(&bomb).len() < MAX_STORED_BYTES);
         assert!(decode(Unit::Hour, &object(&bomb)).is_err());
+    }
+
+    #[test]
+    fn fields_added_later_are_no_reason_to_refuse_an_object() {
+        let json = br#"{"at":1,"scale":3,"created":1,"names":[],"later":[1],"slices":[
+            {"offset":0,"dropped":2,"exporter":false,"cells":[],"instances":[],"errors":{}}]}"#;
+        let read = decode(Unit::Hour, &object(json)).unwrap();
+        assert_eq!(read.slices[&60].dropped, 2);
     }
 
     #[test]
