@@ -7,11 +7,12 @@ mod admit;
 mod class;
 mod discard;
 mod export;
+mod import;
 mod launch;
 mod list;
 mod run;
 
-pub(crate) use admit::{Destination, Staged, imports_dir};
+pub(crate) use admit::{Destination, Staged, free_space, imports_dir};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +20,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::watch;
 
+use super::workerd_instance::WorkerdInstance;
 use super::{Deletion, Entry, Error, Supervisor, check_incarnation, not_found};
 use crate::app_config::ClassId;
 use crate::layout;
@@ -40,6 +42,9 @@ pub(super) struct CopyState {
     /// not every object is whole, so the App is only deleted, or the import
     /// repeated or discarded.
     pub failed: Option<String>,
+    /// The copier of that import, if this organismd ran it. workerd may have
+    /// died holding objects, which the next copier has to wait for.
+    pub last: Option<Arc<WorkerdInstance>>,
 }
 
 /// What the App's view says of it.
@@ -85,7 +90,10 @@ enum Phase {
     Stopping,
     /// The copier is being started.
     Opening,
-    /// Each object is looked at, for the exact count that the file starts with.
+    /// What an import will write is tried, in an object that keeps nothing.
+    Rehearsing,
+    /// Each object is looked at: an export starts its file with the exact
+    /// count, and an import may find data that it would overwrite.
     Inspecting,
     Exporting,
     /// Objects change from here on, whatever the client does.
@@ -113,6 +121,7 @@ impl CopyState {
             progress: None,
             held,
             failed: None,
+            last: None,
         }
     }
 

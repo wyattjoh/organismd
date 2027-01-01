@@ -17,6 +17,7 @@ mod process;
 mod proxy;
 mod public;
 mod store;
+pub mod stores;
 mod tailscale;
 mod workers;
 
