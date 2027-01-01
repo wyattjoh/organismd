@@ -15,6 +15,10 @@ mod layout;
 mod lease;
 mod log;
 mod metrics;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the import route will use the rest")
+)]
 mod objects;
 mod outbound;
 mod process;
