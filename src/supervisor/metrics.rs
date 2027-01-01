@@ -307,7 +307,13 @@ impl AppMetrics {
         let start = end.saturating_sub(range.millis);
         // Asked before the figures are read, so that an answer never claims
         // what it was too early for.
-        let loaded = self.saver.loaded(&self.app, self.created);
+        // Minutes the limit kept out of memory are missing from a 24 hour
+        // answer alone; longer ones read the stored hours again.
+        let from = match range.step_seconds {
+            60 => start / HOUR_MS,
+            _ => u64::MAX,
+        };
+        let loaded = self.saver.loaded(&self.app, self.created, from);
         let stored = match range.step_seconds {
             60 => None,
             // From the hour before, for a warning of workerd's.
@@ -362,6 +368,7 @@ impl AppMetrics {
             instances,
             errors,
             since,
+            cut,
         } = match stored {
             None => self
                 .metrics
@@ -378,6 +385,8 @@ impl AppMetrics {
             .chain(since)
             .chain(self.metrics.since(&self.app, self.created))
             .min();
+        // Never before the hours an answer had to leave out.
+        let kept = cut.map_or(kept, |cut| kept.map(|kept| kept.max(cut)));
         let since = kept
             .map(|minute| {
                 let step = range.step_seconds * 1000;

@@ -678,6 +678,9 @@ pub struct Read {
     pub errors: Vec<Errors>,
     /// The first minute with a cell of any of the App's Workers.
     pub since: Option<u64>,
+    /// The first minute of the oldest hour an answer too large for all its
+    /// hours holds: nothing is known of the ones before.
+    pub cut: Option<u64>,
 }
 
 impl Read {
@@ -688,6 +691,7 @@ impl Read {
     pub fn hourly(hours: Slices, first: u64, worker: Option<&str>) -> Self {
         let mut read = Self::default();
         let mut cells = 0;
+        let mut oldest = u64::MAX;
         for (hour, slice) in hours.into_iter().rev() {
             if hour < first {
                 read.exporter |= slice.exporter;
@@ -695,8 +699,10 @@ impl Read {
             }
             cells += slice.cells.len();
             if cells > MAX_ANSWER_CELLS {
+                read.cut = Some(oldest);
                 break;
             }
+            oldest = hour.saturating_mul(60);
             read.dropped += u64::from(slice.dropped);
             read.exporter |= slice.exporter;
             read.errors.push(slice.errors);
@@ -1239,6 +1245,22 @@ mod tests {
         }
         let actual = store.apps.iter().map(|(name, app)| app.bytes(name)).sum();
         (store.bytes, actual)
+    }
+
+    #[test]
+    fn an_answer_too_large_says_the_oldest_hour_it_holds() {
+        let slice = || Slice {
+            cells: (0..MAX_ANSWER_CELLS * 3 / 4)
+                .map(|n| ((n.to_string().into(), "v1".into()), Counts::default()))
+                .collect(),
+            ..Default::default()
+        };
+        let hours = Slices::from([(1, slice()), (2, slice())]);
+        assert_eq!(Read::hourly(hours, 1, None).cut, Some(2 * 60));
+        assert_eq!(
+            Read::hourly(Slices::from([(2, slice())]), 1, None).cut,
+            None
+        );
     }
 
     #[test]

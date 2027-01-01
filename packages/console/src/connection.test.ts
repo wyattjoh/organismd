@@ -312,6 +312,10 @@ test("following figures is counted, resent on every connection, and keeps them p
     socket.send(frame("blog", "failed"));
     await deadline(changed.promise);
     expect(connection.getSnapshot().metrics).toMatchObject({ state: "ready", stale: true });
+    changed = Promise.withResolvers<void>();
+    socket.send(frame("blog", "waiting"));
+    await deadline(changed.promise);
+    expect(connection.getSnapshot().metrics).toMatchObject({ state: "ready", stale: true });
     // Neither is a snapshot.
     expect(connection.getSnapshot().snapshot).toBeUndefined();
     // One follower leaving, even twice, ends nothing for the other.

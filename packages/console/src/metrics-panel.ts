@@ -455,7 +455,8 @@ const notesOf = (
   const low = uncounted(figures.dropped);
   if (low !== undefined) notes.push({ tag: "Low counts", text: low });
   const { since, start, step } = figures;
-  if (since !== null && since >= start + step) {
+  // While figures are still loading, `since` may yet move back.
+  if (figures.complete && since !== null && since >= start + step) {
     const from = `Figures start at ${formatTime(since)}.`;
     notes.push({
       tag: undefined,

@@ -155,7 +155,8 @@ const ErrorType = Schema.Struct({
 /**
  * An App's figures over a range, of all its Workers or one, as viewers see
  * them. Bin `i` starts at `start + i * step`; durations are microseconds. A
- * bin where nothing was counted is `null` in every series, never zero.
+ * bin nothing is known of is `null` in every series; an idle one is 0 in the
+ * counts, and `null` in the percentiles.
  */
 export const MetricsFigures = Schema.Struct({
   recording: Schema.Boolean,

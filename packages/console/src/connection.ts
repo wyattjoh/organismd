@@ -182,8 +182,10 @@ export const createConnection = (open: () => WebSocket) => {
         if (message.type === "metrics") {
           const { type: _, ...frame } = message;
           if (!isMeasured(frame)) return;
-          // Figures already shown outlast a failed read, as after a reconnect.
-          if (frame.state === "failed" && state.metrics?.state === "ready") {
+          // Figures already shown outlast a failed read, or a wait for a turn,
+          // as after a reconnect.
+          const unread = frame.state === "failed" || frame.state === "waiting";
+          if (unread && state.metrics?.state === "ready") {
             update({ ...state, metrics: { ...state.metrics, stale: true } });
             return;
           }
