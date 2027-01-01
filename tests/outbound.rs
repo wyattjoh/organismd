@@ -818,6 +818,69 @@ fn declare(daemon: &Daemon, name: &str, outbound: Value) -> (u16, String) {
     (status, body.to_string())
 }
 
+#[test]
+fn the_tailnet_policy_of_the_committed_apps_prints_through_the_api() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    if harness::sandbox_mode() != "landlock" {
+        return;
+    }
+    let tailnet = Tailnet::new();
+    let daemon = harness.daemon_with(&bucket, tailnet.config(true));
+    daemon.create_app("reports");
+    let (status, body) = declare(&daemon, "reports", json!([]));
+    assert_eq!(status, 200, "{body}");
+    daemon.create_app("shop");
+    let outbound = json!([{ "worker": "reports" }, { "machine": "db", "ports": [5432] }]);
+    let (status, body) = declare(&daemon, "shop", outbound);
+    assert_eq!(status, 200, "{body}");
+    // A gated Worker's claims reach the policy.
+    let artifact = daemon.stage(caller());
+    let access = json!({ "version": 1, "policyCount": 1, "requiresCaps": true,
+        "digest": "b90ebe90b5390498c3d38554b7e1d795f4467aa75571d7878ae535f3234aeb7e",
+        "policy": r#"{"version":1,"policies":[{"include":[{"kind":"everyone"}],"require":[],"exclude":[]}]}"# });
+    let request = json!({
+        "workers": [
+            { "script": "gated", "artifact": artifact, "service": {}, "access": access },
+        ],
+        "defaultScript": "gated",
+    });
+    daemon.create_app("gated");
+    let (status, body) = daemon.request("POST", "/apps/gated/commit", Some(request));
+    assert_eq!(status, 200, "{body}");
+    // An App with no Commit yet adds nothing.
+    daemon.create_app("later");
+
+    let print = || {
+        let printed = daemon.organismctl(&["tailnet", "policy"]);
+        assert!(printed.status.success(), "{printed:?}");
+        String::from_utf8(printed.stdout).unwrap()
+    };
+    let policy = print();
+    for line in [
+        r#"{ "src": ["tag:organism-app"], "dst": ["tag:organism-app"], "ip": ["tcp:443"] },"#,
+        r#"// { "src": ["tag:organism-app"], "dst": ["FILL-IN"], "ip": ["tcp:5432"] },"#,
+        "// Worker reports-two of App reports:",
+        "Apps gated, reports, shop share tag:organism-app",
+        r#""dst": ["tag:organism-app"], "app": { "organism.dev/cap/access": [{ "v": 1, "app": "gated", "worker": "gated", "service": "FILL-IN" }] } },"#,
+    ] {
+        assert!(policy.contains(line), "{line}\n{policy}");
+    }
+    assert!(!policy.contains("later"), "{policy}");
+    assert_eq!(print(), policy);
+}
+
+#[test]
+fn an_organism_without_tailscale_has_no_tailnet_policy() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let printed = daemon.organismctl(&["tailnet", "policy"]);
+    assert!(!printed.status.success(), "{printed:?}");
+    let said = String::from_utf8_lossy(&printed.stderr);
+    assert!(said.contains("409"), "{said}");
+}
+
 fn recorded_outbound(bucket: &TestBucket, name: &str) -> Value {
     let record = bucket.get(&format!("_organism/apps/{name}.json")).unwrap();
     let record: Value = serde_json::from_str(&record).unwrap();

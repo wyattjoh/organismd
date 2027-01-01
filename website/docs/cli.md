@@ -75,6 +75,14 @@ organismctl app delete shop [--yes]
 
 `update` and `delete` do not change your Alchemy state. If a stack manages the app, change or destroy the stack instead.
 
+## tailnet
+
+```sh
+organismctl tailnet policy
+```
+
+Prints the [tailnet policy](/docs/tailscale#print-the-policy) your deployed apps need. It changes nothing.
+
 ## token
 
 [API tokens](/docs/api-tokens) explains the roles and has examples.

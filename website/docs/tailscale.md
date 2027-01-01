@@ -217,6 +217,10 @@ A deploy that makes another worker primary renames the machine and swaps the two
 - Deleting an app logs its machine out, which removes it from your tailnet and frees its name. If that fails, the app stays `deleting` and the daemon retries.
 <!-- /agents -->
 
+### Print the policy
+
+After your apps are deployed, `organismctl tailnet policy` prints the tag owners, grants, service approvals and policy tests they need. Review it, fill in the commented lines marked `FILL-IN`, and merge it into your tailnet policy. Nothing is sent to Tailscale.
+
 ### Call your tailnet
 
 An app with a machine can call only the tailnet destinations its stack declares. Name another worker, or a machine and its TCP ports:
