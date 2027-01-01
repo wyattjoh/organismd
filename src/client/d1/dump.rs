@@ -214,6 +214,21 @@ impl Dump {
         Ok(bytes.try_into()?)
     }
 
+    /// How much of [`Dump::bytes`] its [`Dump::indexes`] take.
+    pub fn index_bytes(&self) -> anyhow::Result<u64> {
+        // By a name of its own, since the dump may hold a table named dbstat.
+        self.connection
+            .execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS temp.btrees USING dbstat(main)")?;
+        let mut size = (self.connection)
+            .prepare("SELECT pgsize FROM temp.btrees WHERE name = ?1 AND aggregate = TRUE")?;
+        let mut bytes = 0;
+        for index in &self.indexes {
+            let size: i64 = size.query_row([&index.name], |row| row.get(0))?;
+            bytes += u64::try_from(size)?;
+        }
+        Ok(bytes)
+    }
+
     /// The tables, in the order that the dump creates them.
     pub fn tables(&self) -> &[Table] {
         &self.tables
