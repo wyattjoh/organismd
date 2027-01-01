@@ -73,6 +73,8 @@ pub(super) enum Finding {
     NoHistory(Vec<String>),
     /// The App's tracking table, which the dump holds in no known form.
     Unrecognized(String),
+    /// The dump's tables that have the name of another Worker's tracking table.
+    LeftOut(Vec<String>),
     /// Migrations that only the dump's history has.
     Unknown(Vec<String>),
     /// The database may not fit the Instance's Ceiling.
@@ -143,6 +145,13 @@ impl Finding {
             }
             Self::Unrecognized(table) => Warn(format!(
                 "the dump's table {table:?} is no known migration history, and is not imported, since the App tracks its migrations under that name"
+            )),
+            Self::LeftOut(tables) => Warn(format!(
+                "the dump's {} not imported, since a Worker of the App tracks its migrations under that name",
+                match &tables[..] {
+                    [_] => format!("{} is", named(tables)),
+                    _ => format!("{} are", named(tables)),
+                }
             )),
             Self::Unknown(names) => Warn(format!(
                 "the dump has migrations that the App has not applied, which later deploys skip: {}",
@@ -235,6 +244,12 @@ pub(super) fn findings(known: &Known<'_>) -> anyhow::Result<Vec<Finding>> {
         false => (lacking(&recorded.names, &tracking.names), Vec::new()),
     };
     let unrecognized = recorded.unrecognized.then(|| tracking.table.clone());
+    let mut left_out = Vec::new();
+    for table in tracking.elsewhere() {
+        if !dump.layout(table)?.is_empty() {
+            left_out.push(table.clone());
+        }
+    }
     let unknown = lacking(&tracking.names, &recorded.names);
     let memory = match known.ceiling_mb {
         None => Some(Finding::NoCeiling),
@@ -256,6 +271,7 @@ pub(super) fn findings(known: &Known<'_>) -> anyhow::Result<Vec<Finding>> {
         some(missing, Finding::Missing),
         some(no_history, Finding::NoHistory),
         unrecognized.map(Finding::Unrecognized),
+        some(left_out, Finding::LeftOut),
         some(unknown, Finding::Unknown),
         memory,
     ];

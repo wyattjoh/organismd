@@ -166,7 +166,7 @@ async fn run(command: Command) -> ExitCode {
             let timeout = timeout_seconds.map(std::time::Duration::from_secs);
             let timeout = timeout.unwrap_or_else(|| command.default_timeout());
             match client::connection::resolve(inputs, timeout) {
-                Ok(connection) => client::d1::run(connection, &app, command).await.map(|()| 0),
+                Ok(connection) => client::d1::run(connection, &app, command).await,
                 Err(error) => Err(error),
             }
         }

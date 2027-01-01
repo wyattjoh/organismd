@@ -18,6 +18,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use rusqlite::limits::Limit;
 use rusqlite::{Connection, OptionalExtension as _, ffi};
+use tempfile::TempDir;
 
 use order::Step;
 pub use rows::{Param, Row, Statement};
@@ -52,7 +53,7 @@ pub struct Dump {
     triggers: Vec<Object>,
     indexes: Vec<Object>,
     problems: Vec<String>,
-    _dir: tempfile::TempDir,
+    _dir: Arc<TempDir>,
 }
 
 #[derive(Debug)]
@@ -108,17 +109,26 @@ pub struct StagedIndex {
     pub sql: String,
 }
 
+/// A directory for the private files of a [`Dump`].
+pub fn private_dir() -> anyhow::Result<Arc<TempDir>> {
+    let dir = tempfile::Builder::new()
+        .prefix("organismctl-import-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    Ok(Arc::new(dir))
+}
+
 impl Dump {
     /// Loads and checks the export at `path`. Its SQL is not trusted: it can
-    /// reach nothing outside a temporary database. The tables `left_out`, with
+    /// reach nothing outside a temporary database in `dir`. The tables `left_out`, with
     /// their indexes and triggers, are no part of what the dump recreates, but
     /// [`Dump::read`] still reads them.
-    pub fn open(path: &Path, left_out: &[&str]) -> anyhow::Result<Self> {
+    pub fn open(path: &Path, dir: Arc<TempDir>, left_out: &[String]) -> anyhow::Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        Self::load(bytes, left_out).with_context(|| format!("import {}", path.display()))
+        Self::load(bytes, dir, left_out).with_context(|| format!("import {}", path.display()))
     }
 
-    fn load(sql: Vec<u8>, left_out: &[&str]) -> anyhow::Result<Self> {
+    fn load(sql: Vec<u8>, dir: Arc<TempDir>, left_out: &[String]) -> anyhow::Result<Self> {
         // NUL-terminated, or SQLite copies all that is left for each statement.
         let sql = CString::new(sql).map_err(|error| {
             let at = error.nul_position();
@@ -127,10 +137,6 @@ impl Dump {
                 line_at(&error.into_vec(), at)
             )
         })?;
-        let dir = tempfile::Builder::new()
-            .prefix("organismctl-import-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
         let connection = Connection::open(private_file(dir.path(), "dump.sqlite")?)?;
         connection.execute_batch(
             "PRAGMA journal_mode = MEMORY;

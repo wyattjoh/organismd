@@ -23,7 +23,7 @@ CREATE VIEW authors AS SELECT name FROM users;
 "#;
 
 fn load(sql: impl Into<Vec<u8>>) -> anyhow::Result<Dump> {
-    let dump = Dump::load(sql.into(), &[])?;
+    let dump = Dump::load(sql.into(), private_dir()?, &[])?;
     ensure!(dump.problems.is_empty(), dump.problems.join("\n"));
     Ok(dump)
 }
@@ -499,7 +499,12 @@ fn tables_of_sqlite_and_workerd_are_left_out() {
 #[test]
 fn a_table_can_be_left_out_and_still_be_read() {
     let sql = format!("{EXPORT}CREATE INDEX applied ON d1_migrations(name);");
-    let dump = Dump::load(sql.into(), &["D1_Migrations"]).unwrap();
+    let dump = Dump::load(
+        sql.into(),
+        private_dir().unwrap(),
+        &["D1_Migrations".into()],
+    )
+    .unwrap();
     let names: Vec<_> = (dump.tables().iter())
         .map(|table| table.name.as_str())
         .collect();
@@ -713,8 +718,9 @@ fn a_dump_is_opened_by_its_path() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dump.sql");
     std::fs::write(&path, EXPORT).unwrap();
-    assert_eq!(Dump::open(&path, &[]).unwrap().tables().len(), 3);
-    let Err(error) = Dump::open(&dir.path().join("none.sql"), &[]) else {
+    let open = |path: &Path| Dump::open(path, private_dir().unwrap(), &[]);
+    assert_eq!(open(&path).unwrap().tables().len(), 3);
+    let Err(error) = open(&dir.path().join("none.sql")) else {
         panic!("there is no such dump");
     };
     assert!(format!("{error:#}").contains("none.sql"));

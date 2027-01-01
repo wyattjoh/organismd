@@ -6,11 +6,15 @@ mod harness;
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::{Duration, Instant};
 
-use harness::{Daemon, DaemonConfig, Harness, Workerd, free_blocks, http_get, signal};
+use harness::{
+    Daemon, DaemonConfig, Harness, TestBucket, Workerd, free_blocks, http_get, process_state,
+    signal,
+};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -26,7 +30,7 @@ const ALL: &[&str] = &[
 ];
 
 /// How many tests are here, each with one daemon at a time.
-const TESTS: u16 = 16;
+const TESTS: u16 = 20;
 
 /// Serves the TCP API too, and gives each test a Port block of its own, so that
 /// none takes the ports that another's App needs to Roll.
@@ -856,8 +860,9 @@ const COMPOUND: &str = "CREATE VIEW many AS SELECT 1 UNION ALL SELECT 2 UNION AL
     UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7;";
 
 /// Runs an import of [`PAGES`] rows over the TCP API, and `act` with each line
-/// that it prints and its process. Answers whether it succeeded and all lines.
-fn import_during(daemon: &Daemon, history: &str, act: impl Fn(&str, u32)) -> (bool, String) {
+/// that it prints and its process. Answers how it ended and all lines. Only one
+/// that is killed may leave its temporary files.
+fn import_during(daemon: &Daemon, history: &str, act: impl Fn(&str, u32)) -> (ExitStatus, String) {
     let mut dump = format!("{history}CREATE TABLE pages (id INTEGER PRIMARY KEY, body TEXT);\n");
     for id in 0..PAGES {
         writeln!(
@@ -867,13 +872,14 @@ fn import_during(daemon: &Daemon, history: &str, act: impl Fn(&str, u32)) -> (bo
         )
         .unwrap();
     }
-    let files = TempDir::new().unwrap();
+    let (files, temporary) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let path = files.path().join("dump.sql");
     std::fs::write(&path, dump).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_organismctl"))
         .args(["d1", "shop", "import", "db"])
         .arg(&path)
-        .arg("--drop-missing")
+        .args(["--drop-missing", "--replace"])
+        .env("TMPDIR", temporary.path())
         .env("ORGANISM_URL", format!("http://{}", daemon.remote.unwrap()))
         .env("ORGANISM_API_TOKEN", TOKEN)
         .env_remove("ORGANISM_SOCKET")
@@ -888,21 +894,207 @@ fn import_during(daemon: &Daemon, history: &str, act: impl Fn(&str, u32)) -> (bo
         progress.push('\n');
         act(&line, child.id());
     }
-    (child.wait().unwrap().success(), progress)
+    let status = child.wait().unwrap();
+    let left = std::fs::read_dir(temporary.path()).unwrap().count();
+    assert!(left == 0 || !status.success() && status.code().is_none());
+    (status, progress)
+}
+
+/// Waits for `done`, which should be soon.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(60), "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Runs `act` with the import's process stopped, and then lets it go on.
+fn paused(pid: u32, act: impl FnOnce()) {
+    signal(pid, libc::SIGSTOP);
+    let acted = catch_unwind(AssertUnwindSafe(act));
+    signal(pid, libc::SIGCONT);
+    acted.unwrap_or_else(|panic| resume_unwind(panic));
+}
+
+const TEMPORARY: &str = "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE '_organism_import%' ORDER BY name";
+
+/// Waits until the running import has loaded rows into its temporary table,
+/// and answers with the table's name.
+fn wait_for_rows(daemon: &Daemon) -> String {
+    let table = || {
+        read(daemon, "db", TEMPORARY)[1][0]
+            .as_str()
+            .map(str::to_owned)
+    };
+    wait_until("no temporary table", || table().is_some());
+    let table = table().unwrap();
+    let rows = format!("SELECT count(*) FROM {table}");
+    wait_until("no rows", || read(daemon, "db", &rows) != json!([[0]]));
+    table
 }
 
 /// Runs `deploy` once the import has read the App's history, and stops the
 /// import until it is done: a large request that organismd refuses while a Roll
 /// runs may lose its answer.
 fn import_around(daemon: &Daemon, history: &str, deploy: impl Fn()) -> (bool, String) {
-    import_during(daemon, history, |line, pid| {
+    let (status, progress) = import_during(daemon, history, |line, pid| {
         if line.contains("whatever the App writes") {
-            signal(pid, libc::SIGSTOP);
-            let deployed = catch_unwind(AssertUnwindSafe(&deploy));
-            signal(pid, libc::SIGCONT);
-            deployed.unwrap_or_else(|panic| resume_unwind(panic));
+            paused(pid, &deploy);
         }
-    })
+    });
+    (status.success(), progress)
+}
+
+/// A daemon whose App has the schema of [`MIGRATION`] in its database.
+fn shop(harness: &Harness, bucket: &TestBucket) -> Daemon {
+    let daemon = harness.daemon_with(bucket, config());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", sql_worker(&["db"], MIGRATION));
+    daemon
+}
+
+#[test]
+fn an_import_that_was_killed_leaves_the_data_and_is_no_obstacle() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = shop(&harness, &bucket);
+    let history = wrangler("d1_migrations", &["0001_init.sql"]);
+    read(&daemon, "db", "INSERT INTO users VALUES (5, 'ada')");
+    read(&daemon, "db", "INSERT INTO posts VALUES (1, 5)");
+    let live = || {
+        [
+            "SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE '_organism_import%' ORDER BY type, name",
+            "SELECT * FROM d1_migrations",
+            "SELECT * FROM users",
+            "SELECT * FROM posts",
+        ]
+        .map(|sql| read(&daemon, "db", sql))
+    };
+    let before = live();
+    let (status, progress) = import_during(&daemon, &history, |line, pid| {
+        if line.contains("loading") {
+            wait_for_rows(&daemon);
+            signal(pid, libc::SIGKILL);
+        }
+    });
+    assert!(status.code().is_none(), "{progress}");
+    let left = read(&daemon, "db", TEMPORARY);
+    assert_eq!(left.as_array().unwrap().len(), 2, "{left}");
+    assert_eq!(live(), before);
+
+    imported(&daemon, false, "db", EXPORT, &["--replace"]);
+    assert_eq!(read(&daemon, "db", TEMPORARY), json!([]));
+    let authors = read(&daemon, "db", "SELECT * FROM authors");
+    assert_eq!(authors, json!([["ada"], ["bob"]]));
+}
+
+#[test]
+fn a_stopped_or_failed_load_leaves_nothing_behind() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = shop(&harness, &bucket);
+    let history = wrangler("d1_migrations", &["0001_init.sql"]);
+    let before = state(&daemon, "db");
+    for (stop, code) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
+        let (status, progress) = import_during(&daemon, &history, |line, pid| {
+            if line.contains("loading") {
+                wait_for_rows(&daemon);
+                signal(pid, stop);
+            }
+        });
+        assert_eq!(status.code(), Some(code), "{progress}");
+        assert!(
+            progress.contains("left the live data unchanged"),
+            "{progress}"
+        );
+        assert!(!progress.contains("temporary tables"), "{progress}");
+        assert_eq!(state(&daemon, "db"), before);
+    }
+
+    // The App gets in the way of the load itself.
+    let (status, progress) = import_during(&daemon, &history, |line, pid| {
+        if line.contains("loading") {
+            paused(pid, || {
+                let table = read(&daemon, "db", TEMPORARY)[1][0].clone();
+                let table = table.as_str().unwrap().to_owned();
+                let refuse = format!(
+                    "CREATE TRIGGER refuse BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'no more rows'); END"
+                );
+                read(&daemon, "db", &refuse);
+            });
+        }
+    });
+    assert_eq!(status.code(), Some(1), "{progress}");
+    assert!(progress.contains("no more rows"), "{progress}");
+    assert!(
+        progress.contains("left the live data unchanged"),
+        "{progress}"
+    );
+    assert!(!progress.contains("temporary tables"), "{progress}");
+    assert_eq!(state(&daemon, "db"), before);
+}
+
+#[test]
+fn a_second_import_takes_over_and_the_first_fails() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = shop(&harness, &bucket);
+    let history = wrangler("d1_migrations", &["0001_init.sql"]);
+    let second = format!("{history}CREATE TABLE second (id); INSERT INTO second VALUES (1);");
+    let lost = |status: ExitStatus, progress: &str| {
+        assert_eq!(status.code(), Some(1), "{progress}");
+        for part in [
+            "another import has taken over",
+            "left the live data unchanged",
+        ] {
+            assert!(progress.contains(part), "{part}: {progress}");
+        }
+        assert!(!progress.contains("temporary tables"), "{progress}");
+    };
+
+    // The first goes on while the second is still loading.
+    let (status, progress) = import_during(&daemon, &history, |line, first| {
+        if !line.contains("loading") {
+            return;
+        }
+        signal(first, libc::SIGSTOP);
+        let won = catch_unwind(AssertUnwindSafe(|| {
+            import_during(&daemon, &second, |line, pid| {
+                if line.contains("loading") {
+                    paused(pid, || {
+                        signal(first, libc::SIGCONT);
+                        let ended = || matches!(process_state(first), None | Some('Z'));
+                        wait_until("the first import goes on", ended);
+                    });
+                }
+            })
+        }));
+        signal(first, libc::SIGCONT);
+        let (status, progress) = won.unwrap_or_else(|panic| resume_unwind(panic));
+        assert!(status.success(), "{progress}");
+    });
+    lost(status, &progress);
+    assert_eq!(read(&daemon, "db", "SELECT * FROM second"), json!([[1]]));
+    let pages = "SELECT count(*), sum(length(body)) FROM pages";
+    assert_eq!(read(&daemon, "db", pages), json!([[PAGES, PAGES * 10_000]]));
+    assert_eq!(read(&daemon, "db", TEMPORARY), json!([]));
+
+    // The first goes on once the second has ended.
+    for table in ["pages", "second"] {
+        read(&daemon, "db", &format!("DELETE FROM {table}"));
+    }
+    let (status, progress) = import_during(&daemon, &history, |line, pid| {
+        if line.contains("loading") {
+            paused(pid, || {
+                imported(&daemon, false, "db", EXPORT, &["--drop-missing"]);
+            });
+        }
+    });
+    lost(status, &progress);
+    let authors = read(&daemon, "db", "SELECT * FROM authors");
+    assert_eq!(authors, json!([["ada"], ["bob"]]));
+    assert_eq!(read(&daemon, "db", TEMPORARY), json!([]));
 }
 
 #[test]
@@ -914,14 +1106,14 @@ fn a_roll_during_the_load_is_waited_out() {
     daemon.commit_artifact("shop", with_files(sql_worker(&["db"], ""), &FILES[..1]));
 
     let history = wrangler("d1_migrations", &["0001_users.sql"]);
-    let (succeeded, progress) = import_during(&daemon, &history, |line, _| {
+    let (status, progress) = import_during(&daemon, &history, |line, _| {
         if line.contains("loading") {
             let limit = json!({ "memoryMb": 700 });
             let (status, body) = daemon.request("PATCH", "/apps/shop", Some(limit));
             assert_eq!(status, 200, "{body}");
         }
     });
-    assert!(succeeded, "{progress}");
+    assert!(status.success(), "{progress}");
     assert!(progress.contains("waiting"), "{progress}");
     let pages = "SELECT count(*), sum(length(body)) FROM pages";
     assert_eq!(read(&daemon, "db", pages), json!([[PAGES, PAGES * 10_000]]));
@@ -1186,6 +1378,35 @@ fn workers_that_disagree_on_the_tracking_table_are_told_so() {
     let dump = wrangler("shop_log", &["0001_users.sql"]) + DATA;
     imported(&daemon, false, "db", &dump, &[]);
     assert_eq!(names(&daemon, "db", "shop_log"), ["0001_users.sql"]);
+}
+
+#[test]
+fn a_tracking_table_that_another_worker_declares_is_left_out() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    let mut shop = with_files(sql_worker(&["db"], ""), &FILES[..1]);
+    shop["config"]["d1_databases"][0]["migrations_table"] = "shop_log".into();
+    // This one has no files, and takes the default table.
+    commit_workers(
+        &daemon,
+        [("member", sql_worker(&["db"], "")), ("shop", shop)],
+    );
+
+    let dump = wrangler("d1_migrations", &["0001_users.sql"]) + DATA;
+    for _ in 0..2 {
+        let output = imported(&daemon, false, "db", &dump, &["--replace"]);
+        let warnings = stderr(&output);
+        let warning = "table \"d1_migrations\" is not imported";
+        assert!(warnings.contains(warning), "{warnings}");
+        let tables =
+            "SELECT name FROM sqlite_schema WHERE name IN ('d1_migrations', 'shop_log', 'users')
+             AND type = 'table' ORDER BY name";
+        let kept = json!([["shop_log"], ["users"]]);
+        assert_eq!(read(&daemon, "db", tables), kept);
+        assert_eq!(names(&daemon, "db", "shop_log"), ["0001_users.sql"]);
+    }
 }
 
 #[test]
