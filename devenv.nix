@@ -137,6 +137,8 @@ in
     # Alchemy's Vite/Astro children need Node's module.registerHooks, absent in Bun.
     pkgs.nodejs
     pkgs.lefthook
+    # `tests/app_cli.rs` serves https with `openssl s_server`.
+    pkgs.openssl
     # organismd runs its own tailscaled (1.98.9 or newer, for the Serve and
     # Services fixes in TS-2026-005, -007 and -008) when its config has a
     # `tailscale` section. Tests use a fake one instead.

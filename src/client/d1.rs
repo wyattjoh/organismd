@@ -1,13 +1,13 @@
-//! D1 commands against a running App over organismd's management socket.
+//! D1 commands against a running App, over organismd's socket or TCP API.
 
-use std::{path::Path, time::Duration};
-
+use bytes::Bytes;
 use clap::Subcommand;
 use hyper::Method;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::json;
 
-use super::apps::{app_path, print_json, request};
+use super::apps::{app_path, print_json};
+use super::connection::Connection;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -41,12 +41,7 @@ pub enum Migrations {
     },
 }
 
-pub async fn run(
-    socket: &Path,
-    timeout: Duration,
-    app: &str,
-    command: Command,
-) -> anyhow::Result<()> {
+pub async fn run(connection: Connection, app: &str, command: Command) -> anyhow::Result<()> {
     let (database, method, operation, body, compact) = match command {
         Command::Execute {
             database,
@@ -65,6 +60,8 @@ pub async fn run(
     };
     let database = utf8_percent_encode(&database, NON_ALPHANUMERIC);
     let path = format!("{}/d1/{database}/{operation}", app_path(app));
-    let body = request(socket, timeout, method, &path, body).await?;
+    eprintln!("organismd: {connection}");
+    let body = body.map(|body| Bytes::from(body.to_string()));
+    let body = super::success(connection.request(method, &path, body).await?)?;
     print_json(&body, compact)
 }

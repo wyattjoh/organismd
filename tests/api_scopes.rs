@@ -301,6 +301,35 @@ fn d1_operator_requires_capability_and_scope_and_refuses_during_roll() {
             );
         }
     }
+    // The CLI over the TCP API is bound by the same capability and Scope.
+    let cli = |token: &str| {
+        daemon.organismctl_remote(
+            token,
+            &["d1", "shop", "migrations", "list", "main/ü", "--json"],
+        )
+    };
+    let output = cli(&shop);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "[]\n");
+    for (token, reason) in [
+        (&plain, "operator"),
+        (&other, "Scope"),
+        (&observer, "observer"),
+    ] {
+        let (_, refusal) = daemon.remote_request("GET", list, Some(token), None);
+        let output = cli(token);
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{reason}: {error}");
+        assert!(
+            error.contains("403") && error.contains(refusal["error"].as_str().unwrap()),
+            "{reason}: {error}"
+        );
+        assert!(!error.contains(token.as_str()), "{error}");
+    }
     for unbound in ["preview", "display", "constructor"] {
         assert_eq!(run(&shop, &format!("/apps/shop/d1/{unbound}/query")).0, 404);
     }
