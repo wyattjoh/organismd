@@ -350,3 +350,40 @@ async fn a_failed_import_says_why_and_refuses_changes_but_not_a_delete() {
     assert_eq!(view["copying"], failed);
     assert!(supervisor.refuse_held_delete("shop").is_ok());
 }
+
+#[tokio::test]
+async fn only_the_memory_limit_of_a_failed_import_changes_and_not_beside_a_copier() {
+    let (supervisor, store) = importing(Some(1)).await;
+    let supervisor = Arc::new(supervisor);
+    let change = async |patch: Value| {
+        let patch = serde_json::from_value(patch).unwrap();
+        match supervisor.update("shop", patch, Authority::default()).await {
+            Ok(_) => String::new(),
+            Err(error) => error.message(),
+        }
+    };
+    assert!(supervisor.hold_copy("shop", 1, "no exit was seen").is_ok());
+    let why = change(json!({ "memoryMb": 512 })).await;
+    assert!(why.contains("another exclusive operation"), "{why}");
+
+    assert!(supervisor.fail_copy("shop", 1, "the disk is full").is_ok());
+    for patch in [
+        json!({ "recordRequests": false }),
+        json!({ "memoryMb": 512, "recordRequests": false }),
+        json!({ "memoryMb": 512, "env": {} }),
+        json!({ "memoryMb": 512, "owner": "me" }),
+        json!({}),
+    ] {
+        let why = change(patch.clone()).await;
+        assert!(why.contains("the disk is full"), "{patch}: {why}");
+    }
+    assert!(store.lock().unwrap().record.is_none());
+    assert_eq!(change(json!({ "memoryMb": 512 })).await, "");
+    let record = stored(&store);
+    assert_eq!(record["app"]["memoryMb"], 512, "{record}");
+    assert_eq!(record["copying"], json!(import(Some(1))));
+    // The budget holds as for any App.
+    let why = change(json!({ "memoryMb": 1 << 20 })).await;
+    assert!(why.contains("App shop"), "{why}");
+    assert_eq!(stored(&store)["app"]["memoryMb"], 512);
+}

@@ -130,8 +130,8 @@ impl CopyState {
         Some((why, self.mark.unfinished()?))
     }
 
-    /// Why App `name` takes no change and isn't started, after an import that
-    /// failed.
+    /// Why App `name` takes no change but of its memory limit and isn't
+    /// started, after an import that failed.
     pub fn refusal(&self, name: &str) -> Option<String> {
         let (why, writing) = self.failed()?;
         Some(format!(

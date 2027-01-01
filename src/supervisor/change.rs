@@ -1,11 +1,12 @@
 //! Changing a running App: recording the change in the Registry, then
 //! rolling its workerd Instance onto it when the change needs one.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::anyhow;
 
-use super::{AppView, Error, Supervisor, check_incarnation, live_in};
+use super::{AppView, Entry, Error, Supervisor, check_incarnation, live_in, present_in};
 use crate::app::{self, App, Patch};
 use crate::registry::Record;
 use crate::state::Authority;
@@ -22,14 +23,18 @@ impl Supervisor {
     /// is abandoned the moment the lease stops being live. Once that write
     /// lands the change is the App's whatever becomes of the lease; the
     /// change then answers 409 if the lease was lost before it finished.
+    /// An App held after a failed import takes a new memory limit, which its
+    /// next import or start uses, and no other change.
     pub async fn update(
         self: &Arc<Self>,
         name: &str,
         patch: Patch,
         authority: Authority,
     ) -> Result<AppView, Error> {
-        let (lock, created) =
-            self.live_entry(name, |entry| (entry.roll_lock.clone(), entry.created))?;
+        let only_memory = patch.only_memory();
+        let (lock, created) = self.changing_entry(name, only_memory, |entry| {
+            (entry.roll_lock.clone(), entry.created)
+        })?;
         let supervisor = self.clone();
         let name = name.to_string();
         // Its own task, so a caller that goes away can't leave the change
@@ -61,7 +66,7 @@ impl Supervisor {
                     )
                     .await?;
             }
-            let view = supervisor.live_entry(&name, |entry| entry.view())?;
+            let view = supervisor.changing_entry(&name, only_memory, |entry| entry.view())?;
             let view = supervisor.with_service(view);
             let done = format!("the change to App {name} is recorded and rolled out");
             authority
@@ -196,6 +201,18 @@ impl Supervisor {
         Ok(())
     }
 
+    /// [`Supervisor::live_entry`] for a PATCH; see [`changing_in`].
+    fn changing_entry<T>(
+        &self,
+        name: &str,
+        only_memory: bool,
+        read: impl FnOnce(&mut Entry) -> T,
+    ) -> Result<T, Error> {
+        let mut apps = self.apps.lock().unwrap();
+        changing_in(&apps, name, only_memory)?;
+        Ok(read(apps.get_mut(name).expect("present")))
+    }
+
     /// Records the change to incarnation `created` of the App, unless its
     /// Instance has to be Rolled to run it: then returns the changed App,
     /// unrecorded, for the Roll. A share of the host that only grew because
@@ -211,11 +228,12 @@ impl Supervisor {
     ) -> Result<Option<App>, Error> {
         let _settings = self.app_settings.lock().await;
         self.refuse_while_closing()?;
+        let only_memory = patch.only_memory();
         // Neither a create nor, while this change holds the App's lock, a
         // delete can replace the App from here on.
         let (managed_by, fallback) = {
             let apps = self.apps.lock().unwrap();
-            let entry = live_in(&apps, name)?;
+            let entry = changing_in(&apps, name, only_memory)?;
             check_incarnation(name, created, entry.created)?;
             (entry.managed_by.clone(), entry.record())
         };
@@ -235,7 +253,7 @@ impl Supervisor {
         }
         let record = {
             let apps = self.apps.lock().unwrap();
-            let entry = live_in(&apps, name)?;
+            let entry = changing_in(&apps, name, only_memory)?;
             match (takeover, authority.managed_by()) {
                 // It changes nothing the Instance runs, so it never Rolls.
                 (Some(owner), Some(manager)) => {
@@ -268,6 +286,8 @@ impl Supervisor {
                     app::log_warnings(&warnings);
                     if entry.is_workerd()
                         && entry.deployed.is_some()
+                        // Held after a failed import, it has nothing to Roll.
+                        && entry.copying.is_none()
                         && (app.memory_mb != entry.app.memory_mb
                             || app.record_requests != entry.app.record_requests)
                     {
@@ -281,7 +301,7 @@ impl Supervisor {
             }
         };
         self.write_record(&record, &authority, fallback).await?;
-        self.live_entry(name, |entry| {
+        self.changing_entry(name, only_memory, |entry| {
             entry.app = record.app;
             entry.managed_by = record.managed_by;
             entry.previous_owner = record.previous_owner;
@@ -289,6 +309,21 @@ impl Supervisor {
         self.changed.notify_one();
         self.publish_services();
         Ok(None)
+    }
+}
+
+/// [`live_in`] for a PATCH, which may change the memory limit of an App held
+/// after a failed import: a repeat may need more, and no Instance runs.
+fn changing_in<'a>(
+    apps: &'a BTreeMap<String, Entry>,
+    name: &str,
+    only_memory: bool,
+) -> Result<&'a Entry, Error> {
+    let entry = present_in(apps, name)?;
+    let failed = (entry.copying.as_ref()).is_some_and(|copy| copy.refusal(name).is_some());
+    match failed && only_memory {
+        true => Ok(entry),
+        false => live_in(apps, name),
     }
 }
 
