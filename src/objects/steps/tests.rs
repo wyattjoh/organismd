@@ -131,7 +131,7 @@ fn many_small_rows_fill_a_request_too() {
     assert_eq!(kinds(&written), expected);
 
     // Each row of `t` now counts for its index too.
-    object.large = ["t".into()].into();
+    object.large = [true, false, false].into();
     object.indexes = 1;
     let written = read(steps.write(object, Cursor::new(&file)).unwrap());
     let expected: [&[&str]; 3] = [&["begin", "rows"], &["rows", "rows", "rows"], &["finish"]];

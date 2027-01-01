@@ -283,7 +283,7 @@ async fn the_copier_writes_what_it_read_into_another_prefix() {
     let mut checked = check(&*file).unwrap();
     for object in &mut checked.objects {
         if object.id.to_string() == ids["indexed"] {
-            object.large = ["big".into()].into();
+            object.large = [true, false].into();
         }
     }
     let mut steps = Steps::new(COPY, external(None));
@@ -578,8 +578,11 @@ async fn a_refused_import_changes_nothing_in_the_bucket() {
     }
     // What a rehearsal leaves open must not hinder the next.
     let keys = Made::new("a", json!([])).kv(&[("k", r#"{"v":1,"root":1,"nodes":[]}"#)]);
-    let (mut early, lines) = Made::new("b", json!(documents_schema())).unchecked();
-    early.large = ["other".into()].into();
+    let mut schema = documents_schema();
+    schema.push(table("other", "CREATE TABLE other(x)"));
+    let (mut early, lines) = Made::new("b", json!(schema)).unchecked();
+    // Its index is made and dropped again.
+    early.large = [false, true].into();
     for (object, lines) in [keys.unchecked(), (early, lines)] {
         let mut steps = Steps::new(COPY, external(None));
         for body in bodies(steps.rehearse(&object, Cursor::new(&lines)).unwrap()) {
@@ -720,7 +723,7 @@ async fn the_requests_of_a_file_write_all_of_it() {
         large,
     ]);
     let checked = check(&*file).unwrap();
-    assert_eq!(*checked.objects[2].large, ["big".into()]);
+    assert_eq!(*checked.objects[2].large, [true, false]);
 
     rig.prefix = "made";
     let copier = rig.writer(("Room", true), DATE).await;

@@ -496,6 +496,8 @@ fn a_page_that_no_table_can_hold_is_refused() {
     refused(&with(rows("t", json!({}))), "where a list should be");
     let spaced = of_columns("t", json!(["_rowid_", "x"]), "[ [null,null]]");
     refused(&with(spaced), "spaces between its elements");
+    let spaced = rows("t", json!([row(1)])).replace("\"_rowid_\",", "\"_rowid_\", ");
+    refused(&with(spaced), "spaces between its elements");
     let damaged = rows("t", json!([row(1)])).replace("é", "è");
     refused(&with(damaged), "a page is damaged");
     let none = of_columns("t", json!([]), "[[]]");
@@ -709,13 +711,13 @@ fn the_largest_tables_get_their_indexes_first() {
         (14, &["u"]),
         (13, &["u", "w"]),
         (5, &["u", "w"]),
-        (4, &["u", "w", "v"]),
-        (0, &["u", "w", "v", "t"]),
+        (4, &["u", "v", "w"]),
+        (0, &["t", "u", "v", "w"]),
     ] {
         let checked = check_with(&*file, late * one).unwrap();
         let object = &checked.objects[0];
-        let found: Vec<_> = object.large.iter().map(|name| &**name).collect();
-        assert_eq!(found, large, "{late}");
+        let found = ObjectLine::read(&lines[0]).unwrap().large(&object.large);
+        assert_eq!(found.unwrap(), large, "{late}");
         assert_eq!((object.text, checked.largest), (23 * one, one - 2));
     }
 }

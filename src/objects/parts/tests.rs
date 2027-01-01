@@ -35,7 +35,9 @@ fn read(object: &Object, file: &[u8]) -> Read {
     while let Some(part) = parts.next().unwrap() {
         assert!(read.end.is_none());
         match part {
-            Part::Object { schema, sequence } => {
+            Part::Object {
+                schema, sequence, ..
+            } => {
                 (read.schema, read.sequence) = (schema.into(), sequence.into());
             }
             Part::Rows {
@@ -187,7 +189,7 @@ fn rows_of_a_table_with_early_indexes_come_in_smaller_parts() {
         (true, 19, 500),
         (true, 40, 500),
     ] {
-        object.large = large.then(|| "t".into()).into_iter().collect();
+        object.large = [large].into();
         object.indexes = indexes;
         let read = read(&object, &file);
         assert_eq!(read.rows.len(), 10_000 / most, "{large} {indexes}");

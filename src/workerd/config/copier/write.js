@@ -341,11 +341,12 @@ export class Copier extends Exporter {
     await this.storage.delete(MARK);
   }
 
-  // Long names can make a statement too long that only a table's second batch needs.
+  // Long names can make a statement too long that only a table's second batch needs. The limit has
+  // as many digits as any batch's.
   tryRows() {
     for (const table of this.schema().tables) {
       const after = table.key.map(() => binding("integer", "0"));
-      this.page(table, after, 1);
+      this.page(table, after, 10_000);
     }
   }
 

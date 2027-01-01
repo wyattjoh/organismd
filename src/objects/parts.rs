@@ -26,6 +26,8 @@ pub enum Part<'a> {
     Object {
         schema: &'a str,
         sequence: &'a str,
+        /// The tables that get their indexes before their rows.
+        early: &'a [String],
     },
     Rows {
         table: &'a str,
@@ -54,6 +56,7 @@ pub struct Parts<'o, R> {
     object: &'o Object,
     file: R,
     line: String,
+    early: Vec<String>,
     at: At,
     /// Whether rows are handed over, or passed by.
     rows: bool,
@@ -110,19 +113,10 @@ impl Object {
             object: self,
             file,
             line: String::new(),
+            early: Vec::new(),
             at: At::Nothing,
             rows: true,
         })
-    }
-
-    /// The most rows of `table` to write at once. Each can change a page in every index that is
-    /// there already.
-    fn batch(&self, table: &str) -> usize {
-        if self.large.iter().any(|name| **name == *table) {
-            (MAX_PAGE / (1 + self.indexes as usize)).max(MIN_ROWS)
-        } else {
-            MAX_PAGE
-        }
     }
 }
 
@@ -139,9 +133,11 @@ impl<R: BufRead> Parts<'_, R> {
         if matches!(self.at, At::Object) {
             self.at = At::Nothing;
             let line = ObjectLine::read(&self.line).map_err(|_| changed())?;
+            self.early = (line.large(&self.object.large)).map_err(|_| changed())?;
             return Ok(Some(Part::Object {
                 schema: line.schema.get(),
                 sequence: line.sequence.get(),
+                early: &self.early,
             }));
         }
         if matches!(self.at, At::End) {
@@ -198,7 +194,7 @@ impl<R: BufRead> Parts<'_, R> {
                 Some(Kind::Rows) => {
                     let line = RowsLine::read(&self.line).map_err(|_| changed())?;
                     At::Page(Page {
-                        most: self.object.batch(&line.table),
+                        most: self.batch(&line.table),
                         rest: elements(&self.line, line.rows),
                         table: Some((line.table, line.columns.get().into())),
                         next: None,
@@ -215,6 +211,16 @@ impl<R: BufRead> Parts<'_, R> {
                 }
                 _ => return Err(changed()),
             };
+        }
+    }
+
+    /// The most rows of `table` to write at once. Each can change a page in every index that is
+    /// there already.
+    fn batch(&self, table: &str) -> usize {
+        if self.early.iter().any(|name| name == table) {
+            (MAX_PAGE / (1 + self.object.indexes as usize)).max(MIN_ROWS)
+        } else {
+            MAX_PAGE
         }
     }
 
