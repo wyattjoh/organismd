@@ -95,7 +95,7 @@ The member an App is named after: its single root, or else the root whose logica
 _Avoid_: anchor, main worker, entry worker
 
 **Router**:
-The `__organism-router` service organismd generates into every App Config; it is no Worker and no staged script. The public socket reaches it first: it routes by Host (an exact public hostname, then a Worker Service label, then the primary Worker), applies the Access gate and enforces `limits.maxRequestBodyBytes`. It does not fan out crons: each Worker's crons come from the App Config.
+The `__organism-router` service organismd generates into every App Config; it is no Worker and no staged script. The public socket reaches it first: it routes by Host (an exact public hostname, then a Worker Service label, then the primary Worker), applies the Access gate, enforces `limits.maxRequestBodyBytes` and compresses replies. It does not fan out crons: each Worker's crons come from the App Config.
 _Avoid_: gateway, proxy, dispatcher, `organism-router` script
 
 **Artifact**:

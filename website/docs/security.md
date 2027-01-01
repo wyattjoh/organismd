@@ -120,4 +120,5 @@ The daemon keeps broad credentials of its own in every mode. Protect its environ
 - **Forged identity from the host.** A local process that can reach an app's port can send any `Tailscale-User-*` header. Restrict local users and other proxies.
 - **Traffic on the raw API port.** `api.listen` serves plain HTTP. Keep it on loopback or a private network, or serve it through [Tailscale](/docs/tailscale).
 - **Abuse and denial of service.** Organism has no request rate limits. Set them at your public edge.
+- **Reply length.** Organism [compresses replies](/docs/workers#compression), so one that mixes a secret with an attacker's text is open to BREACH.
 - **Data in the bucket.** Organism encrypts secrets, but not ordinary app data. Use your store's encryption at rest if you need it.
