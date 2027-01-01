@@ -70,6 +70,12 @@ enum Ended {
     /// The Bucket lease is lost, and with it the right to change anything.
     Fenced,
     Failed(String),
+    /// What the copier says of an object, which may name the App's keys and
+    /// tables: only for the client.
+    Refused {
+        id: String,
+        why: String,
+    },
 }
 
 impl Ended {
@@ -78,7 +84,15 @@ impl Ended {
             Self::Deleted => "the App is being deleted",
             Self::Stopping => "organismd is stopping",
             Self::Fenced => "organismd no longer holds the Bucket lease",
-            Self::Failed(why) => why,
+            Self::Failed(why) | Self::Refused { why, .. } => why,
+        }
+    }
+
+    /// The reason as the log has it.
+    fn logged(&self) -> String {
+        match self {
+            Self::Refused { id, .. } => format!("object {id} could not be read"),
+            _ => self.reason().to_owned(),
         }
     }
 }
@@ -93,7 +107,9 @@ impl From<Ended> for OperatorError {
     fn from(ended: Ended) -> Self {
         let reason = ended.reason().to_owned();
         match ended {
-            Ended::Deleted | Ended::Failed(_) => Error::Conflict(reason).into(),
+            Ended::Deleted | Ended::Failed(_) | Ended::Refused { .. } => {
+                Error::Conflict(reason).into()
+            }
             Ended::Stopping | Ended::Fenced => Self::Unavailable(reason),
         }
     }
@@ -267,7 +283,7 @@ impl Export {
         };
         let mut owed = Vec::new();
         if let Some(ended) = &ended {
-            eprintln!("organismd: {shown} failed: {}", ended.reason());
+            eprintln!("organismd: {shown} failed: {}", ended.logged());
             owed = self
                 .report(json!({ "control": "error", "message": cut(ended.reason()) }))
                 .await;
@@ -619,7 +635,10 @@ impl Export {
                             objects::parse(line).map_err(|error| malformed(&error.to_string()))?;
                         // What came before it is for nothing.
                         return Err(match error["message"].as_str() {
-                            Some(message) => Ended::Failed(message.to_owned()),
+                            Some(message) => Ended::Refused {
+                                id: id.to_owned(),
+                                why: message.to_owned(),
+                            },
                             None => malformed("a control line that is no error"),
                         });
                     }
@@ -684,7 +703,8 @@ impl Export {
                 || !why.contains(CONNECTION_LOST)
                 || Instant::now() >= lapse
             {
-                return Err(Ended::Failed(why));
+                let id = id.to_owned();
+                return Err(Ended::Refused { id, why });
             }
             self.until(tokio::time::sleep(RETRY_INTERVAL)).await?;
         }
@@ -851,6 +871,17 @@ async fn gone(copier: &WorkerdInstance, id: &str) -> Ended {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_names_no_key_of_an_object() {
+        let why = "object 0a: key \"alice\": its value can't be read".to_owned();
+        let ended = Ended::Refused {
+            id: "0a".into(),
+            why: why.clone(),
+        };
+        assert_eq!(ended.reason(), why);
+        assert_eq!(ended.logged(), "object 0a could not be read");
+    }
 
     #[test]
     fn a_control_line_is_told_by_its_first_bytes_and_is_short() {
