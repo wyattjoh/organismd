@@ -92,7 +92,16 @@ fn a_held_app_says_why_and_refuses_changes_but_not_a_delete() {
     let commit = only_worker("shop", view["artifact"].as_str().unwrap());
     for (method, path, body) in [
         ("POST", "/apps/shop/commit", Some(commit)),
-        ("PATCH", "/apps/shop", Some(json!({ "memoryMb": 256 }))),
+        (
+            "PATCH",
+            "/apps/shop",
+            Some(json!({ "recordRequests": false })),
+        ),
+        (
+            "PATCH",
+            "/apps/shop",
+            Some(json!({ "memoryMb": 256, "env": {} })),
+        ),
         ("POST", "/apps/shop/storage-credentials/rotate", None),
         (
             "POST",
@@ -169,4 +178,30 @@ fn a_delete_whose_tombstone_is_refused_leaves_the_app_held() {
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{response}");
     assert_eq!(daemon.request("GET", "/apps/shop", None).0, 404);
+}
+
+#[test]
+fn a_held_app_takes_a_new_memory_limit_and_stays_held() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    interrupted(&harness, &bucket, Some(writing()));
+    let mut daemon = harness.daemon(&bucket);
+    wait_held(&daemon);
+    let before = record(&bucket, "shop");
+    let change = Some(json!({ "memoryMb": 256 }));
+    let (status, view) = daemon.request("PATCH", "/apps/shop", change);
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["memoryMb"], 256, "{view}");
+    assert_eq!(view["startError"], REASON, "{view}");
+    assert_no_instance(&daemon, "shop");
+
+    daemon.stop();
+    let daemon = harness.daemon(&bucket);
+    wait_held(&daemon);
+    assert_eq!(app(&daemon, "shop")["memoryMb"], 256);
+    let after = record(&bucket, "shop");
+    assert_eq!(after["app"]["memoryMb"], 256, "{after}");
+    for field in ["copying", "generation", "version", "deployed"] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
 }

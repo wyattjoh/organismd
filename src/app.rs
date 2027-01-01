@@ -234,6 +234,26 @@ impl Patch {
         self.memory_mb.is_some() || self.record_requests.is_some() || self.env.is_some()
     }
 
+    /// Whether the change sets the memory limit and nothing else.
+    pub fn only_memory(&self) -> bool {
+        let Self {
+            memory_mb,
+            record_requests,
+            env,
+            owner,
+            adopt,
+            placement_weight: _,
+            tailscale: _,
+            public: _,
+            worker_services: _,
+        } = self;
+        memory_mb.is_some()
+            && record_requests.is_none()
+            && env.is_none()
+            && owner.is_none()
+            && !adopt
+    }
+
     /// The App as it is once this change applies, validated. An `env` key
     /// organism refuses is refused only when the change's own `env` names
     /// it: a change without `env` keeps the App's, which a record written
