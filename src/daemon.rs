@@ -521,6 +521,7 @@ fn sandbox_settings(config: &Config, workerd: &Path) -> sandbox::Settings {
             .as_ref()
             .map(|public| public.pingap.listen.port()),
         s3_port: config.loopback_endpoint_port(),
+        store_port: config.endpoint_port(),
         workerd: workerd.to_path_buf(),
         data_dir: config.data_dir.clone(),
         read_paths: config.sandbox.read_paths.clone(),

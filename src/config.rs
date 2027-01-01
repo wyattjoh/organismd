@@ -625,6 +625,15 @@ impl Config {
         loopback.then(|| url.port_or_known_default()).flatten()
     }
 
+    /// The port workerd reaches the bucket on, wherever `endpoint` is: AWS
+    /// S3's 443 when it is unset.
+    pub fn endpoint_port(&self) -> Option<u16> {
+        match &self.endpoint {
+            Some(endpoint) => reqwest::Url::parse(endpoint).ok()?.port_or_known_default(),
+            None => Some(443),
+        }
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("read config {}", path.display()))?;
@@ -1485,6 +1494,24 @@ mod tests {
             error.starts_with("storageCredentials.mode: prefix needs the secrets section"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_endpoint_port_defaults_to_its_schemes() {
+        let port = |endpoint: &str| {
+            let line = r#""endpoint": "http://127.0.0.1:9000","#;
+            (Config::parse(&VALID.replace(line, endpoint)).unwrap()).endpoint_port()
+        };
+        assert_eq!(port(""), Some(443));
+        for (endpoint, expected) in [
+            ("https://s3.example.com", 443),
+            ("http://store.example.com", 80),
+            ("http://store.example.com:8333", 8333),
+            ("http://[::1]:9000", 9000),
+        ] {
+            let line = format!(r#""endpoint": "{endpoint}","#);
+            assert_eq!(port(&line), Some(expected), "{endpoint}");
+        }
     }
 
     #[test]

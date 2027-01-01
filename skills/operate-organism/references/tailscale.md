@@ -46,6 +46,7 @@ The same setting sends each App's outbound calls (global `fetch`, WebSockets and
 - **What the Worker sees:** `fetch` answers 403 with `organism-outbound-refused: <reason>` (`tailnet`, `linkLocal`, `metadata`, `instancePorts`, `api`, `pingap`) and a sentence as its body. `connect()` fails. A host that can't be reached, or whose certificate doesn't verify, fails the `fetch`.
 - **No TLS in `connect()`:** workerd can't start TLS on these sockets, so `secureTransport: "on"` and `startTls()` fail. Drivers that use them, such as those of hosted databases, stop working; `https` and `wss` through `fetch` are fine.
 - **Certificates** are checked against the host's CA files, or `SSL_CERT_FILE`/`SSL_CERT_DIR` in organismd's environment. Without any, every `https` call fails.
+- **Around the filter:** under `landlock` the App's Instance itself may open only the TCP connections workerd needs, so escaped native code can't skip the filter on other ports. UDP, and any host on the bucket endpoint's port, stay open to it; see [Sandbox](sandbox.md).
 - **Look at it** with `organismctl app show <app>` (`OUTBOUND FILTER`, `OUTBOUND REFUSED`) or `outbound` in `GET /apps/{name}`. organismd logs the App and the reason on the 1st, 2nd, 4th, 8th … refusal, and never where a call went. Counts start again with the filter's first start, such as after organismd restarts. If the filter crashes, organismd restarts it with backoff and only that App's calls fail meanwhile.
 
 ## Give each App a machine of its own

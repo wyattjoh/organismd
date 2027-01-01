@@ -6,16 +6,18 @@
 //! the TCP API port. The ruleset handles every filesystem right, TCP bind
 //! and connect, and the signal and abstract UNIX socket scopes, and allows
 //! only what [`Sandbox`] grants: connecting to any port but `portRange`,
-//! the API's and `public.pingap.listen`'s, binding its own slot's ports and
-//! connecting to the other slot's operator port, its data directory, reading
-//! its credentials file, workerd and the libraries and host files it reads.
+//! the API's and `public.pingap.listen`'s (only to the bucket endpoint's for
+//! an App whose calls go through its Outbound filter), binding its own slot's
+//! ports and connecting to the other slot's cluster port, its data directory,
+//! reading its credentials file, workerd and the libraries and host files it
+//! reads.
 //! Those port rules cover plain TCP only, so [`seccomp`] refuses the Instance
 //! every internet socket but TCP and UDP, and TCP Fast Open sends.
 //!
 //! What to allow is planned by pure functions ([`connect_ports`],
-//! `Supervisor`'s instance ports, [`path_plan`]); only [`Sandbox::prepare`] and
-//! [`BaseRuleset::for_workerd`] make syscalls, which fail with
-//! [`std::io::ErrorKind::Unsupported`] off Linux.
+//! [`filtered_connect_ports`], `Supervisor`'s instance ports, [`path_plan`]);
+//! only [`Sandbox::prepare`] and [`BaseRuleset::for_workerd`] make syscalls,
+//! which fail with [`std::io::ErrorKind::Unsupported`] off Linux.
 
 pub mod landlock;
 mod seccomp;
@@ -140,6 +142,9 @@ pub struct Settings {
     /// The bucket endpoint's port when the endpoint is on loopback; allowed
     /// even inside the denied ports.
     pub s3_port: Option<u16>,
+    /// The bucket endpoint's port wherever it is: all that an Instance behind
+    /// its App's Outbound filter may connect to outside its own block.
+    pub store_port: Option<u16>,
     /// workerd's absolute path; symlinks are resolved.
     pub workerd: PathBuf,
     /// organismd's `dataDir`, which no base grant may hold.
@@ -174,8 +179,11 @@ pub struct Sandbox(Arc<Plan>);
 #[derive(Debug)]
 struct Plan {
     port_range: PortRange,
-    /// The ports every Instance may connect to, about 55,000 of them.
+    /// The ports every Instance without an Outbound filter, and every filter,
+    /// may connect to, about 55,000 of them.
     connect: Vec<u16>,
+    /// Those an Instance behind its App's filter may connect to.
+    filtered_connect: Vec<u16>,
     /// The paths every Instance may reach, symlinks not yet resolved.
     paths: Vec<Grant>,
     /// `dataDir`, resolved.
@@ -195,6 +203,7 @@ impl Sandbox {
             &[settings.api_port, settings.pingap_port],
             settings.s3_port,
         )?;
+        let filtered_connect = filtered_connect_ports(&connect, settings.store_port);
         let workerd = settings.workerd.canonicalize().with_context(|| {
             format!(
                 "sandbox: resolving workerd at {}",
@@ -209,6 +218,7 @@ impl Sandbox {
         Ok(Self(Arc::new(Plan {
             port_range: settings.port_range,
             connect,
+            filtered_connect,
             paths,
             data_dir,
             api_port: settings.api_port,
@@ -235,19 +245,27 @@ impl Sandbox {
 
     /// A fresh ruleset with every Instance's rules, built off the runtime's
     /// threads since it takes tens of thousands of syscalls (about 25 ms).
-    /// Symlinks are resolved anew each time, so a resolver configuration
-    /// that moved is followed.
-    pub async fn prepare(&self) -> anyhow::Result<BaseRuleset> {
+    /// With `filtered`, for an App whose Workers call out through its Outbound
+    /// filter, it allows only the ports workerd itself connects to. Symlinks
+    /// are resolved anew each time, so a resolver configuration that moved is
+    /// followed.
+    pub async fn prepare(&self, filtered: bool) -> anyhow::Result<BaseRuleset> {
         let plan = self.0.clone();
-        tokio::task::spawn_blocking(move || Plan::build(&plan, &plan.paths))
-            .await
-            .context("sandbox: building the ruleset")?
+        tokio::task::spawn_blocking(move || {
+            let connect = match filtered {
+                true => &plan.filtered_connect,
+                false => &plan.connect,
+            };
+            Plan::build(&plan, connect, &plan.paths)
+        })
+        .await
+        .context("sandbox: building the ruleset")?
     }
 
     /// The whole ruleset of App `app`'s Outbound filter, which runs `program`
     /// and makes its socket in `socket_dir` (resolved): the ports an Instance
-    /// may connect to and none to bind, what name resolution and TLS read,
-    /// and no other socket, workerd or `sandbox.readPaths`.
+    /// without a filter may connect to and none to bind, what name resolution
+    /// and TLS read, and no other socket, workerd or `sandbox.readPaths`.
     pub async fn prepare_filter(
         &self,
         program: &Path,
@@ -258,7 +276,7 @@ impl Sandbox {
         let paths = filter_path_plan(program, |key| std::env::var_os(key));
         let (socket_dir, app) = (socket_dir.to_path_buf(), app.to_string());
         tokio::task::spawn_blocking(move || {
-            let base = Plan::build(&plan, &paths)?;
+            let base = Plan::build(&plan, &plan.connect, &paths)?;
             allow(&base.ruleset, &Grant::new(socket_dir, ACCESS_FS_MAKE_SOCK))?;
             base.allow_api_port(&app)?;
             Ok(base.ruleset)
@@ -269,9 +287,9 @@ impl Sandbox {
 }
 
 impl Plan {
-    fn build(self: &Arc<Self>, paths: &[Grant]) -> anyhow::Result<BaseRuleset> {
+    fn build(self: &Arc<Self>, connect: &[u16], paths: &[Grant]) -> anyhow::Result<BaseRuleset> {
         let ruleset = Ruleset::create(&HANDLED).context("sandbox: creating a Landlock ruleset")?;
-        for &port in &self.connect {
+        for &port in connect {
             ruleset
                 .add_net_port(port, ACCESS_NET_CONNECT_TCP)
                 .with_context(|| format!("sandbox: allowing port {port}"))?;
@@ -418,9 +436,10 @@ fn open_path(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// The ports an Instance may connect to whatever its block: every TCP port but
-/// `range` and `denied`, the TCP API's and Pingap's, plus `s3`, the bucket
-/// endpoint's loopback port, even when it is among them.
+/// The ports a filter, and an Instance without one whatever its block, may
+/// connect to: every TCP port but `range` and `denied`, the TCP API's and
+/// Pingap's, plus `s3`, the bucket endpoint's loopback port, even when it is
+/// among them.
 /// [`crate::config`] refuses an `s3` that is also Pingap's.
 pub fn connect_ports(
     range: PortRange,
@@ -431,6 +450,19 @@ pub fn connect_ports(
     Ok((1..=u16::MAX)
         .filter(|&port| !denied(port) || s3 == Some(port))
         .collect())
+}
+
+/// The ports an Instance behind its App's Outbound filter may connect to
+/// whatever its block: `store`, the bucket endpoint's, unless `connect`, what
+/// any other Instance gets, leaves it out. Its Workers' own calls go to the
+/// filter's Unix socket, and workerd itself opens no other TCP connection but
+/// to its peer and, for an App in `sandbox.apiApps`, to the TCP API, which
+/// [`BaseRuleset::for_workerd`] adds. A name resolves over UDP or a resolver's
+/// socket; DNS over TCP stays closed.
+pub fn filtered_connect_ports(connect: &[u16], store: Option<u16>) -> Vec<u16> {
+    (store.into_iter())
+        .filter(|port| connect.contains(port))
+        .collect()
 }
 
 /// The paths every Instance may reach, before symlinks are resolved: workerd
@@ -635,6 +667,18 @@ mod tests {
     }
 
     #[test]
+    fn a_filtered_instance_connects_only_to_the_store() {
+        let connect = connect_ports(RANGE, &[Some(7000)], None).unwrap();
+        assert_eq!(filtered_connect_ports(&connect, Some(443)), [443]);
+        assert!(filtered_connect_ports(&connect, None).is_empty());
+        // Never a port that other Instances are denied.
+        assert!(filtered_connect_ports(&connect, Some(7000)).is_empty());
+        assert!(filtered_connect_ports(&connect, Some(20003)).is_empty());
+        let loopback = connect_ports(RANGE, &[Some(7000)], Some(20003)).unwrap();
+        assert_eq!(filtered_connect_ports(&loopback, Some(20003)), [20003]);
+    }
+
+    #[test]
     fn workerd_binds_its_slot_cluster_port_and_connects_to_peer_cluster_port() {
         assert_eq!(workerd_cluster_ports(RANGE, 20001).unwrap(), (20001, 20003));
         assert_eq!(workerd_cluster_ports(RANGE, 20003).unwrap(), (20003, 20001));
@@ -744,6 +788,7 @@ mod tests {
             pingap_port: None,
 
             s3_port: None,
+            store_port: None,
             workerd: workerd.clone(),
             data_dir: data_dir.clone(),
             read_paths,
@@ -783,6 +828,7 @@ mod tests {
             api_port: None,
             pingap_port: None,
             s3_port: None,
+            store_port: None,
             workerd: workerd.clone(),
             data_dir: root.join("data"),
             read_paths: vec![],
@@ -804,7 +850,7 @@ mod tests {
             exit 0
         "#;
         let ruleset = sandbox
-            .prepare()
+            .prepare(false)
             .await
             .unwrap()
             .for_workerd(&workerd, &instance, &own, RANGE.first + 1, None)
@@ -862,6 +908,7 @@ mod tests {
             api_port: Some(port(&api)),
             pingap_port: None,
             s3_port: None,
+            store_port: None,
             workerd: workerd.clone(),
             data_dir: data.clone(),
             read_paths: vec![],
@@ -929,13 +976,14 @@ the outside: ok
             pingap_port: None,
 
             s3_port: None,
+            store_port: None,
             workerd,
             data_dir: data_dir.path().to_path_buf(),
             read_paths: vec![],
             api_apps: vec![],
         })
         .unwrap();
-        let err = sandbox.prepare().await.unwrap_err();
+        let err = sandbox.prepare(false).await.unwrap_err();
         let io = err.downcast_ref::<io::Error>().unwrap();
         assert_eq!(io.kind(), io::ErrorKind::Unsupported, "{err}");
     }

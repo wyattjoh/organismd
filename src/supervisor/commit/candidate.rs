@@ -312,7 +312,7 @@ impl Supervisor {
             .map_err(|error| Error::Internal(error.into()))?;
         let assets_root = data_dir.join("assets");
         let fence = self.bucket.fence();
-        let base = crate::lease::guard(fence, self.instance_base(app, record.created))
+        let base = crate::lease::guard(fence, self.instance_base(app, record.created, filtered))
             .await
             .map_err(Error::Internal)?;
         let app_credentials = self.app_credentials(app).map_err(Error::Internal)?;
