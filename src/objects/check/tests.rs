@@ -566,6 +566,10 @@ fn counters_settings_and_alarms_are_checked() {
     ] {
         refusal(&with(none(), json!([counter]), None));
     }
+    let spaced = with(none(), json!([["t", "1"]]), None);
+    let spaced = String::from_utf8(spaced).unwrap();
+    let spaced = spaced.replace("[\"t\",\"1\"]", "[\"t\", \"1\"]");
+    assert!(refusal(spaced.as_bytes()).contains("a counter has spaces"));
     let set = |settings: Value| {
         let mut entry = table("t");
         entry["settings"] = settings;
