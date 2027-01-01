@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
 
 use super::Error;
-use crate::artifact::{Module, d1::declared};
+use crate::artifact::Module;
+use crate::artifact::d1::{create_table, declared, recorded_name};
 use crate::supervisor::workerd_instance::OWNERSHIP_LEASE;
 use crate::workerd::config::WorkerInput;
 
@@ -42,8 +43,7 @@ struct File {
 impl File {
     /// The file's own name, which its database records.
     fn name(&self) -> &str {
-        let path = &self.module.name;
-        path.rsplit_once('/').map_or(path, |(_, name)| name)
+        recorded_name(&self.module.name)
     }
 }
 
@@ -149,12 +149,20 @@ async fn apply_database(
     deadline: Instant,
     leases_lapse: Instant,
 ) -> anyhow::Result<()> {
-    // Keep organismd's column definitions and filename keys unchanged (ADR 0020).
+    // Keep the filename keys unchanged (ADR 0020).
     let table = &db.table;
-    let reply = read_history(socket, &db.identity, deadline, leases_lapse, json!([
-        {"sql": format!("CREATE TABLE IF NOT EXISTS \"{table}\" (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);")},
-        {"sql": format!("SELECT name FROM \"{table}\"")},
-    ])).await.context("read migration history")?;
+    let reply = read_history(
+        socket,
+        &db.identity,
+        deadline,
+        leases_lapse,
+        json!([
+            {"sql": create_table(table)},
+            {"sql": format!("SELECT name FROM \"{table}\"")},
+        ]),
+    )
+    .await
+    .context("read migration history")?;
     let (_, history): (IgnoredAny, History) =
         serde_json::from_slice(&reply).context("read applied names")?;
     let applied: BTreeSet<&str> = history.results.iter().map(|row| &*row.name).collect();

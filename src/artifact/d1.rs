@@ -15,6 +15,19 @@ const DEFAULT_TABLE: &str = "d1_migrations";
 /// `migrations_dir`.
 const DEFAULT_DIR: &str = "migrations";
 
+/// Creates a database's tracking table if it is missing. Keep the column
+/// definitions unchanged (ADR 0020).
+pub(crate) fn create_table(table: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS \"{table}\" (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+    )
+}
+
+/// The name that the tracking table records for a migration file.
+pub(crate) fn recorded_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
 /// A `d1_databases` entry, as far as migrations go.
 pub(crate) struct Declared<'a> {
     pub(crate) identity: &'a str,

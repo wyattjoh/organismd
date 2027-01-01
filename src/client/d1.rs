@@ -39,10 +39,17 @@ pub enum Command {
     ///
     /// The import replaces the whole schema: afterwards the database holds the
     /// dump's tables, indexes, triggers and views, and no others. Anything that
-    /// the App writes in the meantime is lost. Only the App's own migration
-    /// history stays as it is, and the dump's is not imported. A database whose
-    /// tables hold rows is refused, and so is a dump with virtual tables or
-    /// with rows that reference each other in a loop.
+    /// the App writes in the meantime is lost. A database whose tables hold rows
+    /// is refused, and so is a dump with virtual tables or with rows that
+    /// reference each other in a loop.
+    ///
+    /// The App's migration history becomes the dump's, so the next deploy
+    /// applies only the migrations that the imported data lacks. The dump's is
+    /// read from Alchemy's table, __alchemy_migrations, else from the
+    /// database's own migrations table, else from Wrangler's, d1_migrations. A
+    /// dump that lacks a migration the App has applied is refused: migrate the
+    /// Cloudflare database and export it again. If a deploy migrates the
+    /// database during the import, the import fails and can be run again.
     ///
     /// Progress goes to standard error. An import that fails can be run again.
     Import {
@@ -50,6 +57,10 @@ pub enum Command {
         database: String,
         /// The SQL file to import.
         dump: PathBuf,
+        /// Take a dump without a migration history, and keep the App's as it
+        /// is: the dump's schema must include every migration applied here.
+        #[arg(long)]
+        assume_migrated: bool,
     },
     /// Inspect the database's migration history.
     Migrations {
@@ -91,8 +102,12 @@ fn route(app: &str, database: &str, operation: &str) -> String {
 pub async fn run(connection: Connection, app: &str, command: Command) -> anyhow::Result<()> {
     eprintln!("organismd: {connection}");
     let (database, method, operation, body, compact) = match command {
-        Command::Import { database, dump } => {
-            return import::run(&connection, app, &database, &dump).await;
+        Command::Import {
+            database,
+            dump,
+            assume_migrated,
+        } => {
+            return import::run(&connection, app, &database, &dump, assume_migrated).await;
         }
         Command::Execute {
             database,
