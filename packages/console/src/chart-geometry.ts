@@ -140,6 +140,16 @@ export const linePath = (values: Values, bins: number, top: number): string => {
     .join("");
 };
 
+/**
+ * The bins with a figure and none beside it, which a line alone hardly shows.
+ */
+export const loneBins = (values: Values): number[] =>
+  values.flatMap((value, bin) =>
+    value !== null && (values[bin - 1] ?? null) === null && (values[bin + 1] ?? null) === null
+      ? [bin]
+      : [],
+  );
+
 /** One part of a bin's stacked bar, in a plot 100 wide and high. */
 export type Bar = {
   series: number;

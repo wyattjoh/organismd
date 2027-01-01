@@ -172,6 +172,9 @@ test("figures still loading or an Instance not recorded are said", async () => {
   for (const view of [page, card]) {
     expect(text(await view(ready("sample", { complete: false })))).toContain("Still loading");
     expect(text(await view(ready("sample", { unrecorded: true })))).toContain("Not recording");
+    const left = text(await view(ready("sample", { complete: false, leftOut: true })));
+    expect(left).toContain("Some stored figures could not be loaded.");
+    expect(left).not.toContain("Still loading");
     const whole = text(await view(ready("sample")));
     expect(whole).not.toContain("Still loading");
     expect(whole).not.toContain("Not recording");

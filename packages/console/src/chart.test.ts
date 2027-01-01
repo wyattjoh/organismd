@@ -164,6 +164,21 @@ test("deploy lines nearer than a few pixels are drawn as one, across bins too", 
   expect((await view(dense, null, 1_200)).match(/border-dashed border-soft/g)).toHaveLength(50);
 });
 
+test("a figure with none beside it is a dot, drawn over the deploy lines", async () => {
+  const series = { ...spec().series[0]!, values: [null, 1_000, null] };
+  const alone = spec({
+    series: [series],
+    markers: [{ time: spec().start + 600_000, label: "v2" }],
+  });
+  const markup = await view(alone);
+  const dot = markup.indexOf("size-1.5");
+  expect(dot).toBeGreaterThan(markup.indexOf("border-dashed border-soft"));
+  expect(markup.match(/size-1\.5/g)).toHaveLength(1);
+  // A line shows itself.
+  const line = spec({ series: [{ ...series, values: [null, 1_000, 2_000] }] });
+  expect(await view(line)).not.toContain("size-1.5");
+});
+
 test("the stretch before anything was kept reads as no data, not as nothing counted", async () => {
   const young = spec({
     bins: 6,

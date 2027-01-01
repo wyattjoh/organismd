@@ -170,8 +170,10 @@ export const MetricsFigures = Schema.Struct({
    * before it has no data, and one after it without a count was idle.
    */
   since: Schema.NullOr(Time),
-  /** False while organismd is still loading the figures it stored. */
+  /** False while some of the figures organismd stored are missing. */
   complete: Schema.Boolean,
+  /** Whether some of those are left out, rather than still being loaded. */
+  leftOut: Schema.Boolean,
   /** Whether a running Instance has no way to be recorded, though the App is. */
   unrecorded: Schema.Boolean,
   dropped: Schema.Struct({ batches: Count, exporter: Schema.Boolean }),
@@ -301,6 +303,7 @@ const Answer = Schema.Struct({
   recording: Schema.Boolean,
   since: Schema.optionalKey(Schema.NullOr(Time)),
   complete: Schema.optionalKey(Schema.Boolean),
+  leftOut: Schema.optionalKey(Schema.Boolean),
   unrecorded: Schema.optionalKey(Schema.Boolean),
   histogram: Schema.Struct({ scale: Schema.Literal(3), unit: Schema.Literal("us") }),
   dropped: Schema.Struct({ batches: Count, exporter: Schema.Boolean }),
@@ -352,6 +355,7 @@ export type MetricsReading = Pick<
   | "partial"
   | "since"
   | "complete"
+  | "leftOut"
   | "unrecorded"
   | "dropped"
   | "instances"
@@ -589,6 +593,7 @@ export const readMetrics = (app: string, range: MetricsRange, raw: unknown) =>
       partial: answer.end < newest + step ? window.bins - 1 : null,
       since: answer.since ?? null,
       complete: answer.complete ?? true,
+      leftOut: answer.leftOut ?? false,
       unrecorded: answer.unrecorded ?? false,
       dropped: { batches: answer.dropped.batches, exporter: answer.dropped.exporter },
       series: seriesOf(answer, window),

@@ -801,6 +801,18 @@ impl Metrics {
     }
 
     pub(super) fn record_at(&self, now: u64, source: &Source, invocations: &[Invocation]) {
+        self.record_between(now, source, invocations, || {});
+    }
+
+    /// [`Metrics::record_at`], calling `between` each time it has let go of the
+    /// lock with more to count.
+    fn record_between(
+        &self,
+        now: u64,
+        source: &Source,
+        invocations: &[Invocation],
+        mut between: impl FnMut(),
+    ) {
         if invocations.is_empty() {
             return;
         }
@@ -809,6 +821,7 @@ impl Metrics {
         let mut refused = false;
         for (piece, invocations) in invocations.chunks(PIECE_INVOCATIONS).enumerate() {
             if piece > 0 {
+                between();
                 // The lock isn't fair: let a waiter have it first.
                 std::thread::yield_now();
             }
@@ -1385,6 +1398,42 @@ mod tests {
         let batch = vec![other; 2 * PIECE_INVOCATIONS + 1];
         metrics.record_at(NOW, &source(1, "v1"), &batch);
         assert_eq!(read(&metrics, 1).dropped, 1);
+    }
+
+    #[test]
+    fn a_batch_lets_go_of_the_lock_between_its_pieces() {
+        let batch = vec![invocation(NOW); 3 * PIECE_INVOCATIONS];
+        // What happens after the first of the three pieces.
+        let after_one = |happens: &dyn Fn(&Metrics)| {
+            let metrics = Metrics::default();
+            let mut turns = 0;
+            metrics.record_between(NOW, &source(1, "v1"), &batch, || {
+                assert!(metrics.0.try_lock().is_ok(), "the lock is held");
+                if turns == 0 {
+                    happens(&metrics);
+                }
+                turns += 1;
+            });
+            assert!(turns > 0, "counted in one piece");
+            let (estimated, actual) = bytes(&metrics);
+            assert_eq!(estimated, actual);
+            metrics
+        };
+
+        let deleted = after_one(&|metrics| metrics.remove_at(NOW, "shop", 1));
+        assert_eq!(bytes(&deleted), (0, 0));
+
+        let replaced = after_one(&|metrics| {
+            metrics.record_at(NOW, &source(2, "v2"), &[invocation(NOW)]);
+        });
+        assert_eq!(total(&read(&replaced, 1)), 0);
+        assert_eq!(total(&read(&replaced, 2)), 1);
+
+        // A read two days on finds the first piece too old.
+        let expired = after_one(&|metrics| {
+            metrics.read(NOW + 2 * RETAINED_MINUTES * 60_000, "shop", 1, 0, None);
+        });
+        assert_eq!(total(&read(&expired, 1)), 2 * PIECE_INVOCATIONS as u64);
     }
 
     #[test]

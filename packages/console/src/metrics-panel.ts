@@ -446,7 +446,9 @@ const notesOf = (
       text: "An Instance that is running isn't recorded, so its requests are missing. The next deploy or restart tries again.",
     });
   }
-  if (!figures.complete) {
+  if (figures.leftOut) {
+    notes.push({ tag: "Incomplete", text: "Some stored figures could not be loaded." });
+  } else if (!figures.complete) {
     notes.push({
       tag: "Still loading",
       text: "organismd hasn't loaded all the figures it stored, so some are missing for now.",

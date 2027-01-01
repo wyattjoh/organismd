@@ -136,6 +136,8 @@ type MetricsFollow = {
   viewers: Set<Viewer>;
   read: MetricsRead | undefined;
   controller: AbortController;
+  // Aborted to read again now rather than after the wait.
+  again: AbortController;
 };
 
 const metricsKey = ({ app, range }: MetricsTarget) => JSON.stringify([app, range]);
@@ -526,15 +528,22 @@ export const createFeed = (
   };
 
   // Reads in turn, at most MAX_METRICS_READS at once: those of 24 hours, which
-  // are quick, before longer ones, else in the order asked for. A read that
-  // ends passes its slot to the next in line.
+  // are quick, before longer ones, else in the order asked for. Only two of 24
+  // hours go ahead of a longer one that waits, which they could else do for
+  // good. A read that ends passes its slot to the next in line.
   let reading = 0;
   const day = new Set<() => void>();
   const longer = new Set<() => void>();
+  // The reads of 24 hours that went ahead of a longer one now waiting.
+  let passed = 0;
+  // The reads that failed since one last answered.
+  let failures = 0;
   const release = () => {
-    const waiting = day.size > 0 ? day : longer;
+    const due = longer.size > 0 && (day.size === 0 || passed >= 2);
+    const waiting = due ? longer : day;
     const [next] = waiting;
     if (next === undefined) return void reading--;
+    passed = due || longer.size === 0 ? 0 : passed + 1;
     waiting.delete(next);
     next();
   };
@@ -594,6 +603,7 @@ export const createFeed = (
     while (!signal.aborted) {
       try {
         const read = await turn(signal, follow.range, async (): Promise<MetricsRead> => {
+          follow.again = new AbortController();
           const raw = await source.metrics(follow.app, follow.range, signal);
           if (raw === undefined) return { state: "unsupported" };
           if (raw === NO_RANGE) return { state: "no-range" };
@@ -604,10 +614,11 @@ export const createFeed = (
           return { state: "ready", reading, readAt: Date.now() };
         });
         if (read === undefined || signal.aborted) return;
+        failures = 0;
         follow.read = read;
         sendMetrics(follow, read);
         retry.reset();
-        await pause(metricsEveryMs, signal);
+        await pause(metricsEveryMs, AbortSignal.any([signal, follow.again.signal]));
       } catch (error) {
         if (signal.aborted) return;
         logError(error);
@@ -620,7 +631,16 @@ export const createFeed = (
           follow.read = { ...last, stale: true };
           sendMetrics(follow, follow.read);
         }
-        await retry.wait(signal);
+        // Reads that keep failing are all a viewer still waiting would hear
+        // of for long, so it is told now.
+        if (++failures >= 2) {
+          for (const other of metricsFollows.values()) {
+            if (other.read !== undefined) continue;
+            other.read = { state: "failed" };
+            sendMetrics(other, other.read);
+          }
+        }
+        await retry.wait(AbortSignal.any([signal, follow.again.signal]));
       }
     }
   };
@@ -678,6 +698,7 @@ export const createFeed = (
       viewers: new Set([viewer]),
       read: undefined,
       controller: new AbortController(),
+      again: new AbortController(),
     };
     metricsFollows.set(key, follow);
     waitUntil(runMetrics(follow));
@@ -697,6 +718,8 @@ export const createFeed = (
 
   const run = async (active: AbortController) => {
     const retry = backoff();
+    // The stream ended since the last snapshot.
+    let lost = false;
     while (!active.signal.aborted) {
       try {
         await source.watch(async (raw) => {
@@ -750,6 +773,9 @@ export const createFeed = (
           refreshDeploys();
           for (const [viewer, app] of pendingDeploys) watchDeploys(viewer, app);
           dropMetrics();
+          // Figures read while organismd was away may be stale or failed.
+          if (lost) for (const follow of metricsFollows.values()) follow.again.abort();
+          lost = false;
           for (const [viewer, target] of pendingMetrics) watchMetrics(viewer, target);
         }, active.signal);
         if (!active.signal.aborted) throw new Error("Organism event stream ended");
@@ -757,6 +783,7 @@ export const createFeed = (
         if (active.signal.aborted) return;
         logError(error);
         latest = undefined;
+        lost = true;
         // An upstream restart may reuse a Worker list but have different state.
         cache.clear();
         // It may also answer for a history it couldn't before.

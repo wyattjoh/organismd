@@ -350,6 +350,23 @@ const AppInstances = <M>(h: Html.H<M>, app: AppStatus) =>
   );
 
 /**
+ * Where the Overview's card leads: the Metrics page of `worker`, if one is to
+ * be named. The card shows 24 hours, so what it opens does, whatever range was
+ * last.
+ */
+export const cardHref = (
+  page: Extract<AppPage, { _tag: "AppOverview" }>,
+  worker: string | undefined,
+) => {
+  const { range: _, ...search } = page.search;
+  return AppRoute.print({
+    ...page,
+    _tag: "AppMetrics",
+    search: worker === undefined ? search : { ...search, worker },
+  });
+};
+
+/**
  * One of an App's pages.
  */
 const AppDetail = <M>(
@@ -379,8 +396,6 @@ const AppDetail = <M>(
   const shown =
     app.workers.find((candidate) => candidate.script === worker) ??
     app.workers.find((candidate) => candidate.role === "primary");
-  // The card shows 24 hours, so what it opens does, whatever range was last.
-  const { range: _, ...search } = page.search;
   return h.div.class("flex min-h-0 flex-1 flex-col gap-5").children(
     CleanupError(h, app),
     WorkerOverview(h, { app, config, worker, onSelectWorker }),
@@ -389,11 +404,7 @@ const AppDetail = <M>(
         app,
         worker: shown.script,
         // The page opens on the figures the card shows.
-        href: AppRoute.print({
-          ...page,
-          _tag: "AppMetrics",
-          search: app.workers.length > 1 ? { ...search, worker: shown.script } : search,
-        }),
+        href: cardHref(page, app.workers.length > 1 ? shown.script : undefined),
       }),
   );
 };

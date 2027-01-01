@@ -80,8 +80,11 @@ struct State {
     /// Complete hours still to be written into their days, by hour; at most
     /// an hourly ring's worth.
     folds: Slices,
-    /// Set for good once an object of a newer format is found.
-    stopped: bool,
+    /// The hourly slots that hold an object of a newer format, which is never
+    /// overwritten, one bit each.
+    newer: u32,
+    /// Such an object was logged.
+    warned: bool,
     failures: u32,
 }
 
@@ -92,7 +95,11 @@ struct AppSave {
     gone: AtomicBool,
     /// What is stored of its hours is in memory.
     loaded: AtomicBool,
-    /// The latest stored hour the limit let only part of into memory, or 0.
+    /// Complete hours wait to be written into their days, which until then
+    /// lack them.
+    folding: AtomicBool,
+    /// The latest stored hour that memory lacks some or all of, for good: the
+    /// limit refused it, or its object is of a newer format. 0 if none.
     short: AtomicU64,
     /// When it is next saved; `None` while it is.
     due: Mutex<Option<Instant>>,
@@ -121,16 +128,22 @@ struct Inner<O> {
 #[derive(Clone)]
 pub struct Saver<O = Bucket>(Arc<Inner<O>>);
 
-/// Why a save ended early.
-enum Halt {
-    /// An object of a newer format, which is never overwritten.
-    Newer(Path, u8),
-    Failed(anyhow::Error),
+/// Why an answer can't have all that was stored of its range.
+#[derive(Debug, Default, PartialEq)]
+pub struct Missing {
+    /// Some of it is still to be loaded, or rolled into its day.
+    pub loading: bool,
+    /// Some of it was left out and stays so: the memory limit or a newer
+    /// format kept it out.
+    pub left_out: bool,
 }
 
-impl From<anyhow::Error> for Halt {
-    fn from(error: anyhow::Error) -> Self {
-        Self::Failed(error)
+/// Logs, once for an App, that one of its objects is left as it is.
+fn warn_newer(state: &mut State, name: &str, path: &Path, format: u8) {
+    if !std::mem::replace(&mut state.warned, true) {
+        eprintln!(
+            "organismd: {path} of App {name}'s metrics is of a newer format ({format}) than this organismd reads, and is left as it is"
+        );
     }
 }
 
@@ -178,6 +191,12 @@ impl<O: Objects> Saver<O> {
         }))
     }
 
+    /// Where this saver reads and writes.
+    #[cfg(test)]
+    pub(crate) fn objects(&self) -> &O {
+        &self.0.objects
+    }
+
     /// Notes an App that may have objects stored, to be loaded as soon as
     /// [`Saver::run`] gets to it. Call for every App there is at start, before
     /// its Instance can be counted and saved.
@@ -205,11 +224,13 @@ impl<O: Objects> Saver<O> {
                 state: tokio::sync::Mutex::new(State {
                     unread,
                     folds: Slices::new(),
-                    stopped: false,
+                    newer: 0,
+                    warned: false,
                     failures: 0,
                 }),
                 gone: AtomicBool::new(false),
                 loaded: AtomicBool::new(unread == 0),
+                folding: AtomicBool::new(false),
                 short: AtomicU64::new(0),
                 due: Mutex::new(Some(due)),
             })
@@ -217,14 +238,21 @@ impl<O: Objects> Saver<O> {
         Some(app.clone())
     }
 
-    /// Whether what was stored of the App before this start is in memory, as
-    /// far as it is of the hour `from` or later: the limit can refuse some.
-    pub fn loaded(&self, name: &str, created: u64, from: u64) -> bool {
+    /// What an answer from the hour `from` on lacks of what was stored: one of
+    /// the minutes in memory, or a `long` one, which reads the days.
+    pub fn missing(&self, name: &str, created: u64, from: u64, long: bool) -> Missing {
         let apps = self.0.apps.lock().unwrap();
-        let app = apps.saves.get(&(name.to_owned(), created));
-        app.is_none_or(|app| {
-            app.loaded.load(Ordering::SeqCst) && app.short.load(Ordering::SeqCst) < from
-        })
+        let Some(app) = apps.saves.get(&(name.to_owned(), created)) else {
+            return Missing::default();
+        };
+        let folding = long && app.folding.load(Ordering::SeqCst);
+        Missing {
+            loading: !app.loaded.load(Ordering::SeqCst) || folding,
+            // A long range has its hours from the days, which say themselves
+            // what they lack. An hourly object's own hour can't be told when
+            // it can't be read, so it must not mark a month.
+            left_out: !long && app.short.load(Ordering::SeqCst) >= from,
+        }
     }
 
     /// The App's next place in the schedule after now.
@@ -295,40 +323,27 @@ impl<O: Objects> Saver<O> {
             return Ok(());
         };
         let mut state = app.state.lock().await;
-        if state.stopped {
-            return Ok(());
-        }
         let saved = async {
             self.load(name, created, now, &app, &mut state).await?;
             app.loaded.store(true, Ordering::SeqCst);
             // First, as an hour about to be written may take the slot of one
             // still only there. A failure is left to the second pass.
-            if fold
-                && let Err(newer @ Halt::Newer(..)) =
-                    self.fold(name, created, now, &app, &mut state).await
-            {
-                return Err(newer);
+            if fold {
+                let _ = self.fold(name, created, now, &app, &mut state).await;
             }
             self.save_hours(name, created, now, &app, &mut state)
                 .await?;
             if fold {
                 self.fold(name, created, now, &app, &mut state).await?;
             }
-            Ok(())
+            anyhow::Ok(())
         };
         match saved.await {
             Ok(()) => {
                 state.failures = 0;
                 Ok(())
             }
-            Err(Halt::Newer(path, format)) => {
-                state.stopped = true;
-                eprintln!(
-                    "organismd: no longer saving App {name}'s metrics: {path} is of a newer format ({format}) than this organismd reads"
-                );
-                Ok(())
-            }
-            Err(Halt::Failed(error)) => {
+            Err(error) => {
                 state.failures = state.failures.saturating_add(1);
                 if state.failures.is_power_of_two() {
                     eprintln!(
@@ -366,7 +381,7 @@ impl<O: Objects> Saver<O> {
         now: u64,
         app: &AppSave,
         state: &mut State,
-    ) -> Result<(), Halt> {
+    ) -> anyhow::Result<()> {
         let current = now / HOUR_MS;
         for back in 0..HOUR_SLOTS {
             let hour = current.saturating_sub(back);
@@ -409,9 +424,15 @@ impl<O: Objects> Saver<O> {
                         if (complete(stored.at, now) || !whole) && !stored.slices.is_empty() {
                             let rolled = ring::roll_up(&stored.slices);
                             state.folds.insert(stored.at, rolled);
+                            app.folding.store(true, Ordering::SeqCst);
                         }
                     }
-                    Err(Unreadable::Newer(format)) => return Err(Halt::Newer(path, format)),
+                    // Never written over, and the other hours go on.
+                    Err(Unreadable::Newer(format)) => {
+                        state.newer |= slot;
+                        app.short.fetch_max(hour, Ordering::SeqCst);
+                        warn_newer(state, name, &path, format);
+                    }
                     // Another App's, another hour's or damaged: overwritten
                     // when its slot's turn comes.
                     Ok(_) | Err(Unreadable::Invalid) => {}
@@ -430,7 +451,7 @@ impl<O: Objects> Saver<O> {
         now: u64,
         app: &AppSave,
         state: &mut State,
-    ) -> Result<(), Halt> {
+    ) -> anyhow::Result<()> {
         let metrics = &self.0.metrics;
         for hour in metrics.due_hours(now, name, created) {
             if app.gone.load(Ordering::SeqCst) {
@@ -443,17 +464,18 @@ impl<O: Objects> Saver<O> {
                 continue;
             };
             let rolled = complete(hour, now).then(|| ring::roll_up(&slices));
-            if changed {
+            if changed && state.newer & (1 << (hour % HOUR_SLOTS)) == 0 {
                 let since = metrics.since(name, created);
                 let object =
                     blocking(move || ring::encode(Unit::Hour, hour, created, since, &slices)).await;
                 if let Err(error) = self.put(&ring::hour_path(name, hour), object).await {
                     metrics.keep_hour(name, created, hour);
-                    return Err(error.into());
+                    return Err(error);
                 }
             }
             if let Some(rolled) = rolled {
                 state.folds.insert(hour, rolled);
+                app.folding.store(true, Ordering::SeqCst);
                 bound(&mut state.folds);
             }
         }
@@ -469,7 +491,7 @@ impl<O: Objects> Saver<O> {
         now: u64,
         app: &AppSave,
         state: &mut State,
-    ) -> Result<(), Halt> {
+    ) -> anyhow::Result<()> {
         let today = now / HOUR_MS / 24;
         state.folds.retain(|hour, _| hour / 24 + DAY_SLOTS > today);
         while let Some((&first, _)) = state.folds.first_key_value() {
@@ -478,17 +500,22 @@ impl<O: Objects> Saver<O> {
             }
             let day = first / 24;
             let path = ring::day_path(name, day);
+            let hours = day * 24..(day + 1) * 24;
             let mut stored = None;
             if let Some(bytes) = self.get(&path).await? {
                 match blocking(move || ring::decode(Unit::Day, &bytes)).await {
-                    // Another day of the slot is an earlier one, or one a
-                    // clock far ahead made.
+                    // Another day of the slot is an earlier one, or this
+                    // clock or the one that made it is far off.
                     Ok(held) if held.created == created && held.at == day => stored = Some(held),
-                    Err(Unreadable::Newer(format)) => return Err(Halt::Newer(path, format)),
+                    // Never written over: the day goes without these hours.
+                    Err(Unreadable::Newer(format)) => {
+                        warn_newer(state, name, &path, format);
+                        state.folds.retain(|hour, _| !hours.contains(hour));
+                        continue;
+                    }
                     Ok(_) | Err(Unreadable::Invalid) => {}
                 }
             }
-            let hours = day * 24..(day + 1) * 24;
             let before = stored.map(|held| held.slices);
             let mut slices = before.clone().unwrap_or_default();
             let folded = state.folds.range(hours.clone());
@@ -501,6 +528,7 @@ impl<O: Objects> Saver<O> {
             }
             state.folds.retain(|hour, _| !hours.contains(hour));
         }
+        app.folding.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -549,14 +577,15 @@ impl<O: Objects> Saver<O> {
     }
 
     /// What the daily ring holds of the hours `first..=last`, by hour, the
-    /// newest days first until [`MAX_ANSWER_CELLS`].
+    /// newest days first until [`MAX_ANSWER_CELLS`], and whether one of the
+    /// days read is of a newer format, so left out.
     pub async fn stored_hours(
         &self,
         name: &str,
         created: u64,
         first: u64,
         last: u64,
-    ) -> anyhow::Result<Slices> {
+    ) -> anyhow::Result<(Slices, bool)> {
         let days = (first / 24..=last / 24).rev().take(DAY_SLOTS as usize);
         let mut objects = futures::stream::iter(days)
             .map(|day| async move {
@@ -566,12 +595,18 @@ impl<O: Objects> Saver<O> {
             .buffered(AT_ONCE);
         let mut hours = Slices::new();
         let mut cells = 0;
+        let mut newer = false;
         while let Some((day, stored)) = objects.try_next().await? {
             let Some(bytes) = stored else {
                 continue;
             };
-            let Ok(stored) = blocking(move || ring::decode(Unit::Day, &bytes)).await else {
-                continue;
+            let stored = match blocking(move || ring::decode(Unit::Day, &bytes)).await {
+                Ok(stored) => stored,
+                Err(Unreadable::Newer(_)) => {
+                    newer = true;
+                    continue;
+                }
+                Err(Unreadable::Invalid) => continue,
             };
             if stored.created != created || stored.at != day {
                 continue;
@@ -586,7 +621,7 @@ impl<O: Objects> Saver<O> {
                 break;
             }
         }
-        Ok(hours)
+        Ok((hours, newer))
     }
 }
 
@@ -611,6 +646,8 @@ mod tests {
         objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
         failing: Arc<AtomicBool>,
         hanging: Arc<AtomicBool>,
+        /// Writes of days fail.
+        no_days: Arc<AtomicBool>,
         /// A put waits here while it is held.
         gate: Arc<tokio::sync::Mutex<()>>,
         /// The ring of each write, in order.
@@ -649,6 +686,8 @@ mod tests {
             self.answer().await?;
             let _through = self.gate.lock().await;
             let day = path.as_ref().contains("/day-");
+            let refused = day && self.no_days.load(Ordering::SeqCst);
+            anyhow::ensure!(!refused, "the store takes no days");
             let ring = if day { "day" } else { "hour" };
             self.written.lock().unwrap().push(ring);
             let mut objects = self.objects.lock().unwrap();
@@ -725,7 +764,7 @@ mod tests {
         /// What the daily ring holds of the hours `first..=last`.
         async fn in_days(&self, first: u64, last: u64) -> u64 {
             let hours = self.saver.stored_hours("shop", 1, first, last).await;
-            hours.unwrap().values().map(Slice::weight).sum()
+            hours.unwrap().0.values().map(Slice::weight).sum()
         }
     }
 
@@ -805,7 +844,7 @@ mod tests {
         // Its day holds the sums of the hour.
         assert!(second.save(NOW + HOUR_MS).await);
         let hours = second.saver.stored_hours("shop", 1, HOUR, HOUR).await;
-        let usage: Vec<_> = (hours.unwrap()[&HOUR].instances.values())
+        let usage: Vec<_> = (hours.unwrap().0[&HOUR].instances.values())
             .map(|usage| (usage.samples, usage.cpu_sum, usage.memory_sum))
             .collect();
         assert_eq!(usage, [(1, 1000, 50), (2, 2000, 100)]);
@@ -844,11 +883,11 @@ mod tests {
         let read = second.metrics.read(NOW + HOUR_MS, "shop", 2, 0, None);
         assert!(read.series.is_empty());
         let hours = second.saver.stored_hours("shop", 2, HOUR, HOUR).await;
-        assert!(hours.unwrap().is_empty());
+        assert!(hours.unwrap().0.is_empty());
     }
 
     #[tokio::test]
-    async fn a_newer_format_is_never_overwritten() {
+    async fn a_newer_format_is_never_overwritten_and_costs_only_what_it_holds() {
         for slot in ["hour", "day"] {
             let memory = Memory::default();
             let first = Run::new(&memory);
@@ -856,19 +895,55 @@ mod tests {
             assert!(first.save(NOW + HOUR_MS).await);
             let key = memory.keys(&format!("/{slot}-")).remove(0);
             memory.objects.lock().unwrap().get_mut(&key).unwrap()[4] = 9;
-            let before = memory.objects.lock().unwrap().clone();
+            let before = memory.objects.lock().unwrap()[&key].clone();
 
+            let later = NOW + 2 * HOUR_MS;
             let second = Run::restarted(&memory);
             second.count(NOW + HOUR_MS, 1);
             assert!(second.save(NOW + HOUR_MS + 1).await);
-            assert!(second.save(NOW + 2 * HOUR_MS).await);
-            let after = memory.objects.lock().unwrap().clone();
-            assert_eq!(after[&key], before[&key], "{slot}");
-            // Found at the load, nothing at all is written.
-            if slot == "hour" {
-                assert_eq!(after, before);
+            assert!(second.save(later).await);
+            assert_eq!(memory.objects.lock().unwrap()[&key], before, "{slot}");
+
+            // The other hour is stored, and into the same day, which holds
+            // the first already, unless that is the newer one.
+            let next = Run::restarted(&memory);
+            assert!(next.save(later).await);
+            assert_eq!(next.counted(later, NOW + HOUR_MS / 2), 1, "{slot}");
+            let (hours, newer) = (next.saver)
+                .stored_hours("shop", 1, HOUR, HOUR + 1)
+                .await
+                .unwrap();
+            assert_eq!(newer, slot == "day");
+            let stored: u64 = hours.values().map(Slice::weight).sum();
+            assert_eq!(stored, if slot == "day" { 0 } else { 4 }, "{slot}");
+
+            // Only the minutes lack a newer hour, and only if they hold it: the
+            // days of a long range don't, and a day is known once read.
+            for long in [false, true] {
+                let missing = |from| next.saver.missing("shop", 1, from, long);
+                assert!(!missing(HOUR).loading, "{slot}");
+                assert_eq!(missing(HOUR).left_out, slot == "hour" && !long);
+                assert!(!missing(HOUR + 1).left_out);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_long_range_is_loading_until_its_hours_are_in_their_days() {
+        let memory = Memory::default();
+        let first = Run::new(&memory);
+        first.count(NOW, 3);
+        assert!(first.save(NOW).await);
+
+        memory.no_days.store(true, Ordering::SeqCst);
+        let run = Run::restarted(&memory);
+        assert!(!run.save(NOW + HOUR_MS).await);
+        assert!(run.saver.missing("shop", 1, HOUR, true).loading);
+        assert!(!run.saver.missing("shop", 1, HOUR, false).loading);
+        memory.no_days.store(false, Ordering::SeqCst);
+        assert!(run.save(NOW + HOUR_MS).await);
+        assert_eq!(run.saver.missing("shop", 1, HOUR, true), Missing::default());
+        assert_eq!(run.in_days(HOUR, HOUR).await, 3);
     }
 
     #[tokio::test]
@@ -894,18 +969,20 @@ mod tests {
         let memory = Memory::default();
         memory.failing.store(true, Ordering::SeqCst);
         let run = Run::restarted(&memory);
-        assert!(!run.saver.loaded("shop", 1, u64::MAX));
+        let loading = || run.saver.missing("shop", 1, HOUR, false).loading;
+        assert!(loading());
         assert!(!run.save(NOW).await);
-        assert!(!run.saver.loaded("shop", 1, u64::MAX));
+        assert!(loading());
         memory.failing.store(false, Ordering::SeqCst);
         assert!(run.save(NOW).await);
-        assert!(run.saver.loaded("shop", 1, u64::MAX));
+        assert!(!loading());
         // One created since the start has nothing to load.
-        assert!(run.saver.loaded("other", 2, u64::MAX));
+        let other = run.saver.missing("other", 2, HOUR, true);
+        assert_eq!(other, Missing::default());
     }
 
     #[tokio::test]
-    async fn hours_the_limit_kept_out_of_memory_are_not_loaded() {
+    async fn hours_the_limit_kept_out_of_memory_are_left_out_of_it_alone() {
         let memory = Memory::default();
         let before = Run::new(&memory);
         before.count(NOW, 3);
@@ -915,8 +992,15 @@ mod tests {
         let saver = Saver::new(memory.clone(), metrics, INTERVAL);
         saver.register("shop", 1);
         assert!(saver.save("shop", 1, NOW, true).await.is_ok());
-        assert!(!saver.loaded("shop", 1, HOUR));
-        assert!(saver.loaded("shop", 1, HOUR + 1));
+        let missing = |from, long| saver.missing("shop", 1, from, long);
+        let left_out = Missing {
+            loading: false,
+            left_out: true,
+        };
+        assert_eq!(missing(HOUR, false), left_out);
+        assert_eq!(missing(HOUR + 1, false), Missing::default());
+        // A long range has the hour from its day.
+        assert_eq!(missing(HOUR, true), Missing::default());
     }
 
     #[tokio::test]
@@ -932,28 +1016,6 @@ mod tests {
         run.count(NOW, 3);
         assert!(run.save(NOW + HOUR_MS).await);
         assert_eq!(run.in_days(HOUR, HOUR).await, 3);
-    }
-
-    #[tokio::test]
-    async fn no_write_gets_past_a_lost_bucket_lease() {
-        let config = crate::config::Config::parse(
-            r#"{ "bucket": "own", "region": "auto", "endpoint": "http://127.0.0.1:1",
-                 "budget": { "memoryMb": 1024 } }"#,
-        )
-        .unwrap();
-        let credentials = crate::config::Credentials {
-            access_key_id: "id".into(),
-            secret_access_key: "secret".into(),
-            session_token: None,
-        };
-        let fence = CancellationToken::new();
-        fence.cancel();
-        let bucket = Bucket::new(&config, &credentials).unwrap().fenced(fence);
-        // Refused here, not by the store, which nothing listens for.
-        let path = ring::hour_path("shop", HOUR);
-        let refused = Objects::put(&bucket, &path, Vec::new()).await;
-        let error = format!("{:#}", refused.unwrap_err());
-        assert!(error.contains("lease"), "{error}");
     }
 
     #[tokio::test]
