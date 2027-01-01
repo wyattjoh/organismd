@@ -9,7 +9,7 @@ use std::net::{Shutdown, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1080,6 +1080,99 @@ fn an_app_calls_only_the_tailnet_destinations_it_declares() {
         assert_eq!(gone["refused"], "tailnet", "{gone}");
         daemon.stop();
     }
+}
+
+/// An HTTP server that says `name` to every request on a connection, until
+/// `silent` is set: then it goes on reading, and never answers.
+fn callee(name: &'static str, silent: Arc<AtomicBool>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, silent) = (stream.unwrap(), silent.clone());
+            thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while stream.read_exact(&mut byte).is_ok() {
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") && !silent.load(Ordering::SeqCst) {
+                        head.clear();
+                        let length = name.len();
+                        let answer =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{name}");
+                        let _ = stream.write_all(answer.as_bytes());
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn a_kept_connection_is_used_only_while_its_destination_has_the_address() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let tailnet = Tailnet::new();
+    let origin = Origin::start();
+    let gone = Arc::new(AtomicBool::new(false));
+    let listeners = json!({
+        "100.64.0.2 80": callee("before", gone.clone()),
+        "100.64.0.5 80": callee("after", Arc::default()),
+        "100.99.0.1 443": origin.https,
+    });
+    let db_at = |address: &str| {
+        let peer = |name: &str, address: &str, routes: &[&str]| {
+            json!({
+                "DNSName": format!("{name}.fake-tailnet.ts.net."),
+                "TailscaleIPs": [address],
+                "AllowedIPs": routes,
+                "InNetworkMap": true,
+            })
+        };
+        tailnet.tailscaled.set_tailnet(&json!({
+            "peers": {
+                "nodekey:db": peer("db", address, &[]),
+                "nodekey:host": peer("host", "100.64.0.3", &["100.99.0.1/32"]),
+            },
+            "dns": { "reports.fake-tailnet.ts.net": ["100.99.0.1"] },
+            "listeners": listeners,
+        }));
+    };
+    db_at("100.64.0.2");
+    let daemon = harness.daemon_with(&bucket, origin.trusted(tailnet.config(true)));
+    daemon.create_app("shop");
+    let destinations = json!([{ "machine": "db", "ports": [80] }, { "worker": "reports" }]);
+    let (status, body) = declare(&daemon, "shop", destinations);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_until("the App's machine to serve", TIMEOUT, || {
+        (app(&daemon, "shop")["machine"]["state"] == "serving").then_some(())
+    });
+    let dials = || -> Vec<String> {
+        (tailnet.tailscaled.events_named("dial").iter())
+            .map(|dial| dial["address"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let db = || fetch(&daemon, "shop", "http://db.fake-tailnet.ts.net/")["body"].clone();
+
+    // Calls in a row share a connection, to a Service too.
+    for _ in 0..3 {
+        let reports = "https://reports.fake-tailnet.ts.net/hello";
+        assert_eq!(fetch(&daemon, "shop", reports)["status"], 200);
+    }
+    assert_eq!(dials(), ["100.99.0.1 443"]);
+    for _ in 0..3 {
+        assert_eq!(db(), "before");
+    }
+    assert_eq!(dials(), ["100.99.0.1 443", "100.64.0.2 80"]);
+
+    // The machine joined again as another device: nothing ends the connection
+    // to the old one, and nothing answers on it.
+    gone.store(true, Ordering::SeqCst);
+    db_at("100.64.0.5");
+    assert_eq!(db(), "after");
+    assert_eq!(db(), "after");
+    assert_eq!(dials()[2..], ["100.64.0.5 80"]);
 }
 
 #[test]

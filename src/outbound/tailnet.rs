@@ -28,15 +28,15 @@ const MAX_ANSWER: usize = 64 * 1024 * 1024;
 const UNSEEN: Failure = Failure::Refused(Reason::Unseen);
 
 /// Connects to `target` from the machine whose LocalAPI is at `socket`, and
-/// returns its whole name too, which its certificate names. The connection
-/// ends both ways as soon as either side ends it.
+/// returns its whole name too, which its certificate names, and the address it
+/// dialed. The connection ends both ways as soon as either side ends it.
 pub(super) async fn dial(
     policy: &Policy,
     socket: &Path,
     target: &Target,
     port: u16,
     call: Call,
-) -> Result<(String, TokioIo<Upgraded>), Failure> {
+) -> Result<(String, IpAddr, TokioIo<Upgraded>), Failure> {
     let (name, address) = confirm(policy, socket, target, port, call).await?;
     let request = Request::builder()
         .method(Method::POST)
@@ -59,7 +59,7 @@ pub(super) async fn dial(
     match response.status() {
         StatusCode::SWITCHING_PROTOCOLS => hyper::upgrade::on(response)
             .await
-            .map(|stream| (name, TokioIo::new(stream)))
+            .map(|stream| (name, address, TokioIo::new(stream)))
             .map_err(|_| Failure::Unreached),
         // "Dial it yourself", which would leave as the host.
         status if status.is_success() || response.headers().contains_key(DIAL_SELF) => Err(UNSEEN),
@@ -90,6 +90,27 @@ async fn confirm(
         .confirmed(policy, target, &name, &answers, port, call)
         .map(|address| (name, address))
         .map_err(Failure::Refused)
+}
+
+/// Whether `address`, which was dialed for `target`, is the one the machine
+/// would dial for it now; not when its status can't be read. This is
+/// [`confirm`] with one read: the lookup that gave a Service's address isn't
+/// repeated, only that an approved host still serves it there.
+pub(super) async fn still_at(
+    policy: &Policy,
+    socket: &Path,
+    target: &Target,
+    address: IpAddr,
+    port: u16,
+    call: Call,
+) -> bool {
+    let Ok(status) = Status::read(socket).await else {
+        return false;
+    };
+    let Some(name) = status.name_of(target) else {
+        return false;
+    };
+    status.confirmed(policy, target, &name, &[address], port, call) == Ok(address)
 }
 
 /// The parts of `GET /localapi/v0/status` a confirmation takes.
