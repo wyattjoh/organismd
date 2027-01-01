@@ -106,6 +106,8 @@ What is stored is these numbers and each error's type and cleaned message (see [
 
 Recording is on for every app and costs it something: about 0.1 ms more CPU for a small request, 0.5 ms more median latency at a steady load (2 ms with 50 binding calls a request), up to 40% less throughput flat out, and up to 40 MiB more memory in 20 seconds of heavy load. An app near its [memory limit](/docs/resources), or serving very many small requests, may want it off. Set `organism: { recordRequests: false }` on one of its workers, or run `organismctl app update shop --record-requests off` on the host; either starts a new process. The reply above then says `"recording": false`, and still holds what was counted before.
 
+The same reply has each Instance's CPU and memory, the mean and maximum of each minute, whether or not requests are recorded. It needs cgroup limits: under `limits.mode` `none` there is none.
+
 ### Errors by type
 
 The reply also lists the app's errors over the range by type: the exception's name, else why workerd stopped it (such as `exceededCpu`), else `HTTP 5xx`. A name that doesn't look like an error class (letters only, ending in `Error` or `Exception`) shows as `other`.
@@ -116,9 +118,7 @@ Admins also get the messages:
 organismctl app errors shop --range 7d
 ```
 
-**Cleaning messages is best effort.** organismd replaces quoted text, URLs, emails, paths, numbers and identifiers before it stores a message, but it can't know that a bare word is private: `no such user bob` is kept as it is, and so are a host name without `https://` and a password made of one ordinary word. That is why only the Unix socket and admin tokens can read messages; observer tokens, the console and deploy tokens see types and counts. Don't put secrets in error messages. Messages are kept as long as the counts, up to 30 days, and go when the app is deleted. Stack traces are never stored.
-
-The same reply has each Instance's CPU and memory, the mean and maximum of each minute, whether or not requests are recorded. It needs cgroup limits: under `limits.mode` `none` there is none.
+**Cleaning messages is best effort.** organismd replaces quoted text, URLs, emails, paths, numbers and identifiers before it stores a message, but it can't know that a bare word is private: `no such user bob` is kept as it is, and so are a host name without `https://`, the middle words of a path with spaces and a password made of one ordinary word. That is why only the Unix socket and admin tokens can read messages; observer tokens, the console and deploy tokens see types and counts. Don't put secrets in error messages. Messages are kept as long as the counts, up to 30 days, and go when the app is deleted. Stack traces are never stored.
 
 <!-- agents -->
 Admin and observer tokens read any App; a deploy token only one its Scope reaches (403). `range` is `24h` (the default), `7d` or `30d`; any other value or parameter is 400, and an unknown App or `worker` 404. Two reads are answered at once, one for each API token (the Unix socket's callers count as one); a read waits up to 10 s for its turn and is then refused with 503 and `Retry-After`. A reply has 30 s to be read, after which it is cut short of its `Content-Length`.
