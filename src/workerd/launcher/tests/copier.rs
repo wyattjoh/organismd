@@ -17,11 +17,15 @@ use crate::workerd::config::{
     heap_flags, preflight_class_update, prepare_storage_dirs,
 };
 
+mod write;
+
 const DATE: &str = "2026-09-01";
 
 /// One App's bucket, and where its Instances run one after the other.
 struct Rig {
     bucket: FixtureBucket,
+    /// Under which the next Instance keeps its objects.
+    prefix: &'static str,
     dir: tempfile::TempDir,
     public: SocketAddr,
     cluster: SocketAddr,
@@ -33,6 +37,7 @@ impl Rig {
         let (public, cluster) = fixture_ports();
         Self {
             bucket: fixture_bucket(),
+            prefix: "shop",
             dir: tempfile::tempdir().unwrap(),
             public,
             cluster,
@@ -56,7 +61,7 @@ impl Rig {
             None,
         )
         .unwrap();
-        let bucket = format!("s3://{}/shop", self.bucket.name);
+        let bucket = format!("s3://{}/{}", self.bucket.name, self.prefix);
         let config = encode(&ClusterSettings {
             bucket: bucket.clone(),
             bucket_options: vec![
@@ -124,14 +129,26 @@ impl Rig {
 
     /// Asks the copier, and answers with its status and body.
     async fn ask(&self, method: Method, path: &str) -> (StatusCode, Vec<u8>) {
+        self.send(method, path, None).await
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<bytes::Bytes>,
+    ) -> (StatusCode, Vec<u8>) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             let stream = tokio::net::UnixStream::connect(self.operator())
                 .await
                 .unwrap();
-            let (status, body) = crate::http::request(stream, method.clone(), "copier", path, None)
-                .await
-                .unwrap();
+            let (status, body) = {
+                let (method, body) = (method.clone(), body.clone());
+                crate::http::request(stream, method, "copier", path, body)
+            }
+            .await
+            .unwrap();
             let lost = String::from_utf8_lossy(&body).contains("Network connection lost");
             if status != StatusCode::SERVICE_UNAVAILABLE
                 || !lost
@@ -193,7 +210,12 @@ fn app_config(cluster: &ClusterSettings) -> (Vec<u8>, BTreeMap<ClassId, String>)
     (encoded.bytes, keys)
 }
 
-fn copier_config(cluster: &ClusterSettings, class: &str, sqlite: bool, date: &str) -> Vec<u8> {
+fn copier_config(
+    cluster: &ClusterSettings,
+    (class, sqlite): (&str, bool),
+    date: &str,
+    writes: bool,
+) -> Vec<u8> {
     let (_, keys) = app_config(cluster);
     let encoded = encode_copier_config(
         &CopierInput {
@@ -202,6 +224,7 @@ fn copier_config(cluster: &ClusterSettings, class: &str, sqlite: bool, date: &st
             compatibility_date: date,
             compatibility_flags: &[],
             addresses: &[],
+            writes,
         },
         cluster,
     );
@@ -329,6 +352,7 @@ async fn the_copier_reads_a_class_and_leaves_it_as_it_was() {
         ("ROOM", "hidden", "hidden"),
         ("ROOM", "request", "request"),
         ("ROOM", "unreadable", "unreadable"),
+        ("ROOM", "reserved", "reserved"),
         ("ROOM", "deleted", "deleted"),
         ("ROOM", "cleared", "cleared"),
         ("ROOM", "read", "alarms"),
@@ -359,7 +383,7 @@ async fn the_copier_reads_a_class_and_leaves_it_as_it_was() {
     );
 
     let copier = rig
-        .start(|cluster| copier_config(cluster, "Room", true, DATE))
+        .start(|cluster| copier_config(cluster, ("Room", true), DATE, false))
         .await;
     check_public_socket(rig.public).await;
     check_routes(&rig, &ids).await;
@@ -402,7 +426,7 @@ async fn the_copier_reads_a_class_and_leaves_it_as_it_was() {
 
     // A Worker's date can be as old as it likes.
     let copier = rig
-        .start(|cluster| copier_config(cluster, "Plain", false, "2021-11-10"))
+        .start(|cluster| copier_config(cluster, ("Plain", false), "2021-11-10", false))
         .await;
     check_without_sqlite(&rig, &ids, due).await;
     assert!(copier.stop().await.unwrap().success());
@@ -450,7 +474,10 @@ async fn check_routes(rig: &Rig, ids: &BTreeMap<&str, String>) {
     let missing = StatusCode::NOT_FOUND;
     for (method, path, expected) in [
         (Method::GET, format!("/export/{id}"), missing),
-        (Method::POST, format!("/import/{id}"), missing),
+        // Only an import's copier writes.
+        (Method::POST, "/rehearse".into(), missing),
+        (Method::POST, format!("/clear/{id}"), missing),
+        (Method::POST, format!("/write/{id}"), missing),
         (Method::POST, format!("/export/{id}0"), missing),
         // Another class's object.
         (
@@ -468,6 +495,10 @@ async fn check_refusals(rig: &Rig, ids: &BTreeMap<&str, String>) {
         (
             "contentless",
             r#"table "secret": a contentless FTS5 table can't be read back"#,
+        ),
+        (
+            "reserved",
+            r#"key "__organismd_import": organismd keeps this key for its imports"#,
         ),
         (
             "hidden",

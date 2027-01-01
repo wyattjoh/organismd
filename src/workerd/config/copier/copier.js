@@ -1,6 +1,6 @@
 // Stands in for one Durable Object class while its App is stopped, and reads its objects out. It
 // knows nothing of the App, and writes nothing to an object: no put, no deleteAll, no setAlarm.
-import { Refused, base64, encode } from "./codec.js";
+import { MARK, Refused, base64, encode } from "./codec.js";
 
 // A page ends at whichever comes first. One value can have 8 MiB, so the last row may pass it.
 const PAGE_ROWS = 10_000;
@@ -13,36 +13,53 @@ const SELECT_CHARS = 30_000;
 const utf8 = new TextEncoder();
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 // SQLite takes no two letters for one but ASCII's.
-const folded = (name) => name.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
-const quote = (name) => `"${name.replaceAll('"', '""')}"`;
-const reason = (error) => (error instanceof Error ? error.message : String(error));
+export const folded = (name) => name.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
+export const quote = (name) => `"${name.replaceAll('"', '""')}"`;
+export const reason = (error) => (error instanceof Error ? error.message : String(error));
 // organismd reads a message as one short line, so a long name or reason is cut.
 const cut = (text, length) => {
   const characters = Array.from(text);
   return characters.length > length ? characters.slice(0, length).join("") + "…" : text;
 };
-const shown = (name) => JSON.stringify(cut(name, 200));
+export const shown = (name) => JSON.stringify(cut(name, 200));
 const message = (id, error) => cut(`object ${id}: ${reason(error)}`, 600);
 const failure = (status, error) => Response.json({ error }, { status });
+/** A Refused is about what was asked, and anything else may pass. */
+export const failed = (id, error) =>
+  failure(error instanceof Refused ? 422 : 500, message(id, error));
+
+/** A list as it stands in the file, and the digest over its exact text. */
+export async function listed(items) {
+  const list = utf8.encode(`[${items.join(",")}]`);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", list));
+  const sha256 = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return { list, sha256 };
+}
+
+/** Hands a request to the object its path names, if the path is one of `routes`. */
+export async function route(request, env, routes) {
+  const [, id] = routes.exec(new URL(request.url).pathname) ?? [];
+  if (!id || request.method !== "POST") return failure(404, "unknown copier route");
+  let object;
+  try {
+    object = env.OBJECTS.get(env.OBJECTS.idFromString(id));
+  } catch (error) {
+    return failure(400, message(id, error));
+  }
+  return ask(object, id, request);
+}
+
+export async function ask(object, id, request) {
+  try {
+    return await object.fetch(request);
+  } catch (error) {
+    // The object couldn't be opened, for one because its last Instance still holds it.
+    return failure(503, message(id, error));
+  }
+}
 
 export default {
-  async fetch(request, env) {
-    const [, id] =
-      /^\/(?:inspect|export)\/([0-9a-f]{64})$/.exec(new URL(request.url).pathname) ?? [];
-    if (!id || request.method !== "POST") return failure(404, "unknown copier route");
-    let object;
-    try {
-      object = env.OBJECTS.get(env.OBJECTS.idFromString(id));
-    } catch (error) {
-      return failure(400, message(id, error));
-    }
-    try {
-      return await object.fetch(request);
-    } catch (error) {
-      // The object couldn't be opened, for one because its last Instance still holds it.
-      return failure(503, message(id, error));
-    }
-  },
+  fetch: (request, env) => route(request, env, /^\/(?:inspect|export)\/([0-9a-f]{64})$/),
 };
 
 export class Copier {
@@ -51,6 +68,8 @@ export class Copier {
     this.storage = ctx.storage;
     this.sqlite = env.SQLITE;
     this.held = null;
+    // An import asks about the objects it marked; an export has no use for one.
+    this.writes = false;
   }
 
   // Keeps an alarm that falls due for the App: to return, throw or set it again would lose it or
@@ -66,23 +85,54 @@ export class Copier {
     return this.held ?? (await this.storage.getAlarm()) ?? this.held;
   }
 
+  schema() {
+    return this.sqlite
+      ? readSchema(this.storage.sql)
+      : { entries: [], tables: [], sequence: [] };
+  }
+
+  /** The value of the import's mark in a list, or an empty one. */
+  async mark() {
+    try {
+      const marks = await this.storage.list({ start: MARK, end: `${MARK}\0`, limit: 1 });
+      return [...marks.values()];
+    } catch (error) {
+      throw new Refused(`key ${shown(MARK)}: its value can't be read: ${reason(error)}`);
+    }
+  }
+
+  /** What the object holds, and whether that is nothing. */
+  async contents() {
+    const schema = this.schema();
+    // A table that can't be read is refused here, before any of the object is sent.
+    for (const table of schema.tables) this.page(table, undefined, 1);
+    const { entries } = await this.keys(undefined, 1);
+    const mark = await this.mark();
+    const empty =
+      schema.entries.length === 0 &&
+      entries.length === 0 &&
+      mark.length === 0 &&
+      (await this.alarmTime()) === null;
+    return { schema, mark, empty };
+  }
+
   /** Answers `{"empty":…}`, or streams the object's lines; an empty object has none (204). */
   async fetch(request) {
+    const inspecting = new URL(request.url).pathname.startsWith("/inspect/");
     let schema;
+    let mark;
     let empty;
     try {
-      schema = this.sqlite
-        ? readSchema(this.storage.sql)
-        : { entries: [], tables: [], sequence: [] };
-      // A table that can't be read is refused here, before any of the object is sent.
-      for (const table of schema.tables) this.page(table, undefined, 1);
-      const { entries } = await this.keys(undefined, 1);
-      empty =
-        schema.entries.length === 0 && entries.length === 0 && (await this.alarmTime()) === null;
+      ({ schema, mark, empty } = await this.contents());
+      if (mark.length && !(inspecting && this.writes)) {
+        throw new Refused(`key ${shown(MARK)}: organismd keeps this key for its imports`);
+      }
     } catch (error) {
-      return failure(error instanceof Refused ? 422 : 500, message(this.ctx.id, error));
+      return failed(this.ctx.id, error);
     }
-    if (new URL(request.url).pathname.startsWith("/inspect/")) return Response.json({ empty });
+    // An App may have used the key for a value of its own.
+    const copy = typeof mark[0] === "string" ? mark[0] : undefined;
+    if (inspecting) return Response.json({ empty, import: copy });
     if (empty) return new Response(null, { status: 204 });
     // A write waits until the reader took the one before.
     const { readable, writable } = new IdentityTransformStream();
@@ -114,11 +164,8 @@ export class Copier {
       schema: schema.entries,
       sequence: schema.sequence,
     });
-    // The digest is over the exact text of the list.
     const page = async (head, field, items) => {
-      const list = utf8.encode(`[${items.join(",")}]`);
-      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", list));
-      const sha256 = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+      const { list, sha256 } = await listed(items);
       await writer.write(utf8.encode(`${JSON.stringify(head).slice(0, -1)},"${field}":`));
       await writer.write(list);
       await writer.write(utf8.encode(`,"sha256":"${sha256}"}\n`));
@@ -144,7 +191,7 @@ export class Copier {
   }
 
   /** The rows after the key `after`, each as JSON, and the last one's key. */
-  page(table, after, limit) {
+  page(table, after, limit, most = PAGE_BYTES) {
     const rows = [];
     let bytes = 0;
     let last = after;
@@ -162,7 +209,7 @@ export class Copier {
         const bound = leg.filter((value) => "value" in value).map(({ value }) => value);
         const rest = [
           where.length ? `WHERE ${every(where)}` : "",
-          `ORDER BY ${table.key.map(({ sql, past }) => sql + (past === "<" ? " DESC" : "")).join(",")}`,
+          ordered(table, "<"),
           `LIMIT ${limit - rows.length}`,
         ].join(" ");
         const cursors = table.selects.map((select) =>
@@ -180,7 +227,7 @@ export class Copier {
           }
           rows.push(JSON.stringify(cells));
           last = table.key.map(({ index }) => binding(values[index * 2], values[index * 2 + 1]));
-          if (rows.length >= limit || bytes >= PAGE_BYTES) {
+          if (rows.length >= limit || bytes >= most) {
             for (const cursor of cursors) cursor.close();
             return { rows, last, more: true };
           }
@@ -193,11 +240,13 @@ export class Copier {
   }
 
   /** The KV entries after the key `after`, each as JSON, and the last one's key. */
-  async keys(after, limit) {
+  async keys(after, limit, most = PAGE_BYTES) {
     const entries = [];
     let bytes = 0;
     let last = after;
     const add = ([key, value]) => {
+      last = key;
+      if (key === MARK) return true;
       let text;
       try {
         text = encode(value);
@@ -206,8 +255,7 @@ export class Copier {
       }
       entries.push(`[${JSON.stringify(key)},${text}]`);
       bytes += text.length;
-      last = key;
-      return entries.length < limit && bytes < PAGE_BYTES;
+      return entries.length < limit && bytes < most;
     };
     let more = true;
     try {
@@ -274,6 +322,10 @@ function every(conditions) {
   return `(${every(conditions.slice(0, half))} AND ${every(conditions.slice(half))})`;
 }
 
+/** The order of a table's key, or with ">" the other way round. */
+export const ordered = ({ key }, descends) =>
+  `ORDER BY ${key.map(({ sql, past }) => sql + (past === descends ? " DESC" : "")).join(",")}`;
+
 // What `cell` takes of a column. An integer comes as text, and text as its bytes.
 const typed = (column) =>
   `typeof(${column}),CASE typeof(${column}) WHEN 'integer' THEN CAST(${column} AS TEXT) ` +
@@ -302,7 +354,7 @@ function cell(type, value) {
 // A value read by a page, as SQL and what to bind in it. The plus takes the cast's affinity off,
 // which would make SQLite compare an untyped column's text as numbers. An empty value is written
 // out, since one that is bound may arrive as NULL.
-function binding(type, value) {
+export function binding(type, value) {
   if (type === "integer") return { sql: "+CAST(? AS INTEGER)", value };
   if (type === "text") {
     return value.byteLength ? { sql: "+CAST(? AS TEXT)", value } : { sql: "''" };
@@ -423,7 +475,7 @@ const unquoted = (token) =>
     : token.replace(/^\[([^]*)\]$/, "$1");
 
 /** What a CREATE VIRTUAL TABLE makes: whether it holds rows of its own, and its shadow tables. */
-function virtualTable(name, sql) {
+export function virtualTable(name, sql) {
   const tokens = sql.match(TOKEN).filter((token) => !/^(?:\s|--|\/\*)/.test(token));
   // CREATE VIRTUAL TABLE <name> USING <module>(<arguments>)
   const using = tokens.findIndex((token, i) => i > 3 && /^using$/i.test(token));

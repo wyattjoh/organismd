@@ -12,6 +12,8 @@ use super::{
 use crate::workerd_capnp::service;
 
 const SERVICE: &str = "__organism-copier";
+/// The namespace in which an import tries what it will write. No App's class has such a key.
+const REHEARSAL_KEY: &str = "organism-rehearsal";
 /// Answers 503 to everyone who calls the App, and is the only way out of the copier.
 const UNAVAILABLE_SERVICE: &str = "__organism-unavailable";
 
@@ -25,6 +27,8 @@ pub(crate) struct CopierInput<'a> {
     pub(crate) compatibility_flags: &'a [&'a str],
     /// The Workers whose addresses each have a listener, in address order.
     pub(crate) addresses: &'a [&'a str],
+    /// Whether it may write objects, for an import. An export's Config doesn't hold the code for it.
+    pub(crate) writes: bool,
 }
 
 /// The encoded Config, which holds the cluster key, and its content hash without that.
@@ -120,14 +124,15 @@ fn write_copier(mut service: service::Builder<'_>, input: &CopierInput<'_>) {
     for (index, flag) in input.compatibility_flags.iter().enumerate() {
         flags.set(index as u32, flag);
     }
-    let mut modules = worker.reborrow().init_modules(2);
-    for (index, (name, source)) in [
+    // The first is the Worker itself.
+    let sources = [
+        ("write.js", include_str!("copier/write.js")),
         ("copier.js", include_str!("copier/copier.js")),
         ("codec.js", include_str!("copier/codec.js")),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    let sources = &sources[usize::from(!input.writes)..];
+    let mut modules = worker.reborrow().init_modules(sources.len() as u32);
+    for (index, (name, source)) in sources.iter().enumerate() {
         let mut module = modules.reborrow().get(index as u32);
         module.set_name(name);
         module.set_es_module(source);
@@ -140,19 +145,31 @@ fn write_copier(mut service: service::Builder<'_>, input: &CopierInput<'_>) {
         .reborrow()
         .init_durable_object_storage()
         .set_local_disk(DO_STORAGE_SERVICE);
-    let mut namespace = worker.reborrow().init_durable_object_namespaces(1).get(0);
-    namespace.set_class_name("Copier");
-    namespace.set_unique_key(input.unique_key);
-    namespace.set_enable_sql(input.sqlite);
-    let mut bindings = worker.init_bindings(2);
-    let mut objects = bindings.reborrow().get(0);
-    objects.set_name("OBJECTS");
-    objects
-        .init_durable_object_namespace()
-        .set_class_name("Copier");
-    let mut sqlite = bindings.get(1);
+    let classes = [
+        ("OBJECTS", "Copier", input.unique_key),
+        ("REHEARSALS", "Rehearsal", REHEARSAL_KEY),
+    ];
+    let classes = &classes[..1 + usize::from(input.writes)];
+    let mut namespaces = worker
+        .reborrow()
+        .init_durable_object_namespaces(classes.len() as u32);
+    for (index, (_, class, key)) in classes.iter().enumerate() {
+        let mut namespace = namespaces.reborrow().get(index as u32);
+        namespace.set_class_name(class);
+        namespace.set_unique_key(key);
+        namespace.set_enable_sql(input.sqlite);
+    }
+    let mut bindings = worker.init_bindings(1 + classes.len() as u32);
+    let mut sqlite = bindings.reborrow().get(0);
     sqlite.set_name("SQLITE");
     sqlite.set_json(if input.sqlite { "true" } else { "false" });
+    for (index, (name, class, _)) in classes.iter().enumerate() {
+        let mut objects = bindings.reborrow().get(1 + index as u32);
+        objects.set_name(name);
+        objects
+            .init_durable_object_namespace()
+            .set_class_name(class);
+    }
 }
 
 fn write_unavailable(mut service: service::Builder<'_>) {
@@ -179,6 +196,7 @@ mod tests {
             compatibility_date: "2026-03-01",
             compatibility_flags: &["nodejs_compat"],
             addresses: &["shop", "mail"],
+            writes: false,
         }
     }
 
@@ -228,7 +246,7 @@ mod tests {
             .iter()
             .map(|binding| binding.get_name().unwrap().to_str().unwrap())
             .collect();
-        assert_eq!(bindings, ["OBJECTS", "SQLITE"]);
+        assert_eq!(bindings, ["SQLITE", "OBJECTS"]);
         assert_eq!(copier.get_compatibility_date().unwrap(), "2026-03-01");
         let flags = copier.get_compatibility_flags().unwrap();
         assert_eq!(flags.len(), 1);
@@ -261,6 +279,22 @@ mod tests {
         );
         assert!(config.has_cluster());
         assert!(!config.has_tracing());
+    }
+
+    #[test]
+    fn only_an_import_gets_the_code_that_writes() {
+        let source = include_str!("copier/write.js").lines().next().unwrap();
+        let holds_it = |writes| {
+            let input = CopierInput { writes, ..input() };
+            let encoded = encode_copier_config(&input, &ClusterSettings::default()).unwrap();
+            let holds = |text: &str| {
+                let mut windows = encoded.bytes.windows(text.len());
+                windows.any(|bytes| bytes == text.as_bytes())
+            };
+            [source, "REHEARSALS", REHEARSAL_KEY].map(holds)
+        };
+        assert_eq!(holds_it(false), [false; 3]);
+        assert_eq!(holds_it(true), [true; 3]);
     }
 
     #[test]

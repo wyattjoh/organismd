@@ -3,6 +3,9 @@
 // ["u"] (undefined), ["d",number's name], ["i",BigInt in hex] or ["r",index of a node]. The graph is
 // flat, so neither depth nor a cycle needs recursion. What the text can't carry is refused.
 
+/** The entry that marks an object while an import writes it. An App that uses it can't be copied. */
+export const MARK = "__organismd_import";
+
 // A reader refuses more than this, so nothing past it is written.
 const LIMITS = { text: 32 << 20, nodes: 2_000_000, buffer: 64 << 20, bigint: 1 << 16 };
 const own = Object.getOwnPropertyDescriptor;
@@ -40,7 +43,7 @@ const BOXES = new Map([
   [BigInt.prototype, "BigInt"],
 ]);
 
-/** Why something can't be exported. */
+/** Why something can't be copied. */
 export class Refused extends Error {}
 const refuse = (why) => {
   throw new Refused(why);
@@ -56,6 +59,11 @@ export function base64(buffer) {
     binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
   }
   return btoa(binary);
+}
+
+export function unbase64(text) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(text);
+  return Uint8Array.from(atob(text), (character) => character.charCodeAt(0));
 }
 
 // A view on a resizable buffer may follow its length. The value is this reader's own copy, so probe
@@ -171,4 +179,149 @@ export function encode(value) {
   const text = JSON.stringify({ v: 1, root, nodes });
   if (text.length > LIMITS.text) refuse("encoded value too large");
   return text;
+}
+
+const bad = (why) => refuse("damaged value: " + why);
+const str = (s) => (typeof s === "string" ? s : bad("expected a string"));
+const list = (a) => (Array.isArray(a) ? a : bad("expected a list"));
+const uint = (n, max) => (Number.isInteger(n) && n >= 0 && n <= max ? n : bad("a bad length"));
+// Never an assignment: a key may be "__proto__".
+const define = (o, key, value, enumerable = true) =>
+  Object.defineProperty(o, str(key), { value, enumerable, writable: true, configurable: true });
+
+/** The value of an encoded document, already parsed. Nothing in it is run. */
+export function decode(document) {
+  try {
+    return build(document);
+  } catch (error) {
+    if (error instanceof Refused) throw error;
+    return bad(String(error?.message).slice(0, 120));
+  }
+}
+
+function build(document) {
+  if (document?.v !== 1) bad("an unknown version");
+  const nodes = list(document.nodes);
+  if (nodes.length > LIMITS.nodes) bad("too many objects");
+  const out = new Array(nodes.length);
+  const number = (kind) => {
+    if (kind === "-0") return -0;
+    return ["NaN", "Infinity", "-Infinity"].includes(kind) ? Number(kind) : bad("a bad number");
+  };
+  const bigint = (hex) => {
+    if (str(hex).length > LIMITS.bigint || !/^-?[0-9a-f]+$/.test(hex)) bad("a bad BigInt");
+    return hex[0] === "-" ? -BigInt("0x" + hex.slice(1)) : BigInt("0x" + hex);
+  };
+  const val = (r) => {
+    if (r === null || typeof r === "string" || typeof r === "boolean") return r;
+    if (typeof r === "number") return Number.isFinite(r) ? r : bad("a bad number");
+    switch (list(r)[0]) {
+      case "u":
+        return undefined;
+      case "d":
+        return number(r[1]);
+      case "i":
+        return bigint(r[1]);
+      case "r":
+        return out[uint(r[1], nodes.length - 1)];
+      default:
+        return bad("an unknown reference");
+    }
+  };
+  let bufferBytes = 0;
+  const buffer = (text, max) => {
+    const bytes = unbase64(str(text));
+    bufferBytes += max === null ? bytes.length : uint(max, LIMITS.buffer);
+    if (bufferBytes > LIMITS.buffer) bad("its buffers are too large");
+    if (max === null) return bytes.buffer;
+    const resizable = new ArrayBuffer(bytes.length, { maxByteLength: max });
+    new Uint8Array(resizable).set(bytes);
+    return resizable;
+  };
+  // First what needs no other object, then views and boxes, then what the objects hold.
+  nodes.forEach((node, i) => {
+    const [tag, a, b] = list(node);
+    switch (tag) {
+      case "O":
+        out[i] = {};
+        break;
+      case "A":
+        out[i] = new Array(uint(a, 2 ** 32 - 1));
+        break;
+      case "M":
+        out[i] = new Map();
+        break;
+      case "S":
+        out[i] = new Set();
+        break;
+      case "D":
+        out[i] = new Date(a === null ? NaN : Number.isInteger(a) ? a : bad("a bad date"));
+        break;
+      case "X":
+        out[i] = new RegExp(str(a), str(b));
+        break;
+      case "B":
+        out[i] = buffer(a, b);
+        break;
+      case "E": {
+        const Class = ERROR_BY_NAME.get(a) ?? bad("an unknown error class");
+        out[i] = Class === AggregateError ? new Class([]) : new Class();
+        break;
+      }
+      case "F":
+        out[i] = new DOMException(str(b), str(a));
+        break;
+      case "H":
+        out[i] = new Headers(list(a).map((pair) => [str(pair[0]), str(pair[1])]));
+        break;
+      case "P":
+      case "V":
+        break;
+      default:
+        bad("an unknown kind of object");
+    }
+  });
+  nodes.forEach(([tag, a, b, offset, length], i) => {
+    if (tag === "P") {
+      const raw = Array.isArray(b) && b[0] === "r" ? bad("a bad box") : val(b);
+      const boxes = ["Number", "String", "Boolean", "BigInt"];
+      if (!boxes.includes(a) || typeof raw !== a.toLowerCase()) bad("a bad box");
+      out[i] = Object(raw);
+    } else if (tag === "V") {
+      const View = VIEW_BY_NAME.get(a) ?? bad("an unknown view");
+      const viewed = val(b);
+      if (!(viewed instanceof ArrayBuffer)) bad("a view of no buffer");
+      const size = viewed.byteLength;
+      // Without a length it follows its buffer's.
+      const rest = length === null ? [] : [uint(length, size)];
+      out[i] = new View(viewed, uint(offset, size), ...rest);
+    }
+  });
+  nodes.forEach(([tag, a, b, c, d], i) => {
+    const o = out[i];
+    const fill = (entries) => {
+      for (const [key, value] of list(entries)) define(o, key, val(value));
+    };
+    if (tag === "O") fill(a);
+    else if (tag === "A") {
+      if (list(b).some(([key]) => key === "length")) bad("a list's length among its items");
+      fill(b);
+    } else if (tag === "M") for (const [key, value] of list(a)) o.set(val(key), val(value));
+    else if (tag === "S") for (const value of list(a)) o.add(val(value));
+    else if (tag === "E") {
+      // What the constructor made goes, so that only the file's properties remain, in their order.
+      for (const key of Object.getOwnPropertyNames(o)) delete o[key];
+      for (const [key, value, enumerable] of list(b)) {
+        const field = val(value);
+        // V8 stores such a name or message, but can't read it back.
+        const needsText = key === "name" || key === "message";
+        if (needsText && typeof field !== "string") bad("an error's name or message is no string");
+        define(o, key, field, !!enumerable);
+      }
+    } else if (tag === "F") {
+      define(o, "stack", val(c), false);
+      fill(d);
+    }
+  });
+  return val(document.root);
 }

@@ -212,7 +212,10 @@ run_workerd_fixture() {
   local fixture output
   for fixture in \
     generated_app_config_runs_worker_durable_objects_and_bundled_services \
-    copier::the_copier_reads_a_class_and_leaves_it_as_it_was; do
+    copier::the_copier_reads_a_class_and_leaves_it_as_it_was \
+    copier::write::the_copier_writes_what_it_read_into_another_prefix \
+    copier::write::a_refused_import_changes_nothing_in_the_bucket \
+    copier::write::a_cleared_object_keeps_nothing_and_its_alarm_never_runs; do
     if ! output=$(ORGANISM_TEST_PORT_RANGE="${ORGANISM_TEST_PORT_RANGE:-30000-32767}" \
       cargo test --bin organismctl "workerd::launcher::tests::$fixture" \
         -- --ignored --exact --nocapture 2>&1); then
