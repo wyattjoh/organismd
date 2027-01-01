@@ -347,7 +347,11 @@ async fn foreign_index(store: &Store<'_>, index: Vec<String>) -> Result<Option<S
 /// Waits until no Instance's lease is valid.
 async fn wait_for_leases(store: &Store<'_>, wait: &Wait) -> Result<()> {
     let deadline = tokio::time::Instant::now() + wait.limit;
-    while let Some(lease) = live_node(store).await? {
+    while let Some(live) = live_node(store).await? {
+        let lease = match live {
+            Live::Lease(key) => key,
+            Live::Unclear(why) => return refused(store, why),
+        };
         if tokio::time::Instant::now() >= deadline {
             Err(anyhow::anyhow!(
                 "an Instance may still run: {lease} is a lease that has not ended"
@@ -358,9 +362,32 @@ async fn wait_for_leases(store: &Store<'_>, wait: &Wait) -> Result<()> {
     Ok(())
 }
 
-/// The key of a lease that is still valid. What it holds is the App's to
-/// write, so only the key is ever shown.
-async fn live_node(store: &Store<'_>) -> Result<Option<String>> {
+/// Why an Instance of App `app` may still run, by the leases in `bucket`, or
+/// `None` once none can. The reason is [`printable`].
+pub async fn may_run(
+    bucket: &Bucket,
+    app: &str,
+    stop: &CancellationToken,
+) -> Result<Option<String>> {
+    let store = Store::new(bucket.store(), app, bucket.fence(), stop);
+    let live = live_node(&store).await?;
+    Ok(live.map(|live| match live {
+        Live::Lease(key) => printable(&format!("{key} is a lease that has not ended")),
+        Live::Unclear(why) => printable(&why),
+    }))
+}
+
+/// Why an Instance may still run.
+enum Live {
+    /// The key of a lease that is still valid.
+    Lease(String),
+    /// The leases don't tell.
+    Unclear(String),
+}
+
+/// The first sign that an Instance may still run. What a lease holds is the
+/// App's to write, so only its key is ever shown.
+async fn live_node(store: &Store<'_>) -> Result<Option<Live>> {
     let mut keys = Vec::new();
     store
         .list("nodes", |key, _| {
@@ -370,7 +397,8 @@ async fn live_node(store: &Store<'_>) -> Result<Option<String>> {
         })
         .await?;
     if keys.len() > MAX_KEYS {
-        return refused(store, format!("nodes/ holds more than {MAX_KEYS} leases"));
+        let why = format!("nodes/ holds more than {MAX_KEYS} leases");
+        return Ok(Some(Live::Unclear(why)));
     }
     for key in keys {
         // One deleted since the listing holds no lease.
@@ -378,10 +406,11 @@ async fn live_node(store: &Store<'_>) -> Result<Option<String>> {
             continue;
         };
         let Ok(node) = serde_json::from_slice::<Node>(&body) else {
-            return refused(store, format!("{key} is no lease, so one may be valid"));
+            let why = format!("{key} is no lease, so one may be valid");
+            return Ok(Some(Live::Unclear(why)));
         };
         if node.expires_ms.saturating_add(CLOCK_SKEW_MS) > lease::now_ms() {
-            return Ok(Some(key));
+            return Ok(Some(Live::Lease(key)));
         }
     }
     Ok(None)

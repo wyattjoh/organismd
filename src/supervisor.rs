@@ -5,6 +5,7 @@ pub(crate) mod backoff;
 mod change;
 mod commit;
 mod convert;
+mod copy;
 mod events;
 mod exposure;
 mod metrics;
@@ -212,6 +213,9 @@ struct Entry {
     /// Why a restored App's Instance could not start; retried with the crash
     /// backoff until it does.
     start_error: Option<String>,
+    /// Set while the App is stopped for a copy of a class's Durable Objects:
+    /// no Instance starts and no change is taken meanwhile.
+    copying: Option<copy::CopyState>,
     deletion: Deletion,
     created: u64,
     /// The generation of the App's Instance; see [`Record::generation`].
@@ -293,6 +297,9 @@ pub struct AppView {
     /// Why a restored App's Instance could not start, while it is retried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_error: Option<String>,
+    /// The copy of a class's Durable Objects that the App is stopped for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copying: Option<copy::CopyView>,
     /// Why rolling back a Commit cut short between its first and last
     /// deploy failed; the App's Instance starts are held while it is retried.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -715,6 +722,7 @@ impl Supervisor {
             address_blocks: Vec::new(),
             outbound_filter: false,
             machine: None,
+            copying: None,
             deleting: false,
             deleted: false,
             nonce: String::new(),
@@ -781,6 +789,7 @@ impl Supervisor {
         // Every live App is tracked before any Instance starts, so each Instance's
         // share of the host counts every App.
         let mut unconverted = Vec::new();
+        let mut copied = Vec::new();
         {
             let mut apps = self.apps.lock().unwrap();
             for record in &records {
@@ -796,6 +805,7 @@ impl Supervisor {
                     }
                 } else {
                     self.check_deploys(record, &entry.deploys);
+                    copied.extend(self.awaits_copier(&entry));
                 }
                 apps.insert(record.app.name.clone(), entry);
             }
@@ -813,6 +823,7 @@ impl Supervisor {
             self.publish_machines();
         }
         self.convert_apps(unconverted);
+        self.finish_copies(copied);
         let (unfinished, live): (Vec<_>, Vec<_>) =
             records.into_iter().partition(|record| record.deleting);
         for record in live {
@@ -832,6 +843,10 @@ impl Supervisor {
                 if let Some(entry) = self.apps.lock().unwrap().get_mut(&name) {
                     entry.start_error = Some(error);
                 }
+                continue;
+            }
+            // Started once its copy is finished.
+            if record.copying.is_some() {
                 continue;
             }
             if record.deployed.is_some() {
@@ -1155,6 +1170,10 @@ impl Supervisor {
             if let Some(reason) = entry.refusal() {
                 return Err(Error::Conflict(reason));
             }
+            // Emptying the Prefix would leave what a live Instance writes.
+            if let Some(reason) = entry.copying.as_ref().and_then(|copy| copy.held.clone()) {
+                return Err(Error::Conflict(reason));
+            }
             if entry.deletion == Deletion::Active {
                 return Err(Error::Conflict(format!(
                     "App {name} is already being deleted"
@@ -1437,12 +1456,13 @@ impl Supervisor {
             deleting: false,
             deleted: true,
             // Nothing is stored under the name any more, and an organismd that
-            // knows no layout, address block, Outbound filter or machine must
-            // be able to read the record to reuse it.
+            // knows no layout, address block, Outbound filter, machine or copy
+            // must be able to read the record to reuse it.
             layout: Default::default(),
             address_blocks: Vec::new(),
             outbound_filter: false,
             machine: None,
+            copying: None,
             ..tombstone.clone()
         };
         self.write_record(&deleted, &Authority::default(), tombstone.clone())
@@ -1908,8 +1928,15 @@ fn layout_refusal(name: &str, layout: Layout) -> Option<String> {
     (layout.check(crate::workerd::layout()).err()).map(|refusal| refusal.reason(name))
 }
 
-/// The App's entry, refused when the App doesn't exist, is being deleted, or
-/// is stored in a layout this organismd can't serve.
+/// The refusal while another operation holds the App for itself.
+fn busy(name: &str) -> Error {
+    Error::Conflict(format!(
+        "App {name} has a Roll or another exclusive operation in progress"
+    ))
+}
+
+/// The App's entry, refused when the App doesn't exist, is being deleted, is
+/// stopped for a copy, or is stored in a layout this organismd can't serve.
 fn live_in<'a>(apps: &'a BTreeMap<String, Entry>, name: &str) -> Result<&'a Entry, Error> {
     let entry = apps.get(name).ok_or_else(|| not_found(name))?;
     if let Some(reason) = entry.refusal() {
@@ -1917,6 +1944,9 @@ fn live_in<'a>(apps: &'a BTreeMap<String, Entry>, name: &str) -> Result<&'a Entr
     }
     if entry.deletion != Deletion::Live {
         return Err(Error::Conflict(format!("App {name} is being deleted")));
+    }
+    if entry.copying.is_some() {
+        return Err(busy(name));
     }
     Ok(entry)
 }
@@ -2016,6 +2046,7 @@ impl Entry {
     fn new(record: Record) -> Self {
         let logs = Arc::new(AppLogs::default());
         logs.set_scripts(deployed_scripts(&record.deployed));
+        let name = record.app.name.clone();
         Self {
             app: record.app,
             layout: record.layout,
@@ -2032,6 +2063,10 @@ impl Entry {
             workerd_roll: None,
             held: None,
             start_error: None,
+            // A tombstone is written only once no Instance can run.
+            copying: (record.copying)
+                .filter(|_| !record.deleting)
+                .map(|mark| copy::CopyState::interrupted(&name, mark)),
             deletion: if record.deleting {
                 Deletion::Pending
             } else {
@@ -2163,6 +2198,7 @@ impl Entry {
             address_blocks: self.address_blocks.clone(),
             outbound_filter: self.outbound_filter,
             machine: self.machine.clone(),
+            copying: self.copying.as_ref().map(|copy| copy.mark.clone()),
             deleting: self.deletion != Deletion::Live,
             deleted: false,
             nonce: String::new(),
@@ -2205,7 +2241,11 @@ impl Entry {
             cleanup_error: self.cleanup_error.clone(),
             next_cleanup_retry,
             cleanup_retry_remaining_ms,
-            start_error: self.refusal().or_else(|| self.start_error.clone()),
+            start_error: self
+                .refusal()
+                .or_else(|| self.copying.as_ref()?.held.clone())
+                .or_else(|| self.start_error.clone()),
+            copying: self.copying.as_ref().map(copy::CopyState::view),
             rollback_error: None,
             migration_error: self.migration_error.clone(),
             version: self.version.clone(),

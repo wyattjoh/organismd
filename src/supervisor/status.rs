@@ -60,8 +60,8 @@ pub struct LimitsView {
 pub struct AppStatus {
     #[serde(flatten)]
     pub app: AppView,
-    /// Whether the App has a Version, every one of its Instances is ready and serves it, and
-    /// no Commit cut short is left to roll back.
+    /// Whether the App has a Version, every one of its Instances is ready and serves it, it is
+    /// not stopped for a copy, and no Commit cut short is left to roll back.
     pub converged: bool,
 }
 
@@ -84,6 +84,7 @@ impl Supervisor {
                 let converged = app.version.is_some()
                     && app.rollback_error.is_none()
                     && app.migration_error.is_none()
+                    && app.copying.is_none()
                     && !app.instances.is_empty()
                     && app.instances.iter().all(|instance| {
                         instance.ready && Some(&instance.version) == app.version.as_ref()

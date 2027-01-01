@@ -1,0 +1,232 @@
+//! An App stopped for a copy of a class's Durable Objects, and the mark in its
+//! Registry record that says so. The mark is there from before the App stops
+//! until no Instance that copies can run, so an organismd that finds it starts
+//! nothing beside one that outlived the organismd before.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+use tokio::sync::watch;
+
+use super::{Entry, Error, Supervisor, check_incarnation, not_found};
+use crate::app_config::ClassId;
+use crate::layout;
+use crate::registry::{CopyOperation, Copying, Record};
+use crate::state::Authority;
+
+/// How often the leases of an interrupted copy's Instance are read.
+const LEASE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A copy the App is stopped for.
+pub(super) struct CopyState {
+    pub mark: Copying,
+    /// Why an Instance that copies may still run though organismd runs none.
+    /// Until that is settled the App is neither started nor deleted.
+    pub held: Option<String>,
+}
+
+/// What the App's view says of it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyView {
+    class: ClassId,
+    operation: CopyOperation,
+}
+
+/// Why App `name` is neither started nor deleted.
+fn held(name: &str, mark: &Copying, why: &str) -> String {
+    format!(
+        "App {name} stays stopped, because the Instance that copied its {} objects may still run: {why}",
+        mark.class.class_name
+    )
+}
+
+impl CopyState {
+    /// A copy that an earlier organismd did not finish, as its `mark` says.
+    pub fn interrupted(name: &str, mark: Copying) -> Self {
+        let held = Some(held(name, &mark, "its lease has not been checked yet"));
+        Self { mark, held }
+    }
+
+    pub fn view(&self) -> CopyView {
+        CopyView {
+            class: self.mark.class.clone(),
+            operation: self.mark.operation,
+        }
+    }
+}
+
+/// An App that restore leaves to the end of its copy.
+pub(super) struct Interrupted {
+    name: String,
+    created: u64,
+    /// Keeps a stop waiting until the task has ended.
+    tracked: watch::Receiver<()>,
+}
+
+impl Supervisor {
+    /// Decides, as restore tracks `entry`, whether a copy has to be finished
+    /// before the App can start. The caller holds the `apps` lock, which a
+    /// stop takes too, so none misses the task.
+    pub(super) fn awaits_copier(&self, entry: &Entry) -> Option<Interrupted> {
+        if entry.copying.is_none() || self.refuse_while_closing().is_err() {
+            return None;
+        }
+        Some(Interrupted {
+            name: entry.app.name.clone(),
+            created: entry.created,
+            tracked: self.workerd_tasks.subscribe(),
+        })
+    }
+
+    /// Finishes each copy and starts its App, in a task of its own.
+    pub(super) fn finish_copies(self: &Arc<Self>, interrupted: Vec<Interrupted>) {
+        for app in interrupted {
+            let supervisor = self.clone();
+            tokio::spawn(async move {
+                let Interrupted {
+                    name,
+                    created,
+                    tracked: _tracked,
+                } = app;
+                if supervisor.finish_interrupted_copy(&name, created).await {
+                    supervisor.restore_workerd(name, created).await;
+                }
+            });
+        }
+    }
+
+    /// Waits until no Instance can run that an earlier organismd left copying,
+    /// and then clears the mark. Returns whether the App may start. Holds the
+    /// App's Roll lock meanwhile.
+    pub(super) async fn finish_interrupted_copy(&self, name: &str, created: u64) -> bool {
+        let finish = async {
+            let lock = self.copied_entry(name, created, |entry| entry.roll_lock.clone())?;
+            let _rolling = lock.lock().await;
+            while let Some(why) = self.copier_may_run(name).await {
+                self.hold_copy(name, created, &why)?;
+                tokio::select! {
+                    () = self.cleanup_stop.cancelled() => return Ok(false),
+                    () = tokio::time::sleep(LEASE_INTERVAL) => {}
+                }
+            }
+            let operation = self.copied_entry(name, created, |entry| {
+                (entry.copying.as_ref()).map(|copy| copy.mark.operation)
+            })?;
+            match operation {
+                // It changed nothing, so the App's data is whole.
+                Some(CopyOperation::Export) => {}
+                None => return Ok(true),
+            }
+            if let Err(error) = self.clear_copy_mark(name, created).await {
+                eprintln!(
+                    "organismd: could not clear the copy mark of App {name}, which its next start tries again: {}",
+                    error.message()
+                );
+            }
+            Ok::<_, Error>(true)
+        };
+        matches!(self.until_stopped(finish).await, Some(Ok(true)))
+    }
+
+    /// Why an Instance of the App may still run, as far as its leases tell.
+    async fn copier_may_run(&self, name: &str) -> Option<String> {
+        let looked = async {
+            let credentials = self.storage.credentials();
+            let bucket = credentials.prefix_bucket(name, &self.bucket)?;
+            // No Instance holds a lease in a bucket that is gone.
+            if credentials.bucket(name).is_some() && bucket.missing().await? {
+                return Ok(None);
+            }
+            layout::may_run(&bucket, name, &self.cleanup_stop).await
+        };
+        (looked.await).unwrap_or_else(|error| Some(format!("its leases can't be read: {error}")))
+    }
+
+    /// Shows `why` as the reason the App is held.
+    fn hold_copy(&self, name: &str, created: u64, why: &str) -> Result<(), Error> {
+        let changed = self.copied_entry(name, created, |entry| {
+            let copy = entry.copying.as_mut()?;
+            let reason = held(name, &copy.mark, why);
+            let changed = copy.held.as_ref() != Some(&reason);
+            copy.held = Some(reason.clone());
+            changed.then_some(reason)
+        })?;
+        if let Some(reason) = changed {
+            eprintln!("organismd: {reason}");
+            self.changed.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Records the mark of the copy its entry already names, before the App
+    /// is stopped for it. Unless the bucket acknowledged it there is no copy:
+    /// the entry and the record are as they were, the record at the latest
+    /// once its next write repairs it. The caller holds the App's Roll lock.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no copy is started yet"))]
+    pub(super) async fn write_copy_mark(
+        &self,
+        name: &str,
+        created: u64,
+        authority: &Authority,
+    ) -> Result<(), Error> {
+        let (marked, cleared) = self.copy_records(name, created)?;
+        let written = self.write_record(&marked, authority, cleared).await;
+        if written.is_err() {
+            self.copied_entry(name, created, |entry| entry.copying = None)?;
+            self.changed.notify_one();
+        }
+        written.map(drop)
+    }
+
+    /// Ends the App's copy, whatever becomes of the write that clears its
+    /// mark: a failed one is repaired with the cleared record, which every
+    /// start does first ([`Supervisor::finish_repair`]), so none brings the
+    /// mark back. Call it only once no Instance that copies can run, and with
+    /// the App's Roll lock held.
+    pub(super) async fn clear_copy_mark(&self, name: &str, created: u64) -> Result<(), Error> {
+        let (_, cleared) = self.copy_records(name, created)?;
+        // What an earlier write left to restore may hold the mark.
+        if let Some(pending) = self.unrepaired.lock().unwrap().get_mut(name) {
+            pending.clone_from(&cleared);
+        }
+        let written = self
+            .write_record(&cleared, &Authority::default(), cleared.clone())
+            .await;
+        self.copied_entry(name, created, |entry| entry.copying = None)?;
+        self.changed.notify_one();
+        written.map(drop)
+    }
+
+    /// The App's record with its copy mark, and without.
+    fn copy_records(&self, name: &str, created: u64) -> Result<(Record, Record), Error> {
+        let marked = self.copied_entry(name, created, |entry| Record {
+            // A DELETE that waits for the Roll lock writes its tombstone itself.
+            deleting: false,
+            ..entry.record()
+        })?;
+        let cleared = Record {
+            copying: None,
+            ..marked.clone()
+        };
+        Ok((marked, cleared))
+    }
+
+    /// Runs `read` on the entry of the incarnation `created`, which
+    /// [`Supervisor::live_entry`] refuses during a copy.
+    fn copied_entry<T>(
+        &self,
+        name: &str,
+        created: u64,
+        read: impl FnOnce(&mut Entry) -> T,
+    ) -> Result<T, Error> {
+        let mut apps = self.apps.lock().unwrap();
+        let entry = apps.get_mut(name).ok_or_else(|| not_found(name))?;
+        check_incarnation(name, created, entry.created)?;
+        Ok(read(entry))
+    }
+}
+
+#[cfg(test)]
+mod tests;

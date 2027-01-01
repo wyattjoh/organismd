@@ -375,6 +375,9 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
             fields.push(["OUTBOUND REFUSED".into(), refused]);
         }
     }
+    if let Some(copying) = &app.copying {
+        fields.push(["COPYING".into(), copying.summary()]);
+    }
     if let Some(error) = &app.start_error {
         fields.push(["START ERROR".into(), error.clone()]);
     }

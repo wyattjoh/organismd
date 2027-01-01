@@ -13,7 +13,7 @@ use tokio::sync::{OwnedMutexGuard, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use super::workerd_instance::WorkerdInstance;
-use super::{Error, Supervisor, live_in, not_found};
+use super::{Error, Supervisor, busy, live_in, not_found};
 use crate::access::{Scope, Validity, ended_token, reach_app};
 
 pub(crate) enum OperatorError {
@@ -46,13 +46,8 @@ impl Supervisor {
         reach_app(scope, name, entry.managed_by.as_ref())?;
         let entry = live_in(&apps, name)?;
         self.refuse_while_closing()?;
-        let busy = || {
-            Error::Conflict(format!(
-                "App {name} has a Roll or another exclusive operation in progress"
-            ))
-        };
         if entry.workerd_committing {
-            return Err(busy().into());
+            return Err(busy(name).into());
         }
         let instance = entry
             .workerd
@@ -65,7 +60,7 @@ impl Supervisor {
             .roll_lock
             .clone()
             .try_lock_owned()
-            .map_err(|_| busy())?;
+            .map_err(|_| busy(name))?;
         Ok(Session {
             supervisor: self.clone(),
             instance,
