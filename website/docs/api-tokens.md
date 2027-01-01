@@ -73,9 +73,9 @@ By default it can only update apps that already exist. `--allow` adds capabiliti
 | --- | --- |
 | `create` | Create apps |
 | `delete` | Delete apps and their data |
-| `operator` | Read and write D1, KV and R2 data through the management API, and [export Durable Objects](/docs/cli#do) |
+| `operator` | Read and write D1, KV and R2 data through the management API, and [export, import and discard Durable Objects](/docs/cli#do) |
 
-**A token with `operator` can take its apps down**, because an app is stopped while its Durable Objects are exported.
+**A token with `operator` can take its apps down**, because an app is stopped while its Durable Objects are exported or imported. It can also overwrite them.
 
 `--app` limits the names a token may use when it creates an app. It does not limit which existing apps it can reach. That depends on the stack and stage that manage each app. Only an admin can reach an app that no stack manages.
 
