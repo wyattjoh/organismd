@@ -65,6 +65,9 @@ fn figures_survive_clean_restarts_and_are_never_doubled() {
     wait_counted(&daemon, 3);
     assert!(daemon.stop().success());
     assert!(!objects(&bucket).is_empty(), "{}", daemon.logs());
+    // Every receiver was let go of.
+    let logs = daemon.logs();
+    assert!(!logs.contains("before all batches were counted"), "{logs}");
 
     let mut daemon = harness.daemon(&bucket);
     daemon.wait_restored();

@@ -285,6 +285,14 @@ impl<O: Objects> Saver<O> {
         }
         let saved = async {
             self.load(name, created, now, &app, &mut state).await?;
+            // First, as an hour about to be written may take the slot of one
+            // still only there. A failure is left to the second pass.
+            if fold
+                && let Err(newer @ Halt::Newer(..)) =
+                    self.fold(name, created, now, &app, &mut state).await
+            {
+                return Err(newer);
+            }
             self.save_hours(name, created, now, &app, &mut state)
                 .await?;
             if fold {
@@ -576,6 +584,8 @@ mod tests {
         hanging: Arc<AtomicBool>,
         /// A put waits here while it is held.
         gate: Arc<tokio::sync::Mutex<()>>,
+        /// The ring of each write, in order.
+        written: Arc<Mutex<Vec<&'static str>>>,
     }
 
     impl Memory {
@@ -585,6 +595,10 @@ mod tests {
             }
             anyhow::ensure!(!self.failing.load(Ordering::SeqCst), "the store fails");
             Ok(())
+        }
+
+        fn writes(&self) -> Vec<&'static str> {
+            self.written.lock().unwrap().clone()
         }
 
         fn keys(&self, part: &str) -> Vec<String> {
@@ -605,6 +619,9 @@ mod tests {
         async fn put(&self, path: &Path, bytes: Vec<u8>) -> anyhow::Result<()> {
             self.answer().await?;
             let _through = self.gate.lock().await;
+            let day = path.as_ref().contains("/day-");
+            let ring = if day { "day" } else { "hour" };
+            self.written.lock().unwrap().push(ring);
             let mut objects = self.objects.lock().unwrap();
             objects.insert(path.as_ref().to_owned(), bytes);
             Ok(())
@@ -944,6 +961,22 @@ mod tests {
         let next = Run::restarted(&memory);
         assert!(next.save(NOW).await);
         assert_eq!(next.counted(NOW, 0), 6);
+    }
+
+    #[tokio::test]
+    async fn an_hour_reaches_its_day_before_its_slot_is_taken() {
+        let memory = Memory::default();
+        let first = Run::new(&memory);
+        first.count(NOW, 3);
+        assert!(first.save(NOW).await);
+
+        let later = NOW + HOUR_SLOTS * HOUR_MS;
+        let second = Run::restarted(&memory);
+        second.count(later, 1);
+        assert!(second.save(later).await);
+        assert_eq!(second.in_days(HOUR, HOUR).await, 3);
+        // A process that died between the two writes lost nothing.
+        assert_eq!(memory.writes()[1..], ["day", "hour"]);
     }
 
     #[tokio::test]

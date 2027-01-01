@@ -342,7 +342,7 @@ impl App {
 
     /// Folds `usage` into the Instance's minute `at`, unless it would take
     /// memory past `limit`, names past `max_names` or the hour past its
-    /// Instances.
+    /// Instances; whether it was kept.
     fn sample(
         &mut self,
         at: u64,
@@ -350,7 +350,7 @@ impl App {
         usage: &Usage,
         bytes: &mut usize,
         (limit, max_names): (usize, usize),
-    ) {
+    ) -> bool {
         let hour = at / 60;
         let id = self.names.id(version);
         let key = id.map(|id| (hour, generation, id, ceiling_mb));
@@ -364,18 +364,18 @@ impl App {
         if new_instance {
             let kept = self.instances.range(hours(hour..hour + 1));
             if kept.count() >= INSTANCES_PER_HOUR {
-                return;
+                return false;
             }
             cost += INSTANCE_HOUR_BYTES;
         }
         if id.is_none() {
             if self.names.len() >= max_names {
-                return;
+                return false;
             }
             cost += name_bytes(version);
         }
         if cost > 0 && *bytes + cost > limit {
-            return;
+            return false;
         }
         *bytes += cost;
 
@@ -392,6 +392,7 @@ impl App {
                 samples.insert(index, (at, *usage));
             }
         }
+        true
     }
 
     /// The minute `at`, made if need be, whatever the limit: there are at
@@ -731,7 +732,7 @@ impl Metrics {
         };
         if let Some((app, bytes, limits)) = self.lock(now).app(&source.app, source.created) {
             let ceiling = u32::try_from(ceiling_mb).unwrap_or(u32::MAX);
-            app.sample(
+            let _ = app.sample(
                 now / 60_000,
                 (source.generation, &source.version, ceiling),
                 &usage,
@@ -867,11 +868,9 @@ impl Metrics {
                 minute.dropped = minute.dropped.saturating_add(slice.dropped);
                 minute.exporter |= slice.exporter;
             }
-            // One past the hour's Instances, or past the limit, is left out, as
-            // a sample of it would have been.
             for (key, usage) in &slice.instances {
                 let instance = (key.generation, &*key.version, key.ceiling_mb);
-                app.sample(at, instance, usage, bytes, limits);
+                refused |= !app.sample(at, instance, usage, bytes, limits);
             }
             app.unfolded.insert(hour);
             if refused {
@@ -1364,6 +1363,17 @@ mod tests {
         metrics.sample_at(later, &instance(19, "v1"), 256, 1, 1);
         let read = metrics.read(later, "shop", 1, 0, None);
         assert_eq!(read.instances.len(), INSTANCES_PER_HOUR + 1);
+    }
+
+    #[test]
+    fn an_hour_whose_samples_did_not_fit_at_load_is_not_stored() {
+        let from = Metrics::default();
+        from.sample_at(NOW, &instance(1, "v1"), 256, 1, 1);
+        let hour = NOW / HOUR_MS;
+        let stored = from.hour(NOW, "shop", 1, hour);
+        let metrics = Metrics::with_limit(0);
+        metrics.load_hour(NOW, "shop", 1, hour, &stored);
+        assert!(metrics.take_hour(NOW, "shop", 1, hour).is_none());
     }
 
     #[test]
