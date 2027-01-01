@@ -87,6 +87,10 @@ Measured on Linux 7.3.9 with stock `tailscaled` 1.104.6 and workerd 1.20261201.1
 - **Certificates stay limited.** Let's Encrypt allows 50 per registered domain and 5 per exact set of names every 7 days, across all accounts. `ts.net` is on the Public Suffix List, so each tailnet's name is a registered domain of its own. A converted, renamed or restored machine needs a new certificate.
 - Each machine is one more `tailscaled` to run and one more tagged device in the tailnet.
 
+## Proven on a real tailnet
+
+On Linux with `tailscaled` 1.104.6, on a tailnet of its own with no allow-all rule: names, tags and certificates; `dial` to a machine and to an approved Service, whose address shows in status as the filter expects; calls the policy or the filter refuses; conversion and a change of Primary Worker; a tag change that ends with one device of the same name; the same device after a restart, a kill of organismd, and the loss of the machine's local state; a delete without that state; Worker calls through several Rolls without a failure; and one Let's Encrypt account for all machines of a data directory.
+
 ## Not proven
 
-On a real tailnet: `dial`, `dial` to an approved Service, and how its address appears in status, which the filter needs to recognize it. Tailscale's own certificates and policy, and restoring an identity on another host. The stand-in has no Services, so the second address was a second port of one machine, and a Roll that switches both a machine and the shared node was not tried. The filter's check is tested against a stand-in for the LocalAPI only.
+Tailscale's own check of the policy `organismctl tailnet policy` prints. Closed ports on a real tailnet, where the policy refused those calls first. A restore on a second host, rather than on the same one with its local state gone. The refusal of Organism's own ports on a real `tailscaled` of the host's own. App machines on macOS. About one in 75 connections that `tailscale nc` opened got no answer, to machines and to ordinary Services alike; the cause is unknown, other clients were not tried, and the filter dials again after a second.
