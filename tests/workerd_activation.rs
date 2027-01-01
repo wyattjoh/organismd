@@ -457,7 +457,7 @@ fn late_secret_put_after_a_bucket_lease_handoff_and_delete_is_reclaimed() {
 #[test]
 fn public_router_preserves_worker_owned_websocket_upgrade() {
     use std::net::TcpStream;
-    use tungstenite::{Message, client};
+    use tungstenite::{Message, client, client::IntoClientRequest as _};
 
     let harness = Harness::start();
     let bucket = harness.bucket();
@@ -503,8 +503,16 @@ fn public_router_preserves_worker_owned_websocket_upgrade() {
     let stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout).unwrap();
     stream.set_read_timeout(Some(timeout)).unwrap();
     stream.set_write_timeout(Some(timeout)).unwrap();
-    let (mut ws, response) = client(format!("ws://socket.example:{port}/"), stream).unwrap();
+    let mut upgrade = format!("ws://socket.example:{port}/")
+        .into_client_request()
+        .unwrap();
+    // A client that takes compression gets the Worker's upgrade untouched.
+    upgrade
+        .headers_mut()
+        .insert("Accept-Encoding", "br, gzip".parse().unwrap());
+    let (mut ws, response) = client(upgrade, stream).unwrap();
     assert_eq!(response.status().as_u16(), 101);
+    assert!(!response.headers().contains_key("content-encoding"));
     ws.send(Message::Text("hello".into())).unwrap();
     assert_eq!(ws.read().unwrap().into_text().unwrap(), "worker: hello");
 }
@@ -525,6 +533,500 @@ fn raw_router_request(address: &str, request: &str) -> (u16, String) {
         head.split_whitespace().nth(1).unwrap().parse().unwrap(),
         body.into(),
     )
+}
+
+/// A reply as it crossed the wire: header names lowercased and repeats kept,
+/// the body dechunked but still encoded. `complete` is false when the
+/// connection ended before the framing did.
+struct Wire {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    complete: bool,
+}
+
+impl Wire {
+    fn all(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(header, _)| header == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.all(name).first().copied()
+    }
+
+    fn vary(&self) -> Vec<String> {
+        self.all("vary")
+            .iter()
+            .flat_map(|value| value.split(','))
+            .map(|token| token.trim().to_ascii_lowercase())
+            .collect()
+    }
+
+    /// The decoded body, or as much of it as the bytes so far give.
+    fn decoded(&self) -> (Vec<u8>, bool) {
+        use std::io::Read as _;
+
+        let mut decoded = Vec::new();
+        let body = self.body.as_slice();
+        let whole = match self.header("content-encoding") {
+            Some("gzip") => flate2::read::GzDecoder::new(body)
+                .read_to_end(&mut decoded)
+                .is_ok(),
+            Some("br") => brotli_decompressor::Decompressor::new(body, 4096)
+                .read_to_end(&mut decoded)
+                .is_ok(),
+            _ => {
+                decoded.extend_from_slice(body);
+                true
+            }
+        };
+        (decoded, whole)
+    }
+}
+
+/// Parses what has arrived of a reply; None until its head is complete.
+fn wire(bytes: &[u8]) -> Option<Wire> {
+    let end = bytes.windows(4).position(|four| four == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&bytes[..end]).unwrap();
+    let mut lines = head.split("\r\n");
+    let status = lines.next()?.split_whitespace().nth(1)?.parse().unwrap();
+    let headers = lines
+        .map(|line| {
+            let (name, value) = line.split_once(':').unwrap();
+            (name.to_ascii_lowercase(), value.trim().to_owned())
+        })
+        .collect();
+    let mut wire = Wire {
+        status,
+        headers,
+        body: Vec::new(),
+        complete: false,
+    };
+    let mut rest = &bytes[end + 4..];
+    if wire.header("transfer-encoding") != Some("chunked") {
+        wire.complete = wire
+            .header("content-length")
+            .is_some_and(|length| length.parse() == Ok(rest.len()));
+        wire.body = rest.to_vec();
+        return Some(wire);
+    }
+    while let Some(line) = rest.windows(2).position(|two| two == b"\r\n") {
+        let size = std::str::from_utf8(&rest[..line]).unwrap();
+        let size = usize::from_str_radix(size, 16).unwrap();
+        rest = &rest[line + 2..];
+        if size == 0 {
+            wire.complete = true;
+            break;
+        }
+        wire.body.extend_from_slice(&rest[..size.min(rest.len())]);
+        rest = rest.get(size + 2..).unwrap_or_default();
+    }
+    Some(wire)
+}
+
+fn send_wire(
+    address: &str,
+    method: &str,
+    host: &str,
+    path: &str,
+    headers: &str,
+) -> std::net::TcpStream {
+    let timeout = Some(Duration::from_secs(10));
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(timeout).unwrap();
+    stream.set_write_timeout(timeout).unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{headers}\r\n"
+    )
+    .unwrap();
+    stream
+}
+
+/// Reads until `enough` of the reply has arrived or the connection ends.
+fn read_wire(
+    stream: &mut std::net::TcpStream,
+    received: &mut Vec<u8>,
+    enough: impl Fn(&Wire) -> bool,
+) -> Wire {
+    use std::io::Read as _;
+
+    let mut buffer = [0; 4096];
+    loop {
+        if let Some(wire) = wire(received)
+            && enough(&wire)
+        {
+            return wire;
+        }
+        match stream.read(&mut buffer) {
+            // A reset ends a connection as surely as a close does.
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(error) => panic!("{error}: {}", String::from_utf8_lossy(received)),
+            Ok(0) => break,
+            Ok(read) => received.extend_from_slice(&buffer[..read]),
+        }
+    }
+    wire(received).expect("a reply head")
+}
+
+fn fetch_wire(address: &str, method: &str, host: &str, path: &str, headers: &str) -> Wire {
+    let mut stream = send_wire(address, method, host, path, headers);
+    read_wire(&mut stream, &mut Vec::new(), |_| false)
+}
+
+/// A client that takes either coding the router offers.
+const ACCEPT: &str = "Accept-Encoding: br, gzip\r\n";
+
+/// Replies as the query asks: `type`, `size`, `status`, `empty`, `manual`, and
+/// any `h-<name>` header. The paths below it stream.
+const REPLIER: &str = r#"
+    let released = false, cancelled = 0;
+    const text = size => 'organism '.repeat(Math.ceil(size / 9)).slice(0, size);
+    const bytes = value => new TextEncoder().encode(value);
+    const stream = (source) => new Response(new ReadableStream(source), {
+      headers: { 'Content-Type': 'text/plain' },
+    });
+    export default {
+      fetch(request) {
+        const { pathname, searchParams: query } = new URL(request.url);
+        switch (pathname) {
+          case '/throw': throw new Error('boom');
+          case '/release': released = true; return new Response('released');
+          case '/cancelled': return new Response(String(cancelled));
+          case '/gated':
+          case '/broken':
+            released = false;
+            return stream({
+              async start(controller) {
+                controller.enqueue(bytes('first ' + text(4096)));
+                while (!released) await scheduler.wait(20);
+                if (pathname === '/broken') return controller.error(new Error('boom'));
+                controller.enqueue(bytes(' last'));
+                controller.close();
+              },
+            });
+          case '/endless':
+            return stream({
+              async pull(controller) {
+                await scheduler.wait(20);
+                controller.enqueue(crypto.getRandomValues(new Uint8Array(16384)));
+              },
+              cancel() { cancelled++; },
+            });
+          case '/short': return stream({ start(c) { c.enqueue(bytes('short')); c.close(); } });
+        }
+        const headers = new Headers({ 'Content-Type': query.get('type') ?? 'text/plain' });
+        if (query.get('type') === '') headers.delete('Content-Type');
+        for (const [name, value] of query) {
+          if (name.startsWith('h-')) headers.append(name.slice(2), value);
+        }
+        const status = Number(query.get('status') ?? 200);
+        const body = query.has('empty') || [204, 304].includes(status)
+          ? null
+          : bytes(text(Number(query.get('size') ?? 4096)));
+        const init = { status, headers };
+        if (query.has('manual')) init.encodeBody = 'manual';
+        return new Response(body, init);
+      }
+    };
+"#;
+
+fn replier_text(size: usize) -> Vec<u8> {
+    "organism ".bytes().cycle().take(size).collect()
+}
+
+/// Commits `REPLIER` as the primary Worker of `shop`, beside a Worker of
+/// static assets reached as `files`.
+fn commit_replier(daemon: &harness::Daemon) -> String {
+    daemon.create_app("shop");
+    let replier = daemon.stage(json!({
+        "module": {"name": "replier.js", "content": REPLIER},
+        "config": {"compatibility_date": "2026-09-01"},
+    }));
+    let files = daemon.stage(json!({
+        "assets": [stage_asset(daemon, "page.html", &replier_text(4096))],
+        "config": {"compatibility_date": "2026-09-01", "assets": {}},
+    }));
+    let (status, result) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({
+            "defaultScript": "shop",
+            "workers": [
+                {"artifact": replier, "script": "shop"},
+                {"artifact": files, "script": "files", "service": {}},
+            ],
+        })),
+    );
+    assert_eq!(status, 200, "{result}\n{}", daemon.logs());
+    daemon.app_address("shop")
+}
+
+/// Asserts that `reply` is `expected`, encoded as `encoding`, and that encoding it
+/// made the body on the wire smaller.
+fn assert_encoded(reply: &Wire, encoding: Option<&str>, expected: &[u8], case: &str) {
+    assert_eq!(reply.header("content-encoding"), encoding, "{case}");
+    assert!(reply.complete, "{case}");
+    assert_eq!(reply.decoded(), (expected.to_vec(), true), "{case}");
+    if encoding.is_some() {
+        assert!(reply.body.len() < expected.len(), "{case}");
+        assert_eq!(reply.header("content-length"), None, "{case}");
+    }
+}
+
+#[test]
+fn public_router_compresses_by_the_clients_accept_encoding_and_the_reply_type() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let address = commit_replier(&daemon);
+    let get =
+        |path: &str, headers: &str| fetch_wire(&address, "GET", "shop.example", path, headers);
+    let full = replier_text(4096);
+
+    for (accept, encoding) in [
+        ("gzip", Some("gzip")),
+        ("br", Some("br")),
+        ("gzip, br", Some("br")),
+        ("gzip, deflate, br, zstd", Some("br")),
+        ("GZip", Some("gzip")),
+        ("br;q=0.5, gzip;q=0.8", Some("gzip")),
+        ("br ; Q=0, gzip", Some("gzip")),
+        ("br;q=0, gzip;q=0.000", None),
+        ("*", Some("br")),
+        ("*;q=0", None),
+        ("*, br;q=0", Some("gzip")),
+        ("gzip;q=0.5, *;q=0.9", Some("br")),
+        ("identity, br;q=0.5", None),
+        ("identity;q=0.5, gzip", Some("gzip")),
+        ("identity, gzip", Some("gzip")),
+        ("identity;q=0, deflate", None),
+        ("zstd, deflate", None),
+        ("", None),
+        (";;;,,, ;q=1", None),
+        ("gzip;q=banana", None),
+        ("gzip;q=2", None),
+        ("br;q=, gzip", Some("gzip")),
+        ("br;q=banana, *", Some("gzip")),
+    ] {
+        let reply = get("/", &format!("Accept-Encoding: {accept}\r\n"));
+        assert_eq!(reply.status, 200, "{accept}");
+        assert_encoded(&reply, encoding, &full, accept);
+        assert_eq!(reply.vary(), ["accept-encoding"], "{accept}");
+    }
+    let plain = get("/", "");
+    assert_encoded(&plain, None, &full, "no Accept-Encoding");
+    assert_eq!(plain.vary(), ["accept-encoding"]);
+    assert_eq!(plain.header("content-length"), Some("4096"));
+
+    for (kind, eligible) in [
+        ("text/html; charset=utf-8", true),
+        ("TEXT/CSS", true),
+        ("application/json", true),
+        ("Application/JSON ;charset=UTF-8", true),
+        ("application/javascript", true),
+        ("application/xml", true),
+        ("image/svg%2Bxml", true),
+        ("application/manifest%2Bjson", true),
+        ("application/wasm", true),
+        ("application/ld%2Bjson", true),
+        ("application/atom%2Bxml", true),
+        ("text/event-stream", false),
+        ("Text/Event-Stream; charset=utf-8", false),
+        ("image/png", false),
+        ("application/octet-stream", false),
+        ("font/woff2", false),
+        ("", false),
+    ] {
+        let reply = get(&format!("/?type={}", kind.replace(' ', "%20")), ACCEPT);
+        assert_encoded(&reply, eligible.then_some("br"), &full, kind);
+        assert_eq!(!reply.vary().is_empty(), eligible, "{kind}");
+    }
+
+    // Only a declared length reaches the router from a Worker.
+    for (size, encoding) in [(1023, None), (1024, Some("br"))] {
+        let reply = get(&format!("/?size={size}&h-content-length={size}"), ACCEPT);
+        assert_encoded(&reply, encoding, &replier_text(size), "size floor");
+        // Under the floor every client gets the same bytes, so nothing varies.
+        assert_eq!(!reply.vary().is_empty(), encoding.is_some(), "{size}");
+    }
+    let short = get("/short", ACCEPT);
+    assert_eq!(short.header("content-encoding"), Some("br"));
+    assert_eq!(short.decoded(), (b"short".to_vec(), true));
+    let undeclared = get("/?size=100", ACCEPT);
+    assert_encoded(&undeclared, Some("br"), &replier_text(100), "undeclared");
+
+    // More than the router reads at once.
+    for encoding in ["gzip", "br"] {
+        let headers = format!("Accept-Encoding: {encoding}\r\n");
+        let reply = get("/?size=300000", &headers);
+        assert_encoded(&reply, Some(encoding), &replier_text(300_000), "large");
+    }
+}
+
+#[test]
+fn public_router_compression_rebuilds_only_what_it_may() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let address = commit_replier(&daemon);
+    let get = |path: &str| fetch_wire(&address, "GET", "shop.example", path, ACCEPT);
+    let full = replier_text(4096);
+
+    // Returned as the Worker made them: no encoding of the router's, no Vary.
+    let none: &[u8] = b"";
+    for (query, status, encoding, body) in [
+        ("status=204", 204, None, none),
+        ("status=206", 206, None, &full),
+        ("status=304", 304, None, none),
+        ("h-cache-control=public,%20No-Transform", 200, None, &full),
+        ("h-content-encoding=gzip&manual", 200, Some("gzip"), &full),
+        (
+            "h-content-encoding=identity&manual",
+            200,
+            Some("identity"),
+            &full,
+        ),
+    ] {
+        let reply = get(&format!("/?{query}&h-etag=%22tag%22"));
+        assert_eq!(reply.status, status, "{query}");
+        assert_eq!(reply.header("content-encoding"), encoding, "{query}");
+        assert_eq!(reply.header("etag"), Some("\"tag\""), "{query}");
+        assert!(reply.vary().is_empty(), "{query}: {:?}", reply.vary());
+        assert_eq!(reply.body, body, "{query}");
+    }
+    // workerd gives the router a body and no length for a Worker's null body at
+    // these statuses, so it is encoded like any reply without a length.
+    for status in [200, 302] {
+        let reply = get(&format!(
+            "/?empty&status={status}&type=text/html&h-location=/next"
+        ));
+        assert_eq!(reply.status, status);
+        assert_eq!(reply.header("content-encoding"), Some("br"), "{status}");
+        assert!(reply.complete, "{status}");
+        assert_eq!(reply.decoded(), (Vec::new(), true), "{status}");
+        assert_eq!(reply.header("location"), Some("/next"), "{status}");
+    }
+    let head = fetch_wire(&address, "HEAD", "shop.example", "/", ACCEPT);
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-encoding"), None);
+    assert!(head.vary().is_empty() && head.body.is_empty());
+
+    for (vary, expected) in [
+        ("h-vary=Origin", &["origin", "accept-encoding"][..]),
+        (
+            "h-vary=Origin,%20accept-ENCODING",
+            &["origin", "accept-encoding"],
+        ),
+        ("h-vary=*", &["*"]),
+    ] {
+        assert_eq!(get(&format!("/?{vary}")).vary(), expected, "{vary}");
+    }
+
+    let tag = |accept: &str, tag: &str| {
+        let path = format!("/?h-etag={tag}");
+        let reply = fetch_wire(&address, "GET", "shop.example", &path, accept);
+        reply.header("etag").unwrap().to_owned()
+    };
+    assert_eq!(tag(ACCEPT, "%22tag%22"), "W/\"tag\"");
+    assert_eq!(tag(ACCEPT, "W/%22tag%22"), "W/\"tag\"");
+    assert_eq!(tag("", "%22tag%22"), "\"tag\"");
+
+    let redirect =
+        get("/?status=302&h-location=/next&h-set-cookie=a%3D1&h-set-cookie=b%3D2&h-x-kept=yes");
+    assert_eq!(redirect.status, 302);
+    assert_encoded(&redirect, Some("br"), &full, "redirect");
+    assert_eq!(redirect.header("location"), Some("/next"));
+    assert_eq!(redirect.all("set-cookie"), ["a=1", "b=2"]);
+    assert_eq!(redirect.header("x-kept"), Some("yes"));
+    let missing = get("/?status=404");
+    assert_eq!(missing.status, 404);
+    assert_encoded(&missing, Some("br"), &full, "404");
+
+    let plain = fetch_wire(&address, "GET", "shop.example", "/throw", "");
+    let failed = get("/throw");
+    assert_eq!((failed.status, failed.body), (plain.status, plain.body));
+    assert_eq!(failed.status, 500);
+
+    // A static asset's tag is weakened with it, and still revalidates.
+    let asset = |headers: &str| fetch_wire(&address, "GET", "files.example", "/page", headers);
+    let page = asset(ACCEPT);
+    assert_eq!(page.status, 200);
+    assert_encoded(&page, Some("br"), &full, "asset");
+    let etag = page.header("etag").unwrap();
+    assert!(etag.starts_with("W/\""), "{etag}");
+    let unchanged = asset(&format!("{ACCEPT}If-None-Match: {etag}\r\n"));
+    assert_eq!(unchanged.status, 304, "{etag}");
+    assert!(unchanged.body.is_empty());
+    let range = asset(&format!("{ACCEPT}Range: bytes=0-99\r\n"));
+    // The assets service ignores Range today: the whole asset, encoded as usual.
+    // A 206 would have to be sent plain.
+    assert_eq!(range.status, 200);
+    assert_encoded(&range, Some("br"), &full, "range");
+}
+
+#[test]
+fn public_router_streams_compressed_replies_and_keeps_their_failures() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let address = commit_replier(&daemon);
+    let release = || assert_eq!(http_get(&address, "/release"), (200, "released".into()));
+    let first = [b"first ".as_slice(), &replier_text(4096)].concat();
+
+    for (accept, encoding) in [
+        ("gzip", Some("gzip")),
+        ("br", Some("br")),
+        ("identity", None),
+    ] {
+        let headers = format!("Accept-Encoding: {accept}\r\n");
+        for path in ["/gated", "/broken"] {
+            let mut stream = send_wire(&address, "GET", "shop.example", path, &headers);
+            let mut received = Vec::new();
+            // The first chunk reaches the client before the Worker writes on.
+            let reply = read_wire(&mut stream, &mut received, |reply| {
+                reply.decoded().0.len() >= first.len()
+            });
+            assert_eq!(
+                reply.header("content-encoding"),
+                encoding,
+                "{path} {accept}"
+            );
+            assert_eq!(reply.decoded().0, first, "{path} {accept}");
+            assert!(!reply.complete, "{path} {accept}");
+            release();
+            let reply = read_wire(&mut stream, &mut received, |_| false);
+            if path == "/gated" {
+                assert!(reply.complete, "{accept}");
+                let whole = [&first[..], b" last"].concat();
+                assert_eq!(reply.decoded(), (whole, true), "{accept}");
+            } else {
+                // Neither the HTTP framing nor the encoding ends.
+                assert!(!reply.complete, "{accept}");
+                assert_eq!(reply.decoded().1, encoding.is_none(), "{accept}");
+            }
+        }
+    }
+
+    // A client that goes away still cancels the Worker's stream.
+    for (cancels, accept) in ["identity", "gzip", "br"].into_iter().enumerate() {
+        let headers = format!("Accept-Encoding: {accept}\r\n");
+        let mut stream = send_wire(&address, "GET", "shop.example", "/endless", &headers);
+        read_wire(&mut stream, &mut Vec::new(), |reply| {
+            reply.body.len() > 16384
+        });
+        drop(stream);
+        let expected = (cancels + 1).to_string();
+        wait_until(
+            &format!("the Worker's {accept} stream to be cancelled"),
+            Duration::from_secs(10),
+            || (http_get(&address, "/cancelled").1 == expected).then_some(()),
+        );
+    }
 }
 
 /// Ported from the celld-era reproductions of the router's `redirect: "manual"`

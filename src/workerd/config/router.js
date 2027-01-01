@@ -1,3 +1,5 @@
+import { constants, createBrotliCompress, createGzip } from "node:zlib";
+
 // Keep the Access V1 verifier in sync with the legacy Alchemy router
 // until that provider is retired. Neither runtime resolves policy references.
 const ACCESS_CAP = "organism.dev/cap/access";
@@ -273,6 +275,155 @@ const withinLimit = async (body, replay, limit) => {
   }
 };
 
+// Replies are compressed here, on the one path every request takes.
+const MIN_COMPRESSED_BYTES = 1024;
+const READ_BYTES = 64 * 1024;
+const compressibleType =
+  /^(text\/(?!event-stream$).+|application\/(json|javascript|xml|wasm)|.+\/.+\+(json|xml))$/;
+
+// The client's choice between the two, by q value. Brotli wins a tie, and an
+// identity it ranks above both, or no acceptable coding, means a plain reply.
+const encodingFor = (header) => {
+  const ranks = new Map();
+  for (const entry of (header ?? "").split(",")) {
+    const [coding, ...params] = entry.split(";").map((part) => part.trim().toLowerCase());
+    const weight = params.find((param) => /^q\s*=/.test(param));
+    const q = weight === undefined ? "1" : weight.slice(weight.indexOf("=") + 1).trim();
+    // An entry whose weight can't be read accepts nothing, even beside "*".
+    ranks.set(coding, /^(0(\.\d{0,3})?|1(\.0{0,3})?)$/.test(q) ? Number(q) : 0);
+  }
+  const rank = (coding) => ranks.get(coding) ?? ranks.get("*") ?? 0;
+  const best = rank("br") >= rank("gzip") ? "br" : "gzip";
+  return rank(best) > 0 && rank(best) >= (ranks.get("identity") ?? 0) ? best : null;
+};
+
+const headerTokens = (headers, name) =>
+  (headers.get(name) ?? "").split(",").map((token) => token.trim().toLowerCase());
+
+// The router runs the encoder itself. Setting Content-Encoding alone would make
+// workerd encode the body, but its encoder holds output back until it has enough
+// of it (only text/event-stream is flushed), so a streamed reply's first chunks
+// would not reach the client while the Worker is still writing.
+const encoders = {
+  br: () =>
+    createBrotliCompress({
+      flush: constants.BROTLI_OPERATION_FLUSH,
+      // The default quality, 11, is far too slow for replies made on the fly.
+      params: {
+        [constants.BROTLI_PARAM_QUALITY]: 4,
+        // Every reply in flight holds its window: the default 4 MiB takes
+        // megabytes more for a long stream and hardly shrinks it.
+        [constants.BROTLI_PARAM_LGWIN]: 19,
+      },
+    }),
+  gzip: () => createGzip({ flush: constants.Z_SYNC_FLUSH }),
+};
+
+// Closes an encoder. With destroy() alone, finished and failed Brotli replies left
+// more memory behind than with reset() first. reset() throws on a closed encoder.
+const release = (encoder) => {
+  if (encoder.destroyed) return;
+  encoder.reset();
+  encoder.destroy();
+};
+
+// `source` through `encoder`, flushed after every read. The stream reads at most
+// one read ahead of the client, so little is held. A failed read errors the
+// stream before the encoding is ended, so a cut-off reply never looks complete.
+const compressed = (source, encoder) => {
+  const reader = source.getReader({ mode: "byob" });
+  // Rejects the step the encoder is on: a failed one may never call back.
+  let abort;
+  const step = (run) =>
+    new Promise((resolve, reject) => {
+      abort = reject;
+      run(resolve, reject);
+    });
+  let buffer = new ArrayBuffer(READ_BYTES);
+  return new ReadableStream({
+    start(controller) {
+      encoder.on("data", (chunk) => controller.enqueue(chunk));
+      encoder.on("end", () => {
+        controller.close();
+        release(encoder);
+      });
+      encoder.on("error", (error) => {
+        controller.error(error);
+        abort?.(error);
+        reader.cancel(error).catch(() => {});
+      });
+    },
+    async pull() {
+      const { value, done } = await reader.read(new Uint8Array(buffer)).catch((error) => {
+        release(encoder);
+        throw error;
+      });
+      // A cancel, or the encoder failing, ends the read too.
+      if (encoder.destroyed) return;
+      // Wait for the encoder's last bytes here, so that pull() is not called again
+      // while the encoding ends.
+      if (done) {
+        return step((resolve) => {
+          encoder.once("end", resolve);
+          encoder.end();
+        });
+      }
+      await step((resolve, reject) => {
+        encoder.write(value, (error) => (error ? reject(error) : resolve()));
+      });
+      // The encoder is done with the input, so the next read can reuse it.
+      buffer = value.buffer;
+    },
+    cancel(reason) {
+      release(encoder);
+      return reader.cancel(reason);
+    },
+  });
+};
+
+const compress = (request, reply) => {
+  const type = (reply.headers.get("Content-Type") ?? "").split(";")[0].trim().toLowerCase();
+  if (
+    request.method === "HEAD" ||
+    reply.webSocket ||
+    reply.body === null ||
+    reply.status === 206 ||
+    !compressibleType.test(type) ||
+    reply.headers.has("Content-Encoding") ||
+    headerTokens(reply.headers, "Cache-Control").includes("no-transform")
+  ) {
+    return reply;
+  }
+  // A declared length under the floor is sent plain to every client, so it does
+  // not vary by what the client accepts.
+  const length = reply.headers.get("Content-Length");
+  if (length !== null && Number(length) < MIN_COMPRESSED_BYTES) return reply;
+  const headers = new Headers(reply.headers);
+  const vary = headerTokens(headers, "Vary");
+  if (!vary.includes("*") && !vary.includes("accept-encoding")) {
+    headers.append("Vary", "Accept-Encoding");
+  }
+  const encoding = encodingFor(request.headers.get("Accept-Encoding"));
+  const init = { status: reply.status, statusText: reply.statusText, headers };
+  // Made before the Worker's body is locked, so that the reply can still be sent
+  // plain.
+  let encoder;
+  try {
+    if (encoding !== null) encoder = encoders[encoding]();
+  } catch (error) {
+    console.error(error);
+  }
+  if (encoder === undefined) return new Response(reply.body, init);
+  headers.delete("Content-Length");
+  headers.set("Content-Encoding", encoding);
+  // The bytes sent are no longer the ones a strong tag names.
+  const tag = headers.get("ETag");
+  if (tag?.startsWith('"')) headers.set("ETag", `W/${tag}`);
+  // A stream without a length is encoded even if it turns out to be empty:
+  // knowing that would mean holding its headers back until its first chunk.
+  return new Response(compressed(reply.body, encoder), { ...init, encodeBody: "manual" });
+};
+
 let routes, accessTable;
 export default {
   async fetch(request, env) {
@@ -337,13 +488,15 @@ export default {
       forwarded.headers.delete(jwtHeader);
       if (login != null) forwarded.headers.set(emailHeader, login);
     }
+    let reply;
     try {
-      return await target.fetch(forwarded);
+      reply = await target.fetch(forwarded);
     } catch (error) {
       // The Worker had not answered when its body was cut off.
       const response = refusal?.();
       if (response !== undefined) return response;
       throw error;
     }
+    return compress(request, reply);
   },
 };
