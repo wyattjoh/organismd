@@ -19,10 +19,10 @@ import {
   version,
 } from "./format.ts";
 import { DeploysPanel } from "./deploys-panel.ts";
-import { SHOWS_METRICS, showsPage } from "./features.ts";
+import { showsPage } from "./features.ts";
 import { AppJson } from "./json-panel.ts";
 import { LogsPanel } from "./logs-panel.ts";
-import { Metrics, MetricsStrip } from "./metrics-preview.ts";
+import { MetricsCard, MetricsPage } from "./metrics-panel.ts";
 import { AppRoute, type AppPage } from "./routes.ts";
 import { APP_PAGES, NavigationMenu, Sidebar } from "./sidebar.ts";
 import {
@@ -223,7 +223,6 @@ const Overview = Html.component({
           StatCard(h, { label: "Memory in use", value: bytes(memoryInUse(apps)) }),
           StatCard(h, { label: "CPU, of one core", value: cpu(cpuUse(apps)) }),
         ),
-      SHOWS_METRICS && MetricsStrip(h, "organism"),
       AppsTable(h, {
         apps,
         sort,
@@ -366,28 +365,32 @@ const AppDetail = <M>(
   if (page._tag === "AppLogs") {
     return LogsPanel(h, { app: app.name, config, worker, onSelectWorker });
   }
-  if (SHOWS_METRICS && page._tag === "AppMetrics") {
-    return Metrics(h, { app, config, worker, onSelectWorker });
+  if (page._tag === "AppMetrics") {
+    return MetricsPage(h, { app, config, worker, onSelectWorker });
   }
   if (page._tag === "AppDeploys") return DeploysPanel(h, app.name);
   if (page._tag === "AppInstances") return AppInstances(h, app);
   if (page._tag === "AppStatusJson") return AppJson(h, { view: "status", app, config });
   if (page._tag === "AppConfigJson") return AppJson(h, { view: "config", app, config });
-  return h.div
-    .class("flex min-h-0 flex-1 flex-col gap-5")
-    .children(
-      CleanupError(h, app),
-      WorkerOverview(h, { app, config, worker, onSelectWorker }),
-      SHOWS_METRICS &&
-        app.workers.length > 0 &&
-        MetricsStrip(
-          h,
-          app.workers.find((candidate) => candidate.script === worker)?.script ??
-            app.workers.find((candidate) => candidate.role === "primary")?.script ??
-            app.name,
-          AppRoute.print({ ...page, _tag: "AppMetrics" }),
-        ),
-    );
+  // The Worker the card shows: the one selected, else the primary.
+  const shown =
+    app.workers.find((candidate) => candidate.script === worker) ??
+    app.workers.find((candidate) => candidate.role === "primary");
+  return h.div.class("flex min-h-0 flex-1 flex-col gap-5").children(
+    CleanupError(h, app),
+    WorkerOverview(h, { app, config, worker, onSelectWorker }),
+    shown !== undefined &&
+      MetricsCard(h, {
+        app,
+        worker: shown.script,
+        // The page opens on the figures the card shows.
+        href: AppRoute.print({
+          ...page,
+          _tag: "AppMetrics",
+          search: app.workers.length > 1 ? { worker: shown.script } : page.search,
+        }),
+      }),
+  );
 };
 
 const ConsoleMessage = UiSchema.TaggedEnum({

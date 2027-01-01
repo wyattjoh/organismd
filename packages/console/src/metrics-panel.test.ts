@@ -1,0 +1,194 @@
+import { expect, test } from "bun:test";
+import * as Effect from "effect/Effect";
+import type { MetricsState } from "./data.ts";
+import { fixtureMetrics } from "./fixture.ts";
+import { CardView, chartsOf, MetricsView, totalsOf } from "./metrics-panel.ts";
+import { type MetricsFigures, publicMetrics, readMetrics } from "./metrics.ts";
+import { formatTime } from "./chart-geometry.ts";
+import { renderView } from "./render.test-util.ts";
+
+const now = Date.UTC(2026, 11, 31, 20, 5);
+
+const figures = (app: string, overrides: Partial<MetricsFigures> = {}): MetricsFigures => ({
+  ...publicMetrics(Effect.runSync(readMetrics(app, "24h", fixtureMetrics(app, "24h", now))), null),
+  ...overrides,
+});
+
+const ready = (app: string, overrides?: Partial<MetricsFigures>): MetricsState => ({
+  state: "ready",
+  metrics: figures(app, overrides),
+  readAt: now,
+  stale: false,
+});
+
+const none = (state: "unsupported" | "oversized" | "failed"): MetricsState => ({
+  state,
+  metrics: null,
+  readAt: null,
+  stale: false,
+});
+
+const text = (markup: string) =>
+  markup
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&#x27;|&#39;/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const regions = (markup: string) =>
+  [...markup.matchAll(/<(?:section|dl)\b[^>]*aria-label="([^"]*)"/g)].map(([, label]) => label);
+
+const page = (metrics: MetricsState | null, recordRequests: boolean | null = true) =>
+  renderView((h) => MetricsView(h, { metrics, recordRequests, filtered: false, instances: [] }));
+
+const card = (metrics: MetricsState | null, recordRequests: boolean | null = true) =>
+  renderView((h) =>
+    CardView(h, { metrics, recordRequests, worker: "api", href: "/apps/sample/metrics" }),
+  );
+
+const REQUESTS = [
+  "Invocations by Version",
+  "Invocations by trigger",
+  "Responses by status",
+  "Errors",
+  "Error rate",
+  "Duration",
+];
+
+test("a busy App shows its totals and every chart", async () => {
+  const markup = await page(ready("sample"));
+  expect(regions(markup)).toEqual([
+    "Totals, last 24 hours",
+    ...REQUESTS,
+    "Memory",
+    "CPU, of one core",
+  ]);
+  const words = text(markup);
+  for (const part of [
+    "Invocations",
+    "Error rate",
+    "Duration, 99%",
+    "How long the Worker ran, not how long a visitor waited.",
+    "HTTP",
+    "Service binding",
+    "Queue",
+    "Cron",
+    "Other",
+    "5xx",
+    "Ceiling",
+    "still filling",
+  ]) {
+    expect(words).toContain(part);
+  }
+  for (const part of ["Recording off", "Low counts", "Figures start at"]) {
+    expect(words).not.toContain(part);
+  }
+});
+
+test("loading, unsupported, oversized and failed each say so", async () => {
+  for (const view of [page, card]) {
+    expect(text(await view(null))).toContain("Loading metrics…");
+    expect(text(await view(none("unsupported")))).toContain("This organismd doesn't keep metrics.");
+    expect(text(await view(none("oversized")))).toContain("There is too much data to show");
+    expect(text(await view(none("failed")))).toContain("Couldn't read metrics. Retrying.");
+  }
+});
+
+test("nothing counted is never shown as zero, and CPU and memory still show", async () => {
+  const markup = await page(ready("console-a41f"));
+  expect(text(markup)).toContain("No requests counted in the last 24 hours.");
+  expect(regions(markup)).toEqual(["Memory", "CPU, of one core"]);
+  const small = text(await card(ready("console-a41f")));
+  expect(small).toContain("No requests counted in the last 24 hours.");
+  expect(small).not.toContain("Invocations");
+  expect(totalsOf(figures("console-a41f")).map(({ value }) => value)).toEqual(
+    Array.from({ length: 6 }, () => "—"),
+  );
+});
+
+test("recording off says how to turn it on and keeps the figures from before", async () => {
+  const markup = await page(ready("blog-91be"), false);
+  expect(text(markup)).toContain("Recording off");
+  expect(text(markup)).toContain("set recordRequests: true");
+  expect(regions(markup)).toEqual([
+    "Totals, last 24 hours",
+    ...REQUESTS,
+    "Memory",
+    "CPU, of one core",
+  ]);
+  expect(text(await card(ready("blog-91be")))).toContain("Recording off");
+  // The status says so before any figures arrive.
+  expect(text(await page(null, false))).toContain("Recording off");
+});
+
+test("figures that begin within the range say since when", async () => {
+  for (const view of [page, card]) {
+    expect(text(await view(ready("shop-1c2d")))).toContain("Figures start at");
+    expect(text(await view(ready("sample")))).not.toContain("Figures start at");
+  }
+});
+
+test("dropped requests are said in a sentence", async () => {
+  for (const view of [page, card]) {
+    expect(text(await view(ready("shop-8f3a")))).toContain("so the counts can be low");
+  }
+});
+
+test("an App without CPU or memory figures says so", async () => {
+  const markup = await page(ready("jobs-2d9c"));
+  expect(text(markup)).toContain("No CPU or memory measured");
+  expect(regions(markup)).not.toContain("Memory");
+});
+
+test("a Roll's two Instances are two lines, named as the status names them", () => {
+  const measured = figures("docs-6b1f");
+  const [memory] = chartsOf(measured, [{ id: measured.instances[0]!.id, name: "7" }]).instances;
+  expect(memory!.series).toHaveLength(2);
+  expect(memory!.series[0]!.name).toStartWith("Instance 7 · ");
+  expect(memory!.series[1]!.name).toStartWith(measured.instances[1]!.id);
+  expect(memory!.limits.map(({ label }) => label)).toContain("Ceiling");
+});
+
+test("the error rate has a gap where nothing was counted", () => {
+  const rate = chartsOf(figures("shop-1c2d"), []).requests.find(
+    ({ label }) => label === "Error rate",
+  )!;
+  expect(rate.series[0]!.values[0]).toBeNull();
+});
+
+test("the card shows invocations, duration and errors of its Worker and opens the page", async () => {
+  const markup = await card(ready("sample"));
+  expect(markup).toContain('aria-label="Open Metrics"');
+  expect(markup).toContain('href="/apps/sample/metrics"');
+  const words = text(markup);
+  for (const part of ["Last 24 hours", "api", "Invocations", "Duration, half", "Errors"]) {
+    expect(words).toContain(part);
+  }
+  expect(words).toContain("Run time, not visitor wait");
+  expect([...markup.matchAll(/role="slider"/g)]).toHaveLength(3);
+});
+
+test("two entries of one Instance id are two lines told apart, each with its Ceiling", () => {
+  const measured = figures("docs-6b1f");
+  const first = measured.instances[0]!;
+  const [memory] = chartsOf(
+    { ...measured, instances: [first, { ...first, ceilingMb: 1_024 }] },
+    [],
+  ).instances;
+  const names = memory!.series.map(({ name }) => name);
+  expect(new Set(names).size).toBe(2);
+  expect(names[1]).toEndWith("· 1 GiB");
+  expect(memory!.limits.map(({ value }) => value)).toEqual([
+    first.ceilingMb! * 1024 * 1024,
+    1_024 * 1024 * 1024,
+  ]);
+});
+
+test("figures a refresh failed to replace say so, with when they are from", async () => {
+  for (const view of [page, card]) {
+    const words = text(await view({ ...ready("sample"), stale: true }));
+    expect(words).toContain(`Couldn't refresh. These figures are from ${formatTime(now)}.`);
+    expect(words).toContain("Invocations");
+    expect(text(await view(ready("sample")))).not.toContain("Couldn't refresh");
+  }
+});

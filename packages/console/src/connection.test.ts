@@ -276,7 +276,15 @@ test("following figures is counted, resent on every connection, and keeps them p
   let changed = Promise.withResolvers<void>();
   const unsubscribe = connection.subscribe(() => changed.resolve());
   const frame = (app: string, state: string) =>
-    JSON.stringify({ type: "metrics", ...target, app, state, metrics: null });
+    JSON.stringify({
+      type: "metrics",
+      ...target,
+      app,
+      state,
+      metrics: null,
+      readAt: null,
+      stale: false,
+    });
   try {
     const socket = await deadline(accepted.promise);
     await sent();
@@ -293,7 +301,17 @@ test("following figures is counted, resent on every connection, and keeps them p
       ...target,
       state: "unsupported",
       metrics: null,
+      readAt: null,
+      stale: false,
     });
+    // A failed read after a reconnect leaves the figures shown, marked stale.
+    changed = Promise.withResolvers<void>();
+    socket.send(frame("blog", "ready"));
+    await deadline(changed.promise);
+    changed = Promise.withResolvers<void>();
+    socket.send(frame("blog", "failed"));
+    await deadline(changed.promise);
+    expect(connection.getSnapshot().metrics).toMatchObject({ state: "ready", stale: true });
     // Neither is a snapshot.
     expect(connection.getSnapshot().snapshot).toBeUndefined();
     // One follower leaving, even twice, ends nothing for the other.
@@ -304,10 +322,15 @@ test("following figures is counted, resent on every connection, and keeps them p
     await Bun.sleep(50);
     expect(received).toHaveLength(count);
     expect(connection.getSnapshot().metrics).toBeDefined();
+    changed = Promise.withResolvers<void>();
+    socket.send(frame("blog", "ready"));
+    await deadline(changed.promise);
     accepted = Promise.withResolvers<ServerWebSocket<undefined>>();
     received.length = 0;
     socket.close();
     const replacement = await deadline(accepted.promise);
+    // Nothing refreshes the figures of a connection that went.
+    expect(connection.getSnapshot().metrics).toMatchObject({ state: "ready", stale: true });
     while (received.length < 2) await sent();
     arrived = Promise.withResolvers<void>();
     second();

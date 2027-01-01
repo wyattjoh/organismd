@@ -8,7 +8,7 @@ import * as Stream from "effect/Stream";
 import { Component, Mount } from "effect/ui";
 import type { Html } from "effect/ui/html";
 import type { Feed } from "./data.ts";
-import { SHOWS_LOGS, SHOWS_METRICS } from "./features.ts";
+import { SHOWS_LOGS } from "./features.ts";
 import { AppRoute, type AppPage } from "./routes.ts";
 import { appHealth, type AppStatus } from "./status.ts";
 import { Icon, type IconId } from "./ui/icon.ts";
@@ -97,7 +97,7 @@ const PageLinks = <M>(h: Html.H<M>, page: AppPage, app: AppStatus | undefined) =
         ),
       link("AppOverview"),
       link("AppDeploys"),
-      SHOWS_METRICS && link("AppMetrics"),
+      link("AppMetrics"),
       SHOWS_LOGS && link("AppLogs"),
       link("AppInstances", app?.instances.length ?? 0),
       Group(h, "JSON"),

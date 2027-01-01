@@ -282,7 +282,10 @@ test("each fixture App stands for its state", () => {
   const young = figures("shop-1c2d");
   expect(young.since).toBe(now - 60 * MINUTE);
   expect(young.count[0]).toBeNull();
-  expect(figures("blog-91be")).toMatchObject({ recording: false, total: { count: null } });
+  const stopped = figures("blog-91be");
+  expect(stopped.recording).toBe(false);
+  expect(stopped.total.count).toBeGreaterThan(0);
+  expect(stopped.count.at(-1)).toBeNull();
   expect(figures("blog-91be").instances.length).toBeGreaterThan(0);
   expect(figures("shop-8f3a").dropped).toEqual({ batches: 17, exporter: true });
   expect(figures("jobs-2d9c").instances).toEqual([]);
@@ -316,4 +319,30 @@ test("a bucket past a day is dropped, so no percentile is one a browser refuses"
   // `read` checks the figures against the browser's schema.
   expect(duration(290)).toBeGreaterThan(8e10);
   for (const index of [291, 424, 511]) expect(duration(index)).toBeNull();
+});
+
+test("an id that comes back under another Version or Ceiling is another Instance", () => {
+  const entry = (version: string, ceilingMb: number, memory: number) => ({
+    instance: "shop.3",
+    version,
+    ceilingMb,
+    points: [{ t: NEWEST, cpu: { mean: 1, max: 1 }, memory: { mean: memory, max: memory } }],
+  });
+  const { instances } = read(
+    answer({
+      instances: [entry("v1", 256, 10), entry("v1", 512, 30), entry("v2", 512, 50)],
+    }),
+  );
+  expect(
+    instances.map(({ id, version, ceilingMb, memory }) => [
+      id,
+      version,
+      ceilingMb,
+      memory.mean.at(-1),
+    ]),
+  ).toEqual([
+    ["shop.3", "v1", 256, 10],
+    ["shop.3", "v1", 512, 30],
+    ["shop.3", "v2", 512, 50],
+  ]);
 });

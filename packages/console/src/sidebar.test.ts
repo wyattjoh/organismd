@@ -71,6 +71,7 @@ test("an App's navigation leads back to the Apps and to each page organismd can 
     { href: "/", name: "Back to Apps", current: false },
     { href: "/apps/shop?worker=shop-mailer", name: "Overview", current: false },
     { href: "/apps/shop/deploys?worker=shop-mailer", name: "Deploys", current: false },
+    { href: "/apps/shop/metrics?worker=shop-mailer", name: "Metrics", current: false },
     { href: "/apps/shop/instances?worker=shop-mailer", name: "Instances 2", current: true },
     { href: "/apps/shop/json?worker=shop-mailer", name: "Status", current: false },
     { href: "/apps/shop/json/config?worker=shop-mailer", name: "Config", current: false },
@@ -81,6 +82,7 @@ test("exactly the page being shown is current", async () => {
   for (const [tag, name] of [
     ["AppOverview", "Overview"],
     ["AppDeploys", "Deploys"],
+    ["AppMetrics", "Metrics"],
     ["AppInstances", "Instances 2"],
     ["AppStatusJson", "Status"],
     ["AppConfigJson", "Config"],

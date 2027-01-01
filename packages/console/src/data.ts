@@ -62,6 +62,8 @@ export type DeploysState = typeof DeploysState.Type;
 export const MetricsState = Schema.Struct({
   state: MetricsStatus,
   metrics: Schema.NullOr(MetricsFigures),
+  readAt: Schema.NullOr(Schema.Number),
+  stale: Schema.Boolean,
 });
 
 /**
@@ -193,7 +195,7 @@ export class Live extends Context.Service<
                 read.worker === target.worker &&
                 read.range === target.range,
             ),
-            Stream.map(({ state, metrics }) => ({ state, metrics })),
+            Stream.map(({ state, metrics, readAt, stale }) => ({ state, metrics, readAt, stale })),
           ),
       }),
     );

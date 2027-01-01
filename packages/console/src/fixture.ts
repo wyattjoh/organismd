@@ -4,7 +4,7 @@
 import type { CommittedWorkers } from "./config.ts";
 import type { WorkerRole } from "./status.ts";
 import type { LogLine } from "./messages.ts";
-import type { MetricsRange } from "./metrics.ts";
+import { OVERSIZED, type MetricsRange } from "./metrics.ts";
 
 const MiB = 1024 * 1024;
 
@@ -751,7 +751,7 @@ const fixtureTraffic = (name: string): Traffic[] => {
       traffic("organism-router", [version], { perMinute: 220 }),
     ];
   }
-  if (name === "console-a41f" || name === "scratch-e2b9" || name === "blog-91be") return [];
+  if (name === "console-a41f" || name === "scratch-e2b9") return [];
   const workers = (fixtureWorkers[name] ?? []).filter(({ role }) => role !== "router");
   return workers.map(({ script }) =>
     traffic(script, name === "docs-6b1f" ? ["v5a0e9b11", version] : [version]),
@@ -767,14 +767,17 @@ const fixtureTraffic = (name: string): Traffic[] => {
  * - `docs-6b1f`: a Roll, with two Instances.
  * - `console-a41f`: quiet, nothing counted.
  * - `shop-1c2d`: new, counted since an hour ago.
- * - `blog-91be`: recording off, its CPU and memory still kept.
+ * - `blog-91be`: recording turned off eight hours ago, its CPU and memory still
+ *   kept.
  * - `shop-8f3a`: batches and spans dropped.
  * - `jobs-2d9c`: no CPU or memory, as under `limits.mode none`.
  * - `legacy-3310`: an organismd without the route.
  * - `metrics-55d0`: a read that fails, answering for another App.
+ * - `chat-07aa`: an answer too long to read.
  */
 export const fixtureMetrics = (name: string, range: MetricsRange, now: number) => {
   if (name === "legacy-3310") return undefined;
+  if (name === "chat-07aa") return OVERSIZED;
   const app = fixtureStatus.apps.find((candidate) => candidate.name === name);
   const stepSeconds = range === "24h" ? 60 : 3_600;
   const step = stepSeconds * 1_000;
@@ -788,6 +791,8 @@ export const fixtureMetrics = (name: string, range: MetricsRange, now: number) =
       worker: spec.worker,
       version,
       points: times
+        // Recording was turned off eight hours ago.
+        .filter((t) => name !== "blog-91be" || t < now - 8 * HOUR)
         // Each Version serves its share of the range, the newest the last.
         .filter(
           (t) =>

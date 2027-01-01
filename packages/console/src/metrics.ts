@@ -157,10 +157,15 @@ export const MetricsFigures = Schema.Struct({
 export type MetricsFigures = typeof MetricsFigures.Type;
 
 /**
- * Whether figures were read, can't be from this organismd, or couldn't be
- * yet.
+ * What stands in for an answer longer than is read.
  */
-export const MetricsStatus = Schema.Literals(["ready", "unsupported", "failed"]);
+export const OVERSIZED: unique symbol = Symbol("oversized metrics answer");
+
+/**
+ * Whether figures were read, can't be from this organismd, are too much to
+ * read, or couldn't be read yet.
+ */
+export const MetricsStatus = Schema.Literals(["ready", "unsupported", "oversized", "failed"]);
 
 /**
  * Decoded type of {@link MetricsStatus}.
@@ -178,6 +183,10 @@ export const Metrics = Schema.Struct({
   range: MetricsRange,
   state: MetricsStatus,
   metrics: Schema.NullOr(MetricsFigures),
+  /** When the figures were read, `null` without any. */
+  readAt: Schema.NullOr(Time),
+  /** Whether a read since has failed, leaving these. */
+  stale: Schema.Boolean,
 });
 
 /**
@@ -363,6 +372,7 @@ const gauge = (samples: readonly (Samples | undefined)[]): typeof Gauge.Type => 
 // its points' means.
 const instancesOf = (answer: Answer, window: Window): MetricsInstance[] => {
   type Held = {
+    id: string;
     version: string;
     ceilingMb: number | null;
     last: number;
@@ -388,27 +398,32 @@ const instancesOf = (answer: Answer, window: Window): MetricsInstance[] => {
     for (const point of entry.points.slice(-POINTS_READ)) {
       const bin = binOf(window, point.t);
       if (bin === undefined || (!point.cpu && !point.memory)) continue;
-      let instance = held.get(id);
+      // An id can come back, as a failed candidate's generation used again
+      // or a restart under another Ceiling, which is another Instance.
+      const ceilingMb = entry.ceilingMb ?? null;
+      const key = JSON.stringify([id, version, ceilingMb]);
+      let instance = held.get(key);
       if (instance === undefined) {
         instance = {
+          id,
           version,
-          ceilingMb: entry.ceilingMb ?? null,
+          ceilingMb,
           last: point.t,
           cpu: Array.from({ length: window.bins }),
           memory: Array.from({ length: window.bins }),
         };
-        held.set(id, instance);
+        held.set(key, instance);
       }
       instance.last = Math.max(instance.last, point.t);
       if (point.cpu) add(instance.cpu, bin, point.cpu);
       if (point.memory) add(instance.memory, bin, point.memory);
     }
   }
-  return [...held]
-    .sort(([, a], [, b]) => b.last - a.last)
+  return [...held.values()]
+    .sort((a, b) => b.last - a.last)
     .slice(0, INSTANCES_KEPT)
-    .sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true }))
-    .map(([id, { version, ceilingMb, cpu, memory }]) => ({
+    .sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }) || a.last - b.last)
+    .map(({ id, version, ceilingMb, cpu, memory }) => ({
       id,
       version,
       ceilingMb,
