@@ -44,7 +44,7 @@ A change of `env` alone, or a deploy that changes nothing, does not start a new 
 
 `limits.mode` defaults to `cgroup` and requires a delegated Linux cgroup v2 memory subtree. Use `limits.mode: "none"` for local development without enforcement (including on macOS); startup warns and `/status` reports the selected mode. `limits.maxRequestBodyBytes` caps request bodies at the router (default and maximum 1 GiB): a larger declared `Content-Length` gets 413 before the Worker starts, and a body without one is streamed and cut off at the limit, so the Worker's read of it fails. That failure does not survive a forward: if the Worker passes such a body on with `fetch(request)`, to a Durable Object or another Worker, the callee reads a body that was cut off (over the limit, or by a client that left) as a complete one. Where that matters, require a `Content-Length`, pass the stream over RPC, or read the body before forwarding it. A `GET` or `HEAD` body without a `Content-Length` is capped at 64 KiB. Remove the retired `budget.placementWeight` and App/Worker `placementWeight` settings before upgrading; the retired `celld` and `containers` config sections are refused (see [Run an Organism](daemon.md)).
 
-**A backup of an App's data, D1 included, is a copy of the App's whole Prefix.** There is no backup or export command, so back up an App's KV, D1, Queue, R2 and Durable Object data by copying every object under its Prefix, and restore the Prefix whole. The Prefix doesn't hold the App's Registry record, sealed secrets or Artifacts, which live under `_organism/`. Never put a lifecycle or expiry rule on an App's Prefix, beyond aborting incomplete multipart uploads: workerd's cluster mode keeps its ownership and lease records there.
+**A backup of an App's data, D1 included, is a copy of the App's whole Prefix.** There is no backup command, so back up an App's KV, D1, Queue, R2 and Durable Object data by copying every object under its Prefix, and restore the Prefix whole. The Prefix doesn't hold the App's Registry record, sealed secrets or Artifacts, which live under `_organism/`. Never put a lifecycle or expiry rule on an App's Prefix, beyond aborting incomplete multipart uploads: workerd's cluster mode keeps its ownership and lease records there.
 
 **Deleting an App permanently removes its entire Prefix and persistent data, not just its running Instances. There is no keep-data mode.** Without `--yes`, deletion requires terminal input and an exact-name confirmation. The command displays the managing Stack/stage when known and reports success only after the API confirms cleanup is complete. A failed or timed-out DELETE can still have started irreversible deletion: organismctl checks the App once, reports pending cleanup and retry timing when available, and exits unsuccessfully without sending another DELETE. Check `app show` or `status` for subsequent progress.
 
@@ -70,9 +70,9 @@ Each point has `count`, `errors` (outcome not `ok`, or a 5xx), `triggers`, `stat
 
 ## Work with an App's data
 
-Use `organismctl d1`, `organismctl kv`, and `organismctl r2`. `kv` and `r2` run on the daemon host and connect to organismd's management socket (`--socket` or `ORGANISM_SOCKET`), not to the App's public URL.
+Use `organismctl d1`, `organismctl kv`, and `organismctl r2`, and `organismctl do` to [export Durable Objects](#export-a-classs-durable-objects). `kv` and `r2` run on the daemon host and connect to organismd's management socket (`--socket` or `ORGANISM_SOCKET`), not to the App's public URL.
 
-`d1` also reaches a remote Organism over its TCP API (`api.listen`), with `ORGANISM_URL` (`http` or `https`, a base path allowed, no user name, password, query or fragment) and `ORGANISM_API_TOKEN`, an admin token or a deploy token with `operator` whose Scope reaches the App. The target is the first of `--socket`, `ORGANISM_URL`, `ORGANISM_SOCKET`, the default socket; `ORGANISM_URL` with `ORGANISM_SOCKET` and no `--socket` is an error, as is a URL without a token, and an empty variable counts as unset. It prints the target to stderr (`--json` on stdout is unaffected), follows no redirect, uses no proxy, and never retries: a request that fails after it was sent may have run its SQL. The client machine needs a system CA bundle (or `SSL_CERT_FILE`), for an `http` URL too.
+`d1` and `do` also reach a remote Organism over its TCP API (`api.listen`), with `ORGANISM_URL` (`http` or `https`, a base path allowed, no user name, password, query or fragment) and `ORGANISM_API_TOKEN`, an admin token or a deploy token with `operator` whose Scope reaches the App. The target is the first of `--socket`, `ORGANISM_URL`, `ORGANISM_SOCKET`, the default socket; `ORGANISM_URL` with `ORGANISM_SOCKET` and no `--socket` is an error, as is a URL without a token, and an empty variable counts as unset. They print the target to stderr (`--json` on stdout is unaffected), follow no redirect, use no proxy, and never retry: a `d1` request that fails after it was sent may have run its SQL. The client machine needs a system CA bundle (or `SSL_CERT_FILE`), for an `http` URL too.
 
 Use the deployed database identity, KV namespace ID (the binding name if the Artifact has no `id`), or R2 bucket name. The same names in another App refer to different storage.
 
@@ -122,7 +122,41 @@ The management HTTP API exposes these methods below `/apps/{name}`. Percent-enco
 | GET, HEAD, PUT, DELETE | `/r2/{bucket}/objects/{key}` | GET streams bytes and accepts `Range`; HEAD returns object headers; PUT streams raw bytes and returns JSON metadata; DELETE returns 204. |
 | GET | `/r2/{bucket}/list` | JSON page; optional `prefix`, `cursor`, `limit`, `delimiter`, `startAfter`. |
 | POST | `/r2/{bucket}/multi-delete` | `{ "keys": ["a"] }` (1–1000 keys); returns 204. |
+| POST | `/durable-objects/{class}/export` | No body; optional `worker`. Stops the App and streams the file ([below](#export-a-classs-durable-objects)). |
 
 KV bulk puts and deletes accept 1–1000 entries and try each key independently and return `{"results":[{"key":"a","status":204}]}` in input order, with an `error` on each failed entry. They are not transactions; the CLI prints these results and exits nonzero if any entry fails.
 
 On TCP, a deploy token must have `operator` and reach the App's Scope; observers cannot use these routes. An unbound resource returns 404, a Roll returns 409, and no acknowledged Instance returns 503. `operator.maxBodyBytes` limits management request bodies to 100 MiB by default; the underlying protocols may have smaller limits (for example, 25 MiB per KV value). A D1 reply (query results or the migration list) over 32 MiB of JSON is refused with 400; its statements may already have run. organismd stages an upload whole in an unnamed file in its `TMPDIR` (`/tmp` by default) before it forwards it, so one that is cut short, by its client or by the end of its API token, never reaches the Instance. Leave room there for `operator.maxBodyBytes` for each App uploading at once: an App takes one Operator request at a time. The retired `organismctl celld` and `POST /apps/{name}/celld` are no longer available.
+
+## Export a class's Durable Objects
+
+```sh
+organismctl do APP_NAME export CLASS --out rooms.ndjson                   # --worker SCRIPT if several have the class
+```
+
+**The App is down for the whole export, until it has started again.** organismd stops it, starts workerd without any of the App's code in its place (the copier), reads every object and starts the App ([ADR 0038](https://github.com/wyattjoh/organismd/blob/main/docs/adr/0038-copier-instance.md)). Callers get 503 meanwhile, and alarms that fall due run afterwards, at their own scheduled time. The command doesn't ask first, so get approval for the outage. Nothing is staged on the host, so a slow connection makes the outage longer: for a large class run it on the host. Progress is on stderr and in `organismctl status`.
+
+**The file holds the App's data unencrypted.** It is created with mode 0600 under its final name only once it is complete and its digest and counts match; an existing file is refused before the App stops. It is JSON lines ([format](https://github.com/wyattjoh/organismd/blob/main/src/objects.rs)): integers, text and blobs as SQLite stores them, key-value data with its types, the alarm, and the object's ID, not the name it was made from. The digests catch damage, not tampering.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | The file is complete, and the App runs. |
+| `1`, naming the file | The file is complete, but the App isn't running yet. Check `app show`. |
+| `1` otherwise | No file. The error has the reason and whether the App runs, or says to check `app show`. |
+
+What is refused:
+
+- **Before the App stops:** an unknown class or Worker (404), a class that several Workers have without `--worker`, an App without a Commit, and one that is being Rolled or changed (409).
+- **Once it has stopped, naming the object and the table or key:** contentless FTS5 tables and any other virtual table that can't be read back (other FTS5 tables and R-trees can), a table whose columns hide the rowid under all three of its names, and key-value data that holds a `Request`, a `Response`, a `Blob` or a stub, can't be read, or has over 32 MiB as text. Nothing is skipped. The App starts again. Change or delete what is named through the App, and export again.
+
+An FTS5 table with external content is in the file as its definition, without its index.
+
+The export ends, and the App starts again, when the client goes away (Ctrl-C included) or takes nothing for 60 seconds, its API token is revoked or expires, or the copier fails or sends nothing for 60 seconds. The copier has the App's memory Ceiling: if it is killed on very large values, raise `memoryMb`. An object whose alarm is due and that takes several minutes to read can fail too, since workerd cuts an alarm handler off after 15 minutes. `--timeout-seconds` bounds each wait for organismd, which sends progress every five seconds, not the whole export.
+
+Meanwhile a Commit, a settings change, a credentials rotation, an Operator command and a second export get 409; other Apps are unaffected. Deleting the App ends the export and deletes the App.
+
+- **organismd is stopped:** the export ends without a file, and the next start starts the App.
+- **organismd crashes or is killed:** there is no file, and the App's record still marks the copy. The next organismd starts the App once no lease of the copier is valid, about 24 seconds after the crash; until then `startError` says that the Instance that copied may still run, and changes and a delete get 409. On macOS a copier can outlive organismd and keep its lease: end that `workerd` process.
+- **An older organismd** doesn't start or list an App that is marked like this, and its name can't be created. Its data is safe. Start a release with this command, wait until the App runs, and only then go back.
+
+Over HTTP, `POST /apps/{name}/durable-objects/{class}/export` answers refusals as JSON, and otherwise 200 with `application/x-ndjson`. Lines that start with `{"control":` are not part of the file: `progress`, `error` with its `message`, and last `done` with `started` and, if the App didn't start, `startError`. An answer without `done` was cut off.

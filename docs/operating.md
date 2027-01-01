@@ -30,7 +30,7 @@ cargo run -- daemon --config organism.jsonc
 
 ## Everyday commands
 
-Run these on the host. They use organismd's Unix socket, which gives full access.
+Run these on the host. They use organismd's Unix socket, which gives full access. `d1` and `do` also work [from another machine](https://organismd.dev/docs/cli#from-another-machine).
 
 ```sh
 organismctl status
@@ -42,6 +42,7 @@ organismctl token revoke ID
 organismctl d1 shop execute orders --command 'select count(*) from orders'
 organismctl kv shop list cache --prefix images/
 organismctl r2 shop get photos images/original > original.jpg
+organismctl do shop export Room --out rooms.ndjson   # stops the App meanwhile
 ```
 
 Changing an App's memory or request recording starts a new Instance beside the old one and switches once it is ready. To restart an App by hand, change its memory limit.
@@ -49,6 +50,8 @@ Changing an App's memory or request recording starts a new Instance beside the o
 organismd [counts each App's requests](https://organismd.dev/docs/observability#request-metrics), which costs an App some CPU, latency, throughput and memory. An App near its memory limit or serving very many small requests may want it off: `organismctl app update shop --record-requests off`. A later deploy puts back the value the stack declares, on when it declares none, so set `organism: { recordRequests: false }` in the stack too.
 
 `organismctl app errors shop` lists an App's errors by type with their messages. Cleaning the messages is best effort: a bare word, such as a user name, can stay, so only admins can read them.
+
+**`organismctl do` [exports a class's Durable Objects](https://organismd.dev/docs/cli#do), and the App is down for the whole export.** A slow connection makes that longer. The file holds the App's data unencrypted.
 
 **`organismctl app delete` removes the App and all its data.** There is no undo.
 
