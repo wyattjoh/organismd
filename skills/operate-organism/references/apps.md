@@ -141,8 +141,9 @@ organismctl do APP_NAME export CLASS --out rooms.ndjson                   # --wo
 | Exit | Meaning |
 | --- | --- |
 | `0` | The file is complete, and the App runs. |
-| `1`, naming the file | The file is complete, but the App isn't running yet. Check `app show`. |
-| `1` otherwise | No file. The error has the reason and whether the App runs, or says to check `app show`. |
+| `1`, "holds the whole export, but" | The file is complete and kept, but the App isn't running yet. Check `app show`. |
+| `1`, "is complete, but storing its name failed" | The file is complete, but a crash of the host now could lose it. |
+| `1` otherwise | No file of this export, though the error may name one that was already there. It has the reason and whether the App runs, or says to check `app show`. |
 
 What is refused:
 
@@ -156,7 +157,7 @@ The export ends, and the App starts again, when the client goes away (Ctrl-C inc
 Meanwhile a Commit, a settings change, a credentials rotation, an Operator command and a second export get 409; other Apps are unaffected. Deleting the App ends the export and deletes the App.
 
 - **organismd is stopped:** the export ends without a file, and the next start starts the App.
-- **organismd crashes or is killed:** there is no file, and the App's record still marks the copy. The next organismd starts the App once no lease of the copier is valid, about 24 seconds after the crash; until then `startError` says that the Instance that copied may still run, and changes and a delete get 409. On macOS a copier can outlive organismd and keep its lease: end that `workerd` process.
+- **organismd crashes or is killed:** there is no file, and the App's record still marks the copy. The next organismd starts once the Bucket lease has run out (up to about 35 seconds by default), and starts the App once no lease of the copier is valid either, about 24 seconds after the copier's end. While it waits for that, `startError` says that the Instance that copied may still run, and changes and a delete get 409. On macOS a copier can outlive organismd and keep its lease: end that `workerd` process.
 - **An older organismd** doesn't start or list an App that is marked like this, and its name can't be created. Its data is safe. Start a release with this command, wait until the App runs, and only then go back.
 
 Over HTTP, `POST /apps/{name}/durable-objects/{class}/export` answers refusals as JSON, and otherwise 200 with `application/x-ndjson`. Lines that start with `{"control":` are not part of the file: `progress`, `error` with its `message`, and last `done` with `started` and, if the App didn't start, `startError`. An answer without `done` was cut off.

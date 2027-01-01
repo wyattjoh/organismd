@@ -4,7 +4,7 @@ status: accepted
 
 # Copy Durable Objects through a copier Instance
 
-`organismctl do <app> export <Class> --out <file>` writes every object of a class, with its tables, keys and alarm, to a file. Only workerd reads what it stored: a Durable Object's database is a snapshot and a log in the bucket, under ownership records that workerd keeps. The App's own code can't be asked to read it either, since a class exposes only what it was written to expose, and runs its constructor and alarms when it is opened.
+`organismctl do <app> export <Class> --out <file>` writes every object of a class, with its tables, keys and alarm, to a file. Only workerd reads back all that it stored: a Durable Object's database is a snapshot and a log in the bucket, under ownership records that workerd keeps. The App's own code can't be asked to read it either, since a class exposes only what it was written to expose, and runs its constructor and alarms when it is opened.
 
 ## Decision
 

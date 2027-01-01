@@ -211,7 +211,7 @@ Exports every [Durable Object](/docs/durable-objects) of a class to a new file, 
 
 > **The app is down for the whole export**, and starts again when it ends. The file is sent as it is read, so a slow connection makes the outage longer. For a large class, run the command on the host.
 
-The command says so, but does not ask first. If several workers have a class of that name, add `--worker <script>`.
+The command says so, but does not ask first.<!-- agents --> If several workers of the app have a class of that name, add `--worker <script>`.<!-- /agents -->
 
 **The file holds the app's data unencrypted.** Only your user can read it. It must not exist before.
 
