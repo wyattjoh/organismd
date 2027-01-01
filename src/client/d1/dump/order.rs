@@ -7,6 +7,9 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use super::source::Source;
 use super::{Table, quote};
 
+/// The longest chain of rows that D1 deletes when its first one goes.
+const MAX_CASCADE: u32 = 10;
+
 /// Some of the rows, in the order that they are inserted.
 pub(super) enum Step {
     /// All of a table's.
@@ -149,7 +152,9 @@ fn place(
         ))?;
     }
     let mut wave = (first, last()?);
+    let mut length = 0;
     while wave.0 <= wave.1 {
+        length += 1;
         connection
             .prepare_cached(
                 "INSERT INTO work.waiting
@@ -183,12 +188,76 @@ fn place(
             "rows of {} reference each other in a loop, so none of them can go first",
             loop_tables(connection, tables, stuck)?
         ));
+    } else if length > MAX_CASCADE && stays_linked(connection, tables, sources, group)? {
+        problems.push(format!(
+            "rows of {} reference each other in a chain of {length} rows, and by ON DELETE CASCADE columns that an import can't clear; D1 deletes no chain of more than {MAX_CASCADE}, so a later import might not be able to remove them",
+            named(group.iter().map(|table| &tables[*table].name))
+        ));
     }
     connection.execute_batch("DROP TABLE work.edge; DROP TABLE work.waiting;")?;
     Ok(Step::Placed {
         first,
         last: wave.1,
     })
+}
+
+/// Whether the tables of a group cascade in a loop even once the import has cut
+/// what it can, as `drop_tables` in `import.rs` does: a column set to NULL, or,
+/// where a row may be its own parent, to the row's own key.
+fn stays_linked(
+    connection: &Connection,
+    tables: &[Table],
+    sources: &[Source],
+    group: &[usize],
+) -> rusqlite::Result<bool> {
+    // A change of a column that is referenced itself would cascade too.
+    let is_key = |table: usize, column: &str| {
+        let mut keys = sources.iter().flat_map(|source| &source.foreign_keys);
+        keys.any(|key| {
+            let mut columns = key.columns.iter();
+            key.parent == table && columns.any(|(_, to)| to.eq_ignore_ascii_case(column))
+        })
+    };
+    // Rows that take their own key one by one may clash in a unique index.
+    let mut clears = connection.prepare(
+        "SELECT 1 FROM pragma_table_info(?1, 'main') AS c
+         WHERE c.name = ?2 COLLATE NOCASE AND NOT c.pk AND (NOT c.\"notnull\" OR ?3 AND NOT EXISTS (
+             SELECT 1 FROM pragma_index_list(?1, 'main') AS l, pragma_index_info(l.name, 'main') AS i
+             WHERE l.\"unique\" AND i.name = c.name))",
+    )?;
+    let mut links = Vec::new();
+    for &child in group {
+        for key in &sources[child].foreign_keys {
+            if !key.cascades || !group.contains(&key.parent) {
+                continue;
+            }
+            let own = key.parent == child && key.columns.len() == 1;
+            let mut cut = false;
+            for (from, _) in &key.columns {
+                let name = &tables[child].name;
+                cut |= !is_key(child, from) && clears.exists(params![name, from, own])?;
+            }
+            if !cut {
+                links.push((child, key.parent));
+            }
+        }
+    }
+    // What is left once no link leads to a table without one is a loop.
+    loop {
+        let children: HashSet<_> = links.iter().map(|(child, _)| *child).collect();
+        let before = links.len();
+        links.retain(|(_, parent)| children.contains(parent));
+        if links.len() == before {
+            return Ok(before > 0);
+        }
+    }
+}
+
+fn named<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
+    let names: BTreeSet<_> = names.into_iter().collect();
+    let names: Vec<_> = names.into_iter().map(|name| format!("{name:?}")).collect();
+    let s = if names.len() == 1 { "" } else { "s" };
+    format!("table{s} {}", names.join(" and "))
 }
 
 /// Names the tables of a loop of rows, found from one that could not be
@@ -212,14 +281,5 @@ fn loop_tables(
         row = parent.query_row(params![row.0, row.1], |row| Ok((row.get(0)?, row.get(1)?)))?;
     }
     let start = (path.iter().position(|met| *met == row)).unwrap_or_default();
-    let names: BTreeSet<_> = path[start..]
-        .iter()
-        .map(|row| &tables[row.0].name)
-        .collect();
-    let names: Vec<_> = names.into_iter().map(|name| format!("{name:?}")).collect();
-    Ok(format!(
-        "table{} {}",
-        if names.len() == 1 { "" } else { "s" },
-        names.join(" and ")
-    ))
+    Ok(named(path[start..].iter().map(|row| &tables[row.0].name)))
 }

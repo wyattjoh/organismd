@@ -27,6 +27,8 @@ pub(super) struct ForeignKey {
     pub(super) parent: usize,
     /// The child's column and the parent's.
     pub(super) columns: Vec<(String, String)>,
+    /// Whether a row goes with its parent.
+    pub(super) cascades: bool,
     /// Whether a CREATE INDEX makes the parent's columns unique. A constraint
     /// may do so too, or seem to and compare by another collation.
     has_index: bool,
@@ -159,13 +161,19 @@ fn foreign_keys(
     skips: &impl Fn(&str) -> bool,
     problems: &mut Vec<String>,
 ) -> anyhow::Result<Vec<ForeignKey>> {
-    let found: Vec<(i64, String, String, Option<String>)> = connection
+    let found: Vec<(i64, String, String, Option<String>, bool)> = connection
         .prepare(
-            "SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1, 'main')
-             ORDER BY id, seq",
+            "SELECT id, \"table\", \"from\", \"to\", on_delete = 'CASCADE'
+             FROM pragma_foreign_key_list(?1, 'main') ORDER BY id, seq",
         )?
         .query_map(params![table.name], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut keys = Vec::new();
@@ -205,6 +213,7 @@ fn foreign_keys(
         };
         keys.push(ForeignKey {
             parent: position,
+            cascades: columns[0].4,
             has_index: has_unique_index(connection, parent, &lowercase(&to))?,
             columns: columns
                 .iter()

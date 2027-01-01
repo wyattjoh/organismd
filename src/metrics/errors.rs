@@ -82,6 +82,15 @@ pub fn is_unprintable(c: char) -> bool {
             | '\u{fff9}'..='\u{fffb}')
 }
 
+/// `message` with what a terminal would act on escaped.
+pub fn printable(message: &str) -> String {
+    let escape = |c: char| match is_unprintable(c) {
+        true => c.escape_default().to_string(),
+        false => c.to_string(),
+    };
+    message.chars().map(escape).collect()
+}
+
 /// The character that ends a quotation `open` begins.
 fn closing(open: char) -> Option<char> {
     Some(match open {

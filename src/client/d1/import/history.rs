@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use anyhow::Context;
 
 use super::super::dump::{Dump, Param, Statement, quote};
-use super::{MIGRATED, sql, text};
+use super::{MIGRATED, SCHEMA_CHANGED, fail_if, schema, sql, text};
 use crate::artifact::d1::{create_table, recorded_name};
 
 const ALCHEMY_TABLE: &str = "__alchemy_migrations";
@@ -78,15 +78,20 @@ pub(super) fn recorded(dump: &Dump, tracking_table: &str) -> anyhow::Result<Reco
     Ok(recorded)
 }
 
-/// The App's migration history, as it was when the import began.
+/// The App's migration history and its database's schema, as they were when the
+/// import began.
 pub(super) struct Tracking {
     pub table: String,
     /// What [`list`] answered, or nothing if there is no such table.
     listed: Option<Param>,
     pub names: Vec<String>,
-    /// The tables that Workers declare and the database doesn't have. A deploy
-    /// makes the one whose Worker carries migrations.
-    missing: Vec<String>,
+    /// Every table that Workers declare, this one among them. Unless it is
+    /// [`Tracking::unclear`], the database has no other.
+    pub declared: Vec<String>,
+    /// Why it isn't known which of them is the App's, if so.
+    pub unclear: Option<String>,
+    /// What [`schema`] answered. A deploy that makes a table changes it.
+    schema: Param,
 }
 
 /// Lists a tracking table's names as one JSON array.
@@ -107,40 +112,53 @@ pub(super) fn existing(tables: &[String]) -> String {
 }
 
 impl Tracking {
-    pub fn missing(table: String) -> Self {
+    pub fn new(table: String, declared: &[String], schema: String) -> Self {
         Self {
-            missing: vec![table.clone()],
             table,
             listed: None,
             names: Vec::new(),
+            declared: declared.to_vec(),
+            unclear: None,
+            schema: Param::Text(schema),
         }
     }
 
-    pub fn listed(table: String, listed: String, missing: Vec<String>) -> serde_json::Result<Self> {
+    /// Gives up on telling the App's history, for this reason.
+    pub fn unclear(self, why: String) -> Self {
+        Self {
+            unclear: Some(why),
+            ..self
+        }
+    }
+
+    pub fn listed(self, listed: String) -> serde_json::Result<Self> {
         let names: Vec<Option<String>> = serde_json::from_str(&listed)?;
         Ok(Self {
-            table,
             listed: Some(Param::Text(listed)),
             names: names.into_iter().flatten().collect(),
-            missing,
+            ..self
         })
     }
 
     /// The tables that Workers declare beside the App's own.
     pub fn elsewhere(&self) -> impl Iterator<Item = &String> {
         let own = |name: &&String| name.eq_ignore_ascii_case(&self.table);
-        self.missing.iter().filter(move |name| !own(name))
+        self.declared.iter().filter(move |name| !own(name))
     }
 
-    /// Fail their whole transaction if the history has changed.
+    /// Fail their whole transaction if the history or the schema has changed.
     pub fn unchanged(&self) -> Vec<Statement<'_>> {
-        let fail = format!("SELECT json_extract('{{}}', {}) WHERE", text(MIGRATED));
-        let listed = self.listed.iter().map(|listed| Statement {
-            sql: format!("{fail} ({}) IS NOT ?", list(&self.table)),
-            params: vec![listed],
+        let listed = (self.listed.iter()).map(|listed| {
+            fail_if(
+                MIGRATED,
+                format!("({}) IS NOT ?", list(&self.table)),
+                [listed],
+            )
         });
-        let made = sql(format!("{fail} EXISTS ({})", existing(&self.missing)));
-        listed.chain([made]).collect()
+        let schema = format!("({}) IS NOT ?", schema());
+        listed
+            .chain([fail_if(SCHEMA_CHANGED, schema, [&self.schema])])
+            .collect()
     }
 
     /// Makes the table hold the names of this JSON array, and no others.

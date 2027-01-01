@@ -4,7 +4,8 @@
 mod harness;
 
 use std::fmt::Write as _;
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::TcpListener;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::LazyLock;
@@ -30,7 +31,7 @@ const ALL: &[&str] = &[
 ];
 
 /// How many tests are here, each with one daemon at a time.
-const TESTS: u16 = 20;
+const TESTS: u16 = 27;
 
 /// Serves the TCP API too, and gives each test a Port block of its own, so that
 /// none takes the ports that another's App needs to Roll.
@@ -1097,6 +1098,383 @@ fn a_second_import_takes_over_and_the_first_fails() {
     assert_eq!(read(&daemon, "db", TEMPORARY), json!([]));
 }
 
+/// What becomes of a request that [`import_past`] sees.
+enum Then {
+    /// organismd answers it.
+    Pass,
+    /// organismd answers it, but the answer is lost.
+    LoseAnswer,
+    /// organismd never hears of it.
+    LoseRequest,
+    /// organismd answers it, but the import hears that D1 failed.
+    SayFailed,
+}
+
+/// What the claim, the first batch of rows and the swap hold.
+const CLAIM: &str = "CREATE TABLE _organism_import (";
+const ROWS: &str = "INSERT INTO \\\"_organism_import_";
+const SWAP: &str = "RENAME TO";
+
+/// Runs an import over the TCP API, and asks `decide` about each request's body.
+fn import_past(
+    daemon: &Daemon,
+    dump: &str,
+    flags: &[&str],
+    mut decide: impl FnMut(&str) -> Then,
+) -> (Option<i32>, String) {
+    let files = TempDir::new().unwrap();
+    let path = files.path().join("dump.sql");
+    std::fs::write(&path, dump).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_organismctl"))
+        .args(["d1", "shop", "import", "db"])
+        .arg(&path)
+        .args(flags)
+        .env("TMPDIR", files.path())
+        .env("ORGANISM_URL", url)
+        .env("ORGANISM_API_TOKEN", TOKEN)
+        .env_remove("ORGANISM_SOCKET")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run organismctl");
+    while child.try_wait().unwrap().is_none() {
+        let Ok((stream, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        stream.set_nonblocking(false).unwrap();
+        let mut stream = BufReader::new(stream);
+        let (mut head, mut length) = (String::new(), 0);
+        while stream.read_line(&mut head).unwrap() > 2 {
+            let line = head.lines().last().unwrap().to_ascii_lowercase();
+            if let Some(value) = line.strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).unwrap();
+        let body = String::from_utf8(body).unwrap();
+        let then = decide(&body);
+        if matches!(then, Then::LoseRequest) {
+            continue;
+        }
+        let mut words = head.split(' ');
+        let (method, path) = (words.next().unwrap(), words.next().unwrap());
+        let (mut status, mut answer) =
+            daemon.remote_request(method, path, Some(TOKEN), serde_json::from_str(&body).ok());
+        match then {
+            Then::LoseAnswer => continue,
+            Then::SayFailed => {
+                assert_eq!(status, 200, "{answer}");
+                status = 400;
+                let error = "D1 database \"db\": internal error; reference = abc";
+                answer = json!({ "error": error });
+            }
+            _ => {}
+        }
+        let answer = answer.to_string();
+        write!(
+            stream.get_mut(),
+            "HTTP/1.1 {status} Answer\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+            answer.len()
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    (output.status.code(), format!("{stdout}{}", stderr(&output)))
+}
+
+/// A daemon whose App has an empty database without migrations.
+fn empty(harness: &Harness, bucket: &TestBucket) -> Daemon {
+    let daemon = harness.daemon_with(bucket, config());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", sql_worker(&["db"], ""));
+    daemon
+}
+
+/// A dump of one table with these ids.
+fn users(ids: &str) -> String {
+    format!("CREATE TABLE users (id INTEGER PRIMARY KEY); INSERT INTO users VALUES {ids};")
+}
+
+const AGAIN: &str = "changed since the import began, run it again";
+
+#[test]
+fn a_deploy_that_moves_the_history_while_rows_load_is_not_undone() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", with_files(sql_worker(&["db"], ""), &FILES[..1]));
+
+    let dump = wrangler("d1_migrations", &[FILES[0].0]) + &users("(1)");
+    let (code, printed) = import_past(&daemon, &dump, &[], |body| {
+        if body.contains(SWAP) {
+            let alter = ("0002_email.sql", "ALTER TABLE users ADD COLUMN email TEXT;");
+            let mut worker = with_files(sql_worker(&["db"], ""), &[alter]);
+            worker["config"]["d1_databases"][0]["migrations_table"] = "moved".into();
+            daemon.commit_artifact("shop", worker);
+        }
+        Then::Pass
+    });
+    assert_eq!(code, Some(1), "{printed}");
+    for part in [AGAIN, "left the live data unchanged"] {
+        assert!(printed.contains(part), "{part}: {printed}");
+    }
+    assert_eq!(names(&daemon, "db", "moved"), ["0002_email.sql"]);
+    assert_eq!(
+        read(&daemon, "db", "SELECT id, email FROM users"),
+        json!([])
+    );
+    assert_eq!(read(&daemon, "db", TEMPORARY), json!([]));
+}
+
+#[test]
+fn what_changes_before_an_import_writes_is_not_replaced_unseen() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = empty(&harness, &bucket);
+    let ids = "SELECT id FROM users";
+    // Another import ends after this one has read the database.
+    let overtaken = |flags: &[&str]| {
+        let mut other = Some(users("(2)"));
+        import_past(&daemon, &users("(1)"), flags, |body| {
+            if let Some(other) = other.take_if(|_| body.contains(CLAIM)) {
+                imported(&daemon, false, "db", &other, flags);
+            }
+            Then::Pass
+        })
+    };
+
+    // First it makes the table, and then it only fills it.
+    for _ in 0..2 {
+        let (code, printed) = overtaken(&[]);
+        assert_eq!(code, Some(1), "{printed}");
+        for part in [AGAIN, "left the live data unchanged"] {
+            assert!(printed.contains(part), "{part}: {printed}");
+        }
+        assert_eq!(read(&daemon, "db", ids), json!([[2]]));
+        read(&daemon, "db", "DELETE FROM users");
+    }
+    let (code, printed) = overtaken(&["--replace"]);
+    assert_eq!(code, Some(0), "{printed}");
+    assert_eq!(read(&daemon, "db", ids), json!([[1]]));
+
+    // Another import begins then, whose tables the claim doesn't know.
+    let staged = "CREATE TABLE _organism_import_9_0 (id)";
+    let (code, printed) = import_past(&daemon, &users("(3)"), &["--replace"], |body| {
+        if body.contains(CLAIM) {
+            read(&daemon, "db", staged);
+        }
+        Then::Pass
+    });
+    assert_eq!(code, Some(1), "{printed}");
+    assert!(printed.contains(AGAIN), "{printed}");
+    assert_eq!(read(&daemon, "db", ids), json!([[1]]));
+    imported(&daemon, false, "db", &users("(3)"), &["--replace"]);
+    assert_eq!(read(&daemon, "db", TEMPORARY), json!([]));
+}
+
+#[test]
+fn an_import_is_reported_only_if_its_own_data_is_there() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", sql_worker(&["db"], MIGRATION));
+    let unclear = "not clear whether the import took effect";
+
+    let (code, printed) = import_past(&daemon, EXPORT, &[], |body| match body.contains(SWAP) {
+        true => Then::LoseAnswer,
+        false => Then::Pass,
+    });
+    assert_eq!(code, Some(0), "{printed}");
+    assert!(printed.contains("imported 7 rows"), "{printed}");
+
+    // The swap never arrives, and another import runs before this one asks.
+    let flags = &["--replace", "--drop-missing", "--assume-migrated"];
+    let lost = |during: &dyn Fn()| {
+        import_past(&daemon, &users("(1)"), flags, |body| {
+            match body.contains(SWAP) {
+                true => {
+                    during();
+                    Then::LoseRequest
+                }
+                false => Then::Pass,
+            }
+        })
+    };
+    let before = state(&daemon, "db");
+    let (code, printed) = lost(&|| {
+        let failing = format!("{}{COMPOUND}", users("(2)"));
+        let output = import(&daemon, false, "db", &failing, flags);
+        let error = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        assert!(error.contains("left the live data unchanged"), "{error}");
+        assert!(error.contains("\"_organism_import\""), "{error}");
+    });
+    assert_eq!(code, Some(1), "{printed}");
+    assert!(printed.contains(unclear), "{printed}");
+    assert!(!printed.contains("imported 1 rows"), "{printed}");
+    assert_eq!(
+        read(&daemon, "db", TEMPORARY),
+        json!([["_organism_import"]])
+    );
+    read(&daemon, "db", "DROP TABLE _organism_import");
+    assert_eq!(state(&daemon, "db"), before);
+
+    for other in [users("(2), (3)"), DATA.to_owned()] {
+        let (code, printed) = lost(&|| {
+            imported(&daemon, false, "db", &other, flags);
+        });
+        assert_eq!(code, Some(1), "{printed}");
+        assert!(printed.contains(unclear), "{printed}");
+        assert!(!printed.contains("imported 1 rows"), "{printed}");
+    }
+
+    // The next import clears what the one before had to leave.
+    read(&daemon, "db", "CREATE TABLE _organism_import (run TEXT)");
+    let failing = format!("{}{COMPOUND}", users("(2)"));
+    refused_with(&daemon, "db", &failing, flags);
+    assert_eq!(
+        read(&daemon, "db", TEMPORARY),
+        json!([["_organism_import"]])
+    );
+    imported(&daemon, false, "db", &users("(4)"), flags);
+    assert_eq!(read(&daemon, "db", TEMPORARY), json!([]));
+    assert_eq!(read(&daemon, "db", "SELECT id FROM users"), json!([[4]]));
+}
+
+#[test]
+fn rows_that_d1_applied_and_then_failed_on_are_not_loaded_twice() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = empty(&harness, &bucket);
+    let dump = "CREATE TABLE log (line TEXT); INSERT INTO log VALUES ('a'), ('b'), ('c');";
+    let mut failed = false;
+    let (code, printed) = import_past(&daemon, dump, &[], |body| {
+        if failed || !body.contains(ROWS) {
+            return Then::Pass;
+        }
+        failed = true;
+        Then::SayFailed
+    });
+    assert_eq!(code, Some(1), "{printed}");
+    for part in ["error: D1 loaded rows that", "left the live data unchanged"] {
+        assert!(printed.contains(part), "{part}: {printed}");
+    }
+    assert_eq!(
+        read(&daemon, "db", "SELECT name FROM sqlite_schema"),
+        json!([])
+    );
+    imported(&daemon, false, "db", dump, &[]);
+}
+
+#[test]
+fn a_deep_tree_is_no_obstacle_to_the_next_import() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = empty(&harness, &bucket);
+    // A root that is its own parent, and a chain longer than D1 deletes.
+    let tree = |table: &str| {
+        format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, up INTEGER NOT NULL REFERENCES {table} ON DELETE CASCADE);
+            INSERT INTO {table} WITH RECURSIVE n(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n WHERE n < 40)
+                SELECT n, max(n - 1, 1) FROM n;"
+        )
+    };
+    imported(&daemon, false, "db", &tree("folders"), &[]);
+    let left = tree("_organism_import_0_0");
+    for sql in left.split_inclusive(';') {
+        read(&daemon, "db", sql.trim());
+    }
+    imported(&daemon, false, "db", &tree("folders"), &["--replace"]);
+    assert_eq!(read(&daemon, "db", TEMPORARY), json!([]));
+    let rows = "SELECT count(*), sum(up = max(id - 1, 1)) FROM folders";
+    assert_eq!(read(&daemon, "db", rows), json!([[40, 40]]));
+
+    // The App may hold what nothing can cut.
+    for sql in [
+        "CREATE TABLE ring (a INTEGER NOT NULL, b INTEGER NOT NULL, up INTEGER NOT NULL, PRIMARY KEY (a, b),
+            FOREIGN KEY (a, up) REFERENCES ring (a, b) ON DELETE CASCADE)",
+        "INSERT INTO ring SELECT 1, id, up FROM folders",
+    ] {
+        read(&daemon, "db", sql);
+    }
+    let flags = ["--replace", "--drop-missing"];
+    let error = refused_with(&daemon, "db", &users("(1)"), &flags);
+    for part in ["ON DELETE CASCADE", "left the live data unchanged"] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert_eq!(read(&daemon, "db", TEMPORARY), json!([]));
+    let rows = "SELECT count(*) FROM ring";
+    assert_eq!(read(&daemon, "db", rows), json!([[40]]));
+}
+
+#[test]
+fn a_check_goes_on_past_what_an_import_can_not() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    let workers = ["first", "shop"].map(|script| {
+        let mut worker = sql_worker(&["db"], "");
+        worker["config"]["d1_databases"][0]["migrations_table"] = format!("{script}_log").into();
+        (script, worker)
+    });
+    commit_workers(&daemon, workers);
+    read(&daemon, "db", "CREATE TABLE users (id)");
+    read(&daemon, "db", "INSERT INTO users VALUES (1)");
+    let dump = wrangler("shop_log", &["0001_users.sql"]) + &users("(1), (2)");
+    let reported = |parts: &[&str]| {
+        let (goes, report) = check(&daemon, "db", &dump, &[]);
+        assert!(!goes, "{report}");
+        for part in [&["\"users\" (1 row)", "--replace"], parts].concat() {
+            assert!(report.contains(part), "{part}: {report}");
+        }
+        assert!(!report.contains("0001_users.sql"), "{report}");
+        // The App's migrations are no data of its, whichever table holds them.
+        assert!(!report.contains("--drop-missing"), "{report}");
+    };
+    reported(&["\"first_log\"", "none of them exist"]);
+    for table in ["first_log", "shop_log"] {
+        read(&daemon, "db", wrangler(table, &[]).trim());
+    }
+    reported(&["\"first_log\"", "several of them exist"]);
+    read(&daemon, "db", "CREATE VIEW json_each AS SELECT 1");
+    reported(&["\"first_log\"", "\"json_each\"", "rename"]);
+}
+
+#[test]
+fn rows_near_the_limit_of_a_request_go_alone() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = empty(&harness, &bucket);
+    // workerd counts such a text twice, and the blob three times.
+    let column = "c".repeat(1000);
+    let dump = format!(
+        "CREATE TABLE texts ({column}); CREATE TABLE blobs (body); CREATE TABLE controls (body);
+        INSERT INTO texts VALUES ('\u{20ac}{}'); INSERT INTO blobs VALUES (X'{}');
+        INSERT INTO controls VALUES ('{}');",
+        "x".repeat(4_194_000),
+        "FF".repeat(8_388_500),
+        // As JSON this takes six times as much.
+        "\u{1}".repeat(8_388_500)
+    );
+    imported(&daemon, false, "db", &dump, &[]);
+    let sizes = format!(
+        "SELECT length({column}), length(b.body), length(c.body) FROM texts, blobs AS b, controls AS c"
+    );
+    assert_eq!(
+        read(&daemon, "db", &sizes),
+        json!([[4_194_001, 8_388_500, 8_388_500]])
+    );
+}
+
 #[test]
 fn a_roll_during_the_load_is_waited_out() {
     let harness = Harness::start();
@@ -1136,12 +1514,11 @@ fn a_deploy_that_migrates_during_an_import_wins() {
             daemon.commit_artifact("shop", worker);
         });
         assert!(!succeeded, "{progress}");
-        for part in [
-            "deploy",
-            "stay",
-            "run the import again",
-            "left the live data unchanged",
-        ] {
+        let why = match shipped {
+            1 => AGAIN,
+            _ => "a deploy has changed the migration history",
+        };
+        for part in [why, "left the live data unchanged"] {
             assert!(progress.contains(part), "{part}: {progress}");
         }
         let now: Vec<_> = FILES[..shipped].iter().map(|file| file.0).collect();
@@ -1171,7 +1548,7 @@ fn a_deploy_that_migrates_under_another_table_during_an_import_wins() {
     let history = wrangler("d1_migrations", &["0001_users.sql"]);
     let (succeeded, progress) = import_around(&daemon, &history, || deploy(&FILES[1..2], &[]));
     assert!(!succeeded, "{progress}");
-    assert!(progress.contains("run the import again"), "{progress}");
+    assert!(progress.contains(AGAIN), "{progress}");
     assert_eq!(names(&daemon, "db", "other_log"), ["0002_posts.sql"]);
     read(&daemon, "db", "SELECT * FROM posts");
 }

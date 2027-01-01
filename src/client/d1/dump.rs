@@ -86,26 +86,20 @@ pub struct Object {
 pub struct Stage<'a> {
     dump: &'a Dump,
     /// One for each of [`Dump::tables`], in that order.
-    pub tables: Vec<StagedTable>,
+    pub tables: Vec<Staged>,
     /// Unique indexes that the temporary tables' foreign keys need before any
     /// row goes in, where the dump makes a parent key unique by CREATE INDEX.
     /// To be dropped once the tables have their own names and indexes.
-    pub key_indexes: Vec<StagedIndex>,
+    pub key_indexes: Vec<Staged>,
     /// What each table's INSERT statements start with.
     inserts: Vec<String>,
 }
 
+/// A temporary table or an index on one.
 #[derive(Debug)]
-pub struct StagedTable {
-    /// The table's temporary name.
+pub struct Staged {
     pub name: String,
-    /// Its CREATE TABLE, whose foreign keys name the other temporary tables.
-    pub sql: String,
-}
-
-#[derive(Debug)]
-pub struct StagedIndex {
-    pub name: String,
+    /// What creates it. A table's foreign keys name the other temporary tables.
     pub sql: String,
 }
 
@@ -248,6 +242,11 @@ impl Dump {
         &self.indexes
     }
 
+    /// What a query answers with one text, of the dump as it was loaded.
+    pub fn text(&self, sql: &str) -> anyhow::Result<String> {
+        Ok(self.connection.query_row(sql, (), |row| row.get(0))?)
+    }
+
     /// Calls `each` with every row of a table, generated columns included.
     pub fn read(
         &self,
@@ -306,7 +305,7 @@ impl Dump {
                 |row| row.get(0),
             )?;
             long.extend(too_long(&sql, "table", &table.name));
-            tables.push(StagedTable {
+            tables.push(Staged {
                 name: name.clone(),
                 sql,
             });
@@ -323,7 +322,7 @@ impl Dump {
                 quoted_list(columns)
             );
             model.execute_batch(&sql)?;
-            key_indexes.push(StagedIndex { name, sql });
+            key_indexes.push(Staged { name, sql });
         }
         // Fails for a foreign key whose parent columns are not unique.
         model
@@ -510,16 +509,16 @@ fn execute_each(connection: &Connection, sql: &CStr) -> Result<(), (usize, Strin
     Ok(())
 }
 
-/// A table or a view named like one of SQLite's table-valued pragmas would
-/// answer in its place, so this goes before any query that uses one.
+/// Finds the tables and views that would answer in place of what SQLite itself
+/// does under their names, which an import asks. Any of them keeps it from a
+/// database, so a dump must not bring one.
+pub const SHADOWS: &str = "SELECT name FROM sqlite_schema WHERE type IN ('table', 'view')
+     AND (lower(substr(name, 1, 7)) = 'pragma_' OR lower(name) = 'json_each')";
+
+/// This goes before any query that uses a table-valued pragma.
 fn check_names(connection: &Connection) -> anyhow::Result<()> {
     let found: Option<String> = connection
-        .query_row(
-            "SELECT name FROM main.sqlite_schema
-             WHERE type IN ('table', 'view') AND lower(substr(name, 1, 7)) = 'pragma_'",
-            (),
-            |row| row.get(0),
-        )
+        .query_row(SHADOWS, (), |row| row.get(0))
         .optional()?;
     match found {
         Some(name) => bail!(
