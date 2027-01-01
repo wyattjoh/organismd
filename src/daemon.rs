@@ -272,6 +272,9 @@ async fn serve(
         SandboxMode::Landlock => Some(Sandbox::new(settings)?),
         SandboxMode::None => None,
     };
+    if let Some(tailscaled) = &tailscaled {
+        tailscaled.keep_copies(tailscale::Copies::new(bucket.clone(), sealer.clone()));
+    }
     let supervisor = Arc::new(
         Supervisor::new(
             storage,

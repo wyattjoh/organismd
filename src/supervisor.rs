@@ -50,8 +50,8 @@ use crate::sandbox::{BaseRuleset, Sandbox, SandboxView};
 use crate::secrets::{self, Sealer};
 use crate::state::Authority;
 use crate::tailscale::{
-    AppMachine, AppService, MachineTarget, MachineView, ServedService, ServiceExposure, Tailscaled,
-    machine_state_dir,
+    AppMachine, AppService, Copies, MachineTarget, MachineView, ServedService, ServiceExposure,
+    Tailscaled, machine_state_dir,
 };
 use crate::workerd::cgroup::CgroupStats;
 use backoff::Backoff;
@@ -1406,11 +1406,14 @@ impl Supervisor {
                 if let Some(tailscale) = &self.tailscale {
                     let left = tailscale.remove_machine(name, &machine.name, tombstone.created);
                     lease::guard(self.registry.fence(), left).await?;
-                } else if machine_state_dir(&dir).exists() {
+                } else if machine_state_dir(&dir).exists()
+                    || Copies::exists(&self.bucket, name, tombstone.created).await?
+                {
                     anyhow::bail!(
-                        "App {name}'s machine {} can't be logged out of the tailnet without the config's tailscale section; restore it, or remove the machine from the tailnet and then {}",
+                        "App {name}'s machine {} can't be logged out of the tailnet without the config's tailscale section; restore it, or remove the machine from the tailnet and then {} and the bucket's {}",
                         machine.name,
-                        machine_state_dir(&dir).display()
+                        machine_state_dir(&dir).display(),
+                        Copies::key(name, tombstone.created)
                     );
                 }
                 // What held the machine's state is empty now.

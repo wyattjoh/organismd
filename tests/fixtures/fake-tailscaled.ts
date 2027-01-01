@@ -4,7 +4,7 @@
 // `--version` prints FAKE_TAILSCALED_VERSION. Otherwise it serves on
 // `--socket`, persists its node in `--statedir`, and appends every spawn and
 // LocalAPI call as one JSON line to FAKE_TAILSCALED_LOG. A node without
-// state is NeedsLogin until `start` gives it a `tskey-auth-` key and
+// state, or whose device the tailnet dropped, is NeedsLogin until `start` gives it a `tskey-auth-` key and
 // `login-interactive` logs in with it, as the real daemon does; a raw
 // `tskey-client-` secret is refused the way the real daemon refuses it.
 // The serve config (guarded by its `Etag`) and the advertised services
@@ -58,8 +58,8 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
-  rmSync,
   rmdirSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { connect, createServer, type Socket } from "node:net";
@@ -115,7 +115,7 @@ const flag = (name: string): string => {
 };
 
 const socket = flag("socket");
-const stateFile = join(flag("statedir"), "fake-node.json");
+const stateFile = join(flag("statedir"), "tailscaled.state");
 const logFile = process.env.FAKE_TAILSCALED_LOG ?? "";
 
 const log = (event: Record<string, unknown>): void => {
@@ -196,9 +196,53 @@ const register = (hostname: string, id: string): string => {
   return name;
 };
 
-let node: Node | undefined = existsSync(stateFile)
-  ? (JSON.parse(readFileSync(stateFile, "utf8")) as Node)
-  : undefined;
+/**
+ * What `tailscaled.state` holds, decoded: a login's prefs with its key in
+ * `Config`, and its serve config apart, each under the login's id.
+ */
+const stored: Record<string, string> = existsSync(stateFile)
+  ? Object.fromEntries(
+      Object.entries(JSON.parse(readFileSync(stateFile, "utf8")) as Record<string, string>).map(
+        ([key, value]) => [key, Buffer.from(value, "base64").toString()],
+      ),
+    )
+  : {};
+const profile = stored["_current-profile"] ?? "profile-fake";
+const prefs = JSON.parse(stored[profile] ?? "{}") as {
+  Config?: { PrivateNodeKey: string; Node: Node };
+  ShieldsUp?: boolean;
+};
+let node: Node | undefined = prefs.Config?.Node;
+// The tailnet has dropped its device, so its key is good for nothing.
+if (node !== undefined && !Object.values(devices()).includes(node.id)) {
+  node = undefined;
+}
+/**
+ * Writes the state file whole, as the real one does.
+ */
+const saveState = (): void => {
+  const state: Record<string, string> =
+    node === undefined
+      ? { "_machinekey": "privkey:fake-machine", "_profiles": "{}" }
+      : {
+          "_machinekey": "privkey:fake-machine",
+          "_current-profile": profile,
+          "_profiles": JSON.stringify({ [profile]: { Name: node.name } }),
+          [profile]: JSON.stringify({
+            Config: { PrivateNodeKey: `privkey:${node.id}`, Node: node },
+            Hostname: node.hostname,
+            AdvertiseTags: node.tags,
+            ShieldsUp: serving.shieldsUp ?? false,
+          }),
+          [`_serve/${profile}`]: JSON.stringify(serving.config),
+        };
+  const encoded = Object.entries(state).map(([key, value]) => [
+    key,
+    Buffer.from(value).toString("base64"),
+  ]);
+  writeFileSync(`${stateFile}.next`, JSON.stringify(Object.fromEntries(encoded)), { mode: 0o600 });
+  renameSync(`${stateFile}.next`, stateFile);
+};
 /**
  * Whether this process dropped its key from memory, as the real one does
  * when a logout fails: it can log out again only once it restarts.
@@ -253,8 +297,18 @@ const nodePorts = (): Ports =>
 const servingFile = join(flag("statedir"), "fake-serving.json");
 let serving: Serving = existsSync(servingFile)
   ? (JSON.parse(readFileSync(servingFile, "utf8")) as Serving)
-  : { config: {}, advertise: [] };
-const saveServing = (): void => writeFileSync(servingFile, JSON.stringify(serving));
+  : {
+      config: JSON.parse(stored[`_serve/${profile}`] ?? "{}") as Record<string, unknown>,
+      shieldsUp: prefs.ShieldsUp ?? false,
+      advertise: [],
+    };
+const saveServing = (): void => {
+  writeFileSync(servingFile, JSON.stringify(serving));
+  saveState();
+};
+if (!existsSync(stateFile)) {
+  writeFileSync(stateFile, "{}", { mode: 0o600 });
+}
 
 const policyFile = join(flag("statedir"), "fake-policy.json");
 let approved: string[] = [];
@@ -380,7 +434,7 @@ Bun.serve({
       if (node !== undefined) {
         node.stopped = false;
         node.loggedOut ||= tags !== [...node.tags].sort().join();
-        writeFileSync(stateFile, JSON.stringify(node));
+        saveState();
       }
       pending = {
         authKey,
@@ -398,7 +452,7 @@ Bun.serve({
         const finish = (): void => {
           node = joined;
           keyDropped = false;
-          writeFileSync(stateFile, JSON.stringify(node));
+          saveState();
         };
         if (existsSync(loginDelayFile)) {
           setTimeout(finish, Number(readFileSync(loginDelayFile, "utf8")));
@@ -420,7 +474,7 @@ Bun.serve({
       if (existsSync(join(flag("statedir"), "fake-logout-outage"))) {
         keyDropped = true;
         node.loggedOut = true;
-        writeFileSync(stateFile, JSON.stringify(node));
+        saveState();
         return new Response("fake logout outage", { status: 500 });
       }
       const delay = join(flag("statedir"), "fake-logout-delay-ms");
@@ -432,7 +486,6 @@ Bun.serve({
         changeDevices(({ [name]: _, ...rest }) => rest);
       }
       node = undefined;
-      rmSync(stateFile, { force: true });
       // Its serve config and prefs go with its profile.
       serving = { config: {}, advertise: [] };
       saveServing();

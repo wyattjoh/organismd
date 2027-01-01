@@ -220,6 +220,21 @@ struct Machine {
     tags: Vec<String>,
     restarts: u32,
     error: Option<String>,
+    #[serde(default)]
+    copy: Option<String>,
+    #[serde(default)]
+    copy_error: Option<String>,
+}
+
+impl Machine {
+    /// Whether there is a sealed copy of its identity.
+    fn copy_state(&self) -> &str {
+        match self.copy.as_deref() {
+            Some("unavailable") => "no copy",
+            Some(copy) => copy,
+            None => "-",
+        }
+    }
 }
 
 /// Where an App's Tailscale Service stands.
@@ -581,21 +596,29 @@ fn machines(apps: &[App]) -> String {
     if machines.is_empty() {
         return String::new();
     }
-    let mut rows = vec![["APP", "MACHINE", "STATE", "TAGS", "RESTARTS"].map(String::from)];
+    let mut rows = vec![["APP", "MACHINE", "STATE", "TAGS", "COPY", "RESTARTS"].map(String::from)];
     for (app, machine) in &machines {
         rows.push([
             app.name.clone(),
             machine.name.clone(),
             machine.state.clone(),
             machine.tags.join(","),
+            machine.copy_state().to_string(),
             machine.restarts.to_string(),
         ]);
     }
     let errors: String = (machines.iter())
-        .filter_map(|(app, machine)| {
-            let error = machine.error.as_ref()?;
-            Some(format!("{}: machine {}: {error}\n", app.name, machine.name))
+        .flat_map(|(app, machine)| {
+            let line = |what: &str, error: &String| {
+                format!("{}: machine {}: {what}{error}\n", app.name, machine.name)
+            };
+            let copy_error = machine.copy_error.as_ref();
+            [
+                machine.error.as_ref().map(|error| line("", error)),
+                copy_error.map(|error| line("no sealed copy: ", error)),
+            ]
         })
+        .flatten()
         .collect();
     format!("{}{errors}", table(&rows))
 }

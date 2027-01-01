@@ -3866,6 +3866,8 @@ fn a_new_app_joins_as_its_own_machine_which_serves_its_primary_worker() {
             "tags": ["tag:organism-app"],
             "pid": events[0]["pid"],
             "restarts": 0,
+            "copy": "unavailable",
+            "copyError": null,
             "error": null,
         })
     );
@@ -4163,7 +4165,7 @@ fn an_apps_tags_change_on_the_machine_it_has() {
     assert_eq!((logins().len(), logouts()), (2, 1));
     assert_eq!(fake.devices(), ["organism-test", "site"]);
 
-    // Nor after a restart, until it can.
+    // So it does after a restart, until it can.
     daemon.stop();
     let daemon = harness.daemon_with(&bucket, config());
     running(&daemon, None);
@@ -4328,6 +4330,649 @@ fn kill_past_lease(daemon: &mut Daemon, fake: &FakeTailscaled) {
         }
     }
     thread::sleep(LEASE_TTL + Duration::from_secs(2));
+}
+
+fn secrets_identity() -> String {
+    use age::secrecy::ExposeSecret as _;
+    let identity = age::x25519::Identity::generate().to_string();
+    identity.expose_secret().to_string()
+}
+
+/// `config` with the secrets identity that App machines' copies are sealed
+/// with.
+fn copied(mut config: DaemonConfig, identity: &str) -> DaemonConfig {
+    config.secrets_identity = Some(identity.to_string());
+    config
+}
+
+/// The one object that holds the sealed copy of App `app`'s machine.
+fn copy_key(bucket: &TestBucket, app: &str) -> Option<String> {
+    let mut keys = bucket.keys(&format!("_organism/machines/{app}"));
+    assert!(keys.len() < 2, "{keys:?}");
+    keys.pop()
+}
+
+/// Waits until App `app`'s machine serves and has a sealed copy, which it
+/// returns.
+fn wait_copy(daemon: &Daemon, bucket: &TestBucket, app: &str) -> Vec<u8> {
+    wait_machine(daemon, app, "serving");
+    wait_until("the machine's sealed copy", RESTART_TIMEOUT, || {
+        (machine_view(daemon, app)["copy"] == "stored").then_some(())
+    });
+    bucket.get_bytes(&copy_key(bucket, app).unwrap()).unwrap()
+}
+
+/// What `tailscaled.state` of App `app`'s machine holds, decoded.
+fn machine_state(data: &Path, app: &str) -> BTreeMap<String, String> {
+    use base64::Engine as _;
+    let path = machine_data(data, app).join("tailscale/tailscaled.state");
+    let state: BTreeMap<String, String> =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let decoded = |value: &String| {
+        let decoded = base64::engine::general_purpose::STANDARD.decode(value);
+        String::from_utf8(decoded.unwrap()).unwrap()
+    };
+    (state.iter())
+        .map(|(key, value)| (key.clone(), decoded(value)))
+        .collect()
+}
+
+/// The node key in that state.
+fn node_key(data: &Path, app: &str) -> String {
+    let state = machine_state(data, app);
+    let prefs: Value = serde_json::from_str(&state[&state["_current-profile"]]).unwrap();
+    let key = prefs["Config"]["PrivateNodeKey"].as_str().unwrap();
+    key.to_string()
+}
+
+#[test]
+fn a_machine_keeps_its_identity_on_another_host() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let identity = secrets_identity();
+    let config = |data: &TempDir| {
+        let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        copied(config, &identity)
+    };
+    let mut daemon = harness.daemon_with(&bucket, config(&data));
+    running(&daemon, None);
+    serve_shop(&daemon);
+    let sealed = wait_copy(&daemon, &bucket, "shop");
+    assert!(sealed.starts_with(b"age-encryption.org/v1"));
+    let key = node_key(data.path(), "shop");
+    let (_, status) = daemon.request("GET", "/status", None);
+    assert_eq!(status["apps"][0]["machine"]["copy"], "stored");
+    let shown = daemon.organismctl(&["app", "show", "shop"]).stdout;
+    let shown = String::from_utf8_lossy(&shown).into_owned();
+    assert!(shown.contains("MACHINE COPY"), "{shown}");
+    let spawn = &machine_events_named(&fake, data.path(), "shop", "spawn")[0];
+    let args = spawn["args"].as_array().unwrap();
+    assert!(args.contains(&json!("--encrypt-state=false")), "{args:?}");
+
+    // While this one holds the Bucket lease no other restores it.
+    let other = TempDir::new().unwrap();
+    let refusal = harness.daemon_refusal(&bucket, config(&other));
+    let refusal = String::from_utf8_lossy(&refusal.stderr).into_owned();
+    assert!(refusal.contains("leased by another"), "{refusal}");
+    assert!(!machine_data(other.path(), "shop").exists());
+    daemon.stop();
+
+    // Another host has the bucket and the secrets identity, and nothing else.
+    let daemon = harness.daemon_with(&bucket, config(&other));
+    wait_machine(&daemon, "shop", "serving");
+    assert_eq!(node_key(other.path(), "shop"), key);
+    assert!(logins(&fake, other.path(), "shop").is_empty());
+    let events = machine_events(&fake, other.path(), "shop");
+    // Its shields were up from the start, until every other port was closed.
+    let shields = (events.iter()).find(|event| event["event"] == "shields");
+    let shields = shields.expect("the shields to go down");
+    assert_eq!(
+        (&shields["up"], &shields["closed"]),
+        (&json!(false), &json!(true)),
+        "{events:?}"
+    );
+    let ports = wait_served_ports(other.path(), &["shop"], |_| true);
+    assert_eq!(answer_on(ports["shop"], "other.test").0, 200);
+    assert_eq!(wait_copy(&daemon, &bucket, "shop"), sealed);
+
+    // The key is nowhere in the clear.
+    let secret = key.trim_start_matches("privkey:");
+    for object in bucket.all_keys() {
+        let bytes = bucket.get_bytes(&object).unwrap_or_default();
+        let found = bytes
+            .windows(secret.len())
+            .any(|at| at == secret.as_bytes());
+        assert!(!found, "{object} holds the node key");
+    }
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    for said in [shown, status.to_string(), app.to_string(), daemon.logs()] {
+        assert!(!said.contains(secret), "{said}");
+    }
+}
+
+#[test]
+fn without_a_secrets_identity_a_machine_has_no_copy() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let identity = secrets_identity();
+    let config = |data: &TempDir| {
+        let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        copied(config, &identity)
+    };
+    let bare = || app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let mut daemon = harness.daemon_with(&bucket, bare());
+    running(&daemon, None);
+    let machine = serve_shop(&daemon);
+    assert_eq!(machine["copy"], "unavailable");
+    for args in [vec!["status"], vec!["app", "show", "shop"]] {
+        let printed = daemon.organismctl(&args).stdout;
+        let printed = String::from_utf8_lossy(&printed).into_owned();
+        assert!(printed.contains("no copy"), "{printed}");
+    }
+    assert_eq!(copy_key(&bucket, "shop"), None);
+    daemon.stop();
+
+    // With one, the machine that is there gets its copy.
+    let daemon = harness.daemon_with(&bucket, config(&data));
+    wait_copy(&daemon, &bucket, "shop");
+    assert_eq!(logins(&fake, data.path(), "shop"), ["shop"]);
+}
+
+#[test]
+fn a_copy_that_cannot_be_used_is_an_error_and_no_machine_joins() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let identity = secrets_identity();
+    let config = |data: &TempDir| {
+        let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        copied(config, &identity)
+    };
+    let mut daemon = harness.daemon_with(&bucket, config(&data));
+    running(&daemon, None);
+    serve_shop(&daemon);
+    daemon.create_app("blog");
+    let (status, body) = commit_scripts(&daemon, "blog", &["blog"]);
+    assert_eq!(status, 200, "{body}");
+    let sealed = wait_copy(&daemon, &bucket, "shop");
+    let foreign = wait_copy(&daemon, &bucket, "blog");
+    let key = copy_key(&bucket, "shop").unwrap();
+    daemon.stop();
+
+    let other = TempDir::new().unwrap();
+    let device = fake.device_ids()["shop"].clone();
+    for (copy, why) in [
+        (b"garbage".to_vec(), "age-decrypt"),
+        (foreign, "made for another App"),
+    ] {
+        bucket.put_bytes(&key, &copy);
+        let mut daemon = harness.daemon_with(&bucket, config(&other));
+        wait_machine_error(&daemon, "shop", why);
+        assert!(
+            machine_view(&daemon, "shop")["error"]
+                .to_string()
+                .contains(&key)
+        );
+        wait_machine(&daemon, "blog", "serving");
+        assert_eq!(bucket.get_bytes(&key).unwrap(), copy);
+        daemon.stop();
+    }
+    bucket.put_bytes(&key, &sealed);
+    let mut bare = config(&other);
+    bare.secrets_identity = None;
+    let mut daemon = harness.daemon_with(&bucket, bare);
+    wait_machine_error(&daemon, "shop", "no secrets identity");
+    daemon.stop();
+    assert!(machine_events(&fake, other.path(), "shop").is_empty());
+    assert_eq!(fake.device_ids()["shop"], device);
+    assert!(!fake.device_ids().contains_key("shop-1"));
+
+    // A delete can't log it out either, until the copy reads again.
+    bucket.put_bytes(&key, b"garbage");
+    let daemon = harness.daemon_with(&bucket, config(&other));
+    wait_machine_error(&daemon, "shop", "age-decrypt");
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{body}");
+    wait_cleanup_error(&daemon, "age-decrypt");
+    bucket.put_bytes(&key, &sealed);
+    wait_gone(&daemon, "shop");
+    assert!(!fake.device_ids().contains_key("shop"));
+    assert_eq!(copy_key(&bucket, "shop"), None);
+}
+
+#[test]
+fn a_delete_on_another_host_logs_the_machine_out_by_its_copy() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let identity = secrets_identity();
+    let config = |data: &TempDir| {
+        let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        copied(config, &identity)
+    };
+    let mut daemon = harness.daemon_with(&bucket, config(&data));
+    running(&daemon, None);
+    serve_shop(&daemon);
+    wait_copy(&daemon, &bucket, "shop");
+    let outage = machine_data(data.path(), "shop").join("tailscale/fake-logout-outage");
+    std::fs::write(outage, "").unwrap();
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{body}");
+    wait_cleanup_error(&daemon, "fake logout outage");
+    assert!(copy_key(&bucket, "shop").is_some());
+    daemon.stop();
+
+    let other = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, config(&other));
+    wait_gone(&daemon, "shop");
+    assert_eq!(logins(&fake, other.path(), "shop"), ["-shop"]);
+    assert!(!fake.device_ids().contains_key("shop"));
+    assert_eq!(copy_key(&bucket, "shop"), None);
+    assert!(!machine_data(other.path(), "shop").exists());
+}
+
+#[test]
+fn a_rename_cut_short_ends_as_one_machine_on_another_host() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let identity = secrets_identity();
+    let config = |data: &TempDir| {
+        let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        copied(config, &identity)
+    };
+    let mut daemon = harness.daemon_with(&bucket, config(&data));
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let commit = |daemon: &Daemon, script: &str| {
+        let (status, body) = commit_scripts(daemon, "shop", &[script]);
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    };
+    commit(&daemon, "site");
+    let sealed = wait_copy(&daemon, &bucket, "shop");
+    let key = copy_key(&bucket, "shop").unwrap();
+    let outage = machine_data(data.path(), "shop").join("tailscale/fake-logout-outage");
+    std::fs::write(&outage, "").unwrap();
+    commit(&daemon, "cart");
+    wait_machine_error(&daemon, "shop", "fake logout outage");
+    assert_ne!(bucket.get_bytes(&key).unwrap(), sealed);
+    daemon.stop();
+    assert!(fake.device_ids().contains_key("site"));
+
+    // The copy has the old machine log out on a host without its state too.
+    let other = TempDir::new().unwrap();
+    let mut daemon = harness.daemon_with(&bucket, config(&other));
+    wait_copy(&daemon, &bucket, "shop");
+    assert_eq!(logins(&fake, other.path(), "shop"), ["-site", "cart"]);
+    assert!(!fake.device_ids().contains_key("site"));
+    daemon.stop();
+
+    // The new one has the copy from here on.
+    let third = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, config(&third));
+    assert_eq!(wait_machine(&daemon, "shop", "serving")["name"], "cart");
+    assert!(logins(&fake, third.path(), "shop").is_empty());
+}
+
+#[test]
+fn a_host_the_organism_comes_back_to_takes_the_newer_copy() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let identity = secrets_identity();
+    let config = |data: &TempDir| {
+        let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        copied(config, &identity)
+    };
+    let mut daemon = harness.daemon_with(&bucket, config(&data));
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let commit = |daemon: &Daemon, script: &str| {
+        let (status, body) = commit_scripts(daemon, "shop", &[script]);
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    };
+    commit(&daemon, "site");
+    wait_copy(&daemon, &bucket, "shop");
+    daemon.stop();
+
+    // Another host renames the machine.
+    let other = TempDir::new().unwrap();
+    let mut daemon = harness.daemon_with(&bucket, config(&other));
+    wait_machine(&daemon, "shop", "serving");
+    commit(&daemon, "cart");
+    wait_until("the new name", RESTART_TIMEOUT, || {
+        (machine_view(&daemon, "shop")["name"] == "cart").then_some(())
+    });
+    let sealed = wait_copy(&daemon, &bucket, "shop");
+    daemon.stop();
+
+    // The first one still holds the old machine, which it doesn't bring back.
+    let mut daemon = harness.daemon_with(&bucket, config(&data));
+    assert_eq!(wait_machine(&daemon, "shop", "serving")["name"], "cart");
+    assert_eq!(logins(&fake, data.path(), "shop"), ["site"]);
+    assert_eq!(
+        node_key(data.path(), "shop"),
+        node_key(other.path(), "shop")
+    );
+    assert_eq!(wait_copy(&daemon, &bucket, "shop"), sealed);
+    daemon.stop();
+
+    // Nor does it log out an earlier App's machine in place of this one's.
+    let owner = machine_data(other.path(), "shop").join("tailscale/organismd-app.json");
+    std::fs::write(&owner, json!({ "created": 1, "name": "cart" }).to_string()).unwrap();
+    let outage = machine_data(data.path(), "shop").join("tailscale/fake-logout-outage");
+    std::fs::write(outage, "").unwrap();
+    let mut daemon = harness.daemon_with(&bucket, config(&data));
+    wait_machine(&daemon, "shop", "serving");
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{body}");
+    daemon.stop();
+    let daemon = harness.daemon_with(&bucket, config(&other));
+    daemon.wait_for_log("restoring its machine cart", JOIN_TIMEOUT);
+    wait_gone(&daemon, "shop");
+    assert!(!fake.device_ids().contains_key("cart"));
+}
+
+#[test]
+fn a_late_write_of_a_retired_copy_changes_nothing() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let identity = secrets_identity();
+    let config = |data: &TempDir| {
+        let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        copied(config, &identity)
+    };
+    let proxy = harness.proxy();
+    proxy.hold_first_matching(&format!("PUT /{}/_organism/machines/", bucket.name));
+    let mut config = config(&data);
+    config.endpoint = Some(proxy.endpoint.clone());
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    serve_shop(&daemon);
+    wait_until("the first copy to be under way", RESTART_TIMEOUT, || {
+        proxy.holding().then_some(())
+    });
+    let outage = machine_data(data.path(), "shop").join("tailscale/fake-logout-outage");
+    std::fs::write(&outage, "").unwrap();
+    let (status, body) = commit_scripts(&daemon, "shop", &["cart"]);
+    assert_eq!(status, 200, "{body}");
+    wait_machine_error(&daemon, "shop", "fake logout outage");
+    // Nothing but the late write reaches the copy from here on.
+    let machines = format!("PUT /{}/_organism/machines/", bucket.name);
+    proxy.refuse_matching(Some(&machines));
+    let key = copy_key(&bucket, "shop").unwrap();
+    let held = bucket.get_bytes(&key).unwrap();
+    let answers = proxy.forwarded_answers();
+    proxy.forward_held();
+    wait_until("the late write's answer", RESTART_TIMEOUT, || {
+        (proxy.forwarded_answers() > answers).then_some(())
+    });
+    assert_eq!(bucket.get_bytes(&key).unwrap(), held);
+}
+
+#[test]
+fn a_tag_change_replaces_the_sealed_copy() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let identity = secrets_identity();
+    let config = |data: &TempDir| {
+        let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        copied(config, &identity)
+    };
+    let mut daemon = harness.daemon_with(&bucket, config(&data));
+    running(&daemon, None);
+    serve_shop(&daemon);
+    let sealed = wait_copy(&daemon, &bucket, "shop");
+    let old = node_key(data.path(), "shop");
+
+    // Without a key for the new tags it keeps its device and its copy.
+    api.fail_keys(usize::MAX);
+    let (status, body) = commit_tags(&daemon, "shop", &[("shop", None)], json!(["tag:late"]));
+    assert_eq!(status, 200, "{body}");
+    wait_machine_error(&daemon, "shop", "mint an auth key");
+    assert_eq!(
+        bucket
+            .get_bytes(&copy_key(&bucket, "shop").unwrap())
+            .unwrap(),
+        sealed
+    );
+    assert_eq!(machine_view(&daemon, "shop")["copy"], "stored");
+    assert_eq!(logins(&fake, data.path(), "shop"), ["shop"]);
+
+    api.fail_keys(0);
+    wait_tagged(&daemon, "shop", json!(["tag:late"]));
+    assert_ne!(wait_copy(&daemon, &bucket, "shop"), sealed);
+    let new = node_key(data.path(), "shop");
+    assert_ne!(new, old);
+    assert_eq!(fake.devices(), ["organism-test", "shop"]);
+    daemon.stop();
+
+    let other = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, config(&other));
+    wait_tagged(&daemon, "shop", json!(["tag:late"]));
+    assert_eq!(node_key(other.path(), "shop"), new);
+    assert!(logins(&fake, other.path(), "shop").is_empty());
+}
+
+/// Kills organismd during a tag change, before or after the old device has
+/// logged out, and starts it again on its data directory or on an empty one.
+fn cut_a_tag_change_short(logged_out: bool, elsewhere: bool) {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let identity = secrets_identity();
+    let config = |data: &TempDir| {
+        let mut config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        config.lease_ttl_seconds = Some(LEASE_TTL.as_secs());
+        copied(config, &identity)
+    };
+    let proxy = harness.proxy();
+    let mut first = config(&data);
+    first.endpoint = Some(proxy.endpoint.clone());
+    let mut daemon = harness.daemon_with(&bucket, first);
+    running(&daemon, None);
+    serve_shop(&daemon);
+    wait_copy(&daemon, &bucket, "shop");
+    let old = fake.device_ids()["shop"].clone();
+
+    // The copy is marked before the logout and cleared after it.
+    let machines = format!("PUT /{}/_organism/machines/", bucket.name);
+    proxy.hold_first_response_matching(&machines);
+    let (status, body) = commit_tags(&daemon, "shop", &[("shop", None)], json!(["tag:late"]));
+    assert_eq!(status, 200, "{body}");
+    wait_until("the copy to be marked", RESTART_TIMEOUT, || {
+        proxy.holding_response().then_some(())
+    });
+    assert_eq!(fake.device_ids()["shop"], old);
+    if logged_out {
+        proxy.hold_first_matching(&machines);
+        proxy.forward_held_response();
+        wait_until("the copy to be cleared", RESTART_TIMEOUT, || {
+            proxy.holding().then_some(())
+        });
+        assert!(!fake.device_ids().contains_key("shop"));
+    }
+    kill_past_lease(&mut daemon, &fake);
+
+    let other = TempDir::new().unwrap();
+    let data = if elsewhere { &other } else { &data };
+    let daemon = harness.daemon_with(&bucket, config(data));
+    wait_tagged(&daemon, "shop", json!(["tag:late"]));
+    wait_copy(&daemon, &bucket, "shop");
+    let devices = fake.device_ids();
+    let shops: Vec<_> = (devices.iter())
+        .filter(|(name, _)| name.starts_with("shop"))
+        .collect();
+    assert_eq!(shops.len(), 1, "{devices:?}");
+    assert_eq!(shops[0].0, "shop");
+    assert_ne!(*shops[0].1, old);
+}
+
+#[test]
+fn a_device_being_given_up_never_serves_on_another_host() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let identity = secrets_identity();
+    let config = |data: &TempDir, tag: &str| {
+        let mut config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        config.tailscale.as_mut().unwrap()["appTags"] = json!([tag]);
+        config.lease_ttl_seconds = Some(LEASE_TTL.as_secs());
+        copied(config, &identity)
+    };
+    let mut daemon = harness.daemon_with(&bucket, config(&data, "tag:before"));
+    running(&daemon, None);
+    serve_shop(&daemon);
+    wait_copy(&daemon, &bucket, "shop");
+    let old = fake.device_ids()["shop"].clone();
+    daemon.stop();
+
+    // Killed once the copy says the machine gives its device up.
+    let proxy = harness.proxy();
+    proxy.hold_first_response_matching(&format!("PUT /{}/_organism/machines/", bucket.name));
+    let mut changed = config(&data, "tag:after");
+    changed.endpoint = Some(proxy.endpoint.clone());
+    let mut daemon = harness.daemon_with(&bucket, changed);
+    wait_until("the copy to be marked", RESTART_TIMEOUT, || {
+        proxy.holding_response().then_some(())
+    });
+    kill_past_lease(&mut daemon, &fake);
+    assert_eq!(fake.device_ids()["shop"], old);
+
+    // Without the secrets identity it can't be used, as any copy.
+    let other = TempDir::new().unwrap();
+    let mut bare = config(&other, "tag:before");
+    bare.secrets_identity = None;
+    let mut daemon = harness.daemon_with(&bucket, bare);
+    wait_machine_error(&daemon, "shop", "no secrets identity");
+    assert!(machine_events(&fake, other.path(), "shop").is_empty());
+    daemon.stop();
+
+    // The old device has the tags wanted now, and is logged out all the same.
+    let daemon = harness.daemon_with(&bucket, config(&other, "tag:before"));
+    wait_tagged(&daemon, "shop", json!(["tag:before"]));
+    assert_eq!(logins(&fake, other.path(), "shop"), ["-shop", "shop"]);
+    assert_ne!(fake.device_ids()["shop"], old);
+    assert!(!fake.device_ids().contains_key("shop-1"));
+    let events = machine_events(&fake, other.path(), "shop");
+    let logout = (events.iter().position(|event| event["event"] == "logout")).unwrap();
+    assert!(
+        (events[..logout].iter()).all(|event| event["event"] != "shields" || event["up"] == true),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_tag_change_cut_short_before_the_logout_ends_as_one_device() {
+    cut_a_tag_change_short(false, false);
+    cut_a_tag_change_short(false, true);
+}
+
+#[test]
+fn a_tag_change_cut_short_after_the_logout_ends_as_one_device() {
+    cut_a_tag_change_short(true, false);
+    cut_a_tag_change_short(true, true);
+}
+
+#[test]
+fn a_copy_of_a_device_the_tailnet_dropped_joins_afresh() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let identity = secrets_identity();
+    let config = |data: &TempDir| {
+        let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        copied(config, &identity)
+    };
+    let mut daemon = harness.daemon_with(&bucket, config(&data));
+    running(&daemon, None);
+    serve_shop(&daemon);
+    let sealed = wait_copy(&daemon, &bucket, "shop");
+    let key = node_key(data.path(), "shop");
+    daemon.stop();
+    fake.hold_name("shop", false);
+
+    let other = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, config(&other));
+    daemon.wait_for_log("no longer has the device", JOIN_TIMEOUT);
+    let machine = wait_machine(&daemon, "shop", "serving");
+    assert_eq!(machine["url"], format!("https://shop.{SUFFIX}"));
+    assert_eq!(logins(&fake, other.path(), "shop"), ["shop"]);
+    assert_ne!(node_key(other.path(), "shop"), key);
+    assert_ne!(wait_copy(&daemon, &bucket, "shop"), sealed);
+}
+
+#[test]
+fn a_copy_that_cannot_be_stored_is_retried_and_holds_nothing_up() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let identity = secrets_identity();
+    let config = |data: &TempDir| {
+        let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        copied(config, &identity)
+    };
+    let proxy = harness.proxy();
+    proxy.refuse_matching(Some(&format!("PUT /{}/_organism/machines/", bucket.name)));
+    let mut config = config(&data);
+    config.endpoint = Some(proxy.endpoint.clone());
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    serve_shop(&daemon);
+    wait_until("the failed copy", RESTART_TIMEOUT, || {
+        let machine = machine_view(&daemon, "shop");
+        (machine["copyError"].is_string()).then(|| {
+            assert_eq!(machine["copy"], "pending");
+            assert_eq!(machine["state"], "serving");
+            assert_eq!(machine["error"], Value::Null);
+        })
+    });
+    let printed = daemon.organismctl(&["status"]).stdout;
+    let printed = String::from_utf8_lossy(&printed).into_owned();
+    assert!(printed.contains("no sealed copy: "), "{printed}");
+    proxy.refuse_matching(None);
+    wait_copy(&daemon, &bucket, "shop");
+    assert_eq!(machine_view(&daemon, "shop")["copyError"], Value::Null);
 }
 
 /// Waits until App `name`'s machine is in `error` for `why`.
@@ -4702,7 +5347,7 @@ fn a_machine_lets_nothing_in_until_what_it_served_before_is_cleared() {
     // An unclean stop left it serving the spare block, and the tailnet has
     // dropped the device since, so it has to log in, which fails at first.
     leave_serving(data.path(), "shop", spare);
-    let node = machine_data(data.path(), "shop").join("tailscale/fake-node.json");
+    let node = machine_data(data.path(), "shop").join("tailscale/tailscaled.state");
     std::fs::remove_file(node).unwrap();
     fake.hold_name("shop", false);
     let before = machine_events(&fake, data.path(), "shop").len();
@@ -4770,7 +5415,7 @@ fn no_app_gets_a_new_port_while_a_machine_has_lost_the_list_of_its_own() {
     }
     let docs = address_blocks(&bucket, "docs");
     let list = machine_data(data.path(), "shop").join("tailscale/organismd-ports.json");
-    let node = machine_data(data.path(), "shop").join("tailscale/fake-node.json");
+    let node = machine_data(data.path(), "shop").join("tailscale/tailscaled.state");
     let create = |daemon: &Daemon, name: &str| {
         daemon.request("POST", "/apps", Some(json!({ "name": name })))
     };
@@ -5032,10 +5677,28 @@ fn no_login_starts_during_a_clean_stop() {
     assert_eq!((events("logout"), events("login-interactive")), (0, 1));
 
     api.delay_keys(Duration::ZERO);
-    let daemon = harness.daemon_with(&bucket, config());
+    let mut daemon = harness.daemon_with(&bucket, config());
     running(&daemon, None);
     wait_tagged(&daemon, "shop", json!(["tag:late"]));
     assert_eq!((events("logout"), events("login-interactive")), (1, 2));
+    assert_eq!(fake.devices(), ["organism-test", "shop"]);
+
+    // Nor once the logout is done, if that took until the stop.
+    let delay = machine_data(data.path(), "shop").join("tailscale/fake-logout-delay-ms");
+    std::fs::write(&delay, slow.as_millis().to_string()).unwrap();
+    let (status, body) = commit_tags(&daemon, "shop", &[("shop", None)], json!(["tag:last"]));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_until("the logout", RESTART_TIMEOUT, || {
+        (events("logout") == 2).then_some(())
+    });
+    daemon.stop();
+    assert_eq!(events("login-interactive"), 2);
+    assert_eq!(fake.devices(), ["organism-test"]);
+
+    std::fs::remove_file(&delay).unwrap();
+    let daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    wait_tagged(&daemon, "shop", json!(["tag:last"]));
     assert_eq!(fake.devices(), ["organism-test", "shop"]);
 }
 
@@ -5091,11 +5754,17 @@ fn a_stopped_machine_with_other_tags_never_joins_beside_its_old_device() {
         config
     };
     let take_down = || {
-        let path = machine_data(data.path(), "shop").join("tailscale/fake-node.json");
-        let node = std::fs::read_to_string(&path).unwrap();
-        let mut node: Value = serde_json::from_str(&node).unwrap();
-        node["stopped"] = json!(true);
-        std::fs::write(&path, node.to_string()).unwrap();
+        use base64::Engine as _;
+        let path = machine_data(data.path(), "shop").join("tailscale/tailscaled.state");
+        let mut state = machine_state(data.path(), "shop");
+        let profile = state["_current-profile"].clone();
+        let mut prefs: Value = serde_json::from_str(&state[&profile]).unwrap();
+        prefs["Config"]["Node"]["stopped"] = json!(true);
+        state.insert(profile, prefs.to_string());
+        for value in state.values_mut() {
+            *value = base64::engine::general_purpose::STANDARD.encode(&*value);
+        }
+        std::fs::write(&path, json!(state).to_string()).unwrap();
     };
     let events = |name: &str| machine_events_named(&fake, data.path(), "shop", name).len();
     let mut daemon = harness.daemon_with(&bucket, config("tag:before"));
@@ -5199,7 +5868,7 @@ fn a_failed_logout_keeps_the_app_deleting_until_a_retry_succeeds() {
         let create = Some(json!({ "name": "shop" }));
         let (status, body) = daemon.request("POST", "/apps", create);
         assert_eq!(status, 409, "{body}");
-        assert!(state_dir.join("fake-node.json").exists());
+        assert!(state_dir.join("tailscaled.state").exists());
     };
     deleting(&daemon);
     wait_until("a retry", RESTART_TIMEOUT, || {
@@ -5281,7 +5950,7 @@ fn a_delete_that_fails_before_its_machine_leaves_keeps_its_port_taken() {
     wait_cleanup_error(&daemon, "empty its serve config");
     let logouts = || machine_events_named(&fake, data.path(), "shop", "logout");
     assert!(logouts().is_empty());
-    assert!(state_dir.join("fake-node.json").exists());
+    assert!(state_dir.join("tailscaled.state").exists());
     std::fs::remove_file(&outage).unwrap();
     wait_gone(&daemon, "shop");
     assert_eq!(logouts().len(), 1);
@@ -5407,7 +6076,7 @@ fn an_app_created_again_never_starts_on_the_earlier_apps_machine() {
     serve_shop(&daemon);
     let state_dir = machine_data(data.path(), "shop").join("tailscale");
     let files = [
-        "fake-node.json",
+        "tailscaled.state",
         "organismd-app.json",
         "organismd-ports.json",
     ];

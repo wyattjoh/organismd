@@ -26,7 +26,7 @@ cargo run -- daemon --config organism.jsonc
 - **Kernel:** the sandbox needs Linux 7.1 or newer. Elsewhere, including macOS, set `"sandbox": { "mode": "none" }` for development.
 - **Memory limits** need a delegated cgroup. From a shell, set `"limits": { "mode": "none" }`.
 - **Storage credentials:** a new Organism must choose `prefix`, `bucketPerApp` or `shared`. [The skill's reference](../skills/operate-organism/references/storage-credentials.md) lists the permissions each store needs.
-- **Secrets identity:** create it with `age-keygen`, mode 0600, and back it up. Without it, sealed secrets are lost.
+- **Secrets identity:** create it with `age-keygen`, mode 0600, and back it up. Without it, sealed secrets and the copies of App machines are lost.
 
 ## Everyday commands
 
