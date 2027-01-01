@@ -4,7 +4,7 @@ Organism runs many Cloudflare Workers apps side by side on one Linux host you ow
 
 ::Diagram{name="request" caption="organismd starts and watches each app, but no request passes through it." text="Tailnet clients reach the app through tailscaled. Public clients reach it through Cloudflare, cloudflared and Pingap. Both arrive at the router inside the app's workerd process, which picks the worker. organismd starts, checks and stops the process, and keeps its lease, registry and artifacts in your S3 bucket. The app keeps its own data in the same bucket."}
 
-workerd is the open-source runtime based on the code that powers Cloudflare Workers. Organism runs the official release, unpatched, and supplies the platform around it:
+workerd is the open-source runtime based on the code that powers Cloudflare Workers. Organism runs a pinned release, on Linux with one small patch that lets `connect()` use TLS when an app has its own tailnet machine, and supplies the platform around it:
 
 - **organismd**, a daemon on the host that starts, replaces and restarts workerd processes.
 - **organismctl**, a command-line tool for the person who runs the host.

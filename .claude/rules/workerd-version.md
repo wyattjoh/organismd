@@ -32,7 +32,7 @@ On x86_64-linux `nix/workerd.nix` installs our own build of the pinned release w
 For each release, or a change to the patch:
 
 1. Rebase the patch on the release's tag in a clone of workerd. `src/rust/cxx/kj-hyper/client.rs` is the part likely to move. If upstream has added a field to `ExternalServer`, renumber ours and move it in `src/workerd/filter.capnp` too. If upstream can do this by itself, drop the patch, the script and `patched`.
-2. Set `commit` in `nix/workerd-build.sh` to the tag's commit and run `nix/workerd-build.sh <work directory>` on x86_64 Linux. It builds with Cloudflare's release config, runs the upstream tests that cover the patch, and prints the file and its hash. With 8 jobs it takes about 25 minutes, 3 hours of CPU time and 25 GB of disk. Don't expect a second build to be identical.
+2. Set `commit` in `nix/workerd-build.sh` to the tag's commit and run `nix/workerd-build.sh <work directory>` on x86_64 Linux. It builds with Cloudflare's release config, runs the upstream tests that cover the patch, and prints the file and its hash. With 8 jobs it takes about 20 minutes, 3 hours of CPU time and 25 GB of disk. Don't expect a second build to be identical.
 3. In `nix/workerd.nix`, set `patched.x86_64-linux.hash`, and `build` to 1 for a new release or one more for another build of the same. Never replace a published asset.
 4. Publish only when the user asks: a GitHub release of `wyattjoh/organismd` tagged `workerd-v<version>-organism.<build>`, marked as a pre-release, with notes that name no host, with the file as `workerd-linux-64`, and the patch and workerd's `LICENSE` beside it. Until then only a machine that has the file in its store can build: `nix-store --add-fixed sha256 workerd-linux-64`. CI can't.
 
