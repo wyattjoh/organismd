@@ -85,26 +85,6 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-impl Failure {
-    /// Whether organismd fell silent on a connection that may still be open, so that what it sent
-    /// last may not have arrived.
-    pub fn is_silence(&self) -> bool {
-        matches!(self, Self::Unanswered(error) if error.is::<Silence>())
-    }
-}
-
-/// For how many seconds organismd sent nothing.
-#[derive(Debug)]
-struct Silence(u64);
-
-impl fmt::Display for Silence {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "organismd sent nothing for {} seconds", self.0)
-    }
-}
-
-impl std::error::Error for Silence {}
-
 /// An answer whose body is read as it comes.
 pub struct Reply {
     pub status: StatusCode,
@@ -131,7 +111,9 @@ impl Reply {
                 let error = anyhow::Error::new(error);
                 Failure::Unanswered(error.context("the connection ended before the answer did"))
             }),
-            Err(_) => Err(Failure::Unanswered(Silence(seconds).into())),
+            Err(_) => Err(Failure::Unanswered(anyhow!(
+                "organismd sent nothing for {seconds} seconds"
+            ))),
         }
     }
 }
