@@ -359,3 +359,30 @@ fn a_held_app_whose_own_key_is_refused_is_discarded_with_organismds() {
     let view = app(&daemon, "shop");
     assert_eq!(view["storageCredentials"]["state"], "error", "{view}");
 }
+
+#[test]
+fn a_whole_discard_whose_organismd_is_killed_meanwhile_needs_no_other() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let left = interrupted(&harness, &bucket);
+    let (proxy, mut daemon, stream) = emptying(&harness, &bucket, &left);
+    // What follows the last object: the rehearsal goes once the copier has.
+    proxy.hold_first_response_matching("CxhjhVQkYLtf1UuB0LGIEQ/0b/leader.json");
+    proxy.forward_held();
+    wait_until("the end of the rehearsal", TIMEOUT, || {
+        proxy.holding_response().then_some(())
+    });
+    daemon.kill();
+    drop(stream);
+    proxy.drop_held_response();
+    let mark = record(&bucket, "shop")["copying"].clone();
+    assert_eq!(mark["operation"], "import", "{mark}");
+    assert!(mark.get("writing").is_none(), "{mark}");
+    wait_lease_out();
+    let config = DaemonConfig {
+        lease_ttl_seconds: Some(FINISHING_LEASE_TTL.as_secs()),
+        ..DaemonConfig::default()
+    };
+    let daemon = harness.daemon_with(&bucket, config);
+    assert_discarded(&daemon, &bucket, &left);
+}

@@ -658,6 +658,11 @@ impl Copy {
             return Err(down(Ended::Fenced.reason().to_owned()));
         }
         self.enter(Phase::Finishing);
+        if ended.is_none() && self.watched.writing {
+            // Stopping the copier takes a while. An organismd that starts
+            // meanwhile still waits for its leases, as the mark stays.
+            self.record_written().await;
+        }
         if stopped
             && let Some(last) = self.last.clone()
             && self.waiting(last.finish_handoff()).await.is_err()
