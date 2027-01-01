@@ -164,7 +164,7 @@ fn an_entry_keeps_its_mark_and_refuses_changes() {
     let apps = std::collections::BTreeMap::from([("shop".to_string(), entry)]);
     assert!(matches!(
         live_in(&apps, "shop"),
-        Err(Error::Conflict(why)) if why.contains("another exclusive operation")
+        Err(Error::Conflict(why)) if why == reason
     ));
     // A tombstone is written only once the copy has ended.
     let tombstone = Entry::new(Record {
@@ -335,7 +335,7 @@ async fn a_failed_import_says_why_and_refuses_changes_but_not_a_delete() {
         Err(Error::Conflict(why)) => why,
         _ => panic!("no conflict"),
     };
-    assert!(refusal().contains("another exclusive operation"));
+    assert!(refusal().contains("no exit was seen"));
     assert!(supervisor.fail_copy("shop", 1, "the disk is full").is_ok());
     // The first reason is the one that tells.
     assert!(supervisor.fail_copy("shop", 1, "organismd stopped").is_ok());
@@ -365,7 +365,7 @@ async fn only_the_memory_limit_of_a_failed_import_changes_and_not_beside_a_copie
     };
     assert!(supervisor.hold_copy("shop", 1, "no exit was seen").is_ok());
     let why = change(json!({ "memoryMb": 512 })).await;
-    assert!(why.contains("another exclusive operation"), "{why}");
+    assert!(why.contains("no exit was seen"), "{why}");
 
     assert!(supervisor.fail_copy("shop", 1, "the disk is full").is_ok());
     for patch in [

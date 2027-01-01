@@ -1951,9 +1951,8 @@ fn busy(name: &str) -> Error {
 fn live_in<'a>(apps: &'a BTreeMap<String, Entry>, name: &str) -> Result<&'a Entry, Error> {
     let entry = present_in(apps, name)?;
     if let Some(copy) = &entry.copying {
-        return Err(copy
-            .refusal(name)
-            .map_or_else(|| busy(name), Error::Conflict));
+        let why = copy.refusal(name).or_else(|| copy.held.clone());
+        return Err(why.map_or_else(|| busy(name), Error::Conflict));
     }
     Ok(entry)
 }
