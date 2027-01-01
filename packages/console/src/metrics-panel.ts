@@ -1,5 +1,5 @@
-// An App's figures over the last 24 hours, followed live: the Metrics page, and
-// the card under the Overview's graph.
+// An App's figures over a range, followed live: the Metrics page, with its
+// deploys marked, and the card of the last 24 hours under the Overview's graph.
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -7,8 +7,9 @@ import { Subscription, UiSchema } from "effect/ui";
 import { Html } from "effect/ui/html";
 import { Chart, type ChartSeries, type ChartSpec } from "./chart.ts";
 import { formatTime, formatValue, type Unit } from "./chart-geometry.ts";
-import { type ConfigState, Live, MetricsState, workersIn } from "./data.ts";
-import type { Bins, MetricsFigures } from "./metrics.ts";
+import { type ConfigState, DeploysState, Live, MetricsState, workersIn } from "./data.ts";
+import { DeployStrip, deploysWithin, shortVersion } from "./deploy-markers.ts";
+import { BINS, type Bins, type MetricsFigures, MetricsRange } from "./metrics.ts";
 import type { AppStatus } from "./status.ts";
 import { Tag } from "./ui/ui.ts";
 import { shortName, WorkerPicker } from "./worker-picker.ts";
@@ -17,7 +18,7 @@ const MIB = 1024 * 1024;
 
 // Checked against the panel colour for colour-blind readers, in this order.
 const HUES = ["#9875ff", "#c98a2b", "#3f9ad6", "#d6589f"];
-// Half, 90% and 99%: hues far enough apart to follow each line, which shades
+// Median, 90% and 99%: hues far enough apart to follow each line, which shades
 // of one hue were not.
 const RANKS = [HUES[2]!, HUES[0]!, HUES[3]!];
 const ERROR = "var(--color-err)";
@@ -46,6 +47,31 @@ const STATUS_COLORS = {
   none: REST,
 };
 
+const RANGES = { "24h": "24 hours", "7d": "7 days", "30d": "30 days" } as const;
+
+// Over longer than a day an App has had many Instances: these many are drawn.
+const INSTANCES_DRAWN = 4;
+
+// The last bin an Instance has a figure in.
+const lastMeasured = ({ cpu, memory }: MetricsFigures["instances"][number]) =>
+  Math.max(
+    cpu.mean.findLastIndex((value) => value !== null),
+    memory.mean.findLastIndex((value) => value !== null),
+  );
+
+// Every Instance, or over a long range those measured most recently.
+const drawnOf = ({ instances, step }: MetricsFigures) => {
+  if (step <= BINS["24h"].step || instances.length <= INSTANCES_DRAWN) return instances;
+  const recent = new Set(
+    instances
+      .map((instance, i) => ({ instance, i, last: lastMeasured(instance) }))
+      .toSorted((a, b) => b.last - a.last || b.i - a.i)
+      .slice(0, INSTANCES_DRAWN)
+      .map(({ instance }) => instance),
+  );
+  return instances.filter((instance) => recent.has(instance));
+};
+
 /** An Instance's name in the App status, for those still in it. */
 export type InstanceNames = readonly { id: string; name: string }[];
 
@@ -70,7 +96,17 @@ const cut = (name: string) => (name.length > 14 ? `${name.slice(0, 13)}…` : na
  * The charts of an App's figures. `requests` is empty when nothing was
  * counted, `instances` when no CPU or memory was measured.
  */
-export const chartsOf = (figures: MetricsFigures, names: InstanceNames) => {
+export const chartsOf = (
+  figures: MetricsFigures,
+  names: InstanceNames,
+  deploys: DeploysState["deploys"] = [],
+) => {
+  const markers = deploysWithin(
+    deploys,
+    figures.start,
+    figures.start + figures.bins * figures.step,
+  ).map(({ time, version }) => ({ time, label: shortVersion(version) }));
+  const drawn = drawnOf(figures);
   const chart = (
     label: string,
     unit: Unit,
@@ -87,12 +123,13 @@ export const chartsOf = (figures: MetricsFigures, names: InstanceNames) => {
     partial: figures.partial,
     series: lines,
     limits,
-    markers: [],
+    since: figures.since,
+    markers,
     compact: false,
   });
   const percentiles = (
     [
-      ["Half", figures.p50, figures.total.p50],
+      ["Median", figures.p50, figures.total.p50],
       ["90%", figures.p90, figures.total.p90],
       ["99%", figures.p99, figures.total.p99],
     ] as const
@@ -138,19 +175,19 @@ export const chartsOf = (figures: MetricsFigures, names: InstanceNames) => {
           chart("Duration", "duration", false, percentiles),
         ];
 
-  const labels = figures.instances.map(({ id, version }) => {
+  const labels = drawn.map(({ id, version }) => {
     const known = names.find((instance) => instance.id === id);
     return `${known === undefined ? id : `Instance ${known.name}`} · ${cut(version)}`;
   });
   // Entries an id came back with may differ only in their Ceiling.
   const label = (i: number) => {
     const name = labels[i]!;
-    const ceilingMb = figures.instances[i]!.ceilingMb;
+    const ceilingMb = drawn[i]!.ceilingMb;
     if (labels.indexOf(name) === labels.lastIndexOf(name)) return name;
     return `${name} · ${ceilingMb === null ? "no Ceiling" : formatValue("bytes", ceilingMb * MIB)}`;
   };
   const gauge = (of: "memory" | "cpu", unit: "bytes" | "cpu") =>
-    figures.instances.flatMap((instance, i) => {
+    drawn.flatMap((instance, i) => {
       const { mean, max } = instance[of];
       const peak = highest(max);
       if (peak === null) return [];
@@ -167,7 +204,7 @@ export const chartsOf = (figures: MetricsFigures, names: InstanceNames) => {
       ];
     });
   const ceilings = [
-    ...new Set(figures.instances.flatMap(({ ceilingMb }) => (ceilingMb === null ? [] : ceilingMb))),
+    ...new Set(drawn.flatMap(({ ceilingMb }) => (ceilingMb === null ? [] : ceilingMb))),
   ].map((mb) => ({ label: "Ceiling", value: mb * MIB }));
   const memory = gauge("memory", "bytes");
   const cpu = gauge("cpu", "cpu");
@@ -175,7 +212,7 @@ export const chartsOf = (figures: MetricsFigures, names: InstanceNames) => {
     ...(memory.length === 0 ? [] : [chart("Memory", "bytes", false, memory, ceilings)]),
     ...(cpu.length === 0 ? [] : [chart("CPU, of one core", "cpu", false, cpu)]),
   ];
-  return { requests, instances };
+  return { requests, instances, more: figures.instanceCount - drawn.length };
 };
 
 /**
@@ -194,7 +231,7 @@ export const totalsOf = ({ total }: MetricsFigures) => {
           ? "—"
           : formatValue("percent", (total.errors / total.count) * 100),
     },
-    { label: "Duration, half", value: time(total.p50) },
+    { label: "Duration, median", value: time(total.p50) },
     { label: "Duration, 90%", value: time(total.p90) },
     { label: "Duration, 99%", value: time(total.p99) },
   ];
@@ -203,13 +240,16 @@ export const totalsOf = ({ total }: MetricsFigures) => {
 const DURATION_MEANS = "How long the Worker ran, not how long a visitor waited.";
 
 // Why there are no figures to draw.
-const unread = (state: MetricsState | null): string | undefined => {
+const unread = (state: MetricsState | null, range: MetricsRange): string | undefined => {
   if (state === null) return "Loading metrics…";
   if (state.state === "unsupported") {
     return "This organismd doesn't keep metrics. Upgrade it to see this App's figures.";
   }
+  if (state.state === "no-range") {
+    return `This organismd can't show ${RANGES[range]} of metrics. Upgrade it, or choose 24 hours.`;
+  }
   if (state.state === "oversized") {
-    return "There is too much data to show for this App's last 24 hours.";
+    return `There is too much data to show for this App's last ${RANGES[range]}.`;
   }
   return state.metrics === null ? "Couldn't read metrics. Retrying." : undefined;
 };
@@ -252,7 +292,9 @@ const notesOf = (
     const from = `Figures start at ${formatTime(since)}.`;
     notes.push({
       tag: undefined,
-      text: brief ? from : `${from} organismd has none from before then.`,
+      text: brief
+        ? from
+        : `${from} organismd has none from before then: that part of each chart is no data, not no traffic.`,
     });
   }
   return notes;
@@ -297,40 +339,76 @@ export const MetricsView = <M>(
     recordRequests: boolean | null;
     filtered: boolean;
     instances: InstanceNames;
+    /** 24 hours without one. */
+    range?: MetricsRange;
+    /** The App's history, `null` or without one until it arrives. */
+    deploys?: DeploysState | null;
   },
 ) => {
-  const { metrics: state, recordRequests, filtered } = options;
+  const { metrics: state, recordRequests, filtered, range = "24h", deploys = null } = options;
+  const last = `last ${RANGES[range]}`;
   const figures = state?.metrics ?? null;
-  const why = unread(state);
+  const why = unread(state, range);
   const notes = Notes(h, notesOf(state, recordRequests, false));
   if (why !== undefined || figures === null) {
     return h.div
       .class("flex flex-col gap-4")
       .children(notes, h.p.class(PANEL, "p-5 text-[14px] text-muted").children(why ?? ""));
   }
-  const charts = chartsOf(figures, options.instances);
+  const charts = chartsOf(figures, options.instances, deploys?.deploys);
+  const earlier =
+    charts.more > 0
+      ? ` Showing the ${INSTANCES_DRAWN} most recent Instances; ${charts.more} more ran in this range.`
+      : "";
   const whole = filtered ? " The whole App's: its Workers share one Instance." : "";
   const captions: Record<string, string> = {
     Duration: DURATION_MEANS,
-    Memory: `Each Instance's mean, and its peak on hover.${whole}`,
-    "CPU, of one core": `Each Instance's mean, and its peak on hover.${whole}`,
+    Memory: `Each Instance's mean, and its peak on hover.${whole}${earlier}`,
+    "CPU, of one core": `Each Instance's mean, and its peak on hover.${whole}${earlier}`,
   };
   const panels = (specs: ChartSpec[]) =>
     h.div
       .class("grid grid-cols-1 gap-3 xl:grid-cols-2")
       .children(specs.map((spec) => Panel(h, spec, captions[spec.label], WIDE.has(spec.label))));
 
+  const marked =
+    deploys !== null &&
+    h.section
+      .key("deploys")
+      .attr("aria-label", "Deploys in range")
+      .class(PANEL, "flex min-w-0 flex-col gap-2 p-5")
+      .children(
+        h.h3.class("text-[14px] font-medium").children("Deploys"),
+        deploys.state === "ready"
+          ? DeployStrip(h, {
+              key: "strip",
+              props: {
+                history: deploys.deploys,
+                start: figures.start,
+                end: figures.start + figures.bins * figures.step,
+              },
+            })
+          : h.p
+              .class("text-[12px] text-muted")
+              .children(
+                deploys.state === "failed"
+                  ? "Couldn't read deploy history, so no deploys are marked. Retrying."
+                  : "This organismd doesn't record deploys, so none are marked.",
+              ),
+      );
+
   return h.div.class("flex flex-col gap-5").children(
     notes,
+    marked,
     charts.requests.length === 0
       ? h.p
           .key("nothing")
           .class(PANEL, "p-5 text-[14px] text-muted")
-          .children("No requests counted in the last 24 hours.")
+          .children(`No requests counted in the ${last}.`)
       : [
           h.dl
             .key("totals")
-            .attr("aria-label", "Totals, last 24 hours")
+            .attr("aria-label", `Totals, ${last}`)
             .class(
               "grid grid-cols-2 gap-px overflow-hidden rounded-[12px] border border-hair bg-hair sm:grid-cols-3 2xl:grid-cols-6",
             )
@@ -357,7 +435,7 @@ export const MetricsView = <M>(
           .key("unmeasured")
           .class(PANEL, "p-5 text-[14px] text-muted")
           .children(
-            "No CPU or memory measured in the last 24 hours. organismd measures neither with limits.mode set to none.",
+            `No CPU or memory measured in the ${last}. organismd measures neither with limits.mode set to none.`,
           )
       : panels(charts.instances).key("instances"),
     figures.partial !== null &&
@@ -382,6 +460,7 @@ export const cardChartsOf = (figures: MetricsFigures) => {
     partial: figures.partial,
     series: [line],
     limits: [],
+    since: figures.since,
     markers: [],
     compact: true,
   });
@@ -393,9 +472,9 @@ export const cardChartsOf = (figures: MetricsFigures) => {
       spec: chart("Invocations", "count", true, series("Invocations", HUES[0]!, figures.count)),
     },
     {
-      label: "Duration, half",
+      label: "Duration, median",
       value: half!.value,
-      spec: chart("Duration, half", "duration", false, series("Half", RANKS[0]!, figures.p50)),
+      spec: chart("Duration, median", "duration", false, series("Median", RANKS[0]!, figures.p50)),
     },
     {
       label: "Errors",
@@ -421,7 +500,7 @@ export const CardView = <M>(
   const { metrics: state, recordRequests, worker, href } = options;
   const figures = state?.metrics ?? null;
   const why =
-    unread(state) ??
+    unread(state, "24h") ??
     (figures?.total.count === null ? "No requests counted in the last 24 hours." : undefined);
   const notes = notesOf(state, recordRequests, true);
   return h.section
@@ -473,8 +552,8 @@ export const CardView = <M>(
                           .children(value),
                         h.span
                           .class("min-h-4 text-[11px] leading-snug text-muted")
-                          .attr("title", label === "Duration, half" ? DURATION_MEANS : undefined)
-                          .children(label === "Duration, half" && "Run time, not visitor wait"),
+                          .attr("title", label === "Duration, median" ? DURATION_MEANS : undefined)
+                          .children(label === "Duration, median" && "Run time, not visitor wait"),
                       ),
                     Chart(h, { key: label, props: { spec } }),
                   ),
@@ -485,6 +564,11 @@ export const CardView = <M>(
 
 const MetricsMessage = UiSchema.TaggedEnum({ ReceivedMetrics: { metrics: MetricsState } });
 
+const PageMessage = UiSchema.TaggedEnum({
+  ReceivedMetrics: { metrics: MetricsState },
+  ReceivedDeploys: { deploys: DeploysState },
+});
+
 const Followed = {
   app: Schema.String,
   /** A script, or `null` for all Workers. */
@@ -494,32 +578,56 @@ const Followed = {
 
 const Model = Schema.Struct({ metrics: Schema.NullOr(MetricsState) });
 
+const figuresOf = (app: string, worker: string | null, range: MetricsRange) =>
+  Stream.unwrap(Effect.map(Live, (live) => live.metrics({ app, worker, range })));
+
 const follow = ({ app, worker }: { app: string; worker: string | null }) =>
   Subscription.make("metrics", JSON.stringify([app, worker]), () =>
-    Stream.unwrap(Effect.map(Live, (live) => live.metrics({ app, worker, range: "24h" }))).pipe(
+    figuresOf(app, worker, "24h").pipe(
       Stream.map((metrics) => MetricsMessage.ReceivedMetrics({ metrics })),
     ),
   );
 
 /**
- * Follows the figures of an App or one of its Workers for as long as the page
- * shows them. Key it by both.
+ * Follows the figures of an App or one of its Workers over a range, and the
+ * App's deploys, for as long as the page shows them. Key it by all three.
  */
 export const AppMetrics = Html.component({
   name: "AppMetrics",
   props: Schema.Struct({
     ...Followed,
+    range: MetricsRange,
     instances: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String })),
   }),
-  model: Model,
-  message: MetricsMessage,
+  model: Schema.Struct({
+    metrics: Schema.NullOr(MetricsState),
+    deploys: Schema.NullOr(DeploysState),
+  }),
+  message: PageMessage,
 }).make({
-  init: () => ({ metrics: null }),
-  update: { ReceivedMetrics: (_, { metrics }) => ({ metrics }) },
-  subscriptions: ({ props }) => [follow(props)],
-  view: (h, { metrics }) =>
+  init: () => ({ metrics: null, deploys: null }),
+  update: {
+    ReceivedMetrics: ($, { metrics }) => $.evolve({ metrics: () => metrics }),
+    ReceivedDeploys: ($, { deploys }) => $.evolve({ deploys: () => deploys }),
+  },
+  subscriptions: ({ props }) => [
+    Subscription.make("metrics", JSON.stringify([props.app, props.worker, props.range]), () =>
+      figuresOf(props.app, props.worker, props.range).pipe(
+        Stream.map((metrics) => PageMessage.ReceivedMetrics({ metrics })),
+      ),
+    ),
+    // Counted by the connection, so leaving ends it for nobody else.
+    Subscription.make("deploys", props.app, (app) =>
+      Stream.unwrap(Effect.map(Live, (live) => live.deploys(app))).pipe(
+        Stream.map((deploys) => PageMessage.ReceivedDeploys({ deploys })),
+      ),
+    ),
+  ],
+  view: (h, { metrics, deploys }) =>
     MetricsView(h, {
       metrics,
+      deploys,
+      range: h.props.range,
       recordRequests: h.props.recordRequests,
       filtered: h.props.worker !== null,
       instances: h.props.instances,
@@ -547,9 +655,27 @@ export const AppMetricsCard = Html.component({
     }),
 });
 
+const RangePicker = <M>(h: Html.H<M>, range: MetricsRange, onSelect: (range: MetricsRange) => M) =>
+  h.div
+    .attrs({ role: "group", "aria-label": "Range" })
+    .class("flex shrink-0 self-start rounded-[8px] border border-hair bg-panel p-1 text-[13px]")
+    .children(
+      MetricsRange.literals.map((value) =>
+        h.button
+          .key(value)
+          .attrs({ type: "button", "aria-pressed": value === range ? "true" : "false" })
+          .class(
+            "min-h-9 cursor-pointer rounded-[5px] px-3 transition-colors",
+            value === range ? "bg-raised text-ink" : "text-muted hover:text-soft",
+          )
+          .on("click", onSelect(value))
+          .children(RANGES[value]),
+      ),
+    );
+
 /**
- * The Metrics page: a Worker picker, and the picked Worker's figures or all
- * Workers'. A script the App no longer has means all.
+ * The Metrics page: a range and a Worker picker, and the picked Worker's
+ * figures or all Workers'. A script the App no longer has means all.
  */
 export const MetricsPage = <M>(
   h: Html.H<M>,
@@ -557,25 +683,29 @@ export const MetricsPage = <M>(
     app: AppStatus;
     config: ConfigState;
     worker: string | undefined;
+    range: MetricsRange;
     onSelectWorker: (script: string | undefined) => M;
+    onSelectRange: (range: MetricsRange) => M;
   },
 ) => {
-  const { app, config, onSelectWorker } = options;
+  const { app, config, range, onSelectWorker, onSelectRange } = options;
   const workers = workersIn(config).filter(({ role }) => role !== "router");
   const gone = config._tag === "Ready" && !workers.some(({ script }) => script === options.worker);
   const worker = gone ? undefined : options.worker;
   const picker = WorkerPicker(h, { app: app.name, workers, worker, onSelect: onSelectWorker });
   return h.div.class("flex flex-col gap-5").children(
+    RangePicker(h, range, onSelectRange),
     picker !== undefined &&
       h.div
         .key("picker")
         .class("shrink-0 overflow-hidden rounded-[12px] border border-hair [&>header]:border-b-0")
         .children(picker),
     AppMetrics(h, {
-      key: JSON.stringify([app.name, worker ?? null]),
+      key: JSON.stringify([app.name, worker ?? null, range]),
       props: {
         app: app.name,
         worker: worker ?? null,
+        range,
         recordRequests: app.recordRequests ?? null,
         instances: app.instances.map(({ id, name }) => ({ id, name })),
       },

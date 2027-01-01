@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import * as Effect from "effect/Effect";
 import type { MetricsState } from "./data.ts";
-import { fixtureMetrics } from "./fixture.ts";
+import { fixtureDeploys, fixtureMetrics } from "./fixture.ts";
+import { publicDeploys } from "./deploys.ts";
 import { CardView, chartsOf, MetricsView, totalsOf } from "./metrics-panel.ts";
-import { type MetricsFigures, publicMetrics, readMetrics } from "./metrics.ts";
+import { type MetricsFigures, type MetricsRange, publicMetrics, readMetrics } from "./metrics.ts";
 import { formatTime } from "./chart-geometry.ts";
 import { renderView } from "./render.test-util.ts";
 
@@ -161,7 +162,7 @@ test("the card shows invocations, duration and errors of its Worker and opens th
   expect(markup).toContain('aria-label="Open Metrics"');
   expect(markup).toContain('href="/apps/sample/metrics"');
   const words = text(markup);
-  for (const part of ["Last 24 hours", "api", "Invocations", "Duration, half", "Errors"]) {
+  for (const part of ["Last 24 hours", "api", "Invocations", "Duration, median", "Errors"]) {
     expect(words).toContain(part);
   }
   expect(words).toContain("Run time, not visitor wait");
@@ -191,4 +192,94 @@ test("figures a refresh failed to replace say so, with when they are from", asyn
     expect(words).toContain("Invocations");
     expect(text(await view(ready("sample")))).not.toContain("Couldn't refresh");
   }
+});
+
+const over = (app: string, range: MetricsRange): MetricsState => ({
+  state: "ready",
+  metrics: publicMetrics(
+    Effect.runSync(readMetrics(app, range, fixtureMetrics(app, range, now))),
+    null,
+  ),
+  readAt: now,
+  stale: false,
+});
+
+const history = (app: string) => Effect.runSync(publicDeploys(app, fixtureDeploys(app, now)));
+
+const long = (app: string, range: "7d" | "30d") =>
+  renderView((h) =>
+    MetricsView(h, {
+      metrics: over(app, range),
+      recordRequests: true,
+      filtered: false,
+      instances: [],
+      range,
+      deploys: { state: "ready", deploys: history(app) },
+    }),
+  );
+
+test("a longer range says so, marks its deploys and names the four busiest Versions", async () => {
+  const markup = await long("sample", "30d");
+  expect(regions(markup)).toEqual([
+    "Deploys in range",
+    "Totals, last 30 days",
+    ...REQUESTS,
+    "Memory",
+    "CPU, of one core",
+  ]);
+  const words = text(markup);
+  expect(words).toContain("Median");
+  expect(words).not.toContain("Half");
+  expect(markup).toMatch(/\d+ deploys marked/);
+  expect(markup).toMatch(/aria-label="\d+ deploys, /);
+  const versions = chartsOf(over("sample", "30d").metrics!, []).requests[0]!;
+  expect(versions.series.map(({ name }) => name)).toEqual([
+    expect.any(String),
+    expect.any(String),
+    expect.any(String),
+    expect.any(String),
+    "Other",
+  ]);
+});
+
+test("over a long range the four Instances measured last are drawn, and the rest counted", async () => {
+  const figures = over("sample", "30d").metrics!;
+  expect(figures.instanceCount).toBe(12);
+  const [memory] = chartsOf(figures, []).instances;
+  expect(memory!.series.map(({ name }) => name.split(" ")[0])).toEqual([
+    "sample.8",
+    "sample.9",
+    "sample.10",
+    "sample.11",
+  ]);
+  expect(text(await long("sample", "30d"))).toContain("8 more ran in this range.");
+  // Over a day, Instances that ran together are all drawn.
+  expect(chartsOf({ ...figures, step: 600_000 }, []).instances[0]!.series).toHaveLength(12);
+});
+
+test("a history as long as organismd keeps says the range reaches further back", async () => {
+  expect(text(await long("blog-91be", "30d"))).toContain("Only the last 50 deploys are kept.");
+  expect(text(await long("sample", "30d"))).not.toContain("deploys are kept");
+});
+
+test("a young App says where its data begins, and that before it is not no traffic", async () => {
+  const words = text(await long("docs-6b1f", "7d"));
+  expect(words).toContain("Figures start at");
+  expect(words).toContain("no data, not no traffic");
+  expect(words).toContain("No data");
+});
+
+test("an organismd from before the range says so, and the range picker keeps 24 hours", async () => {
+  const markup = await renderView((h) =>
+    MetricsView(h, {
+      metrics: { state: "no-range", metrics: null, readAt: null, stale: false },
+      recordRequests: true,
+      filtered: false,
+      instances: [],
+      range: "7d",
+    }),
+  );
+  expect(text(markup)).toContain(
+    "This organismd can't show 7 days of metrics. Upgrade it, or choose 24 hours.",
+  );
 });

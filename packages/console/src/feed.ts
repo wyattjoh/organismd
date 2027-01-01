@@ -6,6 +6,7 @@ import type { CommittedWorkers } from "./config.ts";
 import { publicDeploys, type Deploys } from "./deploys.ts";
 import {
   OVERSIZED,
+  NO_RANGE,
   publicMetrics,
   readMetrics,
   type Metrics,
@@ -121,6 +122,7 @@ export const deploysFrame = (
 type MetricsRead =
   | { state: "ready"; reading: MetricsReading; readAt: number; stale?: boolean }
   | { state: "unsupported" }
+  | { state: "no-range" }
   | { state: "oversized" }
   | { state: "failed" };
 
@@ -584,6 +586,7 @@ export const createFeed = (
         const read = await turn(signal, async (): Promise<MetricsRead> => {
           const raw = await source.metrics(follow.app, follow.range, signal);
           if (raw === undefined) return { state: "unsupported" };
+          if (raw === NO_RANGE) return { state: "no-range" };
           if (raw === OVERSIZED) return { state: "oversized" };
           const reading = await Effect.runPromise(readMetrics(follow.app, follow.range, raw), {
             signal,

@@ -21,7 +21,7 @@ import {
   shownFor,
   type Snapshot,
 } from "./src/messages.ts";
-import { OVERSIZED, readMetrics, type MetricsTarget } from "./src/metrics.ts";
+import { NO_RANGE, OVERSIZED, readMetrics, type MetricsTarget } from "./src/metrics.ts";
 import { appHealth } from "./src/status.ts";
 
 // A snapshot frame saved from a real console, shown when it exists, except in
@@ -123,6 +123,7 @@ const fixtureFeed = (): Plugin => ({
     const figures = (target: MetricsTarget) => {
       const raw = fixtureMetrics(target.app, target.range, Date.now());
       if (raw === undefined) return metricsFrame(target, { state: "unsupported" });
+      if (raw === NO_RANGE) return metricsFrame(target, { state: "no-range" });
       if (raw === OVERSIZED) return metricsFrame(target, { state: "oversized" });
       try {
         const reading = Effect.runSync(readMetrics(target.app, target.range, raw));

@@ -84,13 +84,15 @@ test("vite fixtures speak the production snapshot and logs protocol over WebSock
     if (after.type !== "deploys") throw new Error("expected deploys");
     // The entries before it are the same, so their rows stay.
     expect(after.deploys.slice(1)).toEqual([...entries]);
-    const metrics = async (app: string) => {
-      socket!.send(JSON.stringify({ type: "metrics", app, worker: null, range: "24h" }));
+    const metrics = async (app: string, range = "24h") => {
+      socket!.send(JSON.stringify({ type: "metrics", app, worker: null, range }));
       const frame = await receive(socket!);
       if (frame.type !== "metrics") throw new Error("expected metrics");
       return frame;
     };
     expect((await metrics("sample")).metrics?.total.count).toBeGreaterThan(0);
+    expect((await metrics("sample", "30d")).metrics?.total.count).toBeGreaterThan(0);
+    expect((await metrics("store-4b7e", "7d")).state).toBe("no-range");
     expect((await metrics("legacy-3310")).state).toBe("unsupported");
     expect((await metrics("metrics-55d0")).state).toBe("failed");
   } finally {

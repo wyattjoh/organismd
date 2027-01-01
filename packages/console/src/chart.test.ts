@@ -12,7 +12,7 @@ const spec = (overrides: Partial<ChartSpec> = {}): ChartSpec => ({
   partial: 2,
   series: [
     {
-      name: "Half",
+      name: "Median",
       color: "#fff",
       dashed: false,
       values: [1_000, null, 3_000],
@@ -21,6 +21,7 @@ const spec = (overrides: Partial<ChartSpec> = {}): ChartSpec => ({
     },
   ],
   limits: [],
+  since: null,
   markers: [],
   compact: false,
   ...overrides,
@@ -40,16 +41,16 @@ test("a chart takes keyboard focus and says what it holds in words", async () =>
   expect(markup).toContain('role="slider"');
   expect(markup).toContain('tabindex="0"');
   expect(markup).toContain(
-    'aria-label="Duration, Dec 31, 14:00 to Dec 31, 14:30. Half: 2 ms, highest 3 ms."',
+    'aria-label="Duration, Dec 31, 14:00 to Dec 31, 14:30. Median: 2 ms, highest 3 ms."',
   );
   expect(markup).toContain('aria-valuemax="2"');
 });
 
 test("a bin reads out, and one with nothing counted says so rather than zero", async () => {
-  expect(readout(spec(), 0)).toBe("Dec 31, 14:00 – 14:10. Half: 1 ms");
-  expect(readout(spec(), 1)).toBe("Dec 31, 14:10 – 14:20. Half: nothing counted");
-  expect(readout(spec(), 2)).toBe("Dec 31, 14:20 – 14:30, still filling. Half: 3 ms");
-  expect(text(await view(spec(), 1))).toContain("Dec 31, 14:10 – 14:20 Half nothing counted");
+  expect(readout(spec(), 0)).toBe("Dec 31, 14:00 – 14:10. Median: 1 ms");
+  expect(readout(spec(), 1)).toBe("Dec 31, 14:10 – 14:20. Median: nothing counted");
+  expect(readout(spec(), 2)).toBe("Dec 31, 14:20 – 14:30, still filling. Median: 3 ms");
+  expect(text(await view(spec(), 1))).toContain("Dec 31, 14:10 – 14:20 Median nothing counted");
 });
 
 test("a chart with nothing counted says so in words", () => {
@@ -66,16 +67,18 @@ test("one bin, limits and markers are drawn", async () => {
       series: [{ ...spec().series[0]!, values: [1024 * 1024], total: null }],
       limits: [{ label: "Ceiling", value: 2 * 1024 * 1024 }],
       markers: [
-        { time: spec().start + 60_000, label: "v2 deployed" },
+        { time: spec().start + 60_000, label: "v2" },
         { time: 0, label: "long ago" },
       ],
     }),
     0,
   );
   expect(text(markup)).toContain("Ceiling 2 MiB");
-  expect(text(markup)).toContain("v2 deployed");
+  // Named in the bin's reading rather than beside the line, where names collide.
+  expect(text(markup)).toContain("Deploy: v2 at Dec 31, 14:01");
   expect(text(markup)).not.toContain("long ago");
-  expect(text(markup)).toContain("Half 1 MiB");
+  expect(markup).toContain("1 deploy marked");
+  expect(text(markup)).toContain("Median 1 MiB");
 });
 
 test("the arrow keys walk the bins and Escape puts the reading away", () => {
@@ -112,4 +115,44 @@ test("a tooltip names in full only the series with a figure, and no more than fi
   expect(words).not.toContain("legacy-app-with-a-long-name.9");
   expect(words).toContain("and 2 more");
   expect(text(await view(many, 1))).toContain("not measured");
+});
+
+test("deploys in one bin are one line, each named in the reading, even of one Version", async () => {
+  const marked = spec({
+    markers: [
+      { time: spec().start + 60_000, label: "v2" },
+      { time: spec().start + 90_000, label: "v2" },
+    ],
+  });
+  expect(readout(marked, 0)).toContain("Deploy: v2 at Dec 31, 14:01. Deploy: v2 at Dec 31, 14:01");
+  const markup = await view(marked);
+  expect(markup.match(/border-dashed border-soft/g)).toHaveLength(1);
+  expect(markup).toContain("2 deploys marked");
+});
+
+test("deploy lines nearer than a few pixels are drawn as one, across bins too", async () => {
+  const dense = spec({
+    bins: 180,
+    partial: null,
+    markers: Array.from({ length: 50 }, (_, i) => ({
+      time: spec().start + i * 600_000,
+      label: `v${i}`,
+    })),
+  });
+  const markup = await view(dense);
+  expect(markup.match(/border-dashed border-soft/g)).toHaveLength(10);
+  expect(markup).toContain("50 deploys marked");
+});
+
+test("the stretch before anything was kept reads as no data, not as nothing counted", async () => {
+  const young = spec({
+    bins: 6,
+    partial: null,
+    since: spec().start + 3 * 600_000,
+    series: [{ ...spec().series[0]!, values: [null, null, null, 1_000, null, 3_000] }],
+  });
+  expect(readout(young, 0)).toEndWith("Median: no data");
+  expect(readout(young, 4)).toEndWith("Median: nothing counted");
+  expect(summary(young)).toContain("No data before Dec 31, 14:30");
+  expect(text(await view(young))).toContain("No data");
 });

@@ -4,7 +4,7 @@
 import type { CommittedWorkers } from "./config.ts";
 import type { WorkerRole } from "./status.ts";
 import type { LogLine } from "./messages.ts";
-import { OVERSIZED, type MetricsRange } from "./metrics.ts";
+import { NO_RANGE, OVERSIZED, type MetricsRange } from "./metrics.ts";
 
 const MiB = 1024 * 1024;
 
@@ -555,7 +555,9 @@ const HOUR = 3_600_000;
 /**
  * The fixture's `GET /apps/{name}/deploys` body for `name`, newest first, the
  * newest at `now` minus an hour, or `undefined` for the App standing in for
- * an organismd without the route. `sample` covers every kind of entry.
+ * an organismd without the route. `sample` covers every kind of entry, then a
+ * month of others, some minutes apart; `blog-91be` has as many as organismd
+ * keeps, all within nine days; `docs-6b1f` deploys over its three.
  */
 export const fixtureDeploys = (name: string, now: number) => {
   if (name === "legacy-3310") return undefined;
@@ -584,6 +586,25 @@ export const fixtureDeploys = (name: string, now: number) => {
     Object.fromEntries(
       Object.entries(deploy).filter(([key]) => key !== "stack" && key !== "stage"),
     );
+  if (name === "blog-91be") {
+    return {
+      app: name,
+      deploys: Array.from({ length: 50 }, (_, i) =>
+        // The same Version deployed again now and then.
+        entry(1 + i * 4, { version: `vb${String(Math.floor(i / 2)).padStart(7, "0")}` }),
+      ),
+    };
+  }
+  if (name === "docs-6b1f") {
+    return {
+      app: name,
+      deploys: [
+        entry(1, {}),
+        entry(30, { version: "v5a0e9b11" }),
+        entry(70, { version: "v5a0e9b11" }),
+      ],
+    };
+  }
   if (name !== "sample") {
     return {
       app: name,
@@ -606,6 +627,7 @@ export const fixtureDeploys = (name: string, now: number) => {
         source: { commit: commit("d9"), repository: "http://git.example/demo/sample" },
       }),
       unstaged(entry(98, { version: "v1188aa00" })),
+      ...OLDER_DEPLOYS.map(([hoursAgo, older]) => entry(hoursAgo, { version: older })),
     ],
   };
 };
@@ -632,6 +654,21 @@ export const fixtureNextDeploy = (name: string, opened: number, now: number) => 
     ],
   };
 };
+
+// `sample`'s older deploys, by hours ago: bursts of them, and one Version
+// deployed twice.
+const OLDER_DEPLOYS = [
+  [200, "v40be7c11"],
+  [200.4, "v5510ffd9"],
+  [201, "v40be7c11"],
+  [203, "v91c0de44"],
+  [330, "v1188aa00"],
+  [455, "v0c11d2e3"],
+  [455.2, "v0c11d2e3"],
+  [458, "v1188aa00"],
+  [560, "v0c11d2e3"],
+  [690, "v0c11d2e3"],
+] as const;
 
 // What the fixture's Workers print, in turn.
 const SAMPLE_LOGS: { level: LogLine["level"]; message: (script: string) => string }[] = [
@@ -767,6 +804,9 @@ const fixtureTraffic = (name: string): Traffic[] => {
  * - `docs-6b1f`: a Roll, with two Instances.
  * - `console-a41f`: quiet, nothing counted.
  * - `shop-1c2d`: new, counted since an hour ago.
+ * - `docs-6b1f`, over 7 and 30 days: counted since three days ago.
+ * - `sample`, over 7 and 30 days: a dozen Instances.
+ * - `store-4b7e`, over 7 and 30 days: an organismd from before them.
  * - `blog-91be`: recording turned off eight hours ago, its CPU and memory still
  *   kept.
  * - `shop-8f3a`: batches and spans dropped.
@@ -778,12 +818,16 @@ const fixtureTraffic = (name: string): Traffic[] => {
 export const fixtureMetrics = (name: string, range: MetricsRange, now: number) => {
   if (name === "legacy-3310") return undefined;
   if (name === "chat-07aa") return OVERSIZED;
+  if (name === "store-4b7e" && range !== "24h") return NO_RANGE;
   const app = fixtureStatus.apps.find((candidate) => candidate.name === name);
   const stepSeconds = range === "24h" ? 60 : 3_600;
   const step = stepSeconds * 1_000;
   const length = { "24h": 24, "7d": 7 * 24, "30d": 30 * 24 }[range] * HOUR;
   const start = now - length;
-  const since = name === "shop-1c2d" ? now - HOUR : start;
+  const age =
+    name === "shop-1c2d" ? HOUR : name === "docs-6b1f" && range !== "24h" ? 3 * 24 * HOUR : length;
+  // organismd's longer ranges hold whole hours, so they are kept since one.
+  const since = range === "24h" ? now - age : Math.ceil((now - age) / step) * step;
   const times: number[] = [];
   for (let t = Math.ceil(since / step) * step; t < now; t += step) times.push(t);
   const series = fixtureTraffic(name).flatMap((spec) =>
@@ -835,7 +879,7 @@ export const fixtureMetrics = (name: string, range: MetricsRange, now: number) =
         .filter((point) => point.count > 0),
     })),
   );
-  const instances =
+  const running =
     name === "jobs-2d9c"
       ? []
       : ((app?.instances ?? []) as ReturnType<typeof instance>[]).map((instance, index) => ({
@@ -855,6 +899,16 @@ export const fixtureMetrics = (name: string, range: MetricsRange, now: number) =
               };
             }),
         }));
+  // A month's Instances of one App: each gone when the next one started.
+  const many = range !== "24h" && name === "sample";
+  const instances = !many
+    ? running
+    : Array.from({ length: 12 }, (_, i) => {
+        const [current] = running;
+        const from = Math.floor((times.length * i) / 12);
+        const points = current!.points.slice(from, Math.floor((times.length * (i + 1)) / 12));
+        return { ...current!, instance: `sample.${i}`, points };
+      });
   return {
     app: name === "metrics-55d0" ? "another" : name,
     range,
