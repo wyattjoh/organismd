@@ -280,15 +280,17 @@ const ErrorTypes = <M>(
     if (types === null) {
       return "This organismd doesn't keep error types. Upgrade it to see which errors happened.";
     }
-    return !filtered && errors > 0
-      ? "organismd has no types for these errors."
-      : `No errors in the ${last}.`;
+    // The picked Worker's errors are among the App's, but that it had none
+    // doesn't say the App had none.
+    if (errors > 0) return "organismd has no types for these errors.";
+    return filtered ? `organismd has no error types for the ${last}.` : `No errors in the ${last}.`;
   };
   const about = [
     filtered && "These are the whole App's errors: types aren't kept for each Worker.",
     !filtered &&
+      sum > 0 &&
       sum !== errors &&
-      "Types are counted by the whole hour, so their sum can differ a little from Errors.",
+      "Their sum can differ from Errors: types are counted by the whole hour, and not from before organismd kept them.",
   ].filter((text) => text !== false);
   return h.section
     .key("errors-by-type")

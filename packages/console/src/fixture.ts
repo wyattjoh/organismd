@@ -794,13 +794,13 @@ const fixtureTraffic = (name: string): Traffic[] => {
     traffic(
       script,
       name === "docs-6b1f" ? ["v5a0e9b11", version] : [version],
-      name === "shop-8f3a" ? { errorShare: 0.05 } : {},
+      name === "shop-8f3a" ? { errorShare: 0.05 } : name === "jobs-2d9c" ? { errorShare: 0 } : {},
     ),
   );
 };
 
-// How each App's errors split by type. The names past the 20 kept, and the ones
-// that are no error's name, reach viewers as `other`.
+// How each App's errors split by type. A name that is no error's reaches viewers
+// as `other`.
 const ERROR_SHARES: Record<string, readonly (readonly [string, number])[]> = {
   sample: [
     ["TypeError", 0.44],
@@ -814,6 +814,11 @@ const ERROR_SHARES: Record<string, readonly (readonly [string, number])[]> = {
   ],
   "shop-8f3a": [["HTTP 5xx", 1]],
 };
+// Over 7 and 30 days the quieter Apps count a few errors too.
+const SOME_ERRORS = [
+  ["TypeError", 0.7],
+  ["HTTP 5xx", 0.3],
+] as const;
 
 /**
  * The fixture's `GET /apps/{name}/metrics` body over `range`, ending at
@@ -832,7 +837,8 @@ const ERROR_SHARES: Record<string, readonly (readonly [string, number])[]> = {
  * - `blog-91be`: recording turned off eight hours ago, its CPU and memory still
  *   kept.
  * - `shop-8f3a`: batches and spans dropped, its errors all of one type.
- * - `jobs-2d9c`: no CPU or memory, as under `limits.mode none`, and no errors. * - `legacy-3310`: an organismd without the route.
+ * - `jobs-2d9c`: no CPU or memory, as under `limits.mode none`, and no errors.
+ * - `legacy-3310`: an organismd without the route.
  * - `metrics-55d0`: a read that fails, answering for another App.
  * - `chat-07aa`: an answer too long to read.
  */
@@ -940,10 +946,12 @@ export const fixtureMetrics = (name: string, range: MetricsRange, now: number) =
     .filter(({ worker }) => worker !== "organism-router")
     .flatMap(({ points }) => points)
     .reduce((sum, { t, errors }) => sum + (t >= drawn ? errors : 0), 0);
-  const types = Object.entries(split(failed, ERROR_SHARES[name] ?? [])).map(([type, count]) => ({
-    type,
-    count,
-  }));
+  const types = Object.entries(split(failed, ERROR_SHARES[name] ?? SOME_ERRORS)).map(
+    ([type, count]) => ({
+      type,
+      count,
+    }),
+  );
   return {
     app: name === "metrics-55d0" ? "another" : name,
     range,
