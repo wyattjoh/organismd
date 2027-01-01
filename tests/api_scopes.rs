@@ -666,6 +666,12 @@ fn a_deploy_token_reaches_only_its_scopes_apps() {
         .mint(json!({ "name": "console", "role": "observer" }))
         .value;
 
+    // The tailnet policy names every App, so it is an admin's alone.
+    for token in [&shop, &observer] {
+        let (status, body) = daemon.remote_request("GET", "/tailnet/policy", Some(token), None);
+        assert_eq!(status, 403, "{body}");
+    }
+
     // A deploy token takes only its own stages' leases.
     let shop_lease = Lease::take(&daemon, &shop, "Shop", "prod");
     let blog_lease = Lease::take(&daemon, &blog, "Blog", "prod");

@@ -51,6 +51,7 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
     let operator_limit = supervisor.operator_max_body_bytes();
     Router::new()
         .route("/status", get(status))
+        .route("/tailnet/policy", get(tailnet_policy))
         .route("/events", get(events))
         .route("/apps", axum::routing::post(create_app))
         .route(
@@ -394,6 +395,13 @@ async fn app_logs(
         }
     });
     ndjson(backlog.chain(live), validity)
+}
+
+async fn tailnet_policy(State(supervisor): State<Arc<Supervisor>>) -> Response {
+    match supervisor.tailnet_policy() {
+        Ok(policy) => policy.into_response(),
+        Err(refused) => refused.into_response(),
+    }
 }
 
 async fn status(
