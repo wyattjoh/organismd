@@ -1,5 +1,11 @@
 //! D1 commands against a running App, over organismd's socket or TCP API.
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the import command will use it")
+)]
+mod dump;
+
 use bytes::Bytes;
 use clap::Subcommand;
 use hyper::Method;
