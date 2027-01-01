@@ -96,7 +96,7 @@ An empty section, `{}`, turns [Tailscale](/docs/tailscale) on with the defaults.
 | `tailscale.apiService` | unset | Publishes the API as a service of this name. Needs `api.listen`. |
 | `tailscale.apiServiceTags` | none | Tags for the API's service. Required with `apiService`. |
 | `tailscale.port` | `0`, a random one | UDP port for direct connections. |
-| `tailscale.appMachines` | `false` | Gives each new app a [machine of its own](/docs/tailscale#app-machines), leads each worker's address to that worker alone, and keeps workers from calling the tailnet. An existing app keeps its services, and takes up the rest at its next deploy that changes something. |
+| `tailscale.appMachines` | `false` | Gives each app a [machine of its own](/docs/tailscale#app-machines), leads each worker's address to that worker alone, and keeps workers from calling the tailnet. An existing app takes this up at its next deploy that changes something, with a short outage. |
 | `tailscale.appTags` | `["tag:organism-app"]` | Tags for each app's machine, unless the app [sets its own](/docs/tailscale#app-machines). |
 <!-- agents -->
 | `tailscale.apiUrl` | `"https://api.tailscale.com"` | For testing only. |

@@ -151,7 +151,7 @@ pub struct Supervisor {
     /// organismd's tailnet node, when it runs one.
     tailscale: Option<Arc<Tailscaled>>,
     /// Whether a Commit gives each address of its App a listener of its own,
-    /// and an App's first one gives it a machine.
+    /// and a machine to an App that has none.
     app_machines: bool,
     /// Runs the Outbound filter of each App that has one.
     filters: outbound::Filters,
@@ -601,7 +601,7 @@ impl Supervisor {
 
     /// Gives each address of an App a listener of its own from its next
     /// Commit on (`tailscale.appMachines`), or takes them back at it, and
-    /// each App whose first Commit comes while it is on a machine for good.
+    /// each App a machine for good from its next Commit on.
     pub fn with_app_machines(mut self, app_machines: bool) -> Self {
         self.app_machines = app_machines;
         self
@@ -1391,7 +1391,9 @@ impl Supervisor {
                     tombstone.machine.as_ref(),
                     None,
                 );
-                for label in exposure.labels() {
+                // The machine's name too: a conversion cut short may have left
+                // the Service that had it defined.
+                for label in exposure.names() {
                     if !labels.iter().any(|known| known == label) {
                         labels.push(label.to_string());
                     }
@@ -1947,7 +1949,7 @@ fn service_conflict(apps: &BTreeMap<String, Entry>, app: &App) -> Result<(), Err
         if app.name == other.app.name {
             continue;
         }
-        if holds.machine.as_deref() == Some(app.name.as_str()) {
+        if holds.machines.contains(&app.name) {
             return Err(Error::Conflict(format!(
                 "App {} would take the tailnet name {}, which is the machine of App {}; choose another name",
                 app.name, app.name, other.app.name

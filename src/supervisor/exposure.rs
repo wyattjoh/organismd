@@ -17,8 +17,9 @@ use crate::tailscale::{ServiceExposure, same_tags};
 pub(super) struct Exposure {
     pub services: Vec<ServiceExposure>,
     /// The name of its machine, the address of its Primary Worker, which then
-    /// has no Service (ADR 0035).
-    pub machine: Option<String>,
+    /// has no Service (ADR 0035). What an App holds has two while a Commit
+    /// that renames its machine deploys.
+    pub machines: Vec<String>,
     pub hostnames: Vec<String>,
 }
 
@@ -50,7 +51,7 @@ impl Exposure {
                         })
                     })
                     .collect(),
-                machine: machine.map(|machine| machine.name.clone()),
+                machines: machine.iter().map(|machine| machine.name.clone()).collect(),
                 hostnames: (workers)
                     .filter_map(|worker| worker.public.as_ref())
                     .flat_map(|public| public.hostnames.iter().cloned())
@@ -74,7 +75,7 @@ impl Exposure {
                     tags: tags.clone(),
                 })
                 .collect(),
-            machine: None,
+            machines: Vec::new(),
             hostnames: public
                 .and_then(|public| public.hostname(app))
                 .into_iter()
@@ -89,7 +90,8 @@ impl Exposure {
     /// Every name it takes on the tailnet: its Services' labels and its
     /// machine's name, which share one namespace.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.labels().chain(self.machine.as_deref())
+        self.labels()
+            .chain(self.machines.iter().map(String::as_str))
     }
 
     /// Everything either exposes: what an App holds, so no other App takes
@@ -103,7 +105,11 @@ impl Exposure {
                 .filter(|service| !labels.contains(service.label.as_str()))
                 .cloned(),
         );
-        joined.machine = joined.machine.or_else(|| other.machine.clone());
+        (joined.machines).extend(
+            (other.machines.iter())
+                .filter(|machine| !self.machines.contains(machine))
+                .cloned(),
+        );
         let held: HashSet<&String> = self.hostnames.iter().collect();
         let hostnames = other.hostnames.iter();
         (joined.hostnames).extend(
@@ -176,16 +182,17 @@ pub(super) fn checked(mut commit: Deployed) -> Result<Deployed, Error> {
 }
 
 impl Supervisor {
-    /// The machine of App `name` once `commit` deploys: the `recorded` one,
-    /// or for an App's `first` Commit with `tailscale.appMachines` on a new
-    /// one, named after the Primary Worker's script, or after the App when
-    /// that Worker has no address. A machine keeps its name, so a Commit that
-    /// asks for another is refused, as is one whose tags it can't take.
+    /// The machine of App `name` once `commit` deploys, if it has a
+    /// `recorded` one or `tailscale.appMachines` is on: named after the
+    /// Primary Worker's script, or after the App when that Worker has no
+    /// address. So an App from before the setting converts at its next Commit,
+    /// and one whose Primary Worker changes renames its machine; the tailnet
+    /// follows once the Commit is acknowledged. A Commit whose tags the
+    /// machine can't take is refused.
     pub(super) fn commit_machine(
         &self,
         name: &str,
         recorded: Option<&Machine>,
-        first: bool,
         commit: &Deployed,
     ) -> Result<Option<Machine>, Error> {
         let app_tags = commit.app_tags.as_ref();
@@ -194,21 +201,15 @@ impl Supervisor {
                 "appTags: Tailscale is not enabled on this Organism, so App {name} can't set tags"
             )));
         }
-        if recorded.is_none() && !(first && self.app_machines) {
+        if recorded.is_none() && !self.app_machines {
             if app_tags.is_some() {
                 return Err(Error::Invalid(format!(
-                    "appTags: App {name} has no machine on the tailnet to carry them; an App gets one at its first Commit, on an Organism with tailscale.appMachines on"
+                    "appTags: App {name} has no machine on the tailnet to carry them; an App gets one at its next Commit on an Organism with tailscale.appMachines on"
                 )));
             }
             return Ok(None);
         }
         let wanted = commit.primary_address().unwrap_or(name);
-        if let Some(machine) = recorded.filter(|machine| machine.name != wanted) {
-            return Err(Error::Conflict(format!(
-                "App {name}'s machine on the tailnet is named {}, and this Commit would name it {wanted}, which organismd can't do yet; keep defaultScript and whether that Worker has a service as they are, or delete the App and deploy it again",
-                machine.name
-            )));
-        }
         let own_tag = |tags| (self.tailscale.as_ref())?.own_tag(tags);
         let organisms = |tag: &str| {
             format!(
@@ -298,7 +299,7 @@ impl Supervisor {
                 )));
             }
         }
-        if let Some(machine) = &next.machine {
+        for machine in &next.machines {
             let taken = if Some(machine.as_str()) == api_service {
                 Some("this Organism's API Service")
             } else if (self.tailscale.as_ref())
@@ -336,8 +337,8 @@ impl Supervisor {
             let names: HashSet<&str> = holds.names().collect();
             let taken = (next.names()).find(|name| *name == other.app.name || names.contains(name));
             if let Some(label) = taken {
-                let machine = Some(label);
-                if holds.machine.as_deref() == machine || next.machine.as_deref() == machine {
+                let is_machine = |machines: &[String]| machines.iter().any(|name| name == label);
+                if is_machine(&holds.machines) || is_machine(&next.machines) {
                     return Err(Error::Conflict(format!(
                         "{}: the tailnet name {label} is already App {}'s, so App {name} can't have it; choose another script name",
                         field(label),

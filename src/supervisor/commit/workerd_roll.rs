@@ -106,10 +106,8 @@ impl Supervisor {
             next.app.tailscale = None;
             next.app.public = None;
             next.app.worker_services.clear();
-            // An App already Committed keeps its Services.
-            let first = fallback.deployed.is_none() && fallback.version.is_none();
-            next.machine = self.commit_machine(name, fallback.machine.as_ref(), first, &commit)?;
-            self.require_outbound(name, &commit, next.machine.as_ref())?;
+            next.machine = self.commit_machine(name, fallback.machine.as_ref(), &commit)?;
+            self.require_outbound(&commit)?;
         }
         if fallback.deployed.is_some() {
             next.generation = fallback.generation.checked_add(1).ok_or_else(|| {

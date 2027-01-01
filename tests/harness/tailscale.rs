@@ -46,10 +46,36 @@ struct Recorded {
     addressed: usize,
     /// How many definitions failed so.
     failed_defines: usize,
-    /// The devices of the tailnet, as `fake-tailscaled.ts` keeps them.
-    devices: Option<PathBuf>,
     /// How many definitions still take effect but answer a 500.
     failing_define_answers: usize,
+    /// The devices file of the fake `tailscaled`s on the same tailnet, where
+    /// a name is one device's or one service's.
+    devices: Option<PathBuf>,
+    /// The name of every service defined while a device had it.
+    clashes: Vec<String>,
+}
+
+impl Recorded {
+    /// Tells the fake `tailscaled`s on the same tailnet which names the
+    /// services hold.
+    fn share_names(&self) {
+        if let Some(devices) = &self.devices {
+            let names: Vec<&str> = (self.services.keys())
+                .filter_map(|name| name.strip_prefix("svc:"))
+                .collect();
+            let path = format!("{}-services", devices.display());
+            std::fs::write(path, json!(names).to_string()).unwrap();
+        }
+    }
+
+    fn device_holds(&self, service: &str) -> bool {
+        let Some(devices) = &self.devices else {
+            return false;
+        };
+        let devices = std::fs::read_to_string(devices).unwrap_or_else(|_| "{}".to_string());
+        let devices: Value = serde_json::from_str(&devices).unwrap();
+        devices.get(service.trim_start_matches("svc:")).is_some()
+    }
 }
 
 /// A fake Tailscale API on a loopback port, serving `POST
@@ -93,10 +119,17 @@ impl FakeTailscaleApi {
         }
     }
 
-    /// Has it know the devices of `fake`'s tailnet, whose names aren't a
-    /// service's.
+    /// Puts the devices of `fake` on the same tailnet, where a device can't
+    /// take a service's name, nor a service a device's.
     pub fn share_tailnet(&self, fake: &FakeTailscaled) {
-        self.recorded.lock().unwrap().devices = Some(fake.dir.path().join("devices.json"));
+        let mut recorded = self.recorded.lock().unwrap();
+        recorded.devices = Some(fake.dir.path().join("devices.json"));
+        recorded.share_names();
+    }
+
+    /// The name of every service refused because a device had it.
+    pub fn clashes(&self) -> Vec<String> {
+        self.recorded.lock().unwrap().clashes.clone()
     }
 
     /// Fails the next `count` key requests with a 500.
@@ -226,11 +259,7 @@ fn authorized(headers: &HeaderMap) -> bool {
 /// What the real API answers about the service `name` when there is none: a
 /// 400 when a device has the name.
 fn no_service(recorded: &Recorded, name: &str) -> Response {
-    let held = (recorded.devices.as_ref())
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|devices| serde_json::from_slice::<Value>(&devices).ok())
-        .is_some_and(|devices| devices.get(name.trim_start_matches("svc:")).is_some());
-    match held {
+    match recorded.device_holds(name) {
         true => (
             StatusCode::BAD_REQUEST,
             r#"{"message":"name exists but is not a service"}"#,
@@ -270,6 +299,10 @@ async fn define_service(
         recorded.failed_defines += 1;
         return (StatusCode::INTERNAL_SERVER_ERROR, "fake services outage").into_response();
     }
+    if recorded.device_holds(&name) {
+        recorded.clashes.push(name);
+        return (StatusCode::BAD_REQUEST, "a device has this name").into_response();
+    }
     let mut definition: Value = serde_json::from_str(&body).expect("a JSON service definition");
     assert_eq!(definition["name"], name.as_str(), "{definition}");
     if definition.get("addrs").is_none() {
@@ -284,6 +317,7 @@ async fn define_service(
         * 1000.0;
     recorded.defines.push((definition.clone(), at));
     recorded.services.insert(name, definition.clone());
+    recorded.share_names();
     if recorded.failing_define_answers > 0 {
         recorded.failing_define_answers -= 1;
         return (StatusCode::INTERNAL_SERVER_ERROR, "fake lost answer").into_response();
@@ -307,6 +341,7 @@ async fn delete_service(
     if recorded.services.remove(&name).is_none() {
         return no_service(&recorded, &name);
     }
+    recorded.share_names();
     recorded.deletes.push(name);
     StatusCode::OK.into_response()
 }

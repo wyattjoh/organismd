@@ -11,7 +11,7 @@ _Amends [ADR 0009](0009-managed-tailscaled.md), [ADR 0010](0010-services-proxy-t
 ## Decision
 
 - **One machine per App**, run by its own `tailscaled` with the App's tags. It is the address of the Primary Worker and the source of the App's tailnet calls. Every other Worker keeps a Tailscale Service on the shared Tailnet node. An App's machine never hosts a Service: such a machine sends some calls from the Service's address and loses the replies (tailscale/tailscale#21511).
-- **Opt-in** for the Organism; each App converts at its next Commit.
+- **Opt-in** for the Organism; each App converts at its next Commit. A name is one device's or one Service's, so the Primary Worker's Service is withdrawn and its definition deleted before the machine joins. A Commit that changes the Primary Worker logs the machine out of the old name first, and only then gives that name to a Service. Both happen after the Commit is acknowledged, and finish after a restart from the App's record and the machine's state directory.
 - **Machines are ephemeral**, so logging out frees the name and organismd needs no new Tailscale scope. The identity is kept in the data directory and, sealed as in [ADR 0017](0017-seal-redacted-values-in-alchemy-state.md), in the bucket, restored from there only under the Bucket lease. Without a secrets identity there is no copy, and status says so. A machine that joins under any other name than its own is an error and serves nothing.
 - **An App's machine lives as the App does.** It joins with a single-use key minted from the Client secret, as the Tailnet node does. A deploy keeps it. A delete drains the Instance, logs the machine out, then removes the sealed copy, and retries as other cleanup does. A fence kills it at once, and its filter with it.
 - **One loopback listener per address.** organismd binds it, workerd inherits it, and it leads to one Worker behind that Worker's Access gate, whatever `Host` the caller sends. The Router keeps the public port, for public hostnames.
@@ -38,7 +38,7 @@ What a declaration reaches:
 - **A machine, on the TCP ports declared,** from any Worker of the App. A raw stream can carry any header, so a destination must not trust identity headers on a port an App may `connect()` to.
 - **Not Organism's own ports.** On the machines of this host (the shared node and every App machine) the filter refuses `portRange`, the TCP API and Pingap, since `tailscaled` passes a connection on to the host's loopback. Port 443 of an App machine is exempt, as Serve answers there. On other machines these ports are ordinary ones.
 
-**A Commit that declares a destination is refused** when the Sandbox is off, `tailscale.appMachines` is off or the App has no machine. Ignoring the declaration would answer a deploy with success and every call with a refusal. A record that already holds one still restores, whatever the settings say now: the App runs, and its destinations are refused.
+**A Commit that declares a destination is refused** when the Sandbox or `tailscale.appMachines` is off. Ignoring the declaration would answer a deploy with success and every call with a refusal. A record that already holds one still restores, whatever the settings say now: the App runs, and its destinations are refused.
 
 One gap stays: a peer that vanishes between the check and the dial could still be dialed from the host. The check does not close this gap.
 
@@ -80,6 +80,7 @@ Measured on Linux 7.3.9 with stock `tailscaled` 1.104.6 and workerd 1.20261201.1
 - **`dial` closes both directions when either side ends.** A raw TCP client that ends its side before it has read the reply loses it.
 - **`connect()` loses TLS.** workerd starts TLS only on sockets it opens itself, so behind the filter `secureTransport` `on` and `starttls` fail, and with them database drivers that need TLS. `fetch` over https is unaffected: the filter makes that connection.
 - **An Instance behind the filter connects only where workerd does**: the bucket endpoint's port, its peer's, and the TCP API's for an App in `sandbox.apiApps`. That narrows what code that escaped workerd can do around the filter, and doesn't end it: Landlock limits ports, not addresses, and not UDP. With the bucket on 443 such code still reaches any address on 443; only a network namespace would close that.
+- **Converting an App, and changing its Primary Worker, interrupt that Worker on the tailnet**: from the Service's withdrawal, or the logout, until the machine has joined and has its certificate, about 35 seconds on a test tailnet. Neither can overlap, since the name can't have two holders. A Commit that fails before the Registry acknowledges it changes nothing; after that, even when the Commit still answers an error, a step that fails is retried, never undone. Turning the setting off takes no machine away.
 - Each machine is one more `tailscaled` to run and one more tagged device in the tailnet.
 
 ## Not proven

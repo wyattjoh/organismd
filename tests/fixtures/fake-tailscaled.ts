@@ -41,6 +41,8 @@
 // While a file named as FAKE_TAILNET_DEVICES plus `-login-delay` exists, a
 // login holds its name at once but reads `NeedsLogin` for that many
 // milliseconds more, as while the real one waits for the tailnet's answer.
+// A file named as FAKE_TAILNET_DEVICES plus `-services` lists the names that
+// the fake Tailscale API's services hold, which no device gets either.
 // Every logged event names its `statedir`, which tells the nodes apart.
 // It also stands in for Serve: a plain HTTP listener on a loopback port,
 // written to `--statedir`'s `fake-proxy.json` (`{"port": ...}`), proxies a
@@ -50,7 +52,16 @@
 // answers 502 when no service matches or the target fails, and 503 to
 // everything while the node's `ShieldsUp` pref is set.
 
-import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  rmdirSync,
+  writeFileSync,
+} from "node:fs";
 import { connect, createServer, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 
@@ -114,11 +125,35 @@ const log = (event: Record<string, unknown>): void => {
 };
 
 const devicesFile = process.env.FAKE_TAILNET_DEVICES ?? "";
+const servicesFile = `${devicesFile}-services`;
 const loginDelayFile = `${devicesFile}-login-delay`;
 const devices = (): Record<string, string> =>
   existsSync(devicesFile)
     ? (JSON.parse(readFileSync(devicesFile, "utf8")) as Record<string, string>)
     : {};
+/**
+ * Changes the device file, which the tailnet's other fakes change too.
+ */
+const changeDevices = (change: (held: Record<string, string>) => Record<string, string>): void => {
+  const lock = `${devicesFile}-lock`;
+  for (let tries = 0; ; tries += 1) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch (error) {
+      if (tries === 2000) {
+        throw error;
+      }
+      Bun.sleepSync(1);
+    }
+  }
+  try {
+    writeFileSync(`${devicesFile}-next`, JSON.stringify(change(devices())));
+    renameSync(`${devicesFile}-next`, devicesFile);
+  } finally {
+    rmdirSync(lock);
+  }
+};
 const tailnet = (): Tailnet => {
   const path = join(dirname(devicesFile), "tailnet.json");
   return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Tailnet) : {};
@@ -148,12 +183,16 @@ const dnsAnswer = (name: string, addresses: string[]): string => {
  * The name the tailnet gives a node that asks for `hostname`.
  */
 const register = (hostname: string, id: string): string => {
-  const held = devices();
+  const services = existsSync(servicesFile)
+    ? (JSON.parse(readFileSync(servicesFile, "utf8")) as string[])
+    : [];
   let name = hostname;
-  for (let n = 1; held[name] !== undefined && held[name] !== id; n += 1) {
-    name = `${hostname}-${n}`;
-  }
-  writeFileSync(devicesFile, JSON.stringify({ ...held, [name]: id }));
+  changeDevices((held) => {
+    for (let n = 1; services.includes(name) || held[name] !== undefined; n += 1) {
+      name = `${hostname}-${n}`;
+    }
+    return { ...held, [name]: id };
+  });
   return name;
 };
 
@@ -389,8 +428,8 @@ Bun.serve({
         await Bun.sleep(Number(readFileSync(delay, "utf8")));
       }
       if (node.authKey.endsWith("-ephemeral")) {
-        const { [node.name]: _, ...rest } = devices();
-        writeFileSync(devicesFile, JSON.stringify(rest));
+        const { name } = node;
+        changeDevices(({ [name]: _, ...rest }) => rest);
       }
       node = undefined;
       rmSync(stateFile, { force: true });

@@ -14,12 +14,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     DRAIN_TIMEOUT, Join, Keeper, Node, ProxyTarget, RECHECK_INTERVAL, Repeats, Served,
@@ -33,9 +34,19 @@ use crate::supervisor::backoff::Backoff;
 /// config may lead to, which `tailscaled` tells only once it has joined.
 const PORTS_FILE: &str = "organismd-ports.json";
 
-/// The file in a machine's state directory that says which App of its name it
-/// belongs to, as the Registry record's `created`.
+/// The file in a machine's state directory that says whose state it holds
+/// ([`StateOwner`]).
 const APP_FILE: &str = "organismd-app.json";
+
+/// Whose state a machine's state directory holds.
+#[derive(Deserialize, Serialize)]
+struct StateOwner {
+    /// Which App of its name it belongs to, as the Registry record numbers it.
+    created: u64,
+    /// The name the machine joins the tailnet under. Another than the
+    /// record's is one a Commit changed, which is logged out first.
+    name: String,
+}
 
 /// Every App that has a machine, by name.
 pub type AppMachines = BTreeMap<String, AppMachine>;
@@ -147,11 +158,31 @@ pub(super) struct Machines {
     /// Set once organismd stops or loses the bucket: none starts after it.
     closed: bool,
     pub(super) running: BTreeMap<String, Arc<Machine>>,
+    /// What the supervisor last handed over.
+    wanted: AppMachines,
+    /// The Apps whose machine is being logged out of a name a Commit changed.
+    renaming: BTreeMap<String, Renaming>,
+    /// Held for each App whose machine is being logged out, so a rename and
+    /// a delete never both do it.
+    leaving: BTreeMap<String, Arc<tokio::sync::Mutex<()>>>,
+}
+
+/// A rename under way ([`Tailscaled::rename_machine`]).
+#[derive(Default)]
+struct Renaming {
+    /// Why its last step failed.
+    error: Option<String>,
+    /// Ends it: the App's delete has logged the machine out.
+    ended: CancellationToken,
 }
 
 /// One App's machine.
 pub(super) struct Machine {
     pub(super) node: Node,
+    app: String,
+    /// What runs the shared node, whose Service of the machine's name goes
+    /// first.
+    shared: Weak<Tailscaled>,
     created: u64,
     /// What to serve; `None` leaves what it serves as it is.
     target: watch::Sender<Option<Option<ProxyTarget>>>,
@@ -160,8 +191,14 @@ pub(super) struct Machine {
 }
 
 impl Machine {
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         &self.node.join.hostname
+    }
+
+    /// Whether it can go on as the App's machine `name`: it has that name and
+    /// hasn't begun to leave the tailnet.
+    fn fits(&self, name: &str) -> bool {
+        self.name() == name && !self.node.leaving.is_cancelled()
     }
 
     /// Starts its `tailscaled`.
@@ -178,10 +215,15 @@ impl Machine {
 
     /// Records whose state its directory holds.
     fn claim_state(&self) -> anyhow::Result<()> {
-        if state_owner(&self.node.state_dir) == Some(self.created) {
+        let recorded = state_owner(&self.node.state_dir);
+        if recorded.is_some_and(|it| it.created == self.created && it.name == self.name()) {
             return Ok(());
         }
-        let owner = json!(self.created).to_string();
+        let owner = json!(StateOwner {
+            created: self.created,
+            name: self.name().to_string(),
+        })
+        .to_string();
         write_atomic(&self.node.state_dir.join(APP_FILE), owner.as_bytes())
     }
 
@@ -414,13 +456,14 @@ impl Machine {
         if self.node.settled_status().await?.backend_state != "NeedsLogin" {
             self.node.bring_up(&self.node.join.tags(), None).await?;
             (self.node.serve_nothing().await).context("empty its serve config")?;
+            self.node.served.send_replace(Served {
+                known: true,
+                ..Served::default()
+            });
+            self.remember_ports(&BTreeSet::new())?;
         }
         // Once logged out, this does nothing.
-        self.node
-            .local
-            .post("/localapi/v0/logout", json!({}))
-            .await?;
-        Ok(())
+        self.node.log_out().await
     }
 }
 
@@ -436,6 +479,11 @@ impl Keeper for Machine {
             return Ok(());
         }
         self.node.local.set_shields(true).await
+    }
+
+    async fn free_name(&self) -> anyhow::Result<()> {
+        let shared = self.shared.upgrade().context("organismd is stopping")?;
+        shared.free_name(&self.app, self.name()).await
     }
 
     /// The first pass closes the ports; until then the shields stay up.
@@ -503,37 +551,143 @@ impl Keeper for Machine {
 
 impl Tailscaled {
     /// Sets the Apps with a machine: starts each that doesn't run yet, and
-    /// has each serve its App's Primary Worker under its App's tags. A deleted
-    /// App's that doesn't run is only listed, which keeps the ports it may
-    /// lead to from others, until [`Self::remove_machine`].
-    pub fn set_machines(&self, apps: AppMachines) {
+    /// has each serve its App's Primary Worker under its App's tags. One that
+    /// has another name than it should is logged out first. A deleted App's
+    /// that doesn't run is only listed, which keeps the ports it may lead to
+    /// from others, until [`Self::remove_machine`].
+    pub fn set_machines(self: &Arc<Self>, apps: AppMachines) {
         let mut machines = self.machines.lock().unwrap();
         if machines.closed {
             return;
         }
+        machines.wanted.clone_from(&apps);
         for (app, wanted) in apps {
-            let tags = wanted.tags.unwrap_or_else(|| self.config.app_tags.clone());
-            if let Some(machine) = machines.running.get(&app) {
+            self.place(&mut machines, &app, wanted);
+        }
+    }
+
+    /// Has the machine of `app` become what `wanted` says.
+    fn place(self: &Arc<Self>, machines: &mut Machines, app: &str, wanted: AppMachine) {
+        let tags = (wanted.tags).unwrap_or_else(|| self.config.app_tags.clone());
+        if let Some(machine) = machines.running.get(app) {
+            if machine.fits(&wanted.name) {
                 machine.set_tags(tags);
                 machine.set_target(wanted.target);
-                continue;
+            } else if !wanted.draining {
+                self.rename(machines, app);
             }
-            let state_dir = self.state_dir_of(&app);
-            if wanted.draining {
-                if matches!(state_dir.try_exists(), Ok(false)) {
-                    continue;
-                }
-            } else if let Err(error) = remove_foreign_state(&state_dir, wanted.created) {
-                eprintln!("organismd: App {app}: its machine doesn't start: {error:#}");
-                continue;
-            }
-            let machine = self.new_machine(&app, wanted.name, tags, wanted.created);
-            machine.set_target(wanted.target);
-            if !wanted.draining {
-                machine.start();
-            }
-            machines.running.insert(app, machine);
+            return;
         }
+        let state_dir = self.state_dir_of(app);
+        if wanted.draining {
+            if matches!(state_dir.try_exists(), Ok(false)) {
+                return;
+            }
+        } else if let Err(error) = remove_foreign_state(&state_dir, wanted.created) {
+            eprintln!("organismd: App {app}: its machine doesn't start: {error:#}");
+            return;
+        }
+        // After a restart during a rename, the state is still the old name's.
+        let name = state_owner(&state_dir).map_or_else(|| wanted.name.clone(), |owner| owner.name);
+        let renamed = name != wanted.name;
+        let machine = self.new_machine(app, name, tags, wanted.created);
+        machines.running.insert(app.to_string(), machine.clone());
+        if wanted.draining {
+            return;
+        }
+        if renamed {
+            self.rename(machines, app);
+            return;
+        }
+        machine.set_target(wanted.target);
+        machine.start();
+    }
+
+    /// Has the machine of `app` leave the tailnet and come back under the name
+    /// its record now gives it, unless that is under way.
+    fn rename(self: &Arc<Self>, machines: &mut Machines, app: &str) {
+        if machines.renaming.contains_key(app) {
+            return;
+        }
+        let renaming = Renaming::default();
+        let ended = renaming.ended.clone();
+        machines.renaming.insert(app.to_string(), renaming);
+        let (tailscaled, app) = (self.clone(), app.to_string());
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = ended.cancelled() => {}
+                () = tailscaled.rename_machine(&app) => {}
+            }
+        });
+    }
+
+    /// Logs the machine of `app` out of its old name, retrying with backoff,
+    /// then starts it under the new one. Until the old name is free no Service
+    /// takes it, and until the machine has left nothing joins in its place. An
+    /// App deleted meanwhile leaves the rest to its delete.
+    async fn rename_machine(self: &Arc<Self>, app: &str) {
+        let mut backoff = Backoff::default();
+        let mut repeats = Repeats::default();
+        loop {
+            let left = {
+                let leaving = self.leaving(app);
+                let _leaving = leaving.lock().await;
+                let Some(next) = self.successor(app) else {
+                    break;
+                };
+                self.log_out(app, &next.name, next.created).await
+            };
+            let Err(error) = left else {
+                break;
+            };
+            let cause = format!("{error:#}");
+            let delay = match self.machine(app) {
+                Some(machine) => {
+                    (machine.node).retry(&mut backoff, &mut repeats, "rename the machine", &cause)
+                }
+                None => RECHECK_INTERVAL,
+            };
+            if let Some(renaming) = self.machines.lock().unwrap().renaming.get_mut(app) {
+                renaming.error = Some(cause);
+            }
+            self.node.notify();
+            tokio::time::sleep(delay).await;
+        }
+        {
+            let mut machines = self.machines.lock().unwrap();
+            machines.renaming.remove(app);
+            if !machines.closed
+                && let Some(wanted) = machines.wanted.get(app).cloned()
+            {
+                self.place(&mut machines, app, wanted);
+            }
+        }
+        self.node.notify();
+        // The old name is free for a Service that waited for it.
+        self.services.send_modify(|_| {});
+    }
+
+    /// What the machine of `app` should become, while it is another and the
+    /// App is live.
+    fn successor(&self, app: &str) -> Option<AppMachine> {
+        let machines = self.machines.lock().unwrap();
+        let wanted = machines.wanted.get(app)?;
+        let fits = (machines.running.get(app)).is_some_and(|machine| machine.fits(&wanted.name));
+        (!machines.closed && !wanted.draining && !fits).then(|| wanted.clone())
+    }
+
+    fn leaving(&self, app: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut machines = self.machines.lock().unwrap();
+        machines.leaving.entry(app.to_string()).or_default().clone()
+    }
+
+    /// The name of every machine that is on the tailnet or joining it, one
+    /// that is to leave it included.
+    pub(super) fn machine_names(&self) -> BTreeSet<String> {
+        (self.machines.lock().unwrap().running.values())
+            .map(|machine| machine.name().to_string())
+            .collect()
     }
 
     fn state_dir_of(&self, app: &str) -> PathBuf {
@@ -541,7 +695,7 @@ impl Tailscaled {
     }
 
     fn new_machine(
-        &self,
+        self: &Arc<Self>,
         app: &str,
         name: String,
         tags: Vec<String>,
@@ -591,6 +745,8 @@ impl Tailscaled {
         }
         let machine = Machine {
             node,
+            app: app.to_string(),
+            shared: Arc::downgrade(self),
             created,
             target: watch::channel(None).0,
             settled: Mutex::new((MachineState::Joining, Vec::new())),
@@ -616,10 +772,30 @@ impl Tailscaled {
     /// One that doesn't run but has state, as after a restart during the
     /// delete, is started for it. After a failure it is stopped too, and holds
     /// the ports it may lead to until a later call succeeds.
-    pub async fn remove_machine(&self, app: &str, name: &str, created: u64) -> anyhow::Result<()> {
+    pub async fn remove_machine(
+        self: &Arc<Self>,
+        app: &str,
+        name: &str,
+        created: u64,
+    ) -> anyhow::Result<()> {
+        let leaving = self.leaving(app);
+        let _leaving = leaving.lock().await;
+        self.log_out(app, name, created).await?;
+        // Else it would speak for, and hold up, an App created again.
+        if let Some(renaming) = self.machines.lock().unwrap().renaming.remove(app) {
+            renaming.ended.cancel();
+        }
+        Ok(())
+    }
+
+    /// Logs the machine of `app` out of the tailnet and removes its state,
+    /// for a delete or a rename: `name`, or the one its state says it has.
+    /// Hold [`Self::leaving`].
+    async fn log_out(self: &Arc<Self>, app: &str, name: &str, created: u64) -> anyhow::Result<()> {
         let Some(machine) = self.leaving_machine(app, name, created)? else {
             return Ok(());
         };
+        let name = machine.name();
         let left = machine.leave().await;
         // Listed until it has stopped, so a fence meanwhile kills it.
         machine.node.stop(async {}).await;
@@ -633,7 +809,7 @@ impl Tailscaled {
     /// The machine of `app` with a `tailscaled` to log out: the one that runs,
     /// or else one started on its state only to leave; `None` without state.
     fn leaving_machine(
-        &self,
+        self: &Arc<Self>,
         app: &str,
         name: &str,
         created: u64,
@@ -655,7 +831,8 @@ impl Tailscaled {
             return Ok(None);
         }
         // It never logs in again, so its tags don't matter.
-        let machine = self.new_machine(app, name.to_string(), Vec::new(), created);
+        let name = state_owner(&state_dir).map_or_else(|| name.to_string(), |owner| owner.name);
+        let machine = self.new_machine(app, name, Vec::new(), created);
         machine.node.leaving.cancel();
         machine.start();
         machines.running.insert(app.to_string(), machine.clone());
@@ -686,6 +863,19 @@ impl Tailscaled {
             Some(format!("https://{name}.{suffix}"))
         };
         let unknown = MachineView::unknown(name.to_string());
+        let renaming = (self.machines.lock().unwrap().renaming.get(app))
+            .map(|renaming| renaming.error.clone());
+        if let Some(error) = renaming {
+            return MachineView {
+                url: url(None),
+                state: match error {
+                    Some(_) => MachineState::Error,
+                    None => MachineState::Joining,
+                },
+                error,
+                ..unknown
+            };
+        }
         let Some(machine) = self.machine(app) else {
             return MachineView {
                 url: url(None),
@@ -721,8 +911,8 @@ pub fn machine_state_dir(app_dir: &Path) -> PathBuf {
     app_dir.join("tailscale")
 }
 
-/// Which App of its name the state in `state_dir` belongs to, when it says so.
-fn state_owner(state_dir: &Path) -> Option<u64> {
+/// Whose state `state_dir` holds, when it says so.
+fn state_owner(state_dir: &Path) -> Option<StateOwner> {
     let owner = std::fs::read(state_dir.join(APP_FILE)).ok()?;
     serde_json::from_slice(&owner).ok()
 }
@@ -731,7 +921,7 @@ fn state_owner(state_dir: &Path) -> Option<u64> {
 /// `created`. An earlier App of the name can leave its state here when another
 /// host finished its delete; the tailnet drops that device by itself.
 fn remove_foreign_state(state_dir: &Path, created: u64) -> anyhow::Result<()> {
-    if state_owner(state_dir) == Some(created) {
+    if state_owner(state_dir).is_some_and(|owner| owner.created == created) {
         return Ok(());
     }
     remove_state(state_dir)
