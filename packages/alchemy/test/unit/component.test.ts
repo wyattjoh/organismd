@@ -38,6 +38,13 @@ describe("ownAppChanged", () => {
     expect(ownAppChanged({ organism: declared }, previous, false)).toBe(true);
   });
 
+  test("ignores the order State returns a destination's keys in", () => {
+    const outbound = [{ ports: [5432], machine: "db" }];
+    const options = { outbound: [{ machine: "db", ports: [5432] }] };
+    expect(ownAppChanged({ organism: { outbound } }, { ...recorded, options }, false)).toBe(false);
+    expect(ownAppChanged({ organism: {} }, { ...recorded, options }, false)).toBe(true);
+  });
+
   test("plans an update for a member that recorded no App", () => {
     expect(ownAppChanged({}, { ...recorded, app: undefined }, false)).toBe(true);
   });

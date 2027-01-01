@@ -28,7 +28,17 @@ Workers of one App are not isolated from each other: whoever reaches one of its 
 
 By default a Worker can call the internet, your LAN and the tailnet, and the tailnet sees its calls as the host's own. With `tailscale.appMachines` on, each App's outbound calls go through a small process of its own, which refuses every tailnet address and name. A refused `fetch` answers 403 with an `organism-outbound-refused` header that says why, and `organismctl status` counts refusals per App.
 
-An App takes this up at its next deploy that changes something. Sockets opened with `connect()` can't use TLS then, so a database driver that needs TLS stops working.
+To let an App call something on the tailnet, declare it on any of its Workers. The App calls it as its own machine, so your policy decides too:
+
+```ts
+organism: {
+  outbound: [{ worker: reports.workerName }, { machine: "db", ports: [5432] }],
+},
+```
+
+Only an App with a machine of its own can declare destinations. A service must not trust identity headers on a port an App reaches with `connect()`.
+
+An App takes the setting up at its next deploy that changes something. Sockets opened with `connect()` can't use TLS then, so a database driver that needs TLS stops working.
 
 That setting also gives each new App a machine of its own, which serves its primary Worker at the same URL. Let `tag:organism` own `tag:organism-app` in the policy, and grant your members port 443 on it, before you turn it on.
 

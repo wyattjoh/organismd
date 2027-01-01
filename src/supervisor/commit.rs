@@ -25,7 +25,7 @@ use super::{
 use crate::access::{self, Scope};
 use crate::app;
 use crate::artifact::{self, Artifact};
-use crate::registry::Deployed;
+use crate::registry::{Deployed, Machine};
 use crate::secrets::commit_sets::{SecretBindings, identity_required};
 use crate::state::Authority;
 use crate::tailscale::ServiceView;
@@ -600,6 +600,34 @@ impl Supervisor {
             ));
         }
         Ok(())
+    }
+
+    /// Refuses a Commit that declares tailnet destinations nothing would
+    /// hold its App to, or nothing could call. What a record already holds
+    /// has no effect then instead (`outbound::declared_by`).
+    fn require_outbound(
+        &self,
+        name: &str,
+        commit: &Deployed,
+        machine: Option<&Machine>,
+    ) -> Result<(), Error> {
+        let why = if commit.outbound.is_empty() {
+            return Ok(());
+        } else if self.sandbox.is_none() {
+            "it needs the Landlock sandbox (`sandbox.mode`), without which a Worker could go round the Outbound filter".to_string()
+        } else if !self.app_machines {
+            "it needs `tailscale.appMachines`, since the calls leave from the App's own machine"
+                .to_string()
+        } else if machine.is_none() {
+            format!(
+                "App {name} has no machine of its own on the tailnet, which only an App first deployed with `tailscale.appMachines` on has"
+            )
+        } else {
+            return Ok(());
+        };
+        Err(Error::Conflict(format!(
+            "outbound: this Commit declares tailnet destinations, and {why}"
+        )))
     }
 
     /// The config of the Artifact the App's last Commit deployed, read from

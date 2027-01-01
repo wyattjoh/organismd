@@ -213,6 +213,29 @@ Apps you deployed before keep their services. An app with a machine keeps it whe
 - Deleting an app stops its machine. The device stays in your tailnet's list until Tailscale removes it, since it is ephemeral.
 <!-- /agents -->
 
+### Call your tailnet
+
+An app with a machine can call only the tailnet destinations its stack declares. Name another worker, or a machine and its TCP ports:
+
+```ts
+yield* Cloudflare.Worker("Shop", {
+  main: "./shop.ts",
+  organism: {
+    outbound: [{ worker: reports.workerName }, { machine: "db", ports: [5432] }],
+  },
+});
+```
+
+The app calls them as its own machine, so your policy must also grant `tag:organism-app` the access. A destination you remove stops answering at the next deploy.
+<!-- agents -->
+
+- `outbound` holds for every worker of the app. Set it on one worker, or the same on several.
+- A worker is called on port 443 with `fetch` or a WebSocket. `connect()` to it is refused.
+- A machine can be called over HTTP, HTTPS, WebSocket and raw TCP, on the declared ports. Do not trust identity headers there: a raw connection can carry any.
+- Read the reply before you close your side of a raw TCP connection. Closing either side closes both.
+- A deploy is refused when the sandbox is off, `tailscale.appMachines` is off, or the app was deployed before it was on and so has no machine.
+<!-- /agents -->
+
 ## Limits
 
 - On a new host, or after losing `dataDir`, Organism joins as a new device with a suffix such as `organism-1`. Services keep their addresses. Remove the old device yourself.

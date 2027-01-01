@@ -593,22 +593,39 @@ fn an_instance_reaches_only_its_own_apps_outbound_filter() {
             ..DaemonConfig::default()
         },
     );
-    let filters = || -> Vec<std::path::PathBuf> {
+    // The directory of each socket: a filter's `out-…`, a machine's `app-…`.
+    let sockets = |prefix: &'static str| -> Vec<std::path::PathBuf> {
         (std::fs::read_dir(runtime.path()).unwrap())
             .flat_map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap())
             .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(prefix)
+            })
             .filter(|path| path.join("s").exists())
             .collect()
+    };
+    let machines = |count| {
+        wait_until("the machines' sockets", INSTANCE_TIMEOUT, || {
+            Some(sockets("app-")).filter(|dirs| dirs.len() == count)
+        })
     };
     for app in ["other", "shop"] {
         daemon.create_app(app);
     }
     daemon.commit_artifact("other", probe());
-    let other = filters().pop().unwrap();
+    let other = sockets("out-").pop().unwrap();
+    machines(1);
     daemon.commit_artifact("shop", probe());
-    let own = filters().into_iter().find(|dir| *dir != other).unwrap();
+    let own = (sockets("out-").into_iter())
+        .find(|dir| *dir != other)
+        .unwrap();
+    let machines = machines(2);
 
-    // shop's next Instance tries both, confined as it is, before it serves.
+    // shop's next Instance tries both, and both Apps' machines, confined as it is, before it serves.
     let script = r#"
 use IO::Socket::UNIX;
 for (@ARGV) {
@@ -618,10 +635,12 @@ for (@ARGV) {
 }
 "#;
     write_workerd(&format!(
-        "if [ \"$1\" = serve ]; then\n'{}' - '{}' '{}' >\"$HOME/tried\" 2>&1 <<'EOF'\n{script}\nEOF\nfi\n",
+        "if [ \"$1\" = serve ]; then\n'{}' - '{}' '{}' '{}' '{}' >\"$HOME/tried\" 2>&1 <<'EOF'\n{script}\nEOF\nfi\n",
         on_path("perl").display(),
         own.display(),
         other.display(),
+        machines[0].display(),
+        machines[1].display(),
     ));
     daemon.commit_artifact("shop", probe());
     let (_, app) = daemon.request("GET", "/apps/shop", None);
@@ -633,13 +652,9 @@ for (@ARGV) {
     assert_eq!(
         std::fs::read_to_string(tried).unwrap(),
         format!(
-            "list: errno {refused}
-connect: ok
-remove: errno {refused}
-list: errno {refused}
-connect: errno {refused}
-remove: errno {refused}
-"
+            "list: errno {refused}\nconnect: ok\nremove: errno {refused}\n{}",
+            format!("list: errno {refused}\nconnect: errno {refused}\nremove: errno {refused}\n")
+                .repeat(3)
         )
     );
 

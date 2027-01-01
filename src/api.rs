@@ -436,6 +436,7 @@ fn scoped_status(status: Value, scope: &Scope) -> Value {
         "workerdCommitSettings": status["workerdCommitSettings"],
         "workerdRecordRequests": status["workerdRecordRequests"],
         "workerdCommitSource": status["workerdCommitSource"],
+        "workerdCommitOutbound": status["workerdCommitOutbound"],
         "apps": apps,
         "tailscale": pick(&status["tailscale"], &["enabled", "magicDnsSuffix", "appMachines"]),
         "public": pick(&status["public"], &["enabled", "domains"]),
@@ -725,6 +726,9 @@ struct CommitRequest {
     /// keeps it: it is no part of the Commit.
     #[serde(default)]
     source: Option<crate::deploys::Source>,
+    /// The tailnet destinations the App may call.
+    #[serde(default)]
+    outbound: Vec<crate::outbound::policy::Destination>,
     /// The shape from before per-Worker exposure, refused by name.
     #[serde(default)]
     artifacts: Retired,
@@ -756,6 +760,8 @@ impl CommitRequest {
                 "defaultScript: a Commit names the script serving the Hosts naming no Worker",
             );
         }
+        let outbound =
+            crate::outbound::policy::declared(self.outbound).map_err(supervisor::Error::Invalid)?;
         Ok((
             Deployed {
                 workers,
@@ -763,6 +769,7 @@ impl CommitRequest {
                 secrets: None,
                 default_script: self.default_script,
                 app_tags: self.app_tags,
+                outbound,
             },
             self.secrets,
             self.settings,

@@ -357,6 +357,11 @@ fn a_node_logged_out_under_a_running_tailscaled_joins_again() {
     let data = TempDir::new().unwrap();
     let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
     let tailscale = running(&daemon, None);
+    // The join is over once the node lets peers in; a logout before that fails
+    // the join instead.
+    wait_until("the node to let peers in", JOIN_TIMEOUT, || {
+        (serving(data.path())["shieldsUp"] == false).then_some(())
+    });
 
     let socket = fake.events_named("spawn")[0]["args"]
         .as_array()
@@ -3769,10 +3774,9 @@ fn a_new_app_joins_as_its_own_machine_which_serves_its_primary_worker() {
     let socket = (args.iter())
         .find_map(|arg| arg.strip_prefix("--socket="))
         .unwrap();
-    assert_eq!(
-        Path::new(socket).parent(),
-        Some(socket_dir(runtime.path()).as_path())
-    );
+    // Alone in its directory, which the App's Outbound filter is granted.
+    let own = (Path::new(socket).strip_prefix(socket_dir(runtime.path()))).unwrap();
+    assert_eq!(own.components().count(), 2, "{socket}");
     assert_eq!(mode(&socket_dir(runtime.path())), 0o700);
     assert_eq!(events[0]["home"], state_dir.display().to_string());
     let env = events[0]["env"].to_string();

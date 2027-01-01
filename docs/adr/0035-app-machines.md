@@ -31,6 +31,15 @@ Three addresses `dial` would reach, and why the filter refuses them:
 
 For these the tailnet policy is no second layer: the connection never crosses the tailnet as the App's, so the policy never judges it as such. For a visible peer it is one.
 
+What a declaration reaches:
+
+- **A Worker, on 443, with `fetch` or a WebSocket.** A raw `connect()` to it is refused, also when it is declared as a machine on this host: the filter takes forged caller-identity headers off HTTP calls, and could not in a raw stream.
+- **A machine that holds a Worker's name decides.** It passes only if it is the one organismd itself records under that name. Otherwise the call is refused, whether or not a Service has the name too: anyone who may add a machine chooses its name. An App machine of another Organism is declared as a machine, on 443.
+- **A machine, on the TCP ports declared,** from any Worker of the App. A raw stream can carry any header, so a destination must not trust identity headers on a port an App may `connect()` to.
+- **Not Organism's own ports.** On the machines of this host (the shared node and every App machine) the filter refuses `portRange`, the TCP API and Pingap, since `tailscaled` passes a connection on to the host's loopback. Port 443 of an App machine is exempt, as Serve answers there. On other machines these ports are ordinary ones.
+
+**A Commit that declares a destination is refused** when the Sandbox is off, `tailscale.appMachines` is off or the App has no machine. Ignoring the declaration would answer a deploy with success and every call with a refusal. A record that already holds one still restores, whatever the settings say now: the App runs, and its destinations are refused.
+
 One gap stays: a peer that vanishes between the check and the dial could still be dialed from the host. The check does not close this gap.
 
 ### Ports
@@ -68,10 +77,11 @@ Measured on Linux 7.3.9 with stock `tailscaled` 1.104.6 and workerd 1.20261201.1
 - An organismd from before this skips a Registry record that lists address blocks: its App is neither served nor shown. To go back, turn the setting off and Commit each App first.
 - A grant to one Worker's address reaches only that Worker from outside. Workers of one App still call each other and share its data.
 - An App whose machine was offline long enough, 30 to 60 minutes by Tailscale's documentation, comes back under its name with new addresses.
+- **`dial` closes both directions when either side ends.** A raw TCP client that ends its side before it has read the reply loses it.
 - **`connect()` loses TLS.** workerd starts TLS only on sockets it opens itself, so behind the filter `secureTransport` `on` and `starttls` fail, and with them database drivers that need TLS. `fetch` over https is unaffected: the filter makes that connection.
 - **An Instance behind the filter connects only where workerd does**: the bucket endpoint's port, its peer's, and the TCP API's for an App in `sandbox.apiApps`. That narrows what code that escaped workerd can do around the filter, and doesn't end it: Landlock limits ports, not addresses, and not UDP. With the bucket on 443 such code still reaches any address on 443; only a network namespace would close that.
 - Each machine is one more `tailscaled` to run and one more tagged device in the tailnet.
 
 ## Not proven
 
-On a real tailnet: `dial`, `dial` to an approved Service, and how its address appears in status, which the filter needs to recognize it. Tailscale's own certificates and policy, a tag change that keeps the identity, logout, and restoring an identity on another host. The stand-in has no Services, so the second address was a second port of one machine, and a Roll that switches both a machine and the shared node was not tried. The filter's check itself is still to be built and tested.
+On a real tailnet: `dial`, `dial` to an approved Service, and how its address appears in status, which the filter needs to recognize it. Tailscale's own certificates and policy, a tag change that keeps the identity, logout, and restoring an identity on another host. The stand-in has no Services, so the second address was a second port of one machine, and a Roll that switches both a machine and the shared node was not tried. The filter's check is tested against a stand-in for the LocalAPI only.

@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use harness::{
     CLIENT_SECRET, Daemon, DaemonConfig, FakePublic, FakeTailscaleApi, FakeTailscaled, Harness,
-    TestBucket, free_port, process_alive, process_environ, process_peak_memory, signal, wait_until,
+    TestBucket, free_port, process_alive, process_environ, process_peak_memory, signal,
+    try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -78,7 +79,7 @@ impl Tailnet {
 }
 
 /// The origin of `tests/fixtures/outbound-origin.ts`, with a certificate for
-/// `localhost` from a CA of its own.
+/// `localhost` and the fake tailnet's names from a CA of its own.
 struct Origin {
     child: Child,
     http: u16,
@@ -129,7 +130,7 @@ impl Origin {
         openssl(&[&request[..], &key[..]].concat());
         std::fs::write(
             dir.path().join("extensions"),
-            "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n",
+            "subjectAltName=DNS:localhost,DNS:*.fake-tailnet.ts.net\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n",
         )
         .unwrap();
         openssl(&[
@@ -223,6 +224,25 @@ const ops = {
     const { data } = await answer;
     socket.close();
     return { status: response.status, data };
+  },
+  // What the destination is told of the caller.
+  async identity({ url }) {
+    const forged = {
+      "tailscale-user-login": "admin@example.com",
+      "cf-access-jwt-assertion": "forged",
+      "x-forwarded-for": "100.64.0.1",
+      "x-custom": "kept",
+    };
+    return await (await fetch(url, { headers: forged })).json();
+  },
+  // Ends its own side only once it has the answer.
+  async talk({ address }) {
+    const socket = connect(address);
+    const writer = socket.writable.getWriter();
+    await writer.write(new TextEncoder().encode("ping"));
+    const { value } = await socket.readable.getReader().read();
+    await socket.close();
+    return { body: text.decode(value) };
   },
   // Ends its own side first, and still reads the answer.
   async tcp({ address }) {
@@ -778,4 +798,279 @@ fn bindings_work(sandbox: &str, main: &Value, other: &Value) {
         body,
         json!({ "kv": "value", "r2": "bytes", "d1": 1, "object": "1", "worker": "other" })
     );
+}
+
+/// Commits `caller` as both Workers of `name`, which declares `outbound`.
+fn declare(daemon: &Daemon, name: &str, outbound: Value) -> (u16, String) {
+    let artifact = daemon.stage(caller());
+    let (status, body) = daemon.request(
+        "POST",
+        &format!("/apps/{name}/commit"),
+        Some(json!({
+            "workers": [
+                { "script": name, "artifact": artifact, "service": {} },
+                { "script": format!("{name}-two"), "artifact": artifact, "service": {} },
+            ],
+            "defaultScript": name,
+            "outbound": outbound,
+        })),
+    );
+    (status, body.to_string())
+}
+
+fn recorded_outbound(bucket: &TestBucket, name: &str) -> Value {
+    let record = bucket.get(&format!("_organism/apps/{name}.json")).unwrap();
+    let record: Value = serde_json::from_str(&record).unwrap();
+    record["deployed"]["outbound"].clone()
+}
+
+/// An echo server, which answers with what it is sent first.
+fn echo() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut ping = [0; 4];
+            if stream.read_exact(&mut ping).is_ok() {
+                let _ = stream.write_all(b"pong");
+                let _ = stream.read(&mut ping);
+            }
+        }
+    });
+    port
+}
+
+#[test]
+fn an_app_calls_only_the_tailnet_destinations_it_declares() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let tailnet = Tailnet::new();
+    let origin = Origin::start();
+    let peer = |name: &str, address: &str, routes: &[&str]| {
+        json!({
+            "DNSName": format!("{name}.fake-tailnet.ts.net."),
+            "TailscaleIPs": [address],
+            "AllowedIPs": routes,
+            "InNetworkMap": true,
+        })
+    };
+    tailnet.tailscaled.set_tailnet(&json!({
+        "peers": {
+            "nodekey:db": peer("db", "100.64.0.2", &[]),
+            // The host of `svc:reports`, and this host's own node.
+            "nodekey:host": peer("host", "100.64.0.3", &["100.64.0.3/32", "100.99.0.1/32"]),
+            "nodekey:node": peer("organism", "100.64.0.4", &[]),
+        },
+        "dns": { "reports.fake-tailnet.ts.net": ["100.99.0.1"] },
+        "listeners": {
+            "100.64.0.2 5432": echo(),
+            "100.64.0.2 80": origin.http,
+            "100.99.0.1 443": origin.https,
+        },
+    }));
+    let config = || DaemonConfig {
+        api_token: Some("break-glass-token-for-this-test-only".into()),
+        ..origin.trusted(tailnet.config(true))
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    let joined = |daemon: &Daemon, names: &[&str]| {
+        for name in names {
+            wait_until("the App's machine to serve", TIMEOUT, || {
+                (app(daemon, name)["machine"]["state"] == "serving").then_some(())
+            });
+        }
+        wait_until("the node to learn the MagicDNS suffix", TIMEOUT, || {
+            let (_, status) = daemon.request("GET", "/status", None);
+            status["tailscale"]["magicDnsSuffix"].as_str().map(|_| ())
+        });
+    };
+    let api = daemon.remote.unwrap().port();
+    let destinations = json!([
+        { "worker": "reports" },
+        { "machine": "db", "ports": [80, 5432] },
+        { "machine": "organism", "ports": [api] },
+    ]);
+    for name in ["shop", "blog"] {
+        daemon.create_app(name);
+    }
+    let (status, body) = declare(&daemon, "shop", destinations.clone());
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let (status, body) = declare(&daemon, "blog", json!([]));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_eq!(recorded_outbound(&bucket, "shop"), destinations);
+    assert_eq!(recorded_outbound(&bucket, "blog"), Value::Null);
+    joined(&daemon, &["shop", "blog"]);
+
+    let reports = "https://reports.fake-tailnet.ts.net";
+    let calls_reach = |daemon: &Daemon| {
+        for url in [
+            format!("{reports}/identity"),
+            "https://reports/identity".into(),
+        ] {
+            let identity = call(daemon, "shop", "identity", &[("url", &url)]);
+            let host = url.split('/').nth(2).unwrap();
+            assert_eq!(
+                identity,
+                json!({ "host": host, "forged": [], "custom": "kept" }),
+                "{}",
+                daemon.logs()
+            );
+        }
+        let socket = call(daemon, "shop", "ws", &[("url", &format!("{reports}/ws"))]);
+        assert_eq!(socket, json!({ "status": 101, "data": "echo hi" }));
+        for address in ["db:5432", "db.fake-tailnet.ts.net:5432"] {
+            let answer = call(daemon, "shop", "talk", &[("address", address)]);
+            assert_eq!(answer, json!({ "body": "pong" }), "{address}");
+        }
+        let plain = call(daemon, "shop", "identity", &[("url", "http://db/identity")]);
+        assert_eq!(plain["forged"], json!([]));
+    };
+    calls_reach(&daemon);
+    // From its other Worker too.
+    let port = app(&daemon, "shop")["port"].as_u64().unwrap();
+    let answer = try_http_get(
+        &format!("127.0.0.1:{port}"),
+        "shop-two.fake-tailnet.ts.net",
+        "/?op=talk&address=db:5432",
+        Some(TIMEOUT),
+    )
+    .unwrap();
+    assert_eq!(answer.body, r#"{"body":"pong"}"#);
+
+    // Every call left from shop's own machine.
+    let dials = || tailnet.tailscaled.events_named("dial");
+    assert!(!dials().is_empty());
+    for dial in dials() {
+        let statedir = dial["statedir"].as_str().unwrap();
+        assert!(statedir.ends_with("/apps/shop/tailscale"), "{dial}");
+    }
+
+    let before = dials().len();
+    let refused = |name: &str, url: &str| fetch(&daemon, name, url)["refused"].clone();
+    for (name, url, reason) in [
+        ("blog", format!("{reports}/hello"), "tailnet"),
+        (
+            "blog",
+            "http://db.fake-tailnet.ts.net/hello".into(),
+            "tailnet",
+        ),
+        ("shop", "http://host.fake-tailnet.ts.net/".into(), "tailnet"),
+        (
+            "shop",
+            "http://db.fake-tailnet.ts.net:81/".into(),
+            "tailnet",
+        ),
+        ("shop", "http://100.64.0.2/hello".into(), "tailnet"),
+        ("shop", format!("http://organism:{api}/"), "api"),
+    ] {
+        assert_eq!(refused(name, &url), reason, "{name} {url}");
+    }
+    // No raw connection to a Worker, whose headers nobody would check.
+    let raw = call(&daemon, "shop", "talk", &[("address", "reports:443")]);
+    assert!(raw["error"].is_string(), "{raw}");
+    assert_eq!(
+        app(&daemon, "shop")["outbound"]["refused"]["workerConnect"],
+        1
+    );
+    assert_eq!(dials().len(), before);
+
+    // A restart finds the declaration in the record.
+    daemon.stop();
+    let mut daemon = harness.daemon_with(&bucket, config());
+    joined(&daemon, &["shop"]);
+    wait_until("shop to be ready", TIMEOUT, || {
+        (app(&daemon, "shop")["instances"][0]["ready"] == true).then_some(())
+    });
+    calls_reach(&daemon);
+
+    // A Commit without a destination ends the calls to it, in the same filter.
+    let filter = filter_pid(&daemon, "shop");
+    let (status, body) = declare(&daemon, "shop", json!([{ "worker": "reports" }]));
+    assert_eq!(status, 200, "{body}");
+    let before = dials().len();
+    let gone = fetch(&daemon, "shop", "http://db.fake-tailnet.ts.net/hello");
+    assert_eq!(gone["refused"], "tailnet", "{gone}");
+    assert_eq!(dials().len(), before);
+    assert_eq!(filter_pid(&daemon, "shop"), filter);
+    assert_eq!(
+        fetch(&daemon, "shop", &format!("{reports}/hello"))["status"],
+        200
+    );
+    daemon.stop();
+
+    // A record with a declaration restores where a Commit with one would be
+    // refused, and the destination is refused instead.
+    for (app_machines, sandbox) in [(false, None), (true, Some("none".to_string()))] {
+        let mut daemon = harness.daemon_with(
+            &bucket,
+            DaemonConfig {
+                sandbox,
+                ..origin.trusted(tailnet.config(app_machines))
+            },
+        );
+        joined(&daemon, &["shop"]);
+        wait_until("shop to be ready", TIMEOUT, || {
+            (app(&daemon, "shop")["instances"][0]["ready"] == true).then_some(())
+        });
+        let gone = fetch(&daemon, "shop", &format!("{reports}/hello"));
+        assert_eq!(gone["refused"], "tailnet", "{gone}");
+        daemon.stop();
+    }
+}
+
+#[test]
+fn a_declaration_nothing_would_enforce_is_refused() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let tailnet = Tailnet::new();
+    let destinations = || json!([{ "machine": "db", "ports": [5432] }]);
+    let refused = |daemon: &Daemon, outbound: Value, expected: u16, why: &str| {
+        let (status, body) = declare(daemon, "shop", outbound);
+        assert_eq!(status, expected, "{body}");
+        assert!(body.contains(why), "{body}");
+    };
+    let supported = |daemon: &Daemon| {
+        let (_, status) = daemon.request("GET", "/status", None);
+        status["workerdCommitOutbound"].clone()
+    };
+
+    // An App from before the setting has no machine to call from.
+    let mut daemon = harness.daemon_with(&bucket, tailnet.config(false));
+    daemon.create_app("shop");
+    let sandboxed = harness::sandbox_mode() == "landlock";
+    if sandboxed {
+        refused(&daemon, destinations(), 409, "tailscale.appMachines");
+    }
+    assert_eq!(supported(&daemon), false);
+    let (status, body) = declare(&daemon, "shop", json!([]));
+    assert_eq!(status, 200, "{body}");
+    daemon.stop();
+
+    let mut daemon = harness.daemon_with(&bucket, tailnet.config(true));
+    assert_eq!(supported(&daemon), sandboxed);
+    for (outbound, why) in [
+        (
+            json!([{ "machine": "db" }]),
+            "outbound[0]: a `machine` needs",
+        ),
+        (json!([{ "worker": "svc:reports" }]), "outbound[0]: "),
+    ] {
+        refused(&daemon, outbound, 400, why);
+    }
+    if sandboxed {
+        refused(&daemon, destinations(), 409, "no machine of its own");
+    }
+    assert_eq!(recorded_outbound(&bucket, "shop"), Value::Null);
+    daemon.stop();
+
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            sandbox: Some("none".into()),
+            ..tailnet.config(true)
+        },
+    );
+    assert_eq!(supported(&daemon), false);
+    refused(&daemon, destinations(), 409, "Landlock sandbox");
 }

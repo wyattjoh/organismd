@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { credentials } from "./auth.ts";
+import type { OutboundDestination } from "./outbound.ts";
 
 /**
  * A request organismd refused or could not serve.
@@ -106,6 +107,11 @@ export type Status = {
   workerdRecordRequests?: boolean | undefined;
   /** Whether a Commit can name the git commit it was made from. */
   workerdCommitSource?: boolean | undefined;
+  /**
+   * Whether a Commit can declare the tailnet destinations its App may call,
+   * which takes App machines and the Sandbox.
+   */
+  workerdCommitOutbound?: boolean | undefined;
   /** Absent on a daemon predating Worker Access Commits. */
   workerAccessVersion?: number;
   sandbox?: { mode: "none" | "landlock" };
@@ -219,6 +225,7 @@ export type Client = {
     settings?: CommitSettings | undefined,
     source?: CommitSource | undefined,
     appTags?: readonly string[] | undefined,
+    outbound?: readonly OutboundDestination[] | undefined,
   ) => Effect.Effect<CommitResult, OrganismApiError>;
   /**
    * Whether the deploy holds a Stack lease, so the Apps it creates or takes
@@ -618,7 +625,7 @@ export const make = (
       ),
     stageAsset: (sha256, body) =>
       request("PUT", `/artifacts/assets/${sha256}`, body, { leased: true }).pipe(Effect.asVoid),
-    commit: (name, workers, secrets, defaultScript, settings, source, appTags) =>
+    commit: (name, workers, secrets, defaultScript, settings, source, appTags, outbound) =>
       request<CommitResult>(
         "POST",
         `${app(name)}/commit`,
@@ -629,6 +636,7 @@ export const make = (
           ...(settings === undefined ? {} : { settings }),
           ...(source === undefined ? {} : { source }),
           ...(appTags === undefined ? {} : { appTags }),
+          ...(outbound === undefined ? {} : { outbound }),
         },
         { leased: true },
       ).pipe(Effect.map((response) => response.body)),
