@@ -246,6 +246,60 @@ fn an_app_created_again_does_not_inherit_its_figure() {
     wait_use(&daemon, &bucket);
 }
 
+/// Measures about every 99 s. `shop` has its first turn after 1.5 s, and its
+/// hash puts the next of its usual turns 84 s in, past [`WITHIN`].
+fn measuring_seldom(config: DaemonConfig) -> DaemonConfig {
+    DaemonConfig {
+        env: vec![("ORGANISM_TEST_STORAGE_USE_MS".into(), "99000".into())],
+        ..config
+    }
+}
+
+#[test]
+fn an_app_with_its_own_bucket_is_measured_soon_after_its_first_commit() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let cloudflare = FakeCloudflare::start();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = harness.daemon_with(&bucket, measuring_seldom(bucket_per_app(&cloudflare, &dir)));
+    daemon.create_app("shop");
+    // Past its turn, which would find no bucket.
+    thread::sleep(Duration::from_secs(5));
+    assert!(view(&daemon, "shop")["storageUse"].is_null());
+    assert!(!daemon.logs().contains("could not measure"));
+
+    daemon.commit_artifact("shop", greeter("hello"));
+    let _own = TestBucket {
+        name: cloudflare.buckets()[0].clone(),
+    };
+    wait_until("the App to be measured", WITHIN, || {
+        view(&daemon, "shop")["storageUse"]
+            .is_object()
+            .then_some(())
+    });
+}
+
+#[test]
+fn a_failed_first_measurement_is_soon_repeated() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        measuring_seldom(DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..measuring_often()
+        }),
+    );
+    proxy.refuse_matching(Some(LISTING));
+    daemon.create_app("shop");
+    daemon.wait_for_log("could not measure App shop's storage use", WITHIN);
+    assert!(view(&daemon, "shop")["storageUse"].is_null());
+
+    proxy.refuse_matching(None);
+    wait_use(&daemon, &bucket);
+}
+
 #[test]
 fn an_app_is_first_measured_soon_after_it_starts() {
     let harness = Harness::start();
