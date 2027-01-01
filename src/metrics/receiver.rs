@@ -23,7 +23,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{Invocation, Metrics, Source, otlp};
@@ -71,6 +71,8 @@ pub struct Receivers {
     budget: Arc<Semaphore>,
     decoding: Arc<Semaphore>,
     request_timeout: Duration,
+    /// Held by whatever may still record, for [`Receivers::drained`].
+    recording: watch::Sender<()>,
 }
 
 impl Receivers {
@@ -80,7 +82,14 @@ impl Receivers {
             budget: Arc::new(Semaphore::new(BUDGET_BYTES)),
             decoding: Arc::new(Semaphore::new(MAX_DECODING)),
             request_timeout: REQUEST_TIMEOUT,
+            recording: watch::Sender::new(()),
         }
+    }
+
+    /// Waits until every dropped [`Receiver`] has recorded what it had taken.
+    /// It never ends while one is kept.
+    pub async fn drained(&self) {
+        self.recording.closed().await;
     }
 
     /// Binds a socket for one Instance, in a private directory of its own,
@@ -151,8 +160,14 @@ impl Socket {
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             slots: Arc::new(Semaphore::new(MAX_WAITING)),
             batches,
+            _recording: self.receivers.recording.subscribe(),
         });
-        tokio::spawn(decode(waiting, source.clone(), self.receivers.clone()));
+        let recording = self.receivers.recording.subscribe();
+        let decoding = decode(waiting, source.clone(), self.receivers.clone());
+        tokio::spawn(async move {
+            let _recording = recording;
+            decoding.await;
+        });
         tokio::spawn(accept(
             self.listener,
             self.directory,
@@ -198,6 +213,7 @@ struct Instance {
     connections: Arc<Semaphore>,
     slots: Arc<Semaphore>,
     batches: mpsc::Sender<Batch>,
+    _recording: watch::Receiver<()>,
 }
 
 impl Instance {
@@ -490,6 +506,22 @@ pub(crate) mod tests {
         assert_eq!(mode(&served.path), 0o600);
         assert_eq!(mode(served.path.parent().unwrap()), 0o700);
         assert!(served.path.as_os_str().len() <= max_socket_path());
+    }
+
+    #[tokio::test]
+    async fn drained_once_what_was_taken_is_recorded() {
+        let served = served();
+        let body = request("shop", &[fetch(&[])]);
+        let turns = served.receivers.decoding.clone();
+        let held = turns.acquire_many_owned(MAX_DECODING as u32).await.unwrap();
+        assert_eq!(export(&served.path, &body).await, 200);
+        drop(served.receiver);
+        let wait = Duration::from_millis(200);
+        let early = tokio::time::timeout(wait, served.receivers.drained()).await;
+        assert!(early.is_err(), "drained with a batch waiting");
+        drop(held);
+        served.receivers.drained().await;
+        assert_eq!(served.recorded.counted(), 1);
     }
 
     #[tokio::test]

@@ -1347,7 +1347,17 @@ impl Supervisor {
     /// Saves what was counted and not yet stored, once the Instances have
     /// stopped, within [`saver::STOP_BUDGET`].
     pub async fn save_metrics(&self) {
-        self.saver.save_all(saver::STOP_BUDGET).await;
+        let began = Instant::now();
+        // What the Instances sent before they stopped is counted first. A
+        // connection that stalls is not waited for.
+        if tokio::time::timeout(DRAIN_BUDGET, self.receivers.drained())
+            .await
+            .is_err()
+        {
+            eprintln!("organismd: stopping before all batches were counted");
+        }
+        let left = saver::STOP_BUDGET.saturating_sub(began.elapsed());
+        self.saver.save_all(left).await;
     }
 
     /// Waits for every Instance task to drain. Apps and their Prefixes are kept.
@@ -2034,6 +2044,9 @@ fn reopen_tree(dir: &std::path::Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// How much of [`saver::STOP_BUDGET`] waiting for the receivers may take.
+const DRAIN_BUDGET: Duration = Duration::from_secs(1);
 
 /// How often metrics are saved: [`saver::INTERVAL`], or what
 /// `ORGANISM_TEST_METRICS_SAVE_MS` says, for tests that can't wait that long.
