@@ -134,6 +134,20 @@ describe("an App's create", () => {
     expect(createBody("shop", "owner", settings({ protect: true }))).not.toHaveProperty("protect");
   });
 
+  test("refuses storageWarnAtMb on a daemon too old for it", async () => {
+    const run = (status: object, storageWarnAtMb: number | undefined) =>
+      Effect.runPromiseExit(
+        refuseNewerSettings(
+          { status: () => Effect.succeed(status) } as unknown as Client,
+          "shop",
+          settings({ storageWarnAtMb }),
+        ),
+      );
+    expect(String((await run({}, 5)) as unknown)).toContain("organism.storageWarnAtMb");
+    expect(Exit.isSuccess(await run({ workerdStorageWarning: true }, 5))).toBe(true);
+    expect(Exit.isSuccess(await run({}, undefined))).toBe(true);
+  });
+
   test("refuses protect on a daemon too old for it", async () => {
     const run = (status: object, protect: boolean | undefined) =>
       Effect.runPromiseExit(

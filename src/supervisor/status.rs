@@ -30,6 +30,8 @@ pub struct Status {
     pub workerd_record_requests: bool,
     /// Whether an App takes the `protect` setting.
     pub workerd_protect: bool,
+    /// Whether an App takes the `storageWarnAtMb` setting.
+    pub workerd_storage_warning: bool,
     /// Whether a Commit can name the git commit it was made from.
     pub workerd_commit_source: bool,
     /// Whether a Commit can declare the tailnet destinations of its App,
@@ -132,6 +134,7 @@ impl Supervisor {
             workerd_commit_settings: true,
             workerd_record_requests: true,
             workerd_protect: true,
+            workerd_storage_warning: true,
             workerd_commit_source: true,
             workerd_commit_outbound: self.app_machines && self.sandbox.is_some(),
             storage_credentials: self.storage.credentials().view(),

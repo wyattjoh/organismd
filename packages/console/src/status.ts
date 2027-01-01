@@ -157,6 +157,10 @@ export const AppStatus = Schema.Struct({
   storageUse: Schema.optionalKey(
     Schema.Struct({ bytes: Schema.Number, measuredAt: Schema.Number }),
   ),
+  /** The App's storage warning limit; absent without one. */
+  storageWarnAtMb: Schema.optionalKey(Schema.Number),
+  /** Whether the last measured use is above it; absent when it isn't. */
+  storageWarning: Schema.optionalKey(Schema.Boolean),
   /** Whether deleting the App is refused; absent when it isn't. */
   protect: Schema.optionalKey(Schema.Boolean),
   deleting: Schema.Boolean,

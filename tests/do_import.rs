@@ -105,6 +105,11 @@ fn a_held_app_says_why_and_refuses_changes_but_not_a_delete() {
         (
             "PATCH",
             "/apps/shop",
+            Some(json!({ "protect": false, "storageWarnAtMb": 1 })),
+        ),
+        (
+            "PATCH",
+            "/apps/shop",
             Some(json!({ "memoryMb": 256, "env": {} })),
         ),
         ("POST", "/apps/shop/storage-credentials/rotate", None),

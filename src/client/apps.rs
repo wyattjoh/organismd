@@ -78,12 +78,29 @@ pub struct Update {
     /// Refuse to delete the App until this is turned off again.
     #[arg(long, value_name = "on|off", value_parser = parse_switch)]
     protect: Option<bool>,
+    /// Warn when the App stores more than this many MB, or none to stop.
+    #[arg(long, value_name = "MB|none", value_parser = parse_warn_at)]
+    storage_warn_at_mb: Option<WarnAt>,
     /// Replace the whole App environment; repeat for each variable to keep.
     #[arg(long, value_name = "KEY=VALUE", value_parser = parse_env, conflicts_with = "clear_env")]
     env: Vec<(String, String)>,
     /// Remove every App-specific environment variable.
     #[arg(long)]
     clear_env: bool,
+}
+
+/// A storage warning limit; `None` removes it.
+#[derive(Clone)]
+struct WarnAt(Option<u64>);
+
+fn parse_warn_at(value: &str) -> Result<WarnAt, String> {
+    if value == "none" {
+        return Ok(WarnAt(None));
+    }
+    match value.parse::<u64>() {
+        Ok(value) if value > 0 => Ok(WarnAt(Some(value))),
+        _ => Err("storageWarnAtMb must be a whole number of MB greater than 0, or none".into()),
+    }
 }
 
 #[derive(Clone)]
@@ -135,6 +152,9 @@ impl Update {
         }
         if let Some(protect) = self.protect {
             patch.insert("protect".into(), json!(protect));
+        }
+        if let Some(WarnAt(limit)) = self.storage_warn_at_mb {
+            patch.insert("storageWarnAtMb".into(), json!(limit));
         }
         if self.clear_env || !self.env.is_empty() {
             let mut env = Map::new();
@@ -310,7 +330,12 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
             app.memory_mb
                 .map_or_else(|| "auto".into(), |value| value.to_string()),
         ],
-        ["STORAGE".into(), super::stored(app.storage_use.as_ref())],
+        ["STORAGE".into(), super::stored_against(&app)],
+        [
+            "STORAGE WARN AT MB".into(),
+            app.storage_warn_at_mb
+                .map_or_else(|| "none".into(), |value| value.to_string()),
+        ],
         [
             "RECORD REQUESTS".into(),
             super::optional(app.record_requests.map(|on| if on { "on" } else { "off" })),

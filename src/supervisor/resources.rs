@@ -55,6 +55,7 @@ mod tests {
     fn app(name: &str, memory_mb: Option<u64>, weight: Option<u64>) -> App {
         App {
             protect: false,
+            storage_warn_at_mb: None,
             name: name.to_string(),
             memory_mb,
             record_requests: true,

@@ -545,6 +545,28 @@ export default Alchemy.Stack(
   );
 
   test(
+    "sets, changes and removes the storage warning limit without a restart",
+    async () => {
+      const view = async () => (await api("GET", `/apps/${name}`)).body;
+      const deploy = async (props: string) => {
+        shop.write("alchemy.run.ts", source(props));
+        expectSuccess("alchemy deploy", await shop.deploy());
+        return view();
+      };
+      const before = await deploy("");
+      for (const limit of [512, 1024]) {
+        const set = await deploy(`organism: { storageWarnAtMb: ${limit} },`);
+        expect(set.storageWarnAtMb).toBe(limit);
+        expect(set.instances[0].pid).toBe(before.instances[0].pid);
+      }
+      const removed = await deploy("");
+      expect(removed.storageWarnAtMb).toBeUndefined();
+      expect(removed.instances[0].pid).toBe(before.instances[0].pid);
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
     "protects the App from a destroy until the setting goes",
     async () => {
       shop.write("alchemy.run.ts", source("organism: { protect: true },"));

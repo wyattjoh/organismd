@@ -40,6 +40,11 @@ export type OrganismWorkerOptions = {
    */
   protect?: boolean | undefined;
   /**
+   * Above this many MB of storage, status and the console warn; nothing is
+   * blocked. App-wide, as `memoryMb` is.
+   */
+  storageWarnAtMb?: number | undefined;
+  /**
    * The tailnet destinations the App's Workers may call; every other one is
    * refused. App-wide, as `memoryMb` is. Needs an Organism with
    * `tailscale.appMachines` on.
@@ -86,6 +91,7 @@ export const OPTION_KEYS = [
   "outbound",
   "protect",
   "recordRequests",
+  "storageWarnAtMb",
   "tailscale",
 ] as const;
 
@@ -100,9 +106,18 @@ export type AppSettings = {
   outbound?: OutboundDestination[] | undefined;
   /** Never part of a create or Commit: sent on its own after the Commit. */
   protect?: boolean | undefined;
+  /** Sent on its own too, as `protect` is. */
+  storageWarnAtMb?: number | undefined;
 };
 
-const APP_WIDE = ["memoryMb", "nodeEnv", "outbound", "protect", "recordRequests"] as const;
+const APP_WIDE = [
+  "memoryMb",
+  "nodeEnv",
+  "outbound",
+  "protect",
+  "recordRequests",
+  "storageWarnAtMb",
+] as const;
 
 /**
  * One member of an App with the settings it declares.
@@ -204,6 +219,7 @@ export const appSettingsOf = (members: readonly Declaring[]): AppSettings => {
     recordRequests: of("recordRequests"),
     outbound: of("outbound"),
     protect: of("protect"),
+    storageWarnAtMb: of("storageWarnAtMb"),
   };
 };
 

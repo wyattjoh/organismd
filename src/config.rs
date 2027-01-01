@@ -1310,6 +1310,7 @@ mod tests {
         let public = config.public.unwrap();
         let app = |name: &str, hostname: Option<&str>| crate::app::App {
             protect: false,
+            storage_warn_at_mb: None,
             name: name.to_string(),
             owner: None,
             memory_mb: None,

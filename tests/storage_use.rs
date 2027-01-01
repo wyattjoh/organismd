@@ -301,6 +301,96 @@ fn a_failed_first_measurement_is_soon_repeated() {
 }
 
 #[test]
+fn an_app_over_its_warning_limit_warns_and_keeps_running() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, measuring_often());
+    shop(&daemon);
+    let record = "_organism/apps/shop.json";
+    let without_nonce = |record: &str| {
+        let mut record: Value = serde_json::from_str(record).unwrap();
+        record.as_object_mut().unwrap().remove("nonce");
+        record
+    };
+    let unset = bucket.get(record).unwrap();
+    let running = view(&daemon, "shop")["instances"].clone();
+
+    let (code, answer) =
+        daemon.request("PATCH", "/apps/shop", Some(json!({ "storageWarnAtMb": 0 })));
+    assert_eq!(code, 400, "{answer}");
+    assert!(answer.to_string().contains("storageWarnAtMb"), "{answer}");
+    assert_eq!(bucket.get(record).unwrap(), unset);
+
+    cli(
+        &daemon,
+        &["app", "update", "shop", "--storage-warn-at-mb", "1"],
+    );
+    wait_use(&daemon, &bucket);
+    let under = view(&daemon, "shop");
+    assert_eq!(under["storageWarnAtMb"], 1, "{under}");
+    assert_eq!(under.get("storageWarning"), None, "{under}");
+
+    bucket.put("shop/kv/large", &"x".repeat(1024 * 1024 + 1));
+    wait_use(&daemon, &bucket);
+    let over = view(&daemon, "shop");
+    assert_eq!(over["storageWarning"], true, "{over}");
+    let (_, status) = daemon.request("GET", "/status", None);
+    assert_eq!(status["apps"][0]["storageWarning"], true, "{status}");
+    let table = cli(&daemon, &["status"]);
+    assert!(table.contains("over 1MiB"), "{table}");
+    let shown = cli(&daemon, &["app", "show", "shop"]);
+    assert!(shown.contains("over 1MiB"), "{shown}");
+
+    // Nothing is blocked, and no Instance was restarted by any of it.
+    assert_eq!(daemon.app_get("shop", "/").0, 200);
+    let now = view(&daemon, "shop")["instances"].clone();
+    assert_eq!(now[0]["pid"], running[0]["pid"], "{now}");
+    assert_eq!(now[0]["generation"], running[0]["generation"], "{now}");
+    daemon.commit_artifact("shop", greeter("again"));
+
+    bucket.delete("shop/kv/large");
+    wait_until("the warning to clear", WITHIN, || {
+        view(&daemon, "shop")
+            .get("storageWarning")
+            .is_none()
+            .then_some(())
+    });
+
+    cli(
+        &daemon,
+        &["app", "update", "shop", "--storage-warn-at-mb", "2"],
+    );
+    assert_eq!(view(&daemon, "shop")["storageWarnAtMb"], 2);
+    let removed = cli(
+        &daemon,
+        &[
+            "app",
+            "update",
+            "shop",
+            "--storage-warn-at-mb",
+            "none",
+            "--json",
+        ],
+    );
+    assert!(!removed.contains("storageWarn"), "{removed}");
+    assert_eq!(
+        without_nonce(&bucket.get(record).unwrap())["app"],
+        without_nonce(&unset)["app"]
+    );
+
+    let created = daemon.create_app_with(json!({ "name": "vault", "storageWarnAtMb": 5 }));
+    assert_eq!(created["storageWarnAtMb"], 5, "{created}");
+    assert_eq!(created.get("storageWarning"), None, "{created}");
+    let (code, answer) = daemon.request(
+        "PATCH",
+        "/apps/vault",
+        Some(json!({ "storageWarnAtMb": null })),
+    );
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(answer.get("storageWarnAtMb"), None, "{answer}");
+}
+
+#[test]
 fn an_app_is_first_measured_soon_after_it_starts() {
     let harness = Harness::start();
     let bucket = harness.bucket();

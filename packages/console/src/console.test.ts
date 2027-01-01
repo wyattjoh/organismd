@@ -12,6 +12,7 @@ import {
   type AppSort,
 } from "./console.ts";
 import { fixtureStatus } from "./fixture.ts";
+import { bytes } from "./format.ts";
 import { renderView, sent } from "./render.test-util.ts";
 import { AppRoute } from "./routes.ts";
 import { Status, type AppStatus, type InstanceView } from "./status.ts";
@@ -292,6 +293,27 @@ test("the Apps table marks a protected App", async () => {
   );
   expect(shown).toEqual([
     "vault Protected Healthy v1 1 / 1 ready 40% auto — —",
+    "shop Down v1 0 / 0 ready — auto — —",
+  ]);
+});
+
+test("the Apps table warns about an App over its storage limit", async () => {
+  const shown = rows(
+    await table(
+      [
+        {
+          ...named("vault", undefined, [usage(400)]),
+          storageUse: { bytes: 2 * MiB, measuredAt: 0 },
+          storageWarnAtMb: 1,
+          storageWarning: true,
+        },
+        { ...named("shop", undefined, []), storageWarnAtMb: 1 },
+      ],
+      null,
+    ),
+  );
+  expect(shown).toEqual([
+    `vault Healthy v1 1 / 1 ready 40% auto — ${bytes(2 * MiB)} Over 1 MiB`,
     "shop Down v1 0 / 0 ready — auto — —",
   ]);
 });
