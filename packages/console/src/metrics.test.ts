@@ -259,6 +259,17 @@ test("another App's answer, another range or a broken one is refused", () => {
   }
 });
 
+test("past the entries read, the newest Instances are kept", () => {
+  const instances = Array.from({ length: 1_100 }, (_, n) => ({
+    instance: `shop.${n}`,
+    version: "v1",
+    points: [{ t: NEWEST - STEP + n, cpu: { mean: 1, max: 1 } }],
+  }));
+  const figures = read(answer({ instances }));
+  expect(figures.instances.at(-1)?.id).toBe("shop.1099");
+  expect(figures.instances.at(-1)?.last).toBe(NEWEST - STEP + 1_099);
+});
+
 test("each range has its bins", () => {
   for (const range of ["7d", "30d"] as const) {
     const figures = read(answer({ range }), null, range);

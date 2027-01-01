@@ -257,6 +257,24 @@ test("over a long range the four Instances measured last are drawn, and the rest
   expect(chartsOf({ ...figures, step: 600_000 }, []).instances[0]!.series).toHaveLength(12);
 });
 
+test("past the Instances a frame holds, the caption counts those drawn", async () => {
+  const measured = figures("docs-6b1f");
+  const instances = Array.from({ length: 32 }, (_, i) => ({
+    ...measured.instances[0]!,
+    id: `a.${i}`,
+  }));
+  const words = text(await page(ready("docs-6b1f", { instances, instanceCount: 40 })));
+  expect(words).toContain("Showing the 32 most recent Instances; 8 more ran in this range.");
+});
+
+test("the Instances drawn are those measured last, not those sharing its bin", () => {
+  const measured = over("sample", "30d").metrics!;
+  const [first, ...rest] = measured.instances;
+  const instances = [{ ...first!, last: now + 1 }, ...rest];
+  const [memory] = chartsOf({ ...measured, instances }, []).instances;
+  expect(memory!.series[0]!.name).toStartWith(`${first!.id} `);
+});
+
 test("a history as long as organismd keeps says the range reaches further back", async () => {
   expect(text(await long("blog-91be", "30d"))).toContain("Only the last 50 deploys are kept.");
   expect(text(await long("sample", "30d"))).not.toContain("deploys are kept");

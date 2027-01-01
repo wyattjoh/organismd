@@ -27,8 +27,16 @@ const spec = (overrides: Partial<ChartSpec> = {}): ChartSpec => ({
   ...overrides,
 });
 
-const view = (chart: ChartSpec, active: number | null = null) =>
-  renderView((h) => ChartView(h, { spec: chart, active, onPoint: () => sent, onFocus: sent }));
+const view = (chart: ChartSpec, active: number | null = null, width?: number) =>
+  renderView((h) =>
+    ChartView(h, {
+      spec: chart,
+      active,
+      onPoint: () => sent,
+      onFocus: sent,
+      ...(width === undefined ? {} : { width }),
+    }),
+  );
 
 const text = (markup: string) =>
   markup
@@ -140,8 +148,11 @@ test("deploy lines nearer than a few pixels are drawn as one, across bins too", 
     })),
   });
   const markup = await view(dense);
+  // 50 bins of 180 hold one each: 1.4 px apart in a plot 250 wide.
   expect(markup.match(/border-dashed border-soft/g)).toHaveLength(10);
   expect(markup).toContain("50 deploys marked");
+  // A wider plot tells them all apart.
+  expect((await view(dense, null, 1_200)).match(/border-dashed border-soft/g)).toHaveLength(50);
 });
 
 test("the stretch before anything was kept reads as no data, not as nothing counted", async () => {

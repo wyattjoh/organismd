@@ -52,20 +52,13 @@ const RANGES = { "24h": "24 hours", "7d": "7 days", "30d": "30 days" } as const;
 // Over longer than a day an App has had many Instances: these many are drawn.
 const INSTANCES_DRAWN = 4;
 
-// The last bin an Instance has a figure in.
-const lastMeasured = ({ cpu, memory }: MetricsFigures["instances"][number]) =>
-  Math.max(
-    cpu.mean.findLastIndex((value) => value !== null),
-    memory.mean.findLastIndex((value) => value !== null),
-  );
-
 // Every Instance, or over a long range those measured most recently.
 const drawnOf = ({ instances, step }: MetricsFigures) => {
   if (step <= BINS["24h"].step || instances.length <= INSTANCES_DRAWN) return instances;
   const recent = new Set(
     instances
-      .map((instance, i) => ({ instance, i, last: lastMeasured(instance) }))
-      .toSorted((a, b) => b.last - a.last || b.i - a.i)
+      .map((instance, i) => ({ instance, i }))
+      .toSorted((a, b) => b.instance.last - a.instance.last || b.i - a.i)
       .slice(0, INSTANCES_DRAWN)
       .map(({ instance }) => instance),
   );
@@ -212,7 +205,12 @@ export const chartsOf = (
     ...(memory.length === 0 ? [] : [chart("Memory", "bytes", false, memory, ceilings)]),
     ...(cpu.length === 0 ? [] : [chart("CPU, of one core", "cpu", false, cpu)]),
   ];
-  return { requests, instances, more: figures.instanceCount - drawn.length };
+  return {
+    requests,
+    instances,
+    drawn: drawn.length,
+    more: figures.instanceCount - drawn.length,
+  };
 };
 
 /**
@@ -358,7 +356,7 @@ export const MetricsView = <M>(
   const charts = chartsOf(figures, options.instances, deploys?.deploys);
   const earlier =
     charts.more > 0
-      ? ` Showing the ${INSTANCES_DRAWN} most recent Instances; ${charts.more} more ran in this range.`
+      ? ` Showing the ${charts.drawn} most recent Instances; ${charts.more} more ran in this range.`
       : "";
   const whole = filtered ? " The whole App's: its Workers share one Instance." : "";
   const captions: Record<string, string> = {
