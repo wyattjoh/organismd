@@ -69,37 +69,55 @@ enum Ended {
     Stopping,
     /// The Bucket lease is lost, and with it the right to change anything.
     Fenced,
-    Failed(String),
-    /// What the copier says of an object, which may name the App's keys and
-    /// tables: only for the client.
-    Refused {
-        id: String,
-        why: String,
+    Failed {
+        /// The kind of failure, for organismd's log. What the copier says, and
+        /// any other error's text, may name the App's keys and tables, which
+        /// can be personal data or secrets: only the client is told that.
+        logged: String,
+        reason: String,
     },
 }
 
 impl Ended {
+    /// A failure in organismd's own words, which name no data of the App.
+    fn failed(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self::Failed {
+            logged: reason.clone(),
+            reason,
+        }
+    }
+
+    /// A failure whose `reason` only the client may read.
+    fn told(logged: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::Failed {
+            logged: logged.into(),
+            reason: reason.into(),
+        }
+    }
+
+    /// What the client is told.
     fn reason(&self) -> &str {
         match self {
             Self::Deleted => "the App is being deleted",
             Self::Stopping => "organismd is stopping",
             Self::Fenced => "organismd no longer holds the Bucket lease",
-            Self::Failed(why) | Self::Refused { why, .. } => why,
+            Self::Failed { reason, .. } => reason,
         }
     }
 
-    /// The reason as the log has it.
-    fn logged(&self) -> String {
+    /// What organismd logs.
+    fn logged(&self) -> &str {
         match self {
-            Self::Refused { id, .. } => format!("object {id} could not be read"),
-            _ => self.reason().to_owned(),
+            Self::Failed { logged, .. } => logged,
+            _ => self.reason(),
         }
     }
 }
 
 impl From<anyhow::Error> for Ended {
     fn from(error: anyhow::Error) -> Self {
-        Self::Failed(format!("{error:#}"))
+        Self::told("an internal error", format!("{error:#}"))
     }
 }
 
@@ -107,9 +125,7 @@ impl From<Ended> for OperatorError {
     fn from(ended: Ended) -> Self {
         let reason = ended.reason().to_owned();
         match ended {
-            Ended::Deleted | Ended::Failed(_) | Ended::Refused { .. } => {
-                Error::Conflict(reason).into()
-            }
+            Ended::Deleted | Ended::Failed { .. } => Error::Conflict(reason).into(),
             Ended::Stopping | Ended::Fenced => Self::Unavailable(reason),
         }
     }
@@ -135,9 +151,9 @@ impl Watched {
             _ = self.stopping.wait_for(|stopping| *stopping) => Ended::Stopping,
             () = self.supervisor.cleanup_stop.cancelled() => Ended::Stopping,
             id = self.validity.ended() => {
-                Ended::Failed(format!("API token {id} was revoked or expired"))
+                Ended::failed(format!("API token {id} was revoked or expired"))
             }
-            () = self.body.closed() => Ended::Failed("the client went away".into()),
+            () = self.body.closed() => Ended::failed("the client went away"),
         }
     }
 }
@@ -158,7 +174,7 @@ struct Export {
     /// The App's last Instance, and then each copier after the other.
     last: Option<Arc<WorkerdInstance>>,
     /// Set once the last Instance can't be told to be gone.
-    unconfirmed: Option<String>,
+    unconfirmed: bool,
     _roll: OwnedMutexGuard<()>,
     /// Keeps a stop waiting until the mark is settled.
     tracked: watch::Receiver<()>,
@@ -210,7 +226,7 @@ impl Supervisor {
                 progress: Progress::default(),
                 tally: Tally::default(),
                 last: entry.workerd.clone(),
-                unconfirmed: None,
+                unconfirmed: false,
                 _roll: roll,
                 tracked: self.workerd_tasks.subscribe(),
             };
@@ -234,7 +250,7 @@ impl Supervisor {
         // Nothing but a panic drops the sender.
         admitted
             .await
-            .unwrap_or_else(|_| Err(Ended::Failed("the export failed".into()).into()))?;
+            .unwrap_or_else(|_| Err(Ended::failed("the export failed").into()))?;
         Ok(sent)
     }
 
@@ -363,7 +379,9 @@ impl Export {
         let bucket = credentials.prefix_bucket(&self.name, &supervisor.bucket)?;
         let name = self.name.clone();
         let listed = self.until(list::objects(&bucket, &name, &class.unique_key));
-        let mut ids = listed.await??;
+        let mut ids = listed
+            .await?
+            .map_err(|error| Ended::told("its objects can't be listed", format!("{error:#}")))?;
         self.launch(class).await?;
 
         self.progress.objects = ids.len() as u64;
@@ -417,12 +435,12 @@ impl Export {
         self.enter(Phase::Finishing);
         if stopped {
             if let Some(last) = self.last.clone()
-                && let Err(error) = self.waiting(last.finish_handoff()).await
+                && self.waiting(last.finish_handoff()).await.is_err()
             {
-                self.unconfirmed = Some(format!("{error:#}"));
+                self.unconfirmed = true;
             }
-            if let Some(why) = self.unconfirmed.take() {
-                return Err(self.hold(&why));
+            if self.unconfirmed {
+                return Err(self.hold());
             }
         }
         let cleared = self.waiting(supervisor.clear_copy_mark(&name, created));
@@ -479,7 +497,9 @@ impl Export {
 
     /// Leaves the App stopped and marked until no Instance holds a lease in
     /// its Prefix, as an organismd does that finds the mark of an earlier one.
-    fn hold(self, why: &str) -> String {
+    fn hold(self) -> String {
+        // The App's view and organismd's log show it, so it quotes no error.
+        let why = "the exit of its last Instance could not be confirmed";
         let supervisor = self.supervisor();
         let (name, created) = (self.name.clone(), self.created);
         let _ = supervisor.hold_copy(&name, created, why);
@@ -503,9 +523,9 @@ impl Export {
             .waiting(async move { stopping.finish_handoff().await })
             .await
             .map_err(|error| {
-                let why = format!("{error:#}");
-                self.unconfirmed = Some(why.clone());
-                Ended::Failed(format!("an Instance could not be confirmed stopped: {why}"))
+                self.unconfirmed = true;
+                let logged = "an Instance could not be confirmed stopped";
+                Ended::told(logged, format!("{logged}: {error:#}"))
             })?;
         match lapse {
             Some(lapse) => self.until(tokio::time::sleep_until(lapse.into())).await,
@@ -521,23 +541,19 @@ impl Export {
         // To completion, so that no launch is left half done.
         let launched =
             supervisor.launch_copier(&record, &deployed, class, last.as_deref(), tracked);
-        match self.waiting(launched).await {
+        let why = match self.waiting(launched).await {
             Ok(copier) => {
                 self.last = Some(copier);
-                Ok(())
+                return Ok(());
             }
-            Err(NotStarted::Failed(error)) => Err(Ended::Failed(format!(
-                "the Instance that copies could not start: {}",
-                error.message()
-            ))),
+            Err(NotStarted::Failed(error)) => error.message(),
             Err(NotStarted::Unconfirmed(error)) => {
-                let why = format!("{error:#}");
-                self.unconfirmed = Some(why.clone());
-                Err(Ended::Failed(format!(
-                    "the Instance that copies could not start: {why}"
-                )))
+                self.unconfirmed = true;
+                format!("{error:#}")
             }
-        }
+        };
+        let logged = "the Instance that copies could not start";
+        Err(Ended::told(logged, format!("{logged}: {why}")))
     }
 
     fn copier(&self) -> Arc<WorkerdInstance> {
@@ -568,12 +584,13 @@ impl Export {
         }
         let (status, body) = self.ask("inspect", id).await?;
         if status != StatusCode::OK {
-            return Err(Ended::Failed(format!(
+            return Err(Ended::failed(format!(
                 "object {id}: the copier answered {status}"
             )));
         }
-        let answer = self.until(answer(body)).await??;
-        let Inspected { empty } = serde_json::from_slice(&answer).map_err(anyhow::Error::from)?;
+        let answer = self.until(answer(id, body)).await??;
+        let Inspected { empty } =
+            serde_json::from_slice(&answer).map_err(|error| malformed(id, &error.to_string()))?;
         Ok(empty)
     }
 
@@ -581,11 +598,11 @@ impl Export {
     async fn export(&mut self, id: &str) -> Result<(), Ended> {
         let (status, mut body) = self.ask("export", id).await?;
         if status == StatusCode::NO_CONTENT {
-            return Err(Ended::Failed(format!(
+            return Err(Ended::failed(format!(
                 "object {id} held data when it was inspected, and now holds none"
             )));
         }
-        let malformed = |why: &str| Ended::Failed(format!("object {id}: the copier sent {why}"));
+        let malformed = |why: &str| malformed(id, why);
         let mut lines = Lines::default();
         let mut whole = false;
         loop {
@@ -635,10 +652,7 @@ impl Export {
                             objects::parse(line).map_err(|error| malformed(&error.to_string()))?;
                         // What came before it is for nothing.
                         return Err(match error["message"].as_str() {
-                            Some(message) => Ended::Refused {
-                                id: id.to_owned(),
-                                why: message.to_owned(),
-                            },
+                            Some(message) => refused("export", id, message),
                             None => malformed("a control line that is no error"),
                         });
                     }
@@ -694,7 +708,7 @@ impl Export {
             struct Refused {
                 error: String,
             }
-            let answer = self.until(answer(body)).await??;
+            let answer = self.until(answer(id, body)).await??;
             let why = match serde_json::from_slice::<Refused>(&answer) {
                 Ok(Refused { error }) => error,
                 Err(_) => format!("object {id}: the copier answered {status}"),
@@ -703,8 +717,7 @@ impl Export {
                 || !why.contains(CONNECTION_LOST)
                 || Instant::now() >= lapse
             {
-                let id = id.to_owned();
-                return Err(Ended::Refused { id, why });
+                return Err(refused(operation, id, &why));
             }
             self.until(tokio::time::sleep(RETRY_INTERVAL)).await?;
         }
@@ -786,8 +799,8 @@ impl Export {
             ended = self.watched.clone().ended() => return Err(ended),
             sent = timeout(CLIENT_STALL, body.send(bytes)) => match sent {
                 Ok(Ok(())) => {}
-                Ok(Err(_)) => return Err(Ended::Failed("the client went away".into())),
-                Err(_) => return Err(Ended::Failed(format!(
+                Ok(Err(_)) => return Err(Ended::failed("the client went away")),
+                Err(_) => return Err(Ended::failed(format!(
                     "the client took nothing for {}s",
                     CLIENT_STALL.as_secs()
                 ))),
@@ -840,15 +853,34 @@ fn cut(text: &str) -> String {
     text.chars().take(MAX_REASON).collect()
 }
 
-/// A whole answer of the copier that is no object.
-async fn answer(body: Incoming) -> anyhow::Result<Bytes> {
+/// A whole answer of the copier about object `id` that is no object.
+async fn answer(id: &str, body: Incoming) -> Result<Bytes, Ended> {
     let body = http_body_util::Limited::new(body, MAX_ANSWER);
-    let body = timeout(COPIER_IDLE, body.collect()).await?;
-    Ok(body.map_err(|error| anyhow::anyhow!(error))?.to_bytes())
+    let body = timeout(COPIER_IDLE, body.collect())
+        .await
+        .map_err(|_| idle())?;
+    let body = body.map_err(|error| malformed(id, &format!("no whole answer: {error}")))?;
+    Ok(body.to_bytes())
+}
+
+/// The copier could not `operation` object `id`, for the reason `why` it gave.
+fn refused(operation: &str, id: &str, why: &str) -> Ended {
+    Ended::told(
+        format!("object {id}: the copier could not {operation} it"),
+        why,
+    )
+}
+
+/// The copier sent `what`, which may quote it, about object `id`.
+fn malformed(id: &str, what: &str) -> Ended {
+    Ended::told(
+        format!("object {id}: what the copier sent can't be read"),
+        format!("object {id}: the copier sent {what}"),
+    )
 }
 
 fn idle() -> Ended {
-    Ended::Failed(format!(
+    Ended::failed(format!(
         "the Instance that copies sent nothing for {}s",
         COPIER_IDLE.as_secs()
     ))
@@ -865,23 +897,16 @@ async fn gone(copier: &WorkerdInstance, id: &str) -> Ended {
         (_, None, Some(error)) => error,
         (_, None, None) => "exited".to_owned(),
     };
-    Ended::Failed(format!("object {id}: the Instance that copies: {why}"))
+    // An exit's error can end with what the copier printed.
+    Ended::told(
+        format!("object {id}: the Instance that copies broke off"),
+        format!("object {id}: the Instance that copies: {why}"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_log_names_no_key_of_an_object() {
-        let why = "object 0a: key \"alice\": its value can't be read".to_owned();
-        let ended = Ended::Refused {
-            id: "0a".into(),
-            why: why.clone(),
-        };
-        assert_eq!(ended.reason(), why);
-        assert_eq!(ended.logged(), "object 0a could not be read");
-    }
 
     #[test]
     fn a_control_line_is_told_by_its_first_bytes_and_is_short() {
@@ -896,5 +921,24 @@ mod tests {
         ));
         let read: Value = objects::parse(&line).unwrap();
         assert_eq!(read["message"], reason[..MAX_REASON]);
+    }
+
+    #[test]
+    fn only_the_client_is_told_what_an_error_quotes() {
+        let secret = "key \"alice@example.com\"";
+        for ended in [
+            refused("export", "0a", secret),
+            malformed("0a", secret),
+            anyhow::anyhow!("{secret}").into(),
+        ] {
+            assert!(ended.reason().contains(secret));
+            assert!(!ended.logged().contains("alice"), "{}", ended.logged());
+        }
+        assert!(
+            refused("export", "0a", secret)
+                .logged()
+                .contains("object 0a")
+        );
+        assert!(malformed("0a", secret).logged().contains("object 0a"));
     }
 }

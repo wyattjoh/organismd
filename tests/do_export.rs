@@ -627,6 +627,7 @@ fn a_failed_export_starts_the_app_again() {
     signal(workerd_pid(&daemon).unwrap(), libc::SIGKILL);
     let (why, done) = failure(&mut stream);
     assert!(why.contains("object ") && why.contains("signal"), "{why}");
+    daemon.wait_for_log("the Instance that copies broke off", TIMEOUT);
     assert_eq!(done, json!({ "control": "done", "started": true }));
     serves("after its copier was killed");
 
@@ -715,7 +716,13 @@ fn what_cannot_be_exported_is_refused_and_named() {
         why.contains("boxes") && why.contains("contentless"),
         "{why}"
     );
-    assert_eq!(done["started"], true);
+    assert_eq!(done, json!({ "control": "done", "started": true }));
+    // Names that an App gives its data are for the client alone.
+    daemon.wait_for_log("the copier could not inspect it", TIMEOUT);
+    let logs = daemon.logs();
+    assert!(!logs.contains("boxes"), "{logs}");
+    let view = app(&daemon, "shop").to_string();
+    assert!(!view.contains("boxes"), "{view}");
     assert_eq!(
         http_get(&serving(&daemon, "shop"), "/get?name=a&key=k").0,
         200
