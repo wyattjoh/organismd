@@ -160,7 +160,9 @@ export const Organism = Effect.gen(function* () {
           () => Effect.succeed(OVERSIZED),
         ),
         Effect.scoped,
-        Effect.timeout("20 seconds"),
+        // From when the request is sent, the feed's own queue not counted.
+        // organismd may hold it 10 s for a place and read its bucket 20 s.
+        Effect.timeout("35 seconds"),
       ),
     /**
      * Every Worker of an App's last Commit with its config, or `undefined`

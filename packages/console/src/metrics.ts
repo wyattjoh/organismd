@@ -164,8 +164,15 @@ export const MetricsFigures = Schema.Struct({
   bins: Count.check(Schema.isLessThanOrEqualTo(MAX_BINS)),
   /** The bin still filling, if any. */
   partial: Schema.NullOr(Count),
-  /** The earliest time organismd has figures from in the range, if it says. */
+  /**
+   * organismd keeps figures from here to the range's end, if it says: a bin
+   * before it has no data, and one after it without a count was idle.
+   */
   since: Schema.NullOr(Time),
+  /** False while organismd is still loading the figures it stored. */
+  complete: Schema.Boolean,
+  /** Whether a running Instance has no way to be recorded, though the App is. */
+  unrecorded: Schema.Boolean,
   dropped: Schema.Struct({ batches: Count, exporter: Schema.Boolean }),
   total: Schema.Struct({
     count: Schema.NullOr(Count),
@@ -229,6 +236,7 @@ export const MetricsStatus = Schema.Literals([
   "unsupported",
   "no-range",
   "oversized",
+  "waiting",
   "failed",
 ]);
 
@@ -291,11 +299,14 @@ const Answer = Schema.Struct({
   end: Time,
   recording: Schema.Boolean,
   since: Schema.optionalKey(Schema.NullOr(Time)),
+  complete: Schema.optionalKey(Schema.Boolean),
+  unrecorded: Schema.optionalKey(Schema.Boolean),
   histogram: Schema.Struct({ scale: Schema.Literal(3), unit: Schema.Literal("us") }),
   dropped: Schema.Struct({ batches: Count, exporter: Schema.Boolean }),
   errors: Schema.optionalKey(
     Schema.Struct({
-      types: Schema.Array(Schema.Struct({ type: Schema.String, count: Counted32 })),
+      // Summed over the range's hours, so past a `u32`.
+      types: Schema.Array(Schema.Struct({ type: Schema.String, count: Count })),
     }),
   ),
   series: Schema.Array(
@@ -339,6 +350,8 @@ export type MetricsReading = Pick<
   | "bins"
   | "partial"
   | "since"
+  | "complete"
+  | "unrecorded"
   | "dropped"
   | "instances"
   | "instanceCount"
@@ -574,6 +587,8 @@ export const readMetrics = (app: string, range: MetricsRange, raw: unknown) =>
       recording: answer.recording,
       partial: answer.end < newest + step ? window.bins - 1 : null,
       since: answer.since ?? null,
+      complete: answer.complete ?? true,
+      unrecorded: answer.unrecorded ?? false,
       dropped: { batches: answer.dropped.batches, exporter: answer.dropped.exporter },
       series: seriesOf(answer, window),
       ...instancesOf(answer, window),
@@ -621,13 +636,26 @@ export const publicMetrics = (reading: MetricsReading, worker: string | null): M
       counts[bin]! += cell.count;
     });
   }
-  const perBin = (of: (cell: Cell, bin: number) => number | null): Bins =>
-    merged.map((cell, bin) => (cell === undefined ? null : of(cell, bin)));
+  // The first bin that was idle, not unknown, if it has no count: any that
+  // organismd kept figures in, unless it says some may be missing. It does not
+  // keep when recording was off earlier in the range.
+  const { since, start, step, bins, recording, complete, unrecorded } = reading;
+  const idleFrom =
+    since === null || !recording || !complete || unrecorded
+      ? bins
+      : Math.max(Math.floor((since - start) / step), 0);
+  const perBin = (
+    of: (cell: Cell, bin: number) => number | null,
+    idle: number | null = null,
+  ): Bins =>
+    merged.map((cell, bin) =>
+      cell === undefined ? (bin >= idleFrom ? idle : null) : of(cell, bin),
+    );
   const counted = <Name extends string>(names: readonly Name[], of: (cell: Cell) => number[]) =>
     names.flatMap((name, index) =>
-      (of(total)[index] ?? 0) === 0 ? [] : [{ name, count: perBin((cell) => of(cell)[index]!) }],
+      (of(total)[index] ?? 0) === 0 ? [] : [{ name, count: perBin((cell) => of(cell)[index]!, 0) }],
     );
-  const empty = total.count === 0;
+  const empty = total.count === 0 && idleFrom >= bins;
   return {
     ...rest,
     total: {
@@ -635,14 +663,14 @@ export const publicMetrics = (reading: MetricsReading, worker: string | null): M
       errors: empty ? null : total.errors,
       ...percentiles(total),
     },
-    count: perBin((cell) => cell.count),
-    errors: perBin((cell) => cell.errors),
+    count: perBin((cell) => cell.count, 0),
+    errors: perBin((cell) => cell.errors, 0),
     p50: perBin((cell) => percentile(cell, 50)),
     p90: perBin((cell) => percentile(cell, 90)),
     p99: perBin((cell) => percentile(cell, 99)),
     versions: [...named, OTHER].flatMap((name) => {
       const counts = byVersion.get(name);
-      return counts === undefined ? [] : [{ name, count: perBin((_, bin) => counts[bin]!) }];
+      return counts === undefined ? [] : [{ name, count: perBin((_, bin) => counts[bin]!, 0) }];
     }),
     triggers: counted(TRIGGERS, (cell) => cell.triggers),
     statuses: counted(STATUSES, (cell) => cell.statuses),

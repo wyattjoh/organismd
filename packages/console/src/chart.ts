@@ -28,7 +28,7 @@ const Values = Schema.Array(Schema.NullOr(Schema.Number));
 export const ChartSeries = Schema.Struct({
   name: Schema.String,
   color: Schema.String,
-  dashed: Schema.Boolean,
+  stroke: Schema.Literals(["solid", "dashed", "dotted", "dash-dot"]),
   values: Values,
   /** The most each bin's figure reached, where the figure is a mean. */
   peaks: Schema.NullOr(Values),
@@ -154,7 +154,10 @@ export const summary = (spec: ChartSpec): string => {
   if (bins.length === 0) {
     return `${[`${spec.label}, ${range}`, "Nothing counted", ...notes].join(". ")}.`;
   }
-  const series = spec.series.map(({ name, values, total }) => {
+  const series = spec.series.map(({ name, values, total, peaks }) => {
+    // A series with peaks says its peak: the highest of its means beside it
+    // would read as a second, lower one.
+    if (peaks !== null && total !== null) return `${name}: ${total}`;
     const highest = formatValue(spec.unit, highestOf([values]));
     return `${name}: ${total === null ? "" : `${total}, `}highest ${highest}`;
   });
@@ -183,11 +186,26 @@ export const binForKey = (
 // The most series a tooltip names; it can't be scrolled.
 const ROWS = 8;
 
-const Mark = <M>(h: Html.H<M>, { color, dashed }: ChartSeries) =>
-  h.span
-    .attr("aria-hidden", "true")
-    .class("shrink-0", dashed ? "w-3 border-t-2 border-dashed" : "size-2 rounded-full")
-    .style(dashed ? { borderTopColor: color } : { background: color });
+// A line's dashes, in pixels.
+const DASHES = { solid: "none", dashed: "5 3", dotted: "2 2", "dash-dot": "7 2 2 2" } as const;
+
+const Mark = <M>(h: Html.H<M>, { color, stroke }: ChartSeries) =>
+  stroke === "solid"
+    ? h.span
+        .attr("aria-hidden", "true")
+        .class("size-2 shrink-0 rounded-full")
+        .style({ background: color })
+    : h.svg
+        .attrs({ "aria-hidden": "true", viewBox: "0 0 16 2" })
+        .class("h-0.5 w-4 shrink-0")
+        .children(
+          h.path.attrs({
+            d: "M0,1H16",
+            stroke: color,
+            "stroke-width": "2",
+            "stroke-dasharray": DASHES[stroke],
+          }),
+        );
 
 const Legend = <M>(h: Html.H<M>, series: readonly ChartSeries[]) =>
   h.ul.class("flex flex-wrap gap-x-5 gap-y-1 text-[12px]").children(
@@ -361,7 +379,7 @@ export const ChartView = <M>(
                   "stroke-width": "2",
                   "stroke-linecap": "round",
                   "stroke-linejoin": "round",
-                  "stroke-dasharray": series.dashed ? "5 3" : "none",
+                  "stroke-dasharray": DASHES[series.stroke],
                   "vector-effect": "non-scaling-stroke",
                 }),
               ),

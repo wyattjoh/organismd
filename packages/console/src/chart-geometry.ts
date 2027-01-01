@@ -197,10 +197,23 @@ const clock = (time: number) =>
 /** A time in the viewer's own time zone, with its date. */
 export const formatTime = (time: number): string => `${day(time)}, ${clock(time)}`;
 
+const HOUR = 3_600_000;
+
+const offset = (time: number) => new Date(time).getTimezoneOffset();
+
+const zone = (time: number) =>
+  new Intl.DateTimeFormat("en-US", { timeZoneName: "short" })
+    .formatToParts(time)
+    .find(({ type }) => type === "timeZoneName")!.value;
+
 /** The time a bin spans, in the viewer's own time zone. */
 export const formatBin = (start: number, step: number): string => {
   const end = start + step;
-  return `${formatTime(start)} – ${day(start) === day(end) ? clock(end) : formatTime(end)}`;
+  // Within an hour of a clock change, a time alone may be said twice.
+  const changing = offset(start - HOUR) !== offset(end + HOUR);
+  const named = (time: number, text: string) => (changing ? `${text} ${zone(time)}` : text);
+  const to = day(start) === day(end) ? clock(end) : formatTime(end);
+  return `${named(start, formatTime(start))} – ${named(end, to)}`;
 };
 
 const HOURS = [1, 2, 3, 4, 6, 12];

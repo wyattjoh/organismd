@@ -379,6 +379,8 @@ const AppDetail = <M>(
   const shown =
     app.workers.find((candidate) => candidate.script === worker) ??
     app.workers.find((candidate) => candidate.role === "primary");
+  // The card shows 24 hours, so what it opens does, whatever range was last.
+  const { range: _, ...search } = page.search;
   return h.div.class("flex min-h-0 flex-1 flex-col gap-5").children(
     CleanupError(h, app),
     WorkerOverview(h, { app, config, worker, onSelectWorker }),
@@ -390,7 +392,7 @@ const AppDetail = <M>(
         href: AppRoute.print({
           ...page,
           _tag: "AppMetrics",
-          search: app.workers.length > 1 ? { ...page.search, worker: shown.script } : page.search,
+          search: app.workers.length > 1 ? { ...search, worker: shown.script } : search,
         }),
       }),
   );

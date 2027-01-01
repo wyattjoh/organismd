@@ -127,6 +127,22 @@ test("a range of days is marked at local midnights through a clock change", () =
   }
 });
 
+test("the two hours a clock change says alike are told apart", () => {
+  const zone = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    // Clocks there went back at 06:00 UTC on 1 November 2026.
+    const first = Date.UTC(2026, 10, 1, 5);
+    const hour = 3_600_000;
+    expect(formatBin(first, hour)).toBe("Nov 1, 01:00 EDT – 01:00 EST");
+    expect(formatBin(first + hour, hour)).toBe("Nov 1, 01:00 EST – 02:00 EST");
+    expect(formatBin(first + 12 * hour, hour)).toBe("Nov 1, 12:00 – 13:00");
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
 test("a bin names its times, with both dates across midnight", () => {
   expect(formatBin(Date.UTC(2026, 11, 31, 14, 20), 600_000)).toBe("Dec 31, 14:20 – 14:30");
   expect(formatBin(Date.UTC(2026, 11, 31, 23, 50), 600_000)).toBe("Dec 31, 23:50 – Jan 1, 00:00");
