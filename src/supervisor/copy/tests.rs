@@ -19,7 +19,7 @@ pub(super) struct Store {
     /// How many writes are stored though their answer says they were refused.
     misreports: usize,
     /// Whoever locks it holds the answers to writes back.
-    answers: Arc<tokio::sync::Mutex<()>>,
+    pub answers: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub(super) type Shared = Arc<Mutex<Store>>;

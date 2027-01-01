@@ -83,7 +83,7 @@ With the App stopped, organismd first refuses a target object that has facets, a
 
 ### `writing`, and who may end an import
 
-Before the first object changes, the copy mark gets `writing`: a digest of what the import writes and where, the number of objects, and how many are whole. Nothing is written until the bucket has acknowledged it.
+Before the first object changes, the copy mark gets `writing`: a digest of what the import writes and where, the number of objects, and how many are whole. The client is told first, so that it never reports that nothing was written when something may be. Nothing is written until the bucket has acknowledged the mark, and a client or token that went meanwhile still ends the import: `writing` is then taken back.
 
 - **Without `writing`** nothing has changed. A client that leaves, a refusal, a dead copier or a restart of organismd ends the import, and the App starts. A repeat of a failed import finds `writing` already there, so the App stays held.
 - **With `writing`** organismd finishes the import and starts the App, whatever the client or its token does. Ending it there would hold the App although organismd has the whole file.

@@ -224,7 +224,12 @@ impl Seen {
             return format!("{reported}{check}");
         }
         if self.writing {
-            return format!("organismd finishes the import without this command; {check}");
+            // It says so before it has recorded that it writes, and looks for this command once
+            // more after that.
+            return format!(
+                "organismd finishes the import without this command, unless it had not yet begun \
+                 to write; {check}"
+            );
         }
         // organismd says something every five seconds, so the line that it writes may be overdue.
         let recent = self.heard.is_some_and(|heard| heard.elapsed() < OVERDUE);

@@ -221,10 +221,10 @@ What can fail only in step 4, and will again: the index of a full-text table ove
 | `1`, "objects were imported, but" | All objects are whole, but the App isn't running yet. Check `app show`. |
 | `1`, "nothing was written" | The import was refused or cancelled. |
 | `1`, "organismd cancels the import" | It was interrupted. Check `app show`, in case organismd had just begun to write. |
-| `1`, "organismd finishes the import without this command" | It goes on. Check `app show`. |
+| `1`, "organismd finishes the import without this command" | It goes on, or was cancelled if organismd had not yet begun to write. Check `app show`. |
 | `1`, "it isn't known whether objects were written" | Check `app show`, and run the same import again if the App is held. |
 | `1`, "stays stopped" | The App is held. The message has both commands in full. |
 
 **An older organismd**, one without these commands, doesn't start or list an App with such a mark, and its name can't be created. Its data is safe. `layout back` refuses it. Finish or discard the import before going back.
 
-Over HTTP, the import answers refusals known before the upload is whole as JSON, and otherwise 200 with `application/x-ndjson`, control lines only: `progress` (`phase` `writing` comes before the first write), `plan`, `refusal` (`reason`, `id`, `name`, `message`), `error`, `imported`, and last `done` with `started` and, if it isn't, `held` or `startError`. With `names=true`, a line `{"control":"name","name":"…"}` for each name comes before the file. The discard answers alike, with `discarded` (`emptied`, `whole`).
+Over HTTP, the import answers refusals known before the upload is whole as JSON, and otherwise 200 with `application/x-ndjson`, control lines only: `progress` (`phase` `writing` comes before the first write, and before organismd records that it writes), `plan`, `refusal` (`reason`, `id`, `name`, `message`), `error`, `imported`, and last `done` with `started` and, if it isn't, `held` or `startError`. With `names=true`, a line `{"control":"name","name":"…"}` for each name comes before the file. The discard answers alike, with `discarded` (`emptied`, `whole`).

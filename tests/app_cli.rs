@@ -2665,8 +2665,8 @@ async fn an_import_without_options_asks_for_none() {
 async fn each_end_of_an_import_is_told_apart() {
     const NOTHING: &str = "nothing was written; App shop starts again, unless an earlier import \
                            holds it; check `organismctl app show shop`, and run the same import";
-    const FINISHES: &str = "organismd finishes the import without this command; \
-                            check `organismctl app show shop`";
+    const FINISHES: &str = "organismd finishes the import without this command, unless it had \
+                            not yet begun to write; check `organismctl app show shop`";
     let refusal = |id: &str, message: &str| {
         send(control(json!({
             "control": "refusal", "reason": "holdsData", "id": id, "name": "lobby", "message": message,
@@ -3100,8 +3100,8 @@ async fn an_import_does_not_hold_the_file_in_memory() {
 async fn an_interrupted_import_says_what_becomes_of_it() {
     let cancels = "interrupted; organismd cancels the import, and App shop starts again, unless it \
                    had just begun to write";
-    let finishes = "interrupted; organismd finishes the import without this command; \
-                    check `organismctl app show shop`";
+    let finishes = "interrupted; organismd finishes the import without this command, unless it \
+                    had not yet begun to write; check `organismctl app show shop`";
     let left = "interrupted; nothing was written, and App shop was left as it is";
     for (signal, pace, phase, expected) in [
         (libc::SIGINT, Pace::Never, "uploading", left),
