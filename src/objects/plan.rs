@@ -20,6 +20,7 @@ use crate::token::hex;
 
 /// The most bytes of all names together, which are held in memory. The command takes as much.
 const MAX_TEXT: usize = 256 << 20;
+const _: () = assert!(MAX_TEXT <= u32::MAX as usize, "Names::ends holds it");
 /// The most refusals that are kept. Any more are counted.
 const MAX_REFUSALS: usize = 1000;
 /// How many bytes tell a control line from the header.
