@@ -319,7 +319,8 @@ impl Policy {
         refuse_ip(address.ip()).or_else(|| self.refuse_port(address.port()))
     }
 
-    fn refuse_port(&self, port: u16) -> Option<Reason> {
+    /// Why `port` must not be dialed on this host, if so.
+    pub fn refuse_port(&self, port: u16) -> Option<Reason> {
         if self.store_port == Some(port) {
             return None;
         }
@@ -789,13 +790,16 @@ mod tests {
             assert_eq!(named(&policy(), host), Some("tailnet"), "{host}");
         }
         // Another tailnet's Funnel is a public address.
-        for host in [
-            "example.com",
-            concat!("nottailnet-1234", ".ts.net"),
-            "site.example.ts.net",
-        ] {
+        for host in ["example.com", "site.example.ts.net"] {
             assert_eq!(named(&policy(), host), None, "{host}");
         }
+        // A name that only ends like one under the suffix.
+        let other = Policy {
+            magic_dns_suffix: Some("tailnet.test".into()),
+            ..policy()
+        };
+        assert_eq!(named(&other, "peer.tailnet.test"), Some("tailnet"));
+        assert_eq!(named(&other, "nottailnet.test"), None);
         let unknown = Policy {
             magic_dns_suffix: None,
             ..policy()

@@ -123,7 +123,8 @@ export type Status = {
   /**
    * The Organism's own tailnet node: whether organismd runs it, and the
    * tailnet's MagicDNS suffix once the node has read it, and whether each
-   * new App gets a machine of its own, absent on a daemon that knows none.
+   * App gets a machine of its own at its next Commit, absent on a daemon that
+   * knows none.
    */
   tailscale?:
     | {

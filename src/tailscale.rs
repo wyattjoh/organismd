@@ -283,8 +283,8 @@ pub struct TailscaleView {
     /// The tailnet's MagicDNS suffix, kept from the last read.
     pub magic_dns_suffix: Option<String>,
     pub tags: Vec<String>,
-    /// Whether each new App gets a machine of its own (ADR 0035). Its presence
-    /// tells a deploy that a Commit may set `appTags`.
+    /// Whether each App gets a machine of its own at its next Commit (ADR
+    /// 0035). Its presence tells a deploy that a Commit may set `appTags`.
     pub app_machines: bool,
     /// The running `tailscaled`'s process id.
     pub pid: Option<u32>,
@@ -521,7 +521,7 @@ struct Target {
 /// organismd's Tailnet node, which hosts the Apps' Services, and the machine
 /// of each App that has one.
 pub struct Tailscaled {
-    config: TailscaleConfig,
+    config: Arc<TailscaleConfig>,
     /// The Organism's id, which each service's ownership marker names.
     organism_id: String,
     data_dir: PathBuf,
@@ -567,7 +567,7 @@ impl Tailscaled {
         let join = Join {
             hostname: config.hostname.clone(),
             tags: Mutex::new(config.tags.clone()),
-            refused: Vec::new(),
+            refuses_own: None,
             ephemeral: false,
             port: config.port,
             portable: false,
@@ -576,7 +576,7 @@ impl Tailscaled {
         let state_dir = data_dir.join("tailscale");
         let account = Arc::new(Account::new(&state_dir));
         Ok(Self {
-            config,
+            config: Arc::new(config),
             organism_id,
             data_dir: data_dir.to_path_buf(),
             node: Node::new(None, join, state_dir, account, socket, api, hosted.clone()),
@@ -1526,8 +1526,8 @@ struct Join {
     /// The tags it joins with. Only a machine's change, which then logs out
     /// and joins again ([`Node::retag`]).
     tags: Mutex<Vec<String>>,
-    /// The tags it never logs in with: organismd's own, for a machine.
-    refused: Vec<String>,
+    /// The config whose own tags it never logs in with, for a machine.
+    refuses_own: Option<Arc<TailscaleConfig>>,
     /// Whether the tailnet forgets the node once it logs out or stays away.
     ephemeral: bool,
     /// `tailscaled`'s UDP port for peer traffic; 0 picks a random one.
@@ -1546,9 +1546,8 @@ impl Join {
     }
 
     /// The first of `tags` it never logs in with.
-    fn refused<'a>(&self, tags: &'a [String]) -> Option<&'a String> {
-        (tags.iter())
-            .find(|tag| (self.refused.iter()).any(|refused| refused.eq_ignore_ascii_case(tag)))
+    fn refused<'a>(&self, tags: &'a [String]) -> Option<&'a str> {
+        self.refuses_own.as_ref()?.own_tag(tags)
     }
 }
 

@@ -3980,6 +3980,36 @@ fn a_machine_given_another_name_serves_nothing_until_it_has_its_own() {
 }
 
 #[test]
+fn a_device_of_another_name_finishes_its_logout() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = || app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    fake.hold_name("shop", true);
+    daemon.create_app("shop");
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop"]);
+    assert_eq!(status, 200, "{body}");
+    wait_machine_error(&daemon, "shop", "shop-1.");
+    daemon.stop();
+
+    // As an organismd stopped before the logout of a tag change leaves it.
+    let marker = machine_data(data.path(), "shop").join("tailscale/organismd-logging-out");
+    std::fs::write(&marker, "due").unwrap();
+    fake.hold_name("shop", false);
+    let daemon = harness.daemon_with(&bucket, config());
+    wait_machine(&daemon, "shop", "serving");
+    let devices = fake.device_ids();
+    assert!(devices.contains_key("shop"), "{devices:?}");
+    assert!(!devices.contains_key("shop-1"), "{devices:?}");
+    assert!(!marker.exists());
+}
+
+#[test]
 fn machine_names_conflict_with_every_other_name_on_the_tailnet() {
     let harness = Harness::start();
     let bucket = harness.bucket();
@@ -4553,6 +4583,57 @@ fn without_a_secrets_identity_a_machine_has_no_copy() {
     let daemon = harness.daemon_with(&bucket, config(&data));
     wait_copy(&daemon, &bucket, "shop");
     assert_eq!(logins(&fake, data.path(), "shop"), ["shop"]);
+}
+
+#[test]
+fn a_machine_starts_once_a_delete_during_its_restore_has_failed() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let identity = secrets_identity();
+    let config = || {
+        let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        copied(config, &identity)
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    serve_shop(&daemon);
+    wait_copy(&daemon, &bucket, "shop");
+    daemon.stop();
+
+    // The bucket doesn't say what the machine's copy is.
+    let proxy = harness.proxy();
+    proxy.refuse_matching(Some("/_organism/machines/shop"));
+    let mut proxied = config();
+    proxied.endpoint = Some(proxy.endpoint.clone());
+    let started = Instant::now();
+    let daemon = harness.daemon_with(&bucket, proxied);
+    wait_machine_error(&daemon, "shop", "sealed copy");
+    // A delete ends the look for it, and then can't write its tombstone.
+    proxy.hold_first_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
+    thread::scope(|scope| {
+        let delete = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
+        wait_until("the tombstone to be held", RESTART_TIMEOUT, || {
+            proxy.holding().then_some(())
+        });
+        // Nothing shows that the look woke and ended. Its delays double from
+        // 1 s, so the next one ends before as long again as it has run, and 1 s.
+        thread::sleep(started.elapsed() + Duration::from_secs(2));
+        // organismd sends the dropped request again. The bucket refuses that
+        // and answers for the copy from here on.
+        proxy.refuse_first_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
+        proxy.release_held();
+        let (status, body) = delete.join().unwrap();
+        assert_eq!(status, 500, "{body}");
+    });
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["deleting"], false, "{app}");
+    let spawns = || machine_events_named(&fake, data.path(), "shop", "spawn").len();
+    wait_machine(&daemon, "shop", "serving");
+    assert_eq!(spawns(), 2);
 }
 
 #[test]
@@ -6161,7 +6242,14 @@ fn an_app_created_again_never_starts_on_the_earlier_apps_machine() {
     for (file, contents) in &left {
         std::fs::write(state_dir.join(file), contents).unwrap();
     }
-    serve_shop(&daemon);
+    // While that can't be removed no machine starts, and it is tried again.
+    chmod(&state_dir, 0o500);
+    daemon.create_app("shop");
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop"]);
+    assert_eq!(status, 200, "{body}");
+    wait_machine_error(&daemon, "shop", "remove ");
+    chmod(&state_dir, 0o700);
+    wait_machine(&daemon, "shop", "serving");
     let starts = machine_events_named(&fake, data.path(), "shop", "start");
     assert_eq!(starts.len(), 2, "{starts:?}");
     for (file, contents) in &left[..2] {
