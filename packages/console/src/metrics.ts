@@ -39,6 +39,11 @@ export const VERSIONS_NAMED = 4;
  */
 export const INSTANCES_KEPT = 32;
 
+/**
+ * The error types named in a frame; the rest are `other`.
+ */
+export const ERROR_TYPES_KEPT = 20;
+
 // What is read of an answer: names longer than this, and entries past these
 // counts, don't reach viewers.
 const NAME_KEPT = 128;
@@ -52,6 +57,30 @@ const PAIRS_KEPT = 1_024;
 
 const OTHER = "other";
 const UNNAMED = "";
+
+// An error's type is App text, so it is held to organismd's own rule again
+// here: the outcomes workerd can report but `ok`, an error status, `other`, or
+// what looks like an error class's name, which JavaScript's and the DOM's own
+// names all do. Anything else is `other`.
+export const ERROR_OUTCOMES = [
+  "unknown",
+  "exception",
+  "exceededCpu",
+  "killSwitch",
+  "daemonDown",
+  "scriptNotFound",
+  "canceled",
+  "exceededMemory",
+  "loadShed",
+  "responseStreamDisconnected",
+  "internalError",
+  "exceededWallTime",
+  "aborted",
+] as const;
+export const HTTP_ERROR = "HTTP 5xx";
+const NAMED_ERRORS = new Set<string>([...ERROR_OUTCOMES, HTTP_ERROR, OTHER]);
+const CLASS_NAME = /^(?=[A-Z])[A-Za-z]*(?:Error|Exception)$/;
+const CLASS_NAME_KEPT = 40;
 // The generated router is never drawn, and counting it would count a request
 // it passes on twice.
 const ROUTER = "organism-router";
@@ -117,6 +146,12 @@ export const MetricsInstance = Schema.Struct({
  */
 export type MetricsInstance = typeof MetricsInstance.Type;
 
+// An error type as viewers see it. There is no place for a message.
+const ErrorType = Schema.Struct({
+  name: Schema.String.check(Schema.isMaxLength(CLASS_NAME_KEPT)),
+  count: Count,
+});
+
 /**
  * An App's figures over a range, of all its Workers or one, as viewers see
  * them. Bin `i` starts at `start + i * step`; durations are microseconds. A
@@ -154,6 +189,13 @@ export const MetricsFigures = Schema.Struct({
   instances: Schema.Array(MetricsInstance).check(Schema.isMaxLength(INSTANCES_KEPT)),
   /** How many Instances have figures, more than are held past the most. */
   instanceCount: Count,
+  /**
+   * The App's errors by type, most first, whichever Worker is asked for, or
+   * `null` from an organismd that doesn't keep them.
+   */
+  errorTypes: Schema.NullOr(
+    Schema.Array(ErrorType).check(Schema.isMaxLength(ERROR_TYPES_KEPT + 1)),
+  ),
 });
 
 /**
@@ -224,7 +266,8 @@ export type Metrics = typeof Metrics.Type;
 export type MetricsTarget = { app: string; worker: string | null; range: MetricsRange };
 
 // What organismd answers, as far as it is read. Decoding drops every other
-// field.
+// field, `errors.messages` among them: messages are for admins, and this is
+// where they stop.
 const Tally = Schema.optionalKey(Schema.Record(Schema.String, Counted32));
 const Point = Schema.Struct({
   t: Time,
@@ -250,6 +293,11 @@ const Answer = Schema.Struct({
   since: Schema.optionalKey(Schema.NullOr(Time)),
   histogram: Schema.Struct({ scale: Schema.Literal(3), unit: Schema.Literal("us") }),
   dropped: Schema.Struct({ batches: Count, exporter: Schema.Boolean }),
+  errors: Schema.optionalKey(
+    Schema.Struct({
+      types: Schema.Array(Schema.Struct({ type: Schema.String, count: Counted32 })),
+    }),
+  ),
   series: Schema.Array(
     Schema.Struct({ worker: Schema.String, version: Schema.String, points: Schema.Array(Point) }),
   ),
@@ -294,6 +342,7 @@ export type MetricsReading = Pick<
   | "dropped"
   | "instances"
   | "instanceCount"
+  | "errorTypes"
 > & { series: Series[] };
 
 const emptyCell = (): Cell => ({
@@ -479,6 +528,30 @@ const heldBefore = (answer: Answer, { start, step }: Window) => {
   );
 };
 
+const errorName = (type: string) =>
+  NAMED_ERRORS.has(type) || (type.length <= CLASS_NAME_KEPT && CLASS_NAME.test(type))
+    ? type
+    : OTHER;
+
+// The answer's types under the names viewers may see, most first. Past
+// ERROR_TYPES_KEPT, the least counted join `other`.
+const errorTypesOf = ({ errors }: Answer): MetricsFigures["errorTypes"] => {
+  if (errors === undefined) return null;
+  const counts = new Map<string, number>();
+  const add = (name: string, count: number) => counts.set(name, (counts.get(name) ?? 0) + count);
+  for (const { type, count } of errors.types) {
+    if (count > 0) add(errorName(type), count);
+  }
+  const mostFirst = ([a, x]: [string, number], [b, y]: [string, number]) =>
+    y - x || a.localeCompare(b);
+  const named = [...counts].filter(([name]) => name !== OTHER).sort(mostFirst);
+  for (const [name, count] of named.slice(ERROR_TYPES_KEPT)) {
+    counts.delete(name);
+    add(OTHER, count);
+  }
+  return [...counts].sort(mostFirst).map(([name, count]) => ({ name, count }));
+};
+
 /**
  * Decodes organismd's answer for `app` over `range` and merges it into the
  * range's bins, dropping every field viewers don't see.
@@ -504,6 +577,7 @@ export const readMetrics = (app: string, range: MetricsRange, raw: unknown) =>
       dropped: { batches: answer.dropped.batches, exporter: answer.dropped.exporter },
       series: seriesOf(answer, window),
       ...instancesOf(answer, window),
+      errorTypes: errorTypesOf(answer),
     };
     return reading;
   });

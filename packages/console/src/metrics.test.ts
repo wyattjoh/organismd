@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import { fixtureMetrics } from "./fixture.ts";
 import {
   BINS,
+  ERROR_TYPES_KEPT,
   INSTANCES_KEPT,
   MetricsFigures,
   NO_RANGE,
@@ -401,4 +402,75 @@ test("an id that comes back under another Version or Ceiling is another Instance
     ["shop.3", "v1", 512, 30],
     ["shop.3", "v2", 512, 50],
   ]);
+});
+
+const typed = (types: readonly unknown[], extra: Record<string, unknown> = {}) =>
+  answer({ errors: { types, ...extra } });
+
+const named = (type: string, count = 1) => ({ type, count });
+
+test("error types are the App's, most first, whichever Worker is asked for", () => {
+  const raw = typed([named("HTTP 5xx", 3), named("TypeError", 12), named("exceededCpu", 5)]);
+  const expected = [
+    { name: "TypeError", count: 12 },
+    { name: "exceededCpu", count: 5 },
+    { name: "HTTP 5xx", count: 3 },
+  ];
+  expect(read(raw).errorTypes).toEqual(expected);
+  expect(read(raw, "shop").errorTypes).toEqual(expected);
+});
+
+test("a type that isn't an error's name is other", () => {
+  const kept = ["Error", "AbortError", "DOMException", "PaymentDeclinedError", "canceled", "other"];
+  for (const type of kept) expect(read(typed([named(type)])).errorTypes).toEqual([
+    { name: type, count: 1 },
+  ]);
+  const refused = [
+    "paymentError",
+    "Card4242Error",
+    "Token sk-live Error",
+    "user@example.com",
+    "ok",
+    "HTTP 4xx",
+    "Failure",
+    "",
+    `${"A".repeat(36)}Error`,
+  ];
+  expect(read(typed(refused.map((type) => named(type)))).errorTypes).toEqual([
+    { name: "other", count: refused.length },
+  ]);
+  expect(read(typed([named(`${"A".repeat(35)}Error`)])).errorTypes![0]!.name).not.toBe("other");
+});
+
+test("past the types kept, the least counted join other, and none of them are lost", () => {
+  const letters = "ABCDEFGHIJKLMNOPQRSTUVWXY";
+  const types = [...letters].map((letter, i) => named(`${letter}Error`, 100 - i));
+  const held = read(typed([...types, named("other", 2), named("TypeError", 0)])).errorTypes!;
+  expect(held).toHaveLength(ERROR_TYPES_KEPT + 1);
+  const other = types.slice(ERROR_TYPES_KEPT).reduce((sum, { count }) => sum + count, 2);
+  expect(held.find(({ name }) => name === "other")!.count).toBe(other);
+  expect(held.map(({ count }) => count)).toEqual(
+    held.map(({ count }) => count).toSorted((a, b) => b - a),
+  );
+  expect(held.some(({ name }) => name === "TypeError")).toBe(false);
+});
+
+test("an organismd without error types is told apart from one with no errors", () => {
+  expect(read(answer()).errorTypes).toBeNull();
+  expect(read(typed([])).errorTypes).toEqual([]);
+});
+
+test("a count that isn't one fails the read", () => {
+  for (const count of [-1, 1.5, 2 ** 32, "3", null]) {
+    expect(() => read(typed([{ type: "TypeError", count }]))).toThrow();
+  }
+});
+
+test("messages never reach the figures", () => {
+  const raw = typed([named("TypeError")], {
+    messages: [{ type: "TypeError", message: "secret-message", count: 1 }],
+  });
+  const reading = Effect.runSync(readMetrics("shop", "24h", raw));
+  expect(JSON.stringify(reading)).not.toContain("secret-");
+  expect(JSON.stringify(read(raw))).not.toContain("secret-");
 });
