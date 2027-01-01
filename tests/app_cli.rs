@@ -2219,7 +2219,16 @@ async fn an_interrupted_export_leaves_no_file() {
             ])
         };
         for export in Export::both(reply).await {
-            let child = export.command(&[]).stderr(Stdio::piped()).spawn().unwrap();
+            let mut command = export.command(&[]);
+            // A test run under nohup would have the child ignore SIGHUP.
+            // SAFETY: `signal` may be called between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+            let child = command.stderr(Stdio::piped()).spawn().unwrap();
             let pid = child.id().unwrap() as i32;
             let output = tokio::time::timeout(TEST_TIMEOUT, async {
                 waiting.recv().await.unwrap();
