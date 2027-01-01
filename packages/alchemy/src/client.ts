@@ -55,6 +55,8 @@ export type AppView = {
   recordRequests?: boolean | undefined;
   /** Whether deleting the App is refused; absent when it isn't. */
   protect?: boolean | undefined;
+  /** The storage warning limit; absent without one. */
+  storageWarnAtMb?: number | undefined;
   /**
    * The Workers of the App's last Commit, in deploy order; empty before
    * any Commit or once a Version was adopted.
@@ -109,6 +111,8 @@ export type Status = {
   workerdRecordRequests?: boolean | undefined;
   /** Whether an App takes the `protect` setting. */
   workerdProtect?: boolean | undefined;
+  /** Whether an App takes the `storageWarnAtMb` setting. */
+  workerdStorageWarning?: boolean | undefined;
   /** Whether a Commit can name the git commit it was made from. */
   workerdCommitSource?: boolean | undefined;
   /**

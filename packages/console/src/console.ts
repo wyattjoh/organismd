@@ -116,6 +116,9 @@ const sortApps = (apps: readonly AppStatus[], sort: AppSort | null): readonly Ap
 const ProtectedTag = <M>(h: Html.H<M>, app: AppStatus) =>
   app.protect === true && Tag(h, "neutral").children("Protected");
 
+const StorageTag = <M>(h: Html.H<M>, app: AppStatus) =>
+  app.storageWarning === true && Tag(h, "amber").children(`Over ${app.storageWarnAtMb} MiB`);
+
 /**
  * An `OOM` Tag for an Instance the kernel killed over its Ceiling.
  */
@@ -198,8 +201,8 @@ export const AppsTable = <M>(
                 .children(cpu(cpuUse([app]))),
               cell()
                 .attr("title", measured(app.storageUse?.measuredAt))
-                .class("tabular-nums")
-                .children(bytes(app.storageUse?.bytes)),
+                .class("gap-2 tabular-nums")
+                .children(bytes(app.storageUse?.bytes), StorageTag(h, app)),
             );
         }),
       ),
@@ -540,6 +543,7 @@ const TopBar = <M>(
                   .children("Organism ID ", h.span.class("text-ink").children(status.id)),
           ),
         app && h.span.class("hidden sm:flex").children(ProtectedTag(h, app)),
+        app && h.span.class("hidden sm:flex").children(StorageTag(h, app)),
         // Narrow screens keep the room for the breadcrumb.
         health &&
           h.span.class("hidden sm:flex").children(Tag(h, health.tone).children(health.label)),

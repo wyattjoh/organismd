@@ -96,6 +96,9 @@ struct App {
     /// Absent until measured, and from an organismd that measures nothing.
     #[serde(default)]
     storage_use: Option<StorageUse>,
+    storage_warn_at_mb: Option<u64>,
+    #[serde(default)]
+    storage_warning: bool,
     #[serde(default)]
     workers: Vec<Worker>,
     artifact: Option<String>,
@@ -445,7 +448,7 @@ fn render(status: &Status) -> String {
                 || "-".to_string(),
                 |version| version.chars().take(SHORT_VERSION).collect(),
             ),
-            stored(app.storage_use.as_ref()),
+            stored_against(app),
             if app.converged { "yes" } else { "no" }.to_string(),
         ]);
     }
@@ -835,6 +838,15 @@ fn stored(usage: Option<&StorageUse>) -> String {
             )
         },
     )
+}
+
+/// [`stored`], marked when the App is over its warning limit.
+fn stored_against(app: &App) -> String {
+    let use_ = stored(app.storage_use.as_ref());
+    match app.storage_warn_at_mb {
+        Some(limit) if app.storage_warning => format!("{use_} WARNING: over {limit}MiB"),
+        _ => use_,
+    }
 }
 
 fn mebibytes(bytes: u64) -> String {

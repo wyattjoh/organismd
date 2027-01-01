@@ -310,6 +310,11 @@ const NEWER_SETTINGS = [
     used: ({ protect }: AppSettings) => protect === true,
     capability: "workerdProtect",
   },
+  {
+    setting: "organism.storageWarnAtMb",
+    used: ({ storageWarnAtMb }: AppSettings) => storageWarnAtMb !== undefined,
+    capability: "workerdStorageWarning",
+  },
 ] as const;
 
 /**
@@ -907,8 +912,15 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   // Only once a Commit succeeded, so a failed first one can still delete the
   // App it created.
   const protect = settings.protect ?? false;
-  if (!pending && protect !== (current?.protect ?? false)) {
-    yield* client.updateApp(app, { protect });
+  // Neither is part of a Commit, so neither ever Rolls the App.
+  const change = {
+    ...(protect === (current?.protect ?? false) ? {} : { protect }),
+    ...(settings.storageWarnAtMb === current?.storageWarnAtMb
+      ? {}
+      : { storageWarnAtMb: settings.storageWarnAtMb ?? null }),
+  };
+  if (!pending && Object.keys(change).length > 0) {
+    yield* client.updateApp(app, change);
   }
   const view = yield* settledView(client, app, (view) =>
     members.flatMap(

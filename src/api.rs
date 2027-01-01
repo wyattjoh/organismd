@@ -465,6 +465,7 @@ fn scoped_status(status: Value, scope: &Scope) -> Value {
         "workerdCommitSettings": status["workerdCommitSettings"],
         "workerdRecordRequests": status["workerdRecordRequests"],
         "workerdProtect": status["workerdProtect"],
+        "workerdStorageWarning": status["workerdStorageWarning"],
         "workerdCommitSource": status["workerdCommitSource"],
         "workerdCommitOutbound": status["workerdCommitOutbound"],
         "apps": apps,

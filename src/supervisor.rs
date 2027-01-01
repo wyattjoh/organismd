@@ -298,6 +298,12 @@ pub struct AppView {
     /// What the App stored when last measured; absent until it has been.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_use: Option<StorageUse>,
+    /// The App's storage warning limit; absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_warn_at_mb: Option<u64>,
+    /// Whether the last measured use is above the limit; absent when it isn't.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub storage_warning: bool,
     pub deleting: bool,
     /// Latest cleanup failure for this incarnation, not durable authority.
     pub cleanup_error: Option<String>,
@@ -2275,6 +2281,10 @@ impl Entry {
             protect: self.app.protect,
             env: self.app.env.clone(),
             storage_use: self.storage_use,
+            storage_warn_at_mb: self.app.storage_warn_at_mb,
+            storage_warning: (self.app.storage_warn_at_mb)
+                .zip(self.storage_use)
+                .is_some_and(|(mb, usage)| usage.bytes > mb.saturating_mul(1024 * 1024)),
             deleting: self.deletion != Deletion::Live,
             cleanup_error: self.cleanup_error.clone(),
             next_cleanup_retry,

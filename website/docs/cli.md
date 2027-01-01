@@ -48,6 +48,7 @@ organismctl app config shop [--json]
 organismctl app update shop --memory-mb 512 [--json]
 organismctl app update shop --record-requests off
 organismctl app update shop --protect on
+organismctl app update shop --storage-warn-at-mb 1024
 organismctl app rotate-storage-credentials shop [--json]
 organismctl app delete shop [--yes]
 ```
@@ -63,10 +64,11 @@ organismctl app delete shop [--yes]
 | `--memory-mb <n>` | Set the [memory limit](/docs/resources) and start a new process. `auto` returns to an even share. |
 | `--record-requests on\|off` | Record the app's [request counts](/docs/observability#request-metrics), on by default, and start a new process. |
 | `--protect on\|off` | Refuse to [delete](#protect-an-app) the app while on. The app keeps running as it is. |
+| `--storage-warn-at-mb <n>` | [Warn](#storage-warning) when the app stores more than `n` MB. `none` removes the limit. The app keeps running as it is. |
 | `--env KEY=VALUE` | Replace all stored entries. Repeat it for every entry to keep. |
 | `--clear-env` | Remove all entries. Cannot be combined with `--env`. |
 
-If a stack manages the app, a later deploy puts back the `--record-requests` value the stack declares, on when it declares none, so set `recordRequests` there too. The same goes for `--protect` and `protect`.
+If a stack manages the app, a later deploy puts back the `--record-requests` value the stack declares, on when it declares none, so set `recordRequests` there too. The same goes for `--protect` and `protect`, and for `--storage-warn-at-mb` and `storageWarnAtMb`.
 
 **`errors`** lists the app's [errors by type](/docs/observability#errors-by-type), with cleaned messages.
 
@@ -89,6 +91,14 @@ If a stack manages the app, a later deploy puts back the `--record-requests` val
 A protected app can't be deleted: `app delete`, the API and `alchemy destroy` are refused until you turn protection off with `organismctl app update shop --protect off`. In a stack, set `organism: { protect: true }`. This guards against accidents, not against anyone who may deploy the app.
 
 An older organismd neither runs nor lists a protected app, so turn protection off before a downgrade.
+
+### Storage warning
+
+Give an app a limit with `organismctl app update shop --storage-warn-at-mb 1024`, or `organism: { storageWarnAtMb: 1024 }` in a stack. MB means the same as for `--memory-mb`. Above it, `status`, `app show` and the console show a warning. It is not a quota: nothing is blocked.
+
+The warning follows the last [measured use](/docs/observability), so it can be about an hour late.
+
+An older organismd neither runs nor lists an app with a limit, so remove it before a downgrade.
 
 ## tailnet
 
