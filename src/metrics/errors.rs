@@ -204,16 +204,24 @@ pub fn message(raw: &[u8]) -> String {
             continue;
         };
         // A mark with a letter or a digit right after it is inside the
-        // quotation, not its end.
-        let ends =
-            |at: usize| text[at] == close && text.get(at + 1).is_none_or(|c| !c.is_alphanumeric());
-        while at < text.len() && !ends(at) {
-            at += match (text[at], text.get(at + 1)) {
-                // Whether an escaped mark ends it can't be told: all goes.
-                ('\\', Some(&next)) if next == close => text.len(),
-                ('\\', _) => 2,
-                _ => 1,
-            };
+        // quotation, not its end. Once one is, as JSON quoted in a message
+        // has them, or a mark is escaped, or the end found looks like JSON
+        // going on, which mark closes what can't be told: all that follows
+        // goes.
+        while at < text.len() {
+            if text[at] == close && !contraction(&text, at) {
+                match text.get(at + 1) {
+                    Some(&c) if c.is_alphanumeric() || ":,}]".contains(c) => at = text.len(),
+                    _ => break,
+                }
+            } else if text[at] == '\\' {
+                at += match text.get(at + 1) == Some(&close) {
+                    true => text.len(),
+                    false => 2,
+                };
+            } else {
+                at += 1;
+            }
         }
         at = at.saturating_add(1);
         glued = true;
@@ -401,16 +409,24 @@ mod tests {
             (r#"x="a \"b\" c" done"#, "x=<text>"),
             (r#"'C:\' swordfish 'x'"#, "<text>"),
             (r#"a "b\\" c"#, "a <text> c"),
-            // A mark inside the quotation does not end it.
-            ("no user 'D'Angelo Smith' found", "no user <text> found"),
+            // A mark inside the quotation does not end it, and nothing after
+            // is trusted to be outside.
+            ("no user 'D'Angelo Smith' found", "no user <text>"),
+            // JSON quoted in a message, as `JSON.parse` words it.
             (
                 r#"bad body "{"user":"bob","pw":"swordfish"}""#,
-                "bad body <text>:<text>,<text>:<text>}<text>",
+                "bad body <text>",
             ),
             (
                 r#"Unexpected token 'h', ..."bob","pw":hunter}" is not valid JSON"#,
-                "Unexpected token <text>, ...<text>,<text><text><text>",
+                "Unexpected token <text>",
             ),
+            (r#"bad "{"pw": hunter}" is not valid JSON"#, "bad <text>"),
+            (
+                r#"bad ..."b", "pw": hunter}" is not valid JSON"#,
+                "bad ...<text>",
+            ),
+            (r#"bad "["x", hunter]" is not valid JSON"#, "bad <text>"),
             (
                 "❝a❞ ❛b❜ 〝c〞 ′d′ bob＠example.com",
                 "<text> <text> <text> <text> <email>",
