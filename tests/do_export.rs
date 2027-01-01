@@ -131,8 +131,7 @@ fn an_app_whose_copier_may_still_run_is_held_and_no_other_waits() {
     ] {
         let (status, response) = daemon.request(method, path, body);
         assert_eq!(status, 409, "{method} {path}: {response}");
-        let why = response["error"].as_str().unwrap();
-        assert!(why.contains("another exclusive operation"), "{path}: {why}");
+        assert_eq!(response["error"], reason, "{path}");
     }
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 409, "{response}");
