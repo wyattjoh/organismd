@@ -17,9 +17,16 @@ use tempfile::TempDir;
 
 const TOKEN: &str = "a-test-token-that-is-long-enough";
 const ASSUME: &[&str] = &["--assume-migrated"];
+/// Every flag that lets an import go on.
+const ALL: &[&str] = &[
+    "--replace",
+    "--drop-missing",
+    "--assume-migrated",
+    "--force",
+];
 
 /// How many tests are here, each with one daemon at a time.
-const TESTS: u16 = 12;
+const TESTS: u16 = 16;
 
 /// Serves the TCP API too, and gives each test a Port block of its own, so that
 /// none takes the ports that another's App needs to Roll.
@@ -205,6 +212,28 @@ fn state(daemon: &Daemon, db: &str) -> Value {
     json!([read(daemon, db, schema), read(daemon, db, applied)])
 }
 
+/// The report of an import's dry run, and whether it says that it would go on.
+fn check(daemon: &Daemon, db: &str, dump: &str, flags: &[&str]) -> (bool, String) {
+    let output = import(daemon, false, db, dump, &[flags, &["--check"]].concat());
+    let report = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(report.contains("whatever the App writes"), "{report}");
+    let last = report.lines().last().unwrap_or_default();
+    let goes = last.contains("would go ahead");
+    assert_eq!(!goes, last.contains("would be refused"), "{report}");
+    let code = if goes { 0 } else { 1 };
+    assert_eq!(output.status.code(), Some(code), "{report}");
+    (goes, report)
+}
+
+/// The schema, the migrations, and the rows and counters of `tables`.
+fn everything(daemon: &Daemon, db: &str, tables: &[&str]) -> Value {
+    let rows = |table: &&str| read(daemon, db, &format!("SELECT * FROM {table} ORDER BY rowid"));
+    let rows: Vec<_> = (tables.iter().chain(&["sqlite_sequence"]))
+        .map(rows)
+        .collect();
+    json!([state(daemon, db), rows])
+}
+
 /// Runs `organismctl d1 shop import` over the socket, or the TCP API if
 /// `remote`, and checks that it leaves none of its temporary files.
 fn import(daemon: &Daemon, remote: bool, db: &str, dump: &str, flags: &[&str]) -> Output {
@@ -246,7 +275,11 @@ fn imported(daemon: &Daemon, remote: bool, db: &str, dump: &str, flags: &[&str])
 
 /// The error of an import that fails.
 fn refused(daemon: &Daemon, db: &str, dump: &str) -> String {
-    let output = import(daemon, false, db, dump, &[]);
+    refused_with(daemon, db, dump, &[])
+}
+
+fn refused_with(daemon: &Daemon, db: &str, dump: &str, flags: &[&str]) -> String {
+    let output = import(daemon, false, db, dump, flags);
     let error = stderr(&output);
     assert_eq!(output.status.code(), Some(1), "{error}");
     assert!(output.stdout.is_empty(), "{output:?}");
@@ -322,9 +355,14 @@ fn an_export_takes_the_place_of_the_schema_that_migrations_made() {
 
     let before = state(&daemon, "local");
     let error = refused(&daemon, "local", EXPORT);
-    for table in ["users", "posts", "categories"] {
-        assert!(error.contains(&format!("{table:?}")), "{error}");
+    for table in [
+        "\"users\" (3 rows)",
+        "\"posts\" (3 rows)",
+        "\"categories\" (3 rows)",
+    ] {
+        assert!(error.contains(table), "{table}: {error}");
     }
+    assert!(error.contains("--replace"), "{error}");
     assert!(!error.contains("d1_migrations"), "{error}");
     assert_eq!(state(&daemon, "local"), before);
 
@@ -378,7 +416,13 @@ fn values_of_every_size_and_class_arrive_as_they_were() {
     for (id, value) in values.iter().enumerate() {
         writeln!(dump, "INSERT INTO v VALUES ({id}, {value});").unwrap();
     }
-    let output = imported(&daemon, false, "the-id", &dump, ASSUME);
+    let output = imported(
+        &daemon,
+        false,
+        "the-id",
+        &dump,
+        &["--assume-migrated", "--drop-missing"],
+    );
     // A table that the dump doesn't hold goes, and the command says so.
     assert!(stderr(&output).contains("\"gone\""), "{}", stderr(&output));
     assert_eq!(read(&daemon, "db", "SELECT * FROM applied"), history);
@@ -434,10 +478,16 @@ fn a_refused_or_failed_import_changes_nothing() {
     assert!(error.contains("\"nope\""), "{error}");
     assert_eq!(state(&daemon, "db"), before);
 
-    // The App's own index holds this name, which only the swap finds out.
+    // The App's own index holds this name.
     let clash = format!("{EXPORT}CREATE INDEX applied_by_name ON users(email);\n");
     let error = refused(&daemon, "db", &clash);
-    assert!(error.contains("applied_by_name already exists"), "{error}");
+    assert!(error.contains("\"applied_by_name\""), "{error}");
+    assert!(!error.contains("loading"), "{error}");
+    let (goes, report) = check(&daemon, "db", &clash, ALL);
+    assert!(!goes && report.contains("\"applied_by_name\""), "{report}");
+
+    let error = refused(&daemon, "db", &format!("{EXPORT}{COMPOUND}"));
+    assert!(error.contains("compound SELECT"), "{error}");
     assert!(error.contains("left the live data unchanged"), "{error}");
     assert_eq!(state(&daemon, "db"), before);
 
@@ -456,8 +506,354 @@ fn a_refused_or_failed_import_changes_nothing() {
     assert_eq!(read(&daemon, "db", left), json!([]));
 }
 
+/// Tables whose foreign keys and triggers stand in the way of dropping them.
+const RELATED: &str = "
+CREATE TABLE teams (id INTEGER PRIMARY KEY AUTOINCREMENT, lead INTEGER REFERENCES people(id) ON DELETE RESTRICT);
+CREATE TABLE people (id INTEGER PRIMARY KEY, team INTEGER REFERENCES teams(id) ON DELETE CASCADE, boss INTEGER REFERENCES people(id) ON DELETE RESTRICT);
+CREATE TABLE badges (person INTEGER NOT NULL REFERENCES people(id) ON DELETE RESTRICT, name TEXT);
+CREATE TABLE notes (team INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE, body TEXT);
+CREATE TABLE comments (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES comments(id) ON DELETE CASCADE);
+CREATE TABLE odd (id INTEGER PRIMARY KEY, even INTEGER NOT NULL, up INTEGER REFERENCES even(id) ON DELETE CASCADE);
+CREATE TABLE even (id INTEGER PRIMARY KEY, up INTEGER REFERENCES odd(id) ON DELETE CASCADE);
+CREATE TABLE pages (tenant INTEGER, id INTEGER PRIMARY KEY, parent INTEGER, UNIQUE (tenant, id),
+    FOREIGN KEY (tenant, parent) REFERENCES pages(tenant, id) ON DELETE CASCADE ON UPDATE CASCADE);
+CREATE TABLE edits (tenant INTEGER NOT NULL, page INTEGER,
+    FOREIGN KEY (tenant, page) REFERENCES pages(tenant, id) ON DELETE CASCADE ON UPDATE CASCADE);
+CREATE INDEX people_team ON people(team);
+CREATE VIEW leads AS SELECT p.id FROM teams AS t JOIN people AS p ON p.id = t.lead;
+CREATE VIEW led AS SELECT count(*) AS n FROM leads;
+CREATE TRIGGER kept BEFORE DELETE ON people BEGIN SELECT RAISE(ABORT, 'people stay'); END;
+";
+
+/// Rows that reference each other in chains longer than D1 lets a delete follow.
+const DEEP: &str = "
+INSERT INTO comments WITH RECURSIVE n(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n WHERE n < 40)
+    SELECT n, nullif(n - 1, 0) FROM n;
+INSERT INTO odd SELECT id, 0, nullif(id - 1, 0) FROM comments WHERE id % 2;
+INSERT INTO even SELECT id, id - 1 FROM comments WHERE id % 2 = 0;
+INSERT INTO pages SELECT 1, id, parent FROM comments;
+INSERT INTO edits SELECT 1, id FROM comments;
+";
+
+#[test]
+fn rows_are_replaced_only_when_the_operator_says_so() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    let index = "CREATE INDEX applied_by_name ON d1_migrations(name);";
+    daemon.commit_artifact("shop", sql_worker(&["db"], index));
+    let history = wrangler("d1_migrations", &["0001_init.sql"]);
+    let first = format!(
+        "{history}{RELATED}
+        INSERT INTO teams VALUES (1, NULL), (5, 1);
+        INSERT INTO people VALUES (1, 1, NULL), (2, 5, 1);
+        INSERT INTO badges VALUES (1, 'gold'), (2, 'tin');
+        INSERT INTO notes VALUES (1, 'a'), (5, 'b');
+        {DEEP}"
+    );
+    let second = format!(
+        "{history}{}
+        CREATE TRIGGER noted AFTER INSERT ON notes BEGIN UPDATE teams SET lead = NULL WHERE id = new.team; END;
+        INSERT INTO teams VALUES (3, NULL);
+        INSERT INTO people VALUES (7, 3, NULL);
+        INSERT INTO notes VALUES (3, 'c');
+        {DEEP}
+        UPDATE teams SET lead = NULL;",
+        RELATED.replace("CREATE VIEW led AS SELECT count(*) AS n FROM leads;", "")
+    );
+    let tables = [
+        "teams", "people", "badges", "notes", "comments", "odd", "even", "pages", "edits",
+    ];
+
+    imported(&daemon, false, "db", &first, &[]);
+    // Rows in a loop, which the App can make.
+    read(&daemon, "db", "UPDATE teams SET lead = 1 WHERE id = 1");
+    read(&daemon, "db", "INSERT INTO teams VALUES (NULL, 2)");
+    let before = everything(&daemon, "db", &tables);
+    let error = refused_with(
+        &daemon,
+        "db",
+        &second,
+        &["--drop-missing", "--assume-migrated", "--force"],
+    );
+    for part in [
+        "--replace",
+        "\"teams\" (3 rows)",
+        "\"people\" (2 rows)",
+        "\"badges\" (2 rows)",
+        "\"notes\" (2 rows)",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert_eq!(everything(&daemon, "db", &tables), before);
+
+    let late = format!("{second}{COMPOUND}");
+    let error = refused_with(&daemon, "db", &late, &["--replace"]);
+    assert!(error.contains("compound SELECT"), "{error}");
+    assert!(error.contains("left the live data unchanged"), "{error}");
+    assert!(!error.contains("temporary tables"), "{error}");
+    assert_eq!(everything(&daemon, "db", &tables), before);
+    let (status, body) = ask(&daemon, "db", "DELETE FROM people");
+    assert!(status == 400 && body.contains("people stay"), "{body}");
+
+    let output = imported(&daemon, false, "db", &second, &["--replace"]);
+    let progress = stderr(&output);
+    assert!(progress.contains("\"teams\" (3 rows)"), "{progress}");
+    assert!(progress.contains("whatever the App writes"), "{progress}");
+    let after = everything(&daemon, "db", &tables);
+    assert_eq!(after[1][0], json!([[3, null]]));
+    assert_eq!(after[1][1], json!([[7, 3, null]]));
+    assert_eq!(after[1][2], json!([]));
+    assert_eq!(after[1][3], json!([[3, "c"]]));
+    let names = "SELECT name FROM sqlite_schema WHERE type IN ('view', 'trigger') ORDER BY name";
+    assert_eq!(
+        read(&daemon, "db", names),
+        json!([["kept"], ["leads"], ["noted"]])
+    );
+
+    // An import that was killed leaves such rows too.
+    for sql in [
+        "CREATE TABLE _organism_import (run TEXT)",
+        "CREATE TABLE _organism_import_0_0 (id INTEGER PRIMARY KEY, up REFERENCES _organism_import_0_0(id) ON DELETE CASCADE)",
+        "INSERT INTO _organism_import_0_0 SELECT id, parent FROM comments",
+    ] {
+        read(&daemon, "db", sql);
+    }
+    for dump in [&first, &second] {
+        imported(&daemon, false, "db", dump, &["--replace"]);
+    }
+    assert_eq!(everything(&daemon, "db", &tables), after);
+    let next = "INSERT INTO teams VALUES (NULL, 7) RETURNING id";
+    assert_eq!(read(&daemon, "db", next), json!([[4]]));
+}
+
+#[test]
+fn a_check_reports_every_finding_and_writes_nothing() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", sql_worker(&["db"], MIGRATION));
+    for sql in [
+        "INSERT INTO users VALUES (1, 'a'), (2, 'b')",
+        // Of an import that was killed.
+        "CREATE TABLE _organism_import (run TEXT)",
+        "CREATE TABLE _organism_import_0_0 AS SELECT 1",
+    ] {
+        read(&daemon, "db", sql);
+    }
+    let tables = ["users", "posts", "_organism_import_0_0"];
+    let before = everything(&daemon, "db", &tables);
+
+    let dump = "CREATE TABLE users (id INTEGER PRIMARY KEY);
+        INSERT INTO users VALUES (1), (2), (3);
+        CREATE TABLE fresh (id);";
+    let refusals = [
+        "--replace",
+        "\"users\" (2 rows)",
+        "--drop-missing",
+        "\"posts\"",
+        "--assume-migrated",
+        "0001_init.sql",
+    ];
+    let (goes, report) = check(&daemon, "db", dump, &[]);
+    assert!(!goes, "{report}");
+    let error = refused(&daemon, "db", dump);
+    for part in refusals {
+        assert!(report.contains(part), "{part}: {report}");
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert!(!report.contains("_organism_import"), "{report}");
+    let counted: Vec<Vec<_>> = (report.lines().take(4))
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(counted[0], ["TABLE", "DUMP", "ROWS", "LIVE", "ROWS"]);
+    for row in [
+        ["\"users\"", "3", "2"],
+        ["\"fresh\"", "0", "-"],
+        ["\"posts\"", "-", "0"],
+    ] {
+        assert!(counted.iter().any(|counted| *counted == row), "{report}");
+    }
+
+    // Each flag passes its own refusal alone.
+    for (flag, others) in [
+        ("--replace", ["--drop-missing", "--assume-migrated"]),
+        ("--drop-missing", ["--replace", "--assume-migrated"]),
+        ("--assume-migrated", ["--replace", "--drop-missing"]),
+    ] {
+        let (goes, report) = check(&daemon, "db", dump, &others);
+        assert!(!goes && report.contains(flag), "{flag}: {report}");
+        for other in others {
+            assert!(!report.contains(other), "{other}: {report}");
+        }
+    }
+    let (goes, report) = check(&daemon, "db", dump, &ALL[..3]);
+    assert!(goes, "{report}");
+    for part in [
+        "\"users\" (2 rows)",
+        "\"posts\"",
+        "0001_init.sql",
+        // These daemons run without cgroups.
+        "no memory Ceiling",
+    ] {
+        assert!(report.contains(part), "{part}: {report}");
+    }
+
+    let long = "x".repeat(100_000);
+    let unsupported = format!(
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, up REFERENCES a(id));
+        INSERT INTO a VALUES (1, 2), (2, 1), (3, 99);
+        CREATE VIEW long AS SELECT '{long}';
+        CREATE TABLE _organism_import_1 (id);"
+    );
+    let (_, report) = check(&daemon, "db", &unsupported, ALL);
+    let error = refused_with(&daemon, "db", &unsupported, ALL);
+    for part in [
+        "in a loop",
+        "\"a\" does not have",
+        "view \"long\"",
+        "\"_organism_import_1\"",
+    ] {
+        assert!(report.contains(part), "{part}: {report}");
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert_eq!(everything(&daemon, "db", &tables), before);
+
+    let output = imported(&daemon, false, "db", dump, &ALL[..3]);
+    let progress = stderr(&output);
+    assert!(progress.contains("no memory Ceiling"), "{progress}");
+    assert_eq!(
+        read(&daemon, "db", "SELECT id FROM users"),
+        json!([[1], [2], [3]])
+    );
+}
+
+#[test]
+fn names_can_neither_mislead_an_import_nor_reach_the_terminal_raw() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", with_files(sql_worker(&["db"], ""), &FILES[..1]));
+    let first = FILES[0].0;
+    let clean = |output: &Output, parts: &[&str]| {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let text = format!("{stdout}{}", stderr(output));
+        assert!(
+            !text.contains(|c: char| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        for part in parts {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.lines().any(|line| line == "forged"), "{text}");
+    };
+
+    let evil = "red\u{1b}[31m\u{202e}\nforged\n";
+    let escaped = r"red\u{1b}[31m\u{202e}\nforged\n";
+    let history = wrangler("d1_migrations", &[first, evil]);
+    let dump = format!("{history}{DATA}");
+    for flags in [&["--check"][..], &[]] {
+        let output = import(&daemon, false, "db", &dump, flags);
+        assert!(output.status.success(), "{output:?}");
+        clean(&output, &[escaped]);
+    }
+    // Now the App's, which the next dump lacks.
+    let dump = wrangler("d1_migrations", &[first]) + DATA;
+    for flags in [&["--check", "--replace"][..], &["--replace"]] {
+        let output = import(&daemon, false, "db", &dump, flags);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        clean(&output, &[escaped]);
+    }
+    // SQLite's own words, and D1's, which come from the swap.
+    let quoted = format!("INSERT INTO \"{evil}\" VALUES (1);");
+    clean(&import(&daemon, false, "db", &quoted, &[]), &[escaped]);
+    let history = wrangler("d1_migrations", &[first, evil]);
+    let late = format!("{history}{DATA}CREATE VIEW \"{evil}\" AS SELECT 1; {COMPOUND}");
+    let output = import(&daemon, false, "db", &late, &["--replace"]);
+    clean(&output, &["compound SELECT"]);
+
+    let before = everything(&daemon, "db", &["users"]);
+    let shadow = format!("{history}{DATA}CREATE VIEW Pragma_table_xinfo AS SELECT 1 AS name;");
+    for flags in [&["--check"][..], ALL] {
+        let output = import(&daemon, false, "db", &shadow, flags);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        clean(
+            &output,
+            &["\"Pragma_table_xinfo\"", "SQLite uses for itself"],
+        );
+    }
+    assert_eq!(everything(&daemon, "db", &["users"]), before);
+
+    // The App's own tables may have such names as well.
+    let dump = format!("{history}{DATA}");
+    for name in ["pragma_table_list", "PRAGMA_foreign_key_list", "json_each"] {
+        read(
+            &daemon,
+            "db",
+            &format!("CREATE TABLE {name} (schema, type, name)"),
+        );
+        for flags in [&[ALL, &["--check"]].concat(), ALL] {
+            let output = import(&daemon, false, "db", &dump, flags);
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            clean(&output, &[&format!("{name:?}"), "rename"]);
+        }
+        read(&daemon, "db", &format!("DROP TABLE {name}"));
+    }
+    assert_eq!(everything(&daemon, "db", &["users"]), before);
+}
+
+#[test]
+fn migration_histories_do_not_count_as_rows() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    let mut worker = with_files(sql_worker(&["db"], ""), &FILES[..1]);
+    worker["config"]["d1_databases"][0]["migrations_table"] = "applied".into();
+    daemon.commit_artifact("shop", worker);
+
+    let first = &[FILES[0].0];
+    let histories =
+        alchemy(first) + &wrangler("applied", first) + &wrangler("d1_migrations", first);
+    let schema = format!("{histories}CREATE TABLE users (id INTEGER PRIMARY KEY);");
+    read(&daemon, "db", "INSERT INTO users VALUES (1)");
+    for flags in [&[], ALL] {
+        let error = refused_with(&daemon, "db", &schema, flags);
+        assert!(error.contains("the dump holds no rows"), "{error}");
+        let (goes, report) = check(&daemon, "db", &schema, flags);
+        assert!(!goes, "{report}");
+        assert!(report.contains("the dump holds no rows"), "{report}");
+    }
+    assert_eq!(read(&daemon, "db", "SELECT id FROM users"), json!([[1]]));
+
+    // Nor in the database.
+    read(&daemon, "db", "DELETE FROM users");
+    let dump = format!("{schema}INSERT INTO users VALUES (2);");
+    imported(&daemon, false, "db", &dump, &[]);
+    read(&daemon, "db", "DELETE FROM users");
+    for table in ["__alchemy_migrations", "d1_migrations", "applied"] {
+        assert_eq!(names(&daemon, "db", table), first);
+    }
+    imported(&daemon, false, "db", &dump, &[]);
+    assert_eq!(read(&daemon, "db", "SELECT id FROM users"), json!([[2]]));
+
+    // A key without a unique parent, which can't be written to but dropped.
+    let odd = "CREATE TABLE odd (id INTEGER, up REFERENCES odd(id) ON DELETE CASCADE)";
+    read(&daemon, "db", odd);
+    let flags = ["--replace", "--drop-missing"];
+    imported(&daemon, false, "db", &dump, &flags);
+}
+
 /// How many rows [`import_during`] loads, which takes a while.
 const PAGES: usize = 6_000;
+
+/// A view that only D1 refuses, as the import puts it in place.
+const COMPOUND: &str = "CREATE VIEW many AS SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3
+    UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7;";
 
 /// Runs an import of [`PAGES`] rows over the TCP API, and `act` with each line
 /// that it prints and its process. Answers whether it succeeded and all lines.
@@ -477,6 +873,7 @@ fn import_during(daemon: &Daemon, history: &str, act: impl Fn(&str, u32)) -> (bo
     let mut child = Command::new(env!("CARGO_BIN_EXE_organismctl"))
         .args(["d1", "shop", "import", "db"])
         .arg(&path)
+        .arg("--drop-missing")
         .env("ORGANISM_URL", format!("http://{}", daemon.remote.unwrap()))
         .env("ORGANISM_API_TOKEN", TOKEN)
         .env_remove("ORGANISM_SOCKET")
@@ -657,7 +1054,7 @@ fn an_app_without_migrations_takes_the_dumps_history() {
     imported(&daemon, false, "with", &format!("{history}{DATA}"), &[]);
     let order = ["0002_posts.sql", "0001_users.sql"];
     assert_eq!(names(&daemon, "with", "d1_migrations"), order);
-    let other = "CREATE TABLE other (id INTEGER PRIMARY KEY);";
+    let other = "CREATE TABLE other (id INTEGER PRIMARY KEY); INSERT INTO other VALUES (1);";
     imported(&daemon, false, "without", other, &[]);
     let tables = "SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'";
     assert_eq!(read(&daemon, "without", tables), json!([["other"]]));

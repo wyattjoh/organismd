@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bucket::Bucket;
 use crate::lease;
+use crate::metrics::is_unprintable;
 use alarms::{Id, Row};
 use store::Store;
 
@@ -230,10 +231,10 @@ impl Budget {
     }
 }
 
-/// `message` with its control characters escaped: it reaches a terminal.
+/// `message` with what a terminal would act on escaped: it reaches one.
 /// `object_store` refuses only ASCII ones in a key, and the App names its keys.
-fn printable(message: &str) -> String {
-    let escape = |c: char| match c.is_control() {
+pub(crate) fn printable(message: &str) -> String {
+    let escape = |c: char| match is_unprintable(c) {
         true => c.escape_default().to_string(),
         false => c.to_string(),
     };

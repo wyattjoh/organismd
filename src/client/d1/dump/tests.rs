@@ -23,7 +23,9 @@ CREATE VIEW authors AS SELECT name FROM users;
 "#;
 
 fn load(sql: impl Into<Vec<u8>>) -> anyhow::Result<Dump> {
-    Dump::load(sql.into(), &[])
+    let dump = Dump::load(sql.into(), &[])?;
+    ensure!(dump.problems.is_empty(), dump.problems.join("\n"));
+    Ok(dump)
 }
 
 fn refusal(sql: impl Into<Vec<u8>>) -> String {
@@ -585,7 +587,7 @@ fn broken_foreign_keys_are_refused_naming_the_tables() {
          INSERT INTO c VALUES (1), (2), (NULL);",
     );
     assert!(
-        error.contains("2 of table \"c\" reference rows that \"p\" does not have"),
+        error.contains("table \"c\" references rows that \"p\" does not have, 2 times"),
         "{error}"
     );
     let error = refusal("CREATE TABLE c (p REFERENCES gone(id)); INSERT INTO c VALUES (NULL);");
@@ -618,6 +620,68 @@ fn what_d1_has_no_room_for_is_refused_naming_the_table() {
         "x".repeat(100_000)
     ));
     assert!(error.contains("view \"long\" takes"), "{error}");
+}
+
+#[test]
+fn a_dump_cannot_stand_in_for_what_sqlite_says_of_it() {
+    for sql in [
+        "CREATE TABLE pragma_page_count (page_count); INSERT INTO pragma_page_count VALUES (0);",
+        "CREATE VIEW PRAGMA_table_list AS SELECT 1 AS wr;",
+        "CREATE TABLE t (a); ALTER TABLE t RENAME TO pragma_foreign_key_list;",
+    ] {
+        let error = refusal(sql);
+        assert!(
+            error.contains("a name that SQLite uses for itself"),
+            "{error}"
+        );
+    }
+    round_trip("CREATE TABLE pragmatic (a); INSERT INTO pragmatic VALUES (1);");
+}
+
+#[test]
+fn every_problem_of_a_dump_that_loads_is_named_once() {
+    let columns: Vec<_> = (0..1500).map(|column| format!("c{column}")).collect();
+    let long = "x".repeat(100_000);
+    let error = refusal(format!(
+        "CREATE TABLE wide ({});
+         CREATE TABLE big (a, b); INSERT INTO big VALUES (zeroblob(5000000), zeroblob(5000000));
+         CREATE TABLE a (id INTEGER PRIMARY KEY, up REFERENCES a(id));
+         INSERT INTO a VALUES (1, 2), (2, 1), (3, 99);
+         CREATE TABLE b (id INTEGER PRIMARY KEY, up REFERENCES b(id));
+         INSERT INTO b VALUES (1, 2), (2, 1);
+         CREATE TABLE lost (a REFERENCES gone(id), b REFERENCES gone(id));
+         INSERT INTO lost VALUES (1, 1);
+         CREATE TABLE one (a DEFAULT '{long}'); CREATE TABLE two (a DEFAULT '{long}');
+         CREATE VIEW long AS SELECT '{long}';",
+        columns.join(",")
+    ));
+    for part in [
+        "table \"wide\" has 1500 columns",
+        "table \"big\" has a row",
+        "table \"a\" references rows that \"a\" does not have",
+        "rows of table \"a\" reference each other",
+        "rows of table \"b\" reference each other",
+        "references \"gone\"",
+        "table \"one\" takes",
+        "table \"two\" takes",
+        "view \"long\" takes",
+    ] {
+        assert_eq!(error.matches(part).count(), 1, "{part}: {error}");
+    }
+    assert_eq!(error.matches("\"lost\"").count(), 1, "{error}");
+
+    let error = refusal(
+        "CREATE TABLE p (id); CREATE TABLE c (p REFERENCES p(id));
+         CREATE TABLE d (p REFERENCES p(id)); CREATE TABLE q (id INTEGER PRIMARY KEY);
+         CREATE TABLE e (q REFERENCES q(id)); INSERT INTO e VALUES (1);",
+    );
+    for part in [
+        "\"c\" referencing \"p\"",
+        "\"d\" referencing \"p\"",
+        "table \"e\" references",
+    ] {
+        assert_eq!(error.matches(part).count(), 1, "{part}: {error}");
+    }
 }
 
 #[test]
