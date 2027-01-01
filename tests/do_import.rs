@@ -144,7 +144,8 @@ fn a_delete_whose_tombstone_is_refused_leaves_the_app_held() {
     };
     let mut daemon = harness.daemon_with(&bucket, config());
     wait_held(&daemon);
-    proxy.refuse_first_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
+    let write = format!("PUT /{}/_organism/apps/shop.json", bucket.name);
+    proxy.refuse_first_matching(&write);
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 500, "{response}");
     wait_held(&daemon);
@@ -154,7 +155,15 @@ fn a_delete_whose_tombstone_is_refused_leaves_the_app_held() {
     assert_eq!(stored["copying"]["writing"], writing(), "{stored}");
     assert!(stored.get("deleting").is_none(), "{stored}");
 
+    // Nor does one whose every repair is refused too.
+    proxy.refuse_matching(Some(&write));
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{response}");
+    assert_no_instance(&daemon, "shop");
+    assert_eq!(app(&daemon, "shop")["startError"], REASON);
+    assert_eq!(record(&bucket, "shop")["copying"]["writing"], writing());
     daemon.stop();
+    proxy.refuse_matching(None);
     let daemon = harness.daemon_with(&bucket, config());
     wait_held(&daemon);
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);

@@ -33,6 +33,9 @@ use crate::token;
 const BODY_CHUNKS: usize = 4;
 /// How often the client hears from a copy that has nothing else to send.
 pub(super) const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+/// Why an App is held whose last Instance may still run. Its view and
+/// organismd's log show it, so it quotes no error.
+const UNCONFIRMED: &str = "the exit of its last Instance could not be confirmed";
 /// How often an import's mark hears how many objects are whole.
 const RECORD_INTERVAL: Duration = Duration::from_secs(10);
 /// How long the client may take nothing of what waits for it.
@@ -519,6 +522,11 @@ impl Copy {
             let _ = supervisor.fail_copy(&name, created, why);
         }
         if stopped && self.unconfirmed {
+            if self.watched.writing {
+                let _ = supervisor.hold_copy(&name, created, UNCONFIRMED);
+                // For an organismd that starts before the leases have ended.
+                self.record_written().await;
+            }
             return Err(down(self.hold()));
         }
         if let Some(why) = failed {
@@ -583,15 +591,13 @@ impl Copy {
     /// Leaves the App stopped and marked until no Instance holds a lease in
     /// its Prefix, as an organismd does that finds the mark of an earlier one.
     fn hold(self) -> String {
-        // The App's view and organismd's log show it, so it quotes no error.
-        let why = "the exit of its last Instance could not be confirmed";
         let supervisor = self.supervisor();
         let (name, created) = (self.name.clone(), self.created);
-        let _ = supervisor.hold_copy(&name, created, why);
+        let _ = supervisor.hold_copy(&name, created, UNCONFIRMED);
         let tracked = self.tracked.clone();
         // A DELETE that waited is refused now.
         drop(self);
-        let held = why.to_owned();
+        let held = UNCONFIRMED.to_owned();
         tokio::spawn(async move {
             let _tracked = tracked;
             if supervisor.finish_interrupted_copy(&name, created).await {
@@ -1089,6 +1095,8 @@ mod tests {
             assert_eq!(copy.mark.unfinished().is_none(), complete);
             let failed = copy.failed.as_deref();
             assert_eq!(failed, (!complete).then_some("the disk is full"));
+            let record = stored(&import.store);
+            assert_eq!(record["copying"].get("writing").is_none(), complete);
         }
     }
 
