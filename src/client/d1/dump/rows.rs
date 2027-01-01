@@ -6,9 +6,10 @@ use std::fmt::Write as _;
 use anyhow::Context;
 use rusqlite::OptionalExtension as _;
 use rusqlite::types::ValueRef;
+use serde::Serialize;
 
 use super::order::Step;
-use super::{MAX_PARAMETERS, MAX_STATEMENT_BYTES, Stage, quote};
+use super::{MAX_HEX_BLOB_BYTES, MAX_PARAMETERS, MAX_STATEMENT_BYTES, Stage, quote};
 
 /// One row, ready to be sent as often as needed.
 #[derive(Clone, Debug)]
@@ -20,17 +21,19 @@ pub struct Row {
     params: Vec<Param>,
 }
 
-/// A value too large to be written in a statement.
-#[derive(Clone, Debug, PartialEq)]
+/// A value too large to be written in a statement, as JSON that D1 binds. The
+/// bytes of a blob, or of a text that is not plain UTF-8, go as their hex, which
+/// the SQL around the parameter turns back, unless that is over D1's limit.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
 pub enum Param {
     Text(String),
-    /// A blob, or the bytes of a text that is not plain UTF-8, which the SQL
-    /// around it turns back into text.
     Blob(Vec<u8>),
 }
 
-/// An INSERT of one or more rows of a table, within D1's limits.
-#[derive(Debug)]
+/// One statement as D1's query route takes it. Of rows, an INSERT of one or
+/// more of a table's, within D1's limits.
+#[derive(Debug, Serialize)]
 pub struct Statement<'a> {
     pub sql: String,
     pub params: Vec<&'a Param>,
@@ -49,7 +52,8 @@ impl Row {
     pub fn size(&self) -> usize {
         let params = self.params.iter().map(|param| match param {
             Param::Text(text) => text.len(),
-            Param::Blob(blob) => blob.len(),
+            // An array of numbers: three digits and a comma each, at most.
+            Param::Blob(blob) => 4 * blob.len(),
         });
         self.values.len() + params.sum::<usize>()
     }
@@ -179,7 +183,7 @@ fn literal_len(value: ValueRef<'_>) -> Option<usize> {
 
 /// Writes a row within `room` bytes, binding its largest values if need be.
 fn encode(table: usize, values: &[ValueRef<'_>], room: usize) -> Row {
-    const PLACEHOLDER: &str = "CAST(? AS TEXT)";
+    const PLACEHOLDER: &str = "CAST(unhex(?) AS TEXT)";
     // The parentheses, and each value with its comma.
     let mut total = 2;
     let mut large = Vec::new();
@@ -218,19 +222,29 @@ fn encode(table: usize, values: &[ValueRef<'_>], room: usize) -> Row {
                     row.params.push(Param::Text(text.to_owned()));
                 }
                 None => {
-                    row.values.push_str(PLACEHOLDER);
-                    row.params.push(Param::Blob(text.to_owned()));
+                    row.values.push_str("CAST(");
+                    bind_bytes(&mut row, text);
+                    row.values.push_str(" AS TEXT)");
                 }
             },
-            ValueRef::Blob(blob) if bound[column] => {
-                row.values.push('?');
-                row.params.push(Param::Blob(blob.to_owned()));
-            }
+            ValueRef::Blob(blob) if bound[column] => bind_bytes(&mut row, blob),
             value => literal(&mut row.values, value),
         }
     }
     row.values.push(')');
     row
+}
+
+fn bind_bytes(row: &mut Row, bytes: &[u8]) {
+    if bytes.len() > MAX_HEX_BLOB_BYTES {
+        row.values.push('?');
+        row.params.push(Param::Blob(bytes.to_owned()));
+        return;
+    }
+    let mut hex = String::with_capacity(2 * bytes.len());
+    push_hex(&mut hex, bytes);
+    row.values.push_str("unhex(?)");
+    row.params.push(Param::Text(hex));
 }
 
 fn literal(sql: &mut String, value: ValueRef<'_>) {
@@ -255,13 +269,17 @@ fn literal(sql: &mut String, value: ValueRef<'_>) {
 }
 
 fn blob_literal(sql: &mut String, blob: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     sql.push_str("x'");
-    for byte in blob {
-        sql.push(HEX[usize::from(byte >> 4)].into());
-        sql.push(HEX[usize::from(byte & 15)].into());
-    }
+    push_hex(sql, blob);
     sql.push('\'');
+}
+
+fn push_hex(text: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in bytes {
+        text.push(HEX[usize::from(byte >> 4)].into());
+        text.push(HEX[usize::from(byte & 15)].into());
+    }
 }
 
 /// SQLite doesn't round every decimal to the nearest real, and not the same in

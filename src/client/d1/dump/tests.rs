@@ -1,3 +1,4 @@
+use super::rows::Param;
 use super::*;
 
 /// What Cloudflare's export writes: children may come before their parents,
@@ -22,7 +23,7 @@ CREATE VIEW authors AS SELECT name FROM users;
 "#;
 
 fn load(sql: impl Into<Vec<u8>>) -> anyhow::Result<Dump> {
-    Dump::load(sql.into())
+    Dump::load(sql.into(), &[])
 }
 
 fn refusal(sql: impl Into<Vec<u8>>) -> String {
@@ -416,10 +417,22 @@ fn large_values_are_bound_and_small_ones_written() {
     assert_eq!(statements.len(), 1);
     assert_eq!(
         statements[0].sql,
-        "INSERT INTO \"s0\" (\"id\",\"a\",\"b\",\"c\") VALUES (1,'small',?,?),(2,CAST(? AS TEXT),'y',1.5)"
+        "INSERT INTO \"s0\" (\"id\",\"a\",\"b\",\"c\") VALUES (1,'small',?,unhex(?)),(2,CAST(unhex(?) AS TEXT),'y',1.5)"
     );
-    assert!(matches!(statements[0].params[0], Param::Text(_)));
-    assert!(matches!(statements[0].params[1], Param::Blob(_)));
+    assert_eq!(
+        statements[0].params[1],
+        &Param::Text("00".repeat(60_000)),
+        "a blob goes as hex"
+    );
+
+    // Hex of this one is more than D1 takes as a value.
+    let (dump, _) = round_trip("CREATE TABLE t (a); INSERT INTO t VALUES (randomblob(5000000));");
+    let stage = dump.stage("s").unwrap();
+    let rows: Vec<_> = stage.rows().map(Result::unwrap).collect();
+    assert!(matches!(
+        stage.statements(&rows)[0].params[0],
+        Param::Blob(_)
+    ));
 }
 
 #[test]
@@ -479,6 +492,25 @@ fn tables_of_sqlite_and_workerd_are_left_out() {
         error.contains("\"_cf_KV\", which an import leaves out"),
         "{error}"
     );
+}
+
+#[test]
+fn a_table_can_be_left_out_and_still_be_read() {
+    let sql = format!("{EXPORT}CREATE INDEX applied ON d1_migrations(name);");
+    let dump = Dump::load(sql.into(), &["D1_Migrations"]).unwrap();
+    let names: Vec<_> = (dump.tables().iter())
+        .map(|table| table.name.as_str())
+        .collect();
+    assert_eq!(names, ["posts", "users"]);
+    assert_eq!(dump.indexes().len(), 1);
+    assert_eq!(order(&dump), ["users", "users", "posts", "posts"]);
+    let mut rows = 0;
+    dump.read("d1_migrations", |_| {
+        rows += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rows, 1);
 }
 
 #[test]
@@ -617,8 +649,8 @@ fn a_dump_is_opened_by_its_path() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dump.sql");
     std::fs::write(&path, EXPORT).unwrap();
-    assert_eq!(Dump::open(&path).unwrap().tables().len(), 3);
-    let Err(error) = Dump::open(&dir.path().join("none.sql")) else {
+    assert_eq!(Dump::open(&path, &[]).unwrap().tables().len(), 3);
+    let Err(error) = Dump::open(&dir.path().join("none.sql"), &[]) else {
         panic!("there is no such dump");
     };
     assert!(format!("{error:#}").contains("none.sql"));

@@ -99,7 +99,7 @@ enum Command {
     /// Make one App's outbound calls; only organismd runs this.
     #[command(hide = true)]
     OutboundFilter(outbound::Args),
-    /// Query a D1 database or list its applied migrations.
+    /// Query a D1 database, import a dump, or list its applied migrations.
     D1 {
         app: String,
         #[command(subcommand)]
@@ -109,9 +109,9 @@ enum Command {
         /// socket, else the default socket is used.
         #[arg(long, global = true)]
         socket: Option<PathBuf>,
-        /// Maximum seconds for each API request.
-        #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
-        timeout_seconds: u64,
+        /// Maximum seconds for each API request [default: 60, or 600 for import].
+        #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout_seconds: Option<u64>,
     },
     /// Read and manage KV namespaces bound by an App.
     Kv {
@@ -163,7 +163,8 @@ async fn run(command: Command) -> ExitCode {
             timeout_seconds,
         } => {
             let inputs = client::connection::Inputs::from_env(socket);
-            let timeout = std::time::Duration::from_secs(timeout_seconds);
+            let timeout = timeout_seconds.map(std::time::Duration::from_secs);
+            let timeout = timeout.unwrap_or_else(|| command.default_timeout());
             match client::connection::resolve(inputs, timeout) {
                 Ok(connection) => client::d1::run(connection, &app, command).await.map(|()| 0),
                 Err(error) => Err(error),

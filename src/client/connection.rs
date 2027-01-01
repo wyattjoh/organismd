@@ -13,6 +13,8 @@ use crate::config::{self, API_TOKEN_ENV};
 
 const URL_ENV: &str = "ORGANISM_URL";
 const SOCKET_ENV: &str = "ORGANISM_SOCKET";
+/// The longest that opening a connection takes, however long an answer may.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What decides where organismd is. It has no `Debug`, as it holds the token.
 pub struct Inputs {
@@ -105,7 +107,7 @@ pub fn resolve(inputs: Inputs, timeout: Duration) -> anyhow::Result<Connection> 
         .no_proxy()
         // Shorter than the request's deadline, so a connection that never
         // opens is reported as nothing sent.
-        .connect_timeout(timeout.mul_f32(0.9))
+        .connect_timeout(timeout.mul_f32(0.9).min(CONNECT_TIMEOUT))
         .build()
         .context("set up the HTTP client")?;
     Ok(Connection {

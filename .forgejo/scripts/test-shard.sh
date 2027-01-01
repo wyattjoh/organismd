@@ -29,7 +29,7 @@ RUST_SHARD_1=(public)
 RUST_SHARD_2=(workerd_activation events harness_smoke static_assets app_cli layout)
 RUST_SHARD_3=(tailscale status conversion convert_restore way_back)
 RUST_SHARD_4=(storage_credentials state_service daemon_apps metrics_counts)
-RUST_SHARD_5=(registry_lease supervision d1_migrations state_seal)
+RUST_SHARD_5=(registry_lease supervision d1_migrations d1_import state_seal)
 RUST_SHARD_6=(commit token_revocation stack_lease_apps state_read_bench commit_race api_scopes logs workerd_r2 app_management sandbox remote_api)
 STACKS_SHARD_1=(
   test/stack/queues.test.ts
