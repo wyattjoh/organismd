@@ -757,6 +757,47 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn one_apps_hostile_batches_leave_anothers_counts_alone() {
+        let metrics = Metrics::default();
+        let receivers = Receivers::new(Arc::new(metrics.clone()));
+        let serve = |app: &str| {
+            let socket = receivers.bind().unwrap();
+            let path = socket.path().to_owned();
+            let source = Source {
+                app: app.into(),
+                ..source()
+            };
+            (socket.serve(source), path)
+        };
+        let (_hostile, hostile) = serve("hostile");
+        let (_shop, shop) = serve("shop");
+
+        // More than its share and its connections, well formed and not.
+        let flood = tokio::spawn(async move {
+            let junk = vec![0xff; MAX_BODY_BYTES];
+            let (large, _) = large();
+            for _ in 0..4 {
+                at_once(&hostile, &junk, 2 * MAX_CONNECTIONS).await;
+                at_once(&hostile, &large, 2 * MAX_CONNECTIONS).await;
+            }
+        });
+        let body = request("shop", &[fetch(&[])]);
+        let count = 50;
+        for _ in 0..count {
+            assert_eq!(export(&shop, &body).await, 200);
+        }
+        flood.await.unwrap();
+        let counted = || {
+            let read = metrics.read(crate::lease::now_ms(), "shop", 1, 0, None);
+            let points = read.series.values().flatten();
+            let count: u64 = points.map(|(_, counts)| u64::from(counts.count)).sum();
+            (count, read.dropped)
+        };
+        eventually(|| counted().0 == count).await;
+        assert_eq!(counted(), (count, 0));
+    }
+
+    #[tokio::test]
     async fn a_dropped_receiver_takes_what_was_sent_and_removes_the_socket() {
         let served = served();
         let body = request("shop", &[fetch(&[])]);

@@ -42,6 +42,9 @@ const MAX_DURATION_US: u64 = 24 * 60 * 60 * 1_000_000;
 const MAX_AGE_MS: u64 = 5 * 60 * 1000;
 const MAX_AHEAD_MS: u64 = 5 * 1000;
 const HOUR_MS: u64 = 60 * 60 * 1000;
+/// How long workerd's warning of dropped spans stands for: it says so at most
+/// once an hour.
+const EXPORTER_MINUTES: u64 = 60;
 
 /// The most cells one answer over stored hours holds.
 pub const MAX_ANSWER_CELLS: usize = 200_000;
@@ -288,6 +291,9 @@ struct App {
     unfolded: BTreeSet<u64>,
     /// The hours loaded only in part, which must not replace what is stored.
     partial: BTreeSet<u64>,
+    /// The last minute workerd said it dropped spans in. It says so at most
+    /// once an hour, so that stands for the hour after it too.
+    exporter_at: Option<u64>,
 }
 
 impl App {
@@ -354,9 +360,13 @@ impl App {
         });
     }
 
-    fn is_empty(&self) -> bool {
-        // An hour loaded in part must go on being known as one.
-        self.minutes.is_empty() && self.instances.is_empty() && self.partial.is_empty()
+    fn is_empty(&self, oldest: u64) -> bool {
+        // An hour loaded in part must go on being known as one, and a warning
+        // of workerd's covers the hour after it.
+        self.minutes.is_empty()
+            && self.instances.is_empty()
+            && self.partial.is_empty()
+            && (self.exporter_at).is_none_or(|at| at + EXPORTER_MINUTES < oldest)
     }
 
     /// Folds `usage` into the Instance's minute `at`, unless it would take
@@ -564,6 +574,10 @@ struct Store {
     apps: BTreeMap<String, App>,
     /// The incarnations deleted lately, and the minute each was.
     deleted: BTreeMap<(String, u64), u64>,
+    /// By App, its incarnation and the minute its figures are kept from: when
+    /// it was first tracked, or what is stored of it says. Beside `apps`, as
+    /// an App with nothing left there is still tracked.
+    since: BTreeMap<String, (u64, u64)>,
     /// The estimated memory `apps` takes.
     bytes: usize,
     limit: usize,
@@ -585,7 +599,7 @@ impl Store {
         let bytes = &mut self.bytes;
         self.apps.retain(|name, app| {
             app.expire(oldest, bytes);
-            let kept = !app.is_empty();
+            let kept = !app.is_empty(oldest);
             if !kept {
                 *bytes -= app.bytes(name);
             }
@@ -604,6 +618,7 @@ impl Store {
         if current.is_some_and(|current| current > created) {
             return None;
         }
+        self.keep_since(name, created, self.expired);
         if current != Some(created) {
             self.forget(name);
             let app = App {
@@ -616,12 +631,25 @@ impl Store {
                 unsaved: BTreeSet::new(),
                 unfolded: BTreeSet::new(),
                 partial: BTreeSet::new(),
+                exporter_at: None,
             };
             self.bytes += app.bytes(name);
             self.apps.insert(name.to_owned(), app);
         }
         let app = self.apps.get_mut(name)?;
         Some((app, &mut self.bytes, (self.limit, self.max_names)))
+    }
+
+    /// Notes that figures of the incarnation `created` of App `name` are kept
+    /// from `minute`, unless they are from earlier.
+    fn keep_since(&mut self, name: &str, created: u64, minute: u64) {
+        match self.since.get_mut(name) {
+            Some((held, since)) if *held == created => *since = (*since).min(minute),
+            Some((held, _)) if *held > created => {}
+            _ => {
+                self.since.insert(name.to_owned(), (created, minute));
+            }
+        }
     }
 
     fn forget(&mut self, name: &str) {
@@ -660,13 +688,18 @@ pub struct Read {
 }
 
 impl Read {
-    /// What `hours` counted, of `worker` alone when one is named, each point at
-    /// its hour's first minute. Past [`MAX_ANSWER_CELLS`] the oldest hours are
+    /// What `hours` counted from the hour `first` on, of `worker` alone when
+    /// one is named, each point at its hour's first minute. Of the hour before,
+    /// only workerd's warning counts. Past [`MAX_ANSWER_CELLS`] the oldest hours are
     /// left out.
-    pub fn hourly(hours: Slices, worker: Option<&str>) -> Self {
+    pub fn hourly(hours: Slices, first: u64, worker: Option<&str>) -> Self {
         let mut read = Self::default();
         let mut cells = 0;
         for (hour, slice) in hours.into_iter().rev() {
+            if hour < first {
+                read.exporter |= slice.exporter;
+                continue;
+            }
             cells += slice.cells.len();
             if cells > MAX_ANSWER_CELLS {
                 break;
@@ -719,6 +752,7 @@ impl Metrics {
         let store = Store {
             apps: BTreeMap::new(),
             deleted: BTreeMap::new(),
+            since: BTreeMap::new(),
             bytes: 0,
             limit,
             max_names,
@@ -731,6 +765,35 @@ impl Metrics {
         let mut store = self.0.lock().unwrap();
         store.expire(now_ms / 60_000);
         store
+    }
+
+    /// Keeps figures of the incarnation `created` of App `name` from now on,
+    /// if it didn't already. The minute it makes is stored, and with it since
+    /// when, so that a restart doesn't move that later.
+    pub fn track(&self, name: &str, created: u64) {
+        self.track_at(now_ms(), name, created);
+    }
+
+    pub(super) fn track_at(&self, now: u64, name: &str, created: u64) {
+        if let Some((app, bytes, _)) = self.lock(now).app(name, created) {
+            app.minute(now / 60_000, bytes);
+        }
+    }
+
+    /// Notes that what is stored of the incarnation says its figures are kept
+    /// from `minute`.
+    pub fn keep_since(&self, name: &str, created: u64, minute: u64) {
+        let mut store = self.0.lock().unwrap();
+        if !store.deleted.contains_key(&(name.to_owned(), created)) {
+            store.keep_since(name, created, minute);
+        }
+    }
+
+    /// The minute figures of the incarnation are kept from, once it is tracked.
+    pub fn since(&self, name: &str, created: u64) -> Option<u64> {
+        let store = self.0.lock().unwrap();
+        let &(held, since) = store.since.get(name)?;
+        (held == created).then_some(since)
     }
 
     /// Counts a batch's invocations.
@@ -831,6 +894,7 @@ impl Metrics {
     fn exporter_dropped_at(&self, now: u64, source: &Source) {
         if let Some((app, bytes, _)) = self.lock(now).app(&source.app, source.created) {
             app.minute(now / 60_000, bytes).exporter = true;
+            app.exporter_at = app.exporter_at.max(Some(now / 60_000));
         }
     }
 
@@ -844,6 +908,9 @@ impl Metrics {
         let mut store = self.lock(now);
         if (store.apps.get(name)).is_some_and(|app| app.created <= created) {
             store.forget(name);
+        }
+        if (store.since.get(name)).is_some_and(|&(held, _)| held <= created) {
+            store.since.remove(name);
         }
         store
             .deleted
@@ -923,6 +990,13 @@ impl Metrics {
         let mut whole = true;
         let oldest = (now / 60_000).saturating_sub(RETAINED_MINUTES);
         let mut store = self.lock(now);
+        // Older than memory keeps, it may still cover the hour after it.
+        let warned = slices.iter().rev().find(|(_, slice)| slice.exporter);
+        if let Some((&at, _)) = warned
+            && let Some((app, ..)) = store.app(name, created)
+        {
+            app.exporter_at = app.exporter_at.max(Some(at));
+        }
         for (&at, slice) in slices.range(oldest..) {
             let Some((app, bytes, limits)) = store.app(name, created) else {
                 break;
@@ -999,6 +1073,10 @@ impl Metrics {
         let mut piece = Vec::new();
         let mut sampled = Vec::new();
         let mut store = self.lock(now);
+        let (first, app) = (next, store.apps.get(name));
+        read.exporter = (app.filter(|app| app.created == created))
+            .and_then(|app| app.exporter_at)
+            .is_some_and(|at| (first.saturating_sub(EXPORTER_MINUTES)..=last).contains(&at));
         while next <= last {
             if store.deleted.contains_key(&gone) {
                 return Read::default();
@@ -1297,12 +1375,10 @@ mod tests {
     fn minutes_older_than_a_day_go() {
         let metrics = Metrics::default();
         metrics.record_at(NOW, &source(1, "v1"), &[invocation(NOW)]);
-        metrics.exporter_dropped_at(NOW, &source(1, "v1"));
         let day = RETAINED_MINUTES * 60_000;
         assert_eq!(total(&metrics.read(NOW + day, "shop", 1, 0, None)), 1);
         let gone = metrics.read(NOW + day + 60_000, "shop", 1, 0, None);
         assert_eq!(total(&gone), 0);
-        assert!(!gone.exporter);
         assert_eq!(bytes(&metrics), (0, 0));
     }
 
@@ -1315,7 +1391,50 @@ mod tests {
         let all = read(&metrics, 1);
         assert_eq!((all.dropped, all.exporter), (2, true));
         let recent = metrics.read(NOW, "shop", 1, NOW - 60_000, None);
-        assert_eq!((recent.dropped, recent.exporter), (1, false));
+        // workerd's warning stands for the hour after it.
+        assert_eq!((recent.dropped, recent.exporter), (1, true));
+        let later = metrics.read(NOW, "shop", 1, NOW - 59 * 60_000, None);
+        assert!(later.exporter);
+        let since = NOW + 59 * 60_000;
+        assert!(!metrics.read(since, "shop", 1, since, None).exporter);
+    }
+
+    #[test]
+    fn a_warning_of_workerds_outlives_its_minute_by_an_hour() {
+        let metrics = Metrics::default();
+        metrics.exporter_dropped_at(NOW, &source(1, "v1"));
+        let after = |minutes: u64| {
+            let now = NOW + (RETAINED_MINUTES + minutes) * 60_000;
+            let since = now - RETAINED_MINUTES * 60_000;
+            metrics.read(now, "shop", 1, since, None).exporter
+        };
+        assert!(after(59));
+        assert!(!after(61));
+        assert_eq!(bytes(&metrics), (0, 0));
+    }
+
+    #[test]
+    fn figures_are_kept_from_when_the_app_was_first_tracked() {
+        let metrics = Metrics::default();
+        assert_eq!(metrics.since("shop", 1), None);
+        metrics.track_at(NOW, "shop", 1);
+        metrics.record_at(NOW + 60_000, &source(1, "v1"), &[invocation(NOW + 60_000)]);
+        assert_eq!(metrics.since("shop", 1), Some(MINUTE));
+        // What is stored may know of an earlier start.
+        metrics.keep_since("shop", 1, MINUTE - 100);
+        metrics.keep_since("shop", 1, MINUTE);
+        assert_eq!(metrics.since("shop", 1), Some(MINUTE - 100));
+        // It stays when nothing is left in memory.
+        metrics.read(NOW + 100 * 3_600_000, "shop", 1, 0, None);
+        assert_eq!(bytes(&metrics), (0, 0));
+        assert_eq!(metrics.since("shop", 1), Some(MINUTE - 100));
+        // A later incarnation starts its own, and a deleted one keeps none.
+        metrics.track_at(NOW, "shop", 2);
+        assert_eq!(metrics.since("shop", 1), None);
+        assert_eq!(metrics.since("shop", 2), Some(MINUTE));
+        metrics.remove_at(NOW, "shop", 2);
+        metrics.keep_since("shop", 2, MINUTE);
+        assert_eq!(metrics.since("shop", 2), None);
     }
 
     #[test]

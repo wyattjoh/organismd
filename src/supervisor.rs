@@ -696,6 +696,7 @@ impl Supervisor {
         // could be saved over what is stored.
         for record in records.iter().filter(|record| !record.deleting) {
             self.saver.register(&record.app.name, record.created);
+            self.metrics.track(&record.app.name, record.created);
         }
         let saver = self.saver.clone();
         let stopping = self.cleanup_stop.clone();

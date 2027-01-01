@@ -29,6 +29,8 @@ pub struct AppMetrics {
     created: u64,
     /// The App's `recordRequests` setting.
     recording: bool,
+    /// A running Instance of the App has no socket for its spans.
+    unrecorded: bool,
     metrics: Metrics,
     /// Reads the days memory no longer holds.
     saver: Saver,
@@ -70,9 +72,17 @@ pub struct Answer {
     step_seconds: u64,
     start: u64,
     end: u64,
-    /// The first time in the range something was kept of the App.
+    /// Figures are kept from here to the range's end: time with none counted
+    /// was idle.
     since: Option<u64>,
     recording: bool,
+    /// Left out unless true: a running Instance isn't recorded, though the
+    /// App is to be.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unrecorded: bool,
+    /// Left out unless false: stored figures of the range haven't loaded yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    complete: Option<bool>,
     histogram: Edges,
     dropped: Dropped,
     series: Vec<Series>,
@@ -290,12 +300,16 @@ impl AppMetrics {
     ) -> Result<(Vec<u8>, P), Error> {
         let end = crate::lease::now_ms();
         let start = end.saturating_sub(range.millis);
+        // Asked before the figures are read, so that an answer never claims
+        // what it was too early for.
+        let loaded = self.saver.loaded(&self.app, self.created);
         let stored = match range.step_seconds {
             60 => None,
-            _ => Some(self.stored(start, end).await?),
+            // From the hour before, for a warning of workerd's.
+            _ => Some(self.stored(start.saturating_sub(HOUR_MS), end).await?),
         };
         let encode = move || {
-            let answer = self.answer(range, (start, end), stored, worker.as_deref());
+            let answer = self.answer(range, (start, end), stored, loaded, worker.as_deref());
             let body = serde_json::to_vec(&answer).expect("an answer is JSON");
             (body, place)
         };
@@ -333,6 +347,7 @@ impl AppMetrics {
         range: Range,
         (start, end): (u64, u64),
         stored: Option<Slices>,
+        loaded: bool,
         worker: Option<&str>,
     ) -> Answer {
         let Read {
@@ -346,8 +361,24 @@ impl AppMetrics {
             None => self
                 .metrics
                 .read(end, &self.app, self.created, start, worker),
-            Some(stored) => Read::hourly(self.hours((start, end), stored), worker),
+            Some(stored) => {
+                let first = start.div_ceil(HOUR_MS);
+                Read::hourly(self.hours((start, end), stored), first, worker)
+            }
         };
+        // Since it was tracked, or what is kept of it from before that; at
+        // whole hours over the ranges that answer in those.
+        let sampled = instances.values().filter_map(|points| points.first());
+        let kept = (sampled.map(|&(minute, _)| minute))
+            .chain(since)
+            .chain(self.metrics.since(&self.app, self.created))
+            .min();
+        let since = kept
+            .map(|minute| {
+                let step = range.step_seconds * 1000;
+                (minute.saturating_mul(60_000) / step * step).max(start)
+            })
+            .filter(|&since| since <= end);
         let instances = (instances.into_iter())
             .map(|(key, points)| {
                 let InstanceKey {
@@ -369,8 +400,10 @@ impl AppMetrics {
             step_seconds: range.step_seconds,
             start,
             end,
-            since: since.map(|minute| minute * 60_000),
+            since,
             recording: self.recording,
+            unrecorded: self.unrecorded,
+            complete: (!loaded).then_some(false),
             histogram: Edges {
                 scale: SCALE,
                 unit: "us",
@@ -400,10 +433,14 @@ impl Supervisor {
         let entry = apps.get(name).ok_or_else(|| not_found(name))?;
         let scope = principal.scope().map(|scope| &**scope);
         access::reach_app(scope, name, entry.managed_by.as_ref())?;
+        let unrecorded = entry.app.record_requests
+            && (entry.workerd.as_ref())
+                .is_some_and(|instance| instance.running() && !instance.recorded);
         Ok(AppMetrics {
             app: name.to_owned(),
             created: entry.created,
             recording: entry.app.record_requests,
+            unrecorded,
             metrics: self.metrics.clone(),
             saver: self.saver.clone(),
             logs: entry.logs.clone(),

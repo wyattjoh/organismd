@@ -62,6 +62,9 @@ pub(super) struct WorkerdInstance {
     /// The Version of the App Config this Instance serves.
     version: String,
     sampled: Arc<Sampled>,
+    /// Whether it has a socket for its spans: none was asked for, or none
+    /// could be bound.
+    pub(super) recorded: bool,
 }
 
 struct InstanceExit {
@@ -108,6 +111,7 @@ impl Supervisor {
             ceiling_mb,
             version: source.version.clone(),
             sampled: Arc::default(),
+            recorded: instance.recorded(),
         };
         tokio::spawn(sample(
             Arc::downgrade(self),
@@ -447,6 +451,7 @@ mod tests {
 
     fn instance(exit: watch::Receiver<Option<InstanceExit>>) -> WorkerdInstance {
         WorkerdInstance {
+            recorded: true,
             pid: 1,
             port: 1,
             operator_path: PathBuf::new(),

@@ -437,6 +437,8 @@ impl Supervisor {
         if let Err(error) = ready {
             return Err(Error::Internal(instance.discard(error).await));
         }
+        // From here its figures are kept, though it may never count one.
+        self.metrics.track(app, record.created);
         Ok(WorkerdCandidate {
             instance,
             port: public.port(),
