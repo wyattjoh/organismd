@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::{
-    Cut, Daemon, DaemonConfig, Harness, TestBucket, Workerd, counter, http_get, now_ms, wait_until,
+    Cut, Daemon, DaemonConfig, Harness, Ndjson, TestBucket, Workerd, counter, http_get, now_ms,
+    wait_until,
 };
 
 /// For an Instance to start, or an effect of the App to show.
@@ -282,6 +283,32 @@ pub fn ask(address: &str, path: &str) -> Value {
     let (status, body) = http_get(address, path);
     assert_eq!(status, 200, "{path}: {body}");
     serde_json::from_str(&body).unwrap_or_else(|_| panic!("{path}: {body}"))
+}
+
+/// Longer than any wait of an export: for the leases of an Instance that was
+/// killed, for one.
+pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// An export of class `Room` of App `name`, up to its first object, which needs
+/// some 20 MB for it to wait there for its reader, the App stopped.
+pub fn held_export(daemon: &Daemon, name: &str) -> Ndjson {
+    let path = format!("/apps/{name}/durable-objects/Room/export");
+    let mut stream = Ndjson::post_local(&daemon.socket, &path, EXPORT_TIMEOUT);
+    stream.until(EXPORT_TIMEOUT, |line| line["kind"] == "object");
+    wait_for_app(daemon, name, "exporting", INSTANCE_TIMEOUT, |app| {
+        (app["copying"]["phase"] == "exporting").then_some(())
+    });
+    stream
+}
+
+/// Reads an export to its end, after which the App has started.
+pub fn finish_export(daemon: &Daemon, stream: &mut Ndjson) {
+    let mut last = Value::Null;
+    while let Some(value) = stream.next_value() {
+        assert_ne!(value["control"], "error", "{value}\n{}", daemon.logs());
+        last = value;
+    }
+    assert_eq!(last, json!({ "control": "done", "started": true }));
 }
 
 /// When shop's Worker saw `what`, in Unix milliseconds, once it has.

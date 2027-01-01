@@ -362,6 +362,11 @@ pub const ROUTES: &[(&str, &str, Reach)] = &[
         Reach::Capable(Capability::Operator),
     ),
     (
+        "POST",
+        "/apps/{name}/durable-objects/{class}/export",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
         "GET",
         "/apps/{name}/kv/{namespace}/keys/{key}",
         Reach::Capable(Capability::Operator),

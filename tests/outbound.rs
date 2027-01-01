@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use harness::layouts;
 use harness::{
     CLIENT_SECRET, Daemon, DaemonConfig, FakePublic, FakeTailscaleApi, FakeTailscaled, Harness,
     TestBucket, free_port, process_alive, process_environ, process_peak_memory, signal,
@@ -721,6 +722,26 @@ fn a_refused_call_says_why_at_once_and_is_counted() {
     assert_eq!(answer["status"], 401, "{answer}");
     let admin = app(&daemon, "admin");
     assert_eq!(admin["outbound"]["refused"], json!({}));
+}
+
+#[test]
+fn a_filter_outlives_the_copy_of_a_class() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let tailnet = Tailnet::new();
+    let daemon = harness.daemon_with(&bucket, tailnet.config(true));
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", layouts::rooms());
+    let address = layouts::serving(&daemon, "shop");
+    layouts::ask(&address, "/fill?room=big&megabytes=20");
+    let pid = filter_pid(&daemon, "shop");
+
+    let mut stream = layouts::held_export(&daemon, "shop");
+    assert_eq!(filter_pid(&daemon, "shop"), pid);
+    layouts::finish_export(&daemon, &mut stream);
+    assert_eq!(filter_pid(&daemon, "shop"), pid);
+    assert_eq!(app(&daemon, "shop")["outbound"]["restarts"], 0);
+    assert_eq!(tailnet.filter_dirs().len(), 1);
 }
 
 #[test]

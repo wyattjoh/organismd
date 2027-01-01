@@ -11,6 +11,7 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
+use harness::layouts;
 use harness::{
     CLIENT_SECRET, Daemon, DaemonConfig, FakePublic, FakeTailscaleApi, FakeTailscaled, Harness,
     counter, free_port, process_no_new_privs, signal, try_http_get, wait_until,
@@ -808,6 +809,61 @@ outside over UDP: open
     try_ports(&daemon, "shop", 2);
     daemon.commit_artifact("shop", probe());
     assert_eq!(tried(&daemon, "shop", 2), expected(&refused, "open"));
+}
+
+/// The Instance that copies an App's objects connects to the store, as no other
+/// does, also for an App without an Outbound filter.
+#[test]
+fn the_copier_of_an_app_without_a_filter_reaches_only_the_store() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !sandbox_available("the_copier_of_an_app_without_a_filter_reaches_only_the_store") {
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let bin = tempfile::TempDir::new().unwrap();
+    let (api, outside) = (free_port(), outside_listener());
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = serve ]; then\n'{}' - api {api} outside {outside} store {} >\"$HOME/tried\" 2>&1 <<'EOF'\n{PORTS}\nEOF\nfi\nexec '{}' \"$@\"\n",
+        on_path("perl").display(),
+        store_port(),
+        on_path("workerd").display(),
+    );
+    let workerd = bin.path().join("workerd");
+    std::fs::write(&workerd, script).unwrap();
+    std::fs::set_permissions(&workerd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let config = DaemonConfig {
+        api_token: Some("token".to_string()),
+        api_listen: Some(([127, 0, 0, 1], api).into()),
+        env: vec![("PATH".into(), format!("{}:{path}", bin.path().display()))],
+        ..DaemonConfig::default()
+    };
+    let daemon = sandboxed(&harness, &bucket, config);
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", layouts::rooms());
+    let address = layouts::serving(&daemon, "shop");
+    layouts::ask(&address, "/fill?room=big&megabytes=20");
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert!(app.get("outbound").is_none(), "{app}");
+    let generation = &only_instance(&app)["generation"];
+    let tried = daemon
+        .data_dir
+        .join(format!("apps/shop/nodes/{generation}/tried"));
+    let tried = || std::fs::read_to_string(&tried).unwrap();
+    assert!(tried().contains("outside: open\n"), "{}", tried());
+
+    let mut stream = layouts::held_export(&daemon, "shop");
+    let refused = format!("errno {}", libc::EACCES);
+    assert_eq!(
+        tried(),
+        format!(
+            "localhost: resolved\napi: {refused}\noutside: {refused}\nstore: open\noutside over UDP: open\n"
+        )
+    );
+    layouts::finish_export(&daemon, &mut stream);
+    assert!(tried().contains("outside: open\n"), "{}", tried());
 }
 
 #[test]

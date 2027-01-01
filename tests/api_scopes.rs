@@ -5,7 +5,7 @@
 mod harness;
 
 use age::secrecy::ExposeSecret as _;
-use harness::{Daemon, DaemonConfig, Harness, greeter, only_worker};
+use harness::{Daemon, DaemonConfig, Harness, Ndjson, counter, greeter, only_worker};
 use serde_json::{Value, json};
 
 #[test]
@@ -1205,4 +1205,50 @@ fn only_an_admin_reads_error_messages() {
             assert!(!body.to_string().contains("no user"), "{path}: {body}");
         }
     }
+}
+
+/// The export of a class's objects needs the operator capability and a Scope
+/// that holds the App, and comes over the TCP API.
+#[test]
+fn an_export_requires_capability_and_scope() {
+    use std::time::Duration;
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = daemon(&harness, &bucket, "");
+    let allow = ["create", "operator"];
+    let shop = daemon.mint(deploy("shop", "Shop", &["prod"], &allow)).value;
+    let plain = daemon.mint(deploy("plain", "Shop", &["prod"], &[])).value;
+    let other = daemon
+        .mint(deploy("other", "Other", &["prod"], &allow))
+        .value;
+    let observer = daemon
+        .mint(json!({ "name": "observer", "role": "observer" }))
+        .value;
+    let lease = Lease::take(&daemon, &shop, "Shop", "prod");
+    let create = Some(json!({ "name": "shop" }));
+    let (status, body) = lease.send(&daemon, &shop, "POST", "/apps", create);
+    assert_eq!(status, 201, "{body}");
+    let commit = only_worker("shop", &daemon.stage(counter()));
+    let (status, body) = lease.send(&daemon, &shop, "POST", "/apps/shop/commit", Some(commit));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let pid = || daemon.request("GET", "/apps/shop", None).1["instances"][0]["pid"].clone();
+    let before = pid();
+
+    let path = "/apps/shop/durable-objects/Counter/export";
+    for token in [&plain, &other, &observer] {
+        // Refused before its query is read.
+        for path in [path.to_owned(), format!("{path}?unknown=1")] {
+            let (status, body) = daemon.remote_request("POST", &path, Some(token), None);
+            assert_eq!(status, 403, "{path}: {body}");
+        }
+    }
+    assert_eq!(daemon.remote_request("POST", path, None, None).0, 401);
+    assert_eq!(pid(), before);
+
+    let timeout = Duration::from_secs(50);
+    let mut stream = Ndjson::post(daemon.remote.unwrap(), path, &shop, timeout);
+    let lines = stream.until(timeout, |line| line["control"] == "done");
+    assert_eq!(lines.last().unwrap()["started"], true, "{lines:?}");
+    assert!(lines.iter().any(|line| line["kind"] == "end"), "{lines:?}");
+    assert_ne!(pid(), before);
 }

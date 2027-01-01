@@ -119,9 +119,16 @@ struct App {
 
 /// The copy an App is stopped for.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Copying {
     class: Class,
     operation: String,
+    /// Absent from a copy that an earlier organismd left.
+    phase: Option<String>,
+    #[serde(default)]
+    objects: u64,
+    #[serde(default)]
+    objects_done: u64,
 }
 
 #[derive(Deserialize)]
@@ -132,10 +139,16 @@ struct Class {
 }
 
 impl Copying {
-    /// Such as `export of Room in Worker shop`.
+    /// Such as `export of Room in Worker shop (exporting, 3 of 12 objects)`.
     fn summary(&self) -> String {
         let Class { script, class_name } = &self.class;
-        format!("{} of {class_name} in Worker {script}", self.operation)
+        let (operation, done, all) = (&self.operation, self.objects_done, self.objects);
+        let copy = format!("{operation} of {class_name} in Worker {script}");
+        match &self.phase {
+            Some(phase) if all > 0 => format!("{copy} ({phase}, {done} of {all} objects)"),
+            Some(phase) => format!("{copy} ({phase})"),
+            None => copy,
+        }
     }
 }
 

@@ -3,6 +3,11 @@
 //! until no Instance that copies can run, so an organismd that finds it starts
 //! nothing beside one that outlived the organismd before.
 
+mod class;
+mod export;
+mod launch;
+mod list;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +26,8 @@ const LEASE_INTERVAL: Duration = Duration::from_secs(5);
 /// A copy the App is stopped for.
 pub(super) struct CopyState {
     pub mark: Copying,
+    /// How far this organismd's own copy is.
+    pub progress: Option<Progress>,
     /// Why an Instance that copies may still run though organismd runs none.
     /// Until that is settled the App is neither started nor deleted.
     pub held: Option<String>,
@@ -32,6 +39,36 @@ pub(super) struct CopyState {
 pub struct CopyView {
     class: ClassId,
     operation: CopyOperation,
+    #[serde(flatten)]
+    progress: Option<Progress>,
+}
+
+/// How far a copy is.
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    phase: Phase,
+    /// How many objects the phase goes through, once they are counted.
+    objects: u64,
+    objects_done: u64,
+    /// The bytes of objects sent.
+    bytes: u64,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Phase {
+    /// The App still serves.
+    #[default]
+    Preparing,
+    Stopping,
+    /// The copier is being started.
+    Opening,
+    /// Each object is looked at, for the exact count that the file starts with.
+    Inspecting,
+    Exporting,
+    /// The copier is being stopped, and the App started again.
+    Finishing,
 }
 
 /// Why App `name` is neither started nor deleted.
@@ -46,13 +83,18 @@ impl CopyState {
     /// A copy that an earlier organismd did not finish, as its `mark` says.
     pub fn interrupted(name: &str, mark: Copying) -> Self {
         let held = Some(held(name, &mark, "its lease has not been checked yet"));
-        Self { mark, held }
+        Self {
+            mark,
+            progress: None,
+            held,
+        }
     }
 
     pub fn view(&self) -> CopyView {
         CopyView {
             class: self.mark.class.clone(),
             operation: self.mark.operation,
+            progress: self.progress.clone(),
         }
     }
 }
@@ -166,7 +208,6 @@ impl Supervisor {
     /// once its next write repairs it. The caller holds the App's Roll lock,
     /// and supervises the App again if it isn't running: a crash restart that
     /// came due during the copy has given up.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no copy is started yet"))]
     pub(super) async fn write_copy_mark(
         &self,
         name: &str,

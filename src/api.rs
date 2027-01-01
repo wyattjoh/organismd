@@ -1,6 +1,7 @@
 //! organismd's HTTP/JSON API.
 
 mod body;
+mod objects;
 mod operator;
 mod reads;
 mod state;
@@ -108,6 +109,10 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
             post(d1_query).layer(DefaultBodyLimit::max(operator_limit)),
         )
         .route("/apps/{name}/d1/{database}/migrations", get(d1_migrations))
+        .route(
+            "/apps/{name}/durable-objects/{class}/export",
+            post(objects::export),
+        )
         .route(
             "/apps/{name}/storage-credentials/rotate",
             post(rotate_storage_credentials),

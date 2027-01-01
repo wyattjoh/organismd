@@ -172,7 +172,7 @@ impl Supervisor {
         }
     }
 
-    pub(super) async fn start_committed_workerd(
+    pub(in crate::supervisor) async fn start_committed_workerd(
         self: &Arc<Self>,
         name: &str,
         created: u64,

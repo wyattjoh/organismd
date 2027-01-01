@@ -1202,6 +1202,7 @@ impl Supervisor {
         self.changed.notify_one();
         self.publish_services();
         let (_commit, ()) = tokio::join!(commit.lock(), operators.closed());
+        self.refuse_held_delete(name)?;
         // Read after the Commit ends: no Instance is replaced once deleting is set.
         let Some((record, workerd)) = self.apps.lock().unwrap().get(name).map(|entry| {
             let mut record = entry.record();
@@ -1938,15 +1939,21 @@ fn busy(name: &str) -> Error {
 /// The App's entry, refused when the App doesn't exist, is being deleted, is
 /// stopped for a copy, or is stored in a layout this organismd can't serve.
 fn live_in<'a>(apps: &'a BTreeMap<String, Entry>, name: &str) -> Result<&'a Entry, Error> {
+    let entry = present_in(apps, name)?;
+    if entry.copying.is_some() {
+        return Err(busy(name));
+    }
+    Ok(entry)
+}
+
+/// [`live_in`], for the copy that the App is stopped for.
+fn present_in<'a>(apps: &'a BTreeMap<String, Entry>, name: &str) -> Result<&'a Entry, Error> {
     let entry = apps.get(name).ok_or_else(|| not_found(name))?;
     if let Some(reason) = entry.refusal() {
         return Err(Error::Conflict(reason));
     }
     if entry.deletion != Deletion::Live {
         return Err(Error::Conflict(format!("App {name} is being deleted")));
-    }
-    if entry.copying.is_some() {
-        return Err(busy(name));
     }
     Ok(entry)
 }
