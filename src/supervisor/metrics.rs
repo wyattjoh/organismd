@@ -3,13 +3,20 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration as Wait;
 
+use anyhow::Context as _;
 use serde::{Serialize, Serializer};
 
 use super::{Error, Supervisor, not_found};
 use crate::access::{self, Scope};
 use crate::log::AppLogs;
-use crate::metrics::{Counts, InstanceKey, Metrics, Read, SCALE, Usage};
+use crate::metrics::saver::{Saver, take_the_fuller};
+use crate::metrics::{Counts, InstanceKey, Metrics, Read, SCALE, Slices, Usage, roll_up};
+
+const HOUR_MS: u64 = 60 * 60 * 1000;
+/// How long reading a long range's objects may take.
+const STORED_TIMEOUT: Wait = Wait::from_secs(20);
 
 /// One App's metrics, for a principal that may read them.
 pub struct AppMetrics {
@@ -18,11 +25,13 @@ pub struct AppMetrics {
     /// The App's `recordRequests` setting.
     recording: bool,
     metrics: Metrics,
+    /// Reads the days memory no longer holds.
+    saver: Saver,
     /// Knows the App's Workers.
     logs: Arc<AppLogs>,
 }
 
-/// A range the metrics are read over.
+/// A range the metrics are read over: a day of minutes, or longer of hours.
 #[derive(Clone, Copy)]
 pub struct Range {
     name: &'static str,
@@ -32,10 +41,16 @@ pub struct Range {
 
 impl Range {
     pub fn parse(name: &str) -> Option<Self> {
-        (name == "24h").then_some(Self {
-            name: "24h",
-            millis: 24 * 60 * 60 * 1000,
-            step_seconds: 60,
+        let (name, hours, step_seconds) = match name {
+            "24h" => ("24h", 24, 60),
+            "7d" => ("7d", 7 * 24, 3600),
+            "30d" => ("30d", 30 * 24, 3600),
+            _ => return None,
+        };
+        Some(Self {
+            name,
+            millis: hours * HOUR_MS,
+            step_seconds,
         })
     }
 }
@@ -48,6 +63,8 @@ pub struct Answer {
     step_seconds: u64,
     start: u64,
     end: u64,
+    /// The first time in the range something was kept of the App.
+    since: Option<u64>,
     recording: bool,
     histogram: Edges,
     dropped: Dropped,
@@ -179,27 +196,66 @@ impl AppMetrics {
         range: Range,
         worker: Option<String>,
         place: P,
-    ) -> (Vec<u8>, P) {
+    ) -> Result<(Vec<u8>, P), Error> {
+        let end = crate::lease::now_ms();
+        let start = end.saturating_sub(range.millis);
+        let stored = match range.step_seconds {
+            60 => None,
+            _ => Some(self.stored(start, end).await?),
+        };
         let encode = move || {
-            let answer = self.answer(range, worker.as_deref());
+            let answer = self.answer(range, (start, end), stored, worker.as_deref());
             let body = serde_json::to_vec(&answer).expect("an answer is JSON");
             (body, place)
         };
         let body = tokio::task::spawn_blocking(encode).await;
-        body.expect("encoding the metrics doesn't panic")
+        Ok(body.expect("encoding the metrics doesn't panic"))
     }
 
-    fn answer(self, range: Range, worker: Option<&str>) -> Answer {
-        let end = crate::lease::now_ms();
-        let start = end.saturating_sub(range.millis);
+    /// What the daily ring holds of the whole hours from `start` to `end`.
+    async fn stored(&self, start: u64, end: u64) -> Result<Slices, Error> {
+        let (first, last) = (start.div_ceil(HOUR_MS), end / HOUR_MS);
+        let read = self
+            .saver
+            .stored_hours(&self.app, self.created, first, last);
+        let read = tokio::time::timeout(STORED_TIMEOUT, read).await;
+        (read.context("timed out").and_then(|read| read))
+            .with_context(|| format!("read App {}'s stored metrics", self.app))
+            .map_err(Error::Internal)
+    }
+
+    /// `stored`'s hours, with what memory holds of the last day in place of
+    /// whatever of it holds less.
+    fn hours(&self, (start, end): (u64, u64), mut stored: Slices) -> Slices {
+        let (first, last) = (start.div_ceil(HOUR_MS), end / HOUR_MS);
+        for hour in first.max(last.saturating_sub(24))..=last {
+            let minutes = self.metrics.hour(end, &self.app, self.created, hour);
+            if !minutes.is_empty() {
+                take_the_fuller(&mut stored, hour, roll_up(&minutes));
+            }
+        }
+        stored
+    }
+
+    fn answer(
+        self,
+        range: Range,
+        (start, end): (u64, u64),
+        stored: Option<Slices>,
+        worker: Option<&str>,
+    ) -> Answer {
         let Read {
             series,
             dropped,
             exporter,
             instances,
-        } = self
-            .metrics
-            .read(end, &self.app, self.created, start, worker);
+            since,
+        } = match stored {
+            None => self
+                .metrics
+                .read(end, &self.app, self.created, start, worker),
+            Some(stored) => Read::hourly(self.hours((start, end), stored), worker),
+        };
         let instances = (instances.into_iter())
             .map(|(key, points)| {
                 let InstanceKey {
@@ -221,6 +277,7 @@ impl AppMetrics {
             step_seconds: range.step_seconds,
             start,
             end,
+            since: since.map(|minute| minute * 60_000),
             recording: self.recording,
             histogram: Edges {
                 scale: SCALE,
@@ -254,6 +311,7 @@ impl Supervisor {
             created: entry.created,
             recording: entry.app.record_requests,
             metrics: self.metrics.clone(),
+            saver: self.saver.clone(),
             logs: entry.logs.clone(),
         })
     }

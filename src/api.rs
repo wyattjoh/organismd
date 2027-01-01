@@ -569,7 +569,7 @@ async fn app_metrics(
     };
     let range = range.as_deref().unwrap_or("24h");
     let Some(range) = supervisor::MetricsRange::parse(range) else {
-        let why = format!("query: range {range:?} is not 24h");
+        let why = format!("query: range {range:?} is not 24h, 7d or 30d");
         return supervisor::Error::Invalid(why).into_response();
     };
     if let Some(worker) = worker.as_deref()
@@ -585,8 +585,10 @@ async fn app_metrics(
         busy.headers_mut().insert(header::RETRY_AFTER, after);
         return busy;
     };
-    let (body, place) = metrics.body(range, worker, place).await;
-    reads.send(body, place)
+    match metrics.body(range, worker, place).await {
+        Ok((body, place)) => reads.send(body, place),
+        Err(failure) => failure.into_response(),
+    }
 }
 
 /// `GET /apps/{name}/workers`'s body.

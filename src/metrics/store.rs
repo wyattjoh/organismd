@@ -1,11 +1,13 @@
 //! What was counted and sampled: a cell per App, Worker, Version and minute,
 //! and each Instance's CPU and memory per minute, for the last 24 hours, within
-//! [`LIMIT`] bytes for every App together.
+//! [`LIMIT`] bytes for every App together. It also notes which hours changed,
+//! for [`super::saver`] to store.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::histogram::{BUCKET_BYTES, Histogram};
+use super::ring::{Slice, Slices};
 use super::{Invocation, Source, Trigger};
 use crate::lease::now_ms;
 
@@ -37,6 +39,16 @@ const PIECE_CELLS: usize = 2048;
 const MAX_DURATION_US: u64 = 24 * 60 * 60 * 1_000_000;
 const MAX_AGE_MS: u64 = 5 * 60 * 1000;
 const MAX_AHEAD_MS: u64 = 5 * 1000;
+const HOUR_MS: u64 = 60 * 60 * 1000;
+
+/// The most cells one answer over stored hours holds.
+pub const MAX_ANSWER_CELLS: usize = 200_000;
+
+/// Whether nothing more is counted in `hour` at `now`: no invocation is put
+/// in a minute more than [`MAX_AGE_MS`] old.
+pub fn complete(hour: u64, now: u64) -> bool {
+    now >= (hour + 1) * HOUR_MS + MAX_AGE_MS
+}
 
 /// How long a deleted App is remembered, so a batch its Instance sent before
 /// it was reaped, and decoded late, doesn't count it again.
@@ -90,6 +102,20 @@ impl Counts {
         self.triggers[trigger] = self.triggers[trigger].saturating_add(1);
         self.statuses[class] = self.statuses[class].saturating_add(1);
         self.duration.record(duration(invocation));
+    }
+
+    /// Adds another cell's figures, as of the same period stored or of a
+    /// minute within an hour.
+    pub fn merge(&mut self, other: &Self) {
+        self.count = self.count.saturating_add(other.count);
+        self.errors = self.errors.saturating_add(other.errors);
+        for (mine, theirs) in self.triggers.iter_mut().zip(other.triggers) {
+            *mine = mine.saturating_add(theirs);
+        }
+        for (mine, theirs) in self.statuses.iter_mut().zip(other.statuses) {
+            *mine = mine.saturating_add(theirs);
+        }
+        self.duration.merge(&other.duration);
     }
 }
 
@@ -245,6 +271,12 @@ struct App {
     /// capacity.
     instances: BTreeMap<InstanceHour, Vec<(u64, Usage)>>,
     names: Names,
+    /// The hours that changed since they were last copied to be stored.
+    unsaved: BTreeSet<u64>,
+    /// The hours not yet copied to be rolled into their day.
+    unfolded: BTreeSet<u64>,
+    /// The hours loaded only in part, which must not replace what is stored.
+    partial: BTreeSet<u64>,
 }
 
 impl App {
@@ -259,8 +291,15 @@ impl App {
     }
 
     /// Removes the minutes before `oldest`, the hours wholly before it and the
-    /// names only they referred to.
+    /// names only they referred to. An hour that has lost a minute is stored
+    /// no more.
     fn expire(&mut self, oldest: u64, bytes: &mut usize) {
+        let whole = oldest.div_ceil(60);
+        for hours in [&mut self.unsaved, &mut self.unfolded, &mut self.partial] {
+            while hours.first().is_some_and(|&hour| hour < whole) {
+                hours.pop_first();
+            }
+        }
         while let Some(minute) = self.minutes.first_entry()
             && *minute.key() < oldest
         {
@@ -357,23 +396,30 @@ impl App {
     /// The minute `at`, made if need be, whatever the limit: there are at
     /// most [`RETAINED_MINUTES`] for each App.
     fn minute(&mut self, at: u64, bytes: &mut usize) -> &mut Minute {
+        self.changed(at);
         self.minutes.entry(at).or_insert_with(|| {
             *bytes += MINUTE_BYTES;
             Minute::default()
         })
     }
 
-    /// Counts `invocation` of `worker` in minute `at`, unless it would take
-    /// memory past `limit` or names past `max_names`.
-    fn count(
+    fn changed(&mut self, minute: u64) {
+        self.unsaved.insert(minute / 60);
+        self.unfolded.insert(minute / 60);
+    }
+
+    /// The cell of `worker` in minute `at`, made if need be, unless that and
+    /// the buckets `grows` says its histogram gains would take memory past
+    /// `limit` or names past `max_names`.
+    fn cell(
         &mut self,
         at: u64,
         worker: &str,
         version: &str,
-        invocation: &Invocation,
+        grows: impl FnOnce(&Histogram) -> usize,
         bytes: &mut usize,
         (limit, max_names): (usize, usize),
-    ) -> bool {
+    ) -> Option<&mut Counts> {
         let hour = at / 60;
         let apart = self.versions.get(&hour).map_or(&[][..], Vec::as_slice);
         let known = (self.names.id(version)).is_some_and(|id| apart.contains(&id));
@@ -387,10 +433,8 @@ impl App {
             let index = minute.find(worker_id?, version_id?).ok()?;
             Some(&minute.cells[index].counts.duration)
         });
-        let new_bucket = found
-            .unwrap_or(&Histogram::default())
-            .grows(duration(invocation));
-        let mut cost = usize::from(new_bucket) * BUCKET_BYTES;
+        let new_buckets = grows(found.unwrap_or(&Histogram::default()));
+        let mut cost = new_buckets * BUCKET_BYTES;
         if minute.is_none() {
             cost += MINUTE_BYTES;
         }
@@ -411,10 +455,10 @@ impl App {
         }
         // Without an id to give a name, its cell can't be told from another.
         if new_names > 0 && self.names.len() + new_names > max_names {
-            return false;
+            return None;
         }
         if cost > 0 && *bytes + cost > limit {
-            return false;
+            return None;
         }
         *bytes += cost;
 
@@ -438,7 +482,27 @@ impl App {
             minute.cells.insert(index, cell);
             index
         });
-        minute.cells[index].counts.add(invocation);
+        Some(&mut minute.cells[index].counts)
+    }
+
+    /// Counts `invocation` of `worker` in minute `at`, unless [`App::cell`]
+    /// refuses it.
+    fn count(
+        &mut self,
+        at: u64,
+        worker: &str,
+        version: &str,
+        invocation: &Invocation,
+        bytes: &mut usize,
+        limits: (usize, usize),
+    ) -> bool {
+        let value = duration(invocation);
+        let grows = |held: &Histogram| usize::from(held.grows(value));
+        let Some(counts) = self.cell(at, worker, version, grows, bytes, limits) else {
+            return false;
+        };
+        counts.add(invocation);
+        self.changed(at);
         true
     }
 }
@@ -479,30 +543,30 @@ impl Store {
 
     /// The incarnation `source` belongs to, unless it was deleted or a later
     /// one has been counted. An earlier one's figures are removed.
-    fn app(&mut self, source: &Source) -> Option<(&mut App, &mut usize, (usize, usize))> {
-        if self
-            .deleted
-            .contains_key(&(source.app.clone(), source.created))
-        {
+    fn app(&mut self, name: &str, created: u64) -> Option<(&mut App, &mut usize, (usize, usize))> {
+        if self.deleted.contains_key(&(name.to_owned(), created)) {
             return None;
         }
-        let current = self.apps.get(&source.app).map(|app| app.created);
-        if current.is_some_and(|created| created > source.created) {
+        let current = self.apps.get(name).map(|app| app.created);
+        if current.is_some_and(|current| current > created) {
             return None;
         }
-        if current != Some(source.created) {
-            self.forget(&source.app);
+        if current != Some(created) {
+            self.forget(name);
             let app = App {
-                created: source.created,
+                created,
                 minutes: BTreeMap::new(),
                 versions: BTreeMap::new(),
                 instances: BTreeMap::new(),
                 names: Names::default(),
+                unsaved: BTreeSet::new(),
+                unfolded: BTreeSet::new(),
+                partial: BTreeSet::new(),
             };
-            self.bytes += app.bytes(&source.app);
-            self.apps.insert(source.app.clone(), app);
+            self.bytes += app.bytes(name);
+            self.apps.insert(name.to_owned(), app);
         }
-        let app = self.apps.get_mut(&source.app)?;
+        let app = self.apps.get_mut(name)?;
         Some((app, &mut self.bytes, (self.limit, self.max_names)))
     }
 
@@ -514,11 +578,11 @@ impl Store {
 }
 
 /// A Worker and a Version of it.
-type SeriesKey = (Arc<str>, Arc<str>);
+pub type SeriesKey = (Arc<str>, Arc<str>);
 
 /// An Instance as it was sampled; one restarted as another Version or with
 /// another Ceiling is told apart.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct InstanceKey {
     pub generation: u64,
     pub version: Arc<str>,
@@ -534,6 +598,47 @@ pub struct Read {
     pub instances: BTreeMap<InstanceKey, Vec<(u64, Usage)>>,
     pub dropped: u64,
     pub exporter: bool,
+    /// The first minute with a cell of any of the App's Workers.
+    pub since: Option<u64>,
+}
+
+impl Read {
+    /// What `hours` counted, of `worker` alone when one is named, each point at
+    /// its hour's first minute. Past [`MAX_ANSWER_CELLS`] the oldest hours are
+    /// left out.
+    pub fn hourly(hours: Slices, worker: Option<&str>) -> Self {
+        let mut read = Self::default();
+        let mut cells = 0;
+        for (hour, slice) in hours.into_iter().rev() {
+            cells += slice.cells.len();
+            if cells > MAX_ANSWER_CELLS {
+                break;
+            }
+            read.dropped += u64::from(slice.dropped);
+            read.exporter |= slice.exporter;
+            if !slice.cells.is_empty() {
+                read.since = Some(hour * 60);
+            }
+            cells += slice.instances.len();
+            for (key, usage) in slice.instances {
+                let points = read.instances.entry(key).or_default();
+                points.push((hour * 60, usage));
+            }
+            for (key, counts) in slice.cells {
+                if worker.is_none_or(|worker| *key.0 == *worker) {
+                    let points = read.series.entry(key).or_default();
+                    points.push((hour * 60, counts));
+                }
+            }
+        }
+        for points in read.series.values_mut() {
+            points.reverse();
+        }
+        for points in read.instances.values_mut() {
+            points.reverse();
+        }
+        read
+    }
 }
 
 /// Every App's metrics. Clones share them. Each call holds the lock briefly
@@ -575,12 +680,12 @@ impl Metrics {
         self.record_at(now_ms(), source, invocations);
     }
 
-    fn record_at(&self, now: u64, source: &Source, invocations: &[Invocation]) {
+    pub(super) fn record_at(&self, now: u64, source: &Source, invocations: &[Invocation]) {
         if invocations.is_empty() {
             return;
         }
         let mut store = self.lock(now);
-        let Some((app, bytes, limits)) = store.app(source) else {
+        let Some((app, bytes, limits)) = store.app(&source.app, source.created) else {
             return;
         };
         let mut refused = false;
@@ -607,7 +712,7 @@ impl Metrics {
         self.sample_at(now_ms(), source, ceiling_mb, cpu_milli_percent, memory);
     }
 
-    fn sample_at(
+    pub(super) fn sample_at(
         &self,
         now: u64,
         source: &Source,
@@ -623,7 +728,7 @@ impl Metrics {
             memory_sum: memory,
             memory_max: memory,
         };
-        if let Some((app, bytes, limits)) = self.lock(now).app(source) {
+        if let Some((app, bytes, limits)) = self.lock(now).app(&source.app, source.created) {
             let ceiling = u32::try_from(ceiling_mb).unwrap_or(u32::MAX);
             app.sample(
                 now / 60_000,
@@ -632,6 +737,7 @@ impl Metrics {
                 bytes,
                 limits,
             );
+            app.changed(now / 60_000);
         }
     }
 
@@ -641,7 +747,7 @@ impl Metrics {
     }
 
     fn dropped_at(&self, now: u64, source: &Source) {
-        if let Some((app, bytes, _)) = self.lock(now).app(source) {
+        if let Some((app, bytes, _)) = self.lock(now).app(&source.app, source.created) {
             app.minute(now / 60_000, bytes).drop_batch();
         }
     }
@@ -652,7 +758,7 @@ impl Metrics {
     }
 
     fn exporter_dropped_at(&self, now: u64, source: &Source) {
-        if let Some((app, bytes, _)) = self.lock(now).app(source) {
+        if let Some((app, bytes, _)) = self.lock(now).app(&source.app, source.created) {
             app.minute(now / 60_000, bytes).exporter = true;
         }
     }
@@ -671,6 +777,106 @@ impl Metrics {
         store
             .deleted
             .insert((name.to_owned(), created), now / 60_000);
+    }
+
+    /// The App incarnations with hours to store or to roll up.
+    pub fn changed(&self, now: u64) -> Vec<(String, u64)> {
+        let store = self.lock(now);
+        (store.apps.iter())
+            .filter(|(_, app)| {
+                !app.unsaved.is_empty() || app.unfolded.iter().any(|&hour| complete(hour, now))
+            })
+            .map(|(name, app)| (name.clone(), app.created))
+            .collect()
+    }
+
+    /// The hours to copy now: those that changed, and those that are complete
+    /// and not yet rolled up.
+    pub fn due_hours(&self, now: u64, name: &str, created: u64) -> Vec<u64> {
+        let store = self.lock(now);
+        let Some(app) = (store.apps.get(name)).filter(|app| app.created == created) else {
+            return Vec::new();
+        };
+        let finished = app.unfolded.iter().filter(|&&hour| complete(hour, now));
+        let due: BTreeSet<u64> = app.unsaved.iter().chain(finished).copied().collect();
+        due.into_iter().collect()
+    }
+
+    /// A copy of `hour`'s minutes to store, and whether it changed since the
+    /// last copy, which it now has not; a complete hour counts as rolled up.
+    /// `None` for an hour that may not replace what is stored.
+    pub fn take_hour(
+        &self,
+        now: u64,
+        name: &str,
+        created: u64,
+        hour: u64,
+    ) -> Option<(Slices, bool)> {
+        let mut store = self.lock(now);
+        let whole = hour * 60 >= (now / 60_000).saturating_sub(RETAINED_MINUTES);
+        let app = (store.apps.get_mut(name)).filter(|app| app.created == created)?;
+        let changed = app.unsaved.remove(&hour);
+        if complete(hour, now) {
+            app.unfolded.remove(&hour);
+        }
+        (whole && !app.partial.contains(&hour)).then(|| (copy_hour(app, hour), changed))
+    }
+
+    /// Undoes [`Metrics::take_hour`] for an hour that wasn't stored.
+    pub fn keep_hour(&self, name: &str, created: u64, hour: u64) {
+        let mut store = self.0.lock().unwrap();
+        if let Some(app) = (store.apps.get_mut(name)).filter(|app| app.created == created) {
+            app.unsaved.insert(hour);
+            app.unfolded.insert(hour);
+        }
+    }
+
+    /// `hour`'s minutes as they are, as much of it as is still in memory.
+    pub fn hour(&self, now: u64, name: &str, created: u64, hour: u64) -> Slices {
+        let store = self.lock(now);
+        let app = (store.apps.get(name)).filter(|app| app.created == created);
+        app.map(|app| copy_hour(app, hour)).unwrap_or_default()
+    }
+
+    /// Adds the stored minutes of `hour` to what was counted since, to be done
+    /// once for each. An hour that doesn't fit under the limit keeps what is
+    /// stored.
+    pub fn load_hour(&self, now: u64, name: &str, created: u64, hour: u64, slices: &Slices) {
+        let oldest = (now / 60_000).saturating_sub(RETAINED_MINUTES);
+        let mut store = self.lock(now);
+        for (&at, slice) in slices.range(oldest..) {
+            let Some((app, bytes, limits)) = store.app(name, created) else {
+                return;
+            };
+            let mut refused = false;
+            for ((worker, version), counts) in &slice.cells {
+                let grows = |held: &Histogram| held.missing(&counts.duration);
+                match app.cell(at, worker, version, grows, bytes, limits) {
+                    Some(cell) => cell.merge(counts),
+                    None => refused = true,
+                }
+            }
+            if slice.dropped > 0 || slice.exporter {
+                // Not [`App::minute`]: what is stored already is not to be
+                // stored again.
+                let minute = app.minutes.entry(at).or_insert_with(|| {
+                    *bytes += MINUTE_BYTES;
+                    Minute::default()
+                });
+                minute.dropped = minute.dropped.saturating_add(slice.dropped);
+                minute.exporter |= slice.exporter;
+            }
+            // One past the hour's Instances, or past the limit, is left out, as
+            // a sample of it would have been.
+            for (key, usage) in &slice.instances {
+                let instance = (key.generation, &*key.version, key.ceiling_mb);
+                app.sample(at, instance, usage, bytes, limits);
+            }
+            app.unfolded.insert(hour);
+            if refused {
+                app.partial.insert(hour);
+            }
+        }
     }
 
     /// A copy of what the incarnation `created` of App `name` counted from
@@ -738,6 +944,9 @@ impl Metrics {
                 }
                 read.dropped += u64::from(minute.dropped);
                 read.exporter |= minute.exporter;
+                if !minute.cells.is_empty() {
+                    read.since.get_or_insert(at);
+                }
                 for cell in &minute.cells {
                     if wanted.is_some_and(|wanted| wanted != Some(cell.worker)) {
                         continue;
@@ -774,6 +983,39 @@ impl Metrics {
         }
         read
     }
+}
+
+/// The minutes of `hour` that `app` holds.
+fn copy_hour(app: &App, hour: u64) -> Slices {
+    let mut slices: Slices = (app.minutes.range(hour * 60..(hour + 1) * 60))
+        .map(|(&at, minute)| {
+            let cells = (minute.cells.iter()).map(|cell| {
+                let worker = app.names.name(cell.worker).clone();
+                let version = app.names.name(cell.version).clone();
+                ((worker, version), cell.counts.clone())
+            });
+            let slice = Slice {
+                cells: cells.collect(),
+                dropped: minute.dropped,
+                exporter: minute.exporter,
+                ..Slice::default()
+            };
+            (at, slice)
+        })
+        .collect();
+    let sampled = app.instances.range(hours(hour..hour + 1));
+    for (&(_, generation, version, ceiling_mb), samples) in sampled {
+        let key = InstanceKey {
+            generation,
+            version: app.names.name(version).clone(),
+            ceiling_mb,
+        };
+        for &(at, usage) in samples {
+            let slice = slices.entry(at).or_default();
+            slice.instances.insert(key.clone(), usage);
+        }
+    }
+    slices
 }
 
 #[cfg(test)]

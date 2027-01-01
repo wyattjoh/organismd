@@ -152,6 +152,28 @@ impl Bucket {
         Ok(Some(body))
     }
 
+    /// The object at `path`, or `None` when there is none. One larger than
+    /// `limit` is never buffered and reads as empty, which nothing decodes.
+    pub async fn get_bounded(&self, path: &Path, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
+        let result = match self.store.get(path).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if result.meta.size > limit as u64 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut stream = result.into_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.try_next().await? {
+            if chunk.len() > limit - body.len() {
+                return Ok(Some(Vec::new()));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(Some(body))
+    }
+
     /// The size of the object at `key`, or `None` when there is none.
     pub async fn size(&self, key: &str) -> anyhow::Result<Option<u64>> {
         match self.store.head(&Path::from(key)).await {
