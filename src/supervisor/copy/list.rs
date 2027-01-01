@@ -1,6 +1,7 @@
 //! Which Durable Objects of a class the bucket holds.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use base64::Engine as _;
@@ -9,9 +10,15 @@ use futures::TryStreamExt as _;
 use object_store::ObjectStore as _;
 use object_store::path::Path;
 use sha2::{Digest as _, Sha256};
+use tokio::time::timeout;
 
 use crate::bucket::Bucket;
+use crate::supervisor::Supervisor;
 use crate::token;
+use crate::workerd::config::copier::REHEARSAL_KEY;
+
+/// How long the App waits for the rehearsal's objects to be deleted.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The name workerd keeps the objects of the namespace `unique_key` under.
 fn namespace_hash(unique_key: &str) -> String {
@@ -21,6 +28,27 @@ fn namespace_hash(unique_key: &str) -> String {
         hash.update(part.as_bytes());
     }
     URL_SAFE_NO_PAD.encode(&hash.finalize()[..16])
+}
+
+impl Supervisor {
+    /// Deletes what the rehearsals of App `app`'s imports left in its Prefix.
+    /// Call it only once no copier runs. Nothing depends on it, and the end of
+    /// the next import or discard tries again.
+    pub(super) async fn delete_rehearsal(&self, app: &str) {
+        let deleted = async {
+            let credentials = self.storage.credentials();
+            let bucket = credentials.prefix_bucket(app, &self.bucket)?;
+            let root = format!("{app}/v1/do/{}", namespace_hash(REHEARSAL_KEY));
+            bucket.delete_prefix(&root).await
+        };
+        // The App waits for this.
+        let why = match timeout(CLEANUP_TIMEOUT, deleted).await {
+            Ok(Ok(_)) => return,
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(_) => "the bucket didn't answer in time".to_owned(),
+        };
+        eprintln!("organismd: could not delete what an import of App {app} tried out: {why}");
+    }
 }
 
 /// The IDs of the objects that App `app`'s Prefix in `bucket` names, in order.
@@ -62,6 +90,7 @@ mod tests {
                 "9yr3i95B82Kb-OLehEuISQ",
             ),
             ("organism:d1", "fxgD4ldA2KgH0CAMzGduuA"),
+            (REHEARSAL_KEY, "CxhjhVQkYLtf1UuB0LGIEQ"),
         ] {
             assert_eq!(namespace_hash(unique_key), hash);
         }

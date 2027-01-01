@@ -2,6 +2,7 @@
 //! copier takes its place, and the App starts again. A task owns it, never the
 //! request it answers.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +20,7 @@ use tokio::time::{Instant, timeout};
 
 use super::super::operator::OperatorError;
 use super::super::workerd_instance::{OWNERSHIP_LEASE, WorkerdInstance};
-use super::super::{Error, Supervisor, busy, live_in, not_found};
+use super::super::{Entry, Error, Supervisor, busy, live_in, not_found, present_in};
 use super::class::Class;
 use super::launch::NotStarted;
 use super::{CopyState, Phase, Progress, list};
@@ -173,11 +174,27 @@ impl Watched {
     }
 }
 
+/// What a copy is admitted for.
+pub(super) enum Admission {
+    /// A copy of the class, of an App that serves.
+    New(ClassId, CopyOperation),
+    /// What may end the hold of an App whose import failed. The mark stays as
+    /// it is, in the record too, until the objects are whole.
+    Held,
+}
+
 /// An admitted copy, which refuses every other change of its App.
 pub(super) struct Copy {
     name: String,
     created: u64,
     operation: CopyOperation,
+    /// The mark's ID, which a half-written object carries too.
+    pub id: String,
+    /// The class the mark names.
+    pub class: ClassId,
+    /// Why the import before this copy failed, of an App held for it. It goes
+    /// back to that hold unless the objects are whole at the end.
+    hold: Option<String>,
     record: Record,
     deployed: Deployed,
     watched: Watched,
@@ -186,6 +203,8 @@ pub(super) struct Copy {
     /// Whether what the client was sent ends within a line.
     mid_line: bool,
     pub progress: Progress,
+    /// What the client is told of a complete copy, before the last line.
+    pub outcome: Option<Value>,
     /// When the mark last said how many objects are written.
     recorded: Instant,
     /// The App's last Instance, and then each copier after the other.
@@ -197,33 +216,60 @@ pub(super) struct Copy {
     tracked: watch::Receiver<()>,
 }
 
+/// App `name`, if an import that failed left it held and no Instance that
+/// copies can run.
+fn held_in<'a>(apps: &'a BTreeMap<String, Entry>, name: &str) -> Result<&'a Entry, Error> {
+    let entry = present_in(apps, name)?;
+    let Some(copy) = &entry.copying else {
+        let why = format!("App {name} has no failed import to discard");
+        return Err(Error::Conflict(why));
+    };
+    if copy.refusal(name).is_some() {
+        return Ok(entry);
+    }
+    Err((copy.held.clone()).map_or_else(|| busy(name), Error::Conflict))
+}
+
 impl Supervisor {
-    /// Admits a copy of App `name`'s class `class`, whose Worker is known
-    /// only once [`Copy::start`] has read the Artifacts. What it sends the
-    /// client is what the receiver gets.
+    /// Admits a copy of App `name`. The Worker of a class named for a new one
+    /// is known only once [`Copy::start`] has read the Artifacts. What the copy
+    /// sends the client is what the receiver gets.
     pub(super) fn admit_copy(
         self: &Arc<Self>,
         name: &str,
-        class: ClassId,
-        operation: CopyOperation,
+        admission: Admission,
         scope: Option<&Scope>,
         validity: Validity,
         stopping: watch::Receiver<bool>,
     ) -> Result<(Copy, mpsc::Receiver<Bytes>), OperatorError> {
         let (body, sent) = mpsc::channel(BODY_CHUNKS);
         let id = token::hex(&token::random::<16>().map_err(Error::Internal)?);
+        let mark = match admission {
+            Admission::New(class, operation) => Some(Copying {
+                id,
+                class,
+                operation,
+                writing: None,
+            }),
+            Admission::Held => None,
+        };
         let copy = {
             let mut apps = self.apps.lock().unwrap();
             // Check Scope before disclosing the App's state.
             let entry = apps.get(name).ok_or_else(|| not_found(name))?;
             reach_app(scope, name, entry.managed_by.as_ref())?;
-            let entry = live_in(&apps, name)?;
+            let entry = match mark {
+                Some(_) => live_in(&apps, name)?,
+                None => held_in(&apps, name)?,
+            };
             if *stopping.borrow() || self.refuse_while_closing().is_err() {
                 return Err(Ended::Stopping.into());
             }
+            let hold = entry.copying.as_ref().and_then(|copy| copy.failed.clone());
+            let mark = (mark.or_else(|| entry.record().copying)).ok_or_else(|| busy(name))?;
             let deployed = entry.deployed.clone().filter(|_| entry.is_workerd());
             let deployed = deployed.ok_or_else(|| {
-                let objects = match operation {
+                let objects = match mark.operation {
                     CopyOperation::Export => "whose objects to export",
                     CopyOperation::Import => "to import objects for",
                 };
@@ -233,7 +279,10 @@ impl Supervisor {
             let copy = Copy {
                 name: name.to_owned(),
                 created: entry.created,
-                operation,
+                operation: mark.operation,
+                id: mark.id.clone(),
+                class: mark.class.clone(),
+                hold,
                 record: entry.record(),
                 deployed,
                 watched: Watched {
@@ -247,6 +296,7 @@ impl Supervisor {
                 told: Instant::now(),
                 mid_line: false,
                 progress: Progress::default(),
+                outcome: None,
                 recorded: Instant::now(),
                 last: entry.workerd.clone(),
                 unconfirmed: false,
@@ -255,12 +305,7 @@ impl Supervisor {
             };
             let entry = apps.get_mut(name).expect("live");
             entry.copying = Some(CopyState {
-                mark: Copying {
-                    id,
-                    class,
-                    operation,
-                    writing: None,
-                },
+                mark,
                 progress: Some(Progress::default()),
                 held: None,
                 failed: None,
@@ -274,6 +319,9 @@ impl Supervisor {
 
 /// What a copy does with the objects.
 pub(super) trait Work: Send + 'static {
+    /// What organismd's log calls it.
+    const NAME: &str;
+
     /// Starts by stopping the App ([`Copy::open`]), and sends the client
     /// everything but the last control line.
     fn run(
@@ -286,14 +334,14 @@ pub(super) trait Work: Send + 'static {
 impl Copy {
     /// Does `work` in a task of its own. Everything that can be refused while
     /// the App still serves is an error.
-    pub(super) async fn start(
+    pub(super) async fn start<W: Work>(
         self,
         class: &str,
         worker: Option<&str>,
-        work: impl Work,
+        work: W,
     ) -> Result<(), OperatorError> {
         let (admit, admitted) = oneshot::channel();
-        let failed = format!("the {} failed", self.operation);
+        let failed = format!("the {} failed", W::NAME);
         let (class, worker) = (class.to_owned(), worker.map(str::to_owned));
         tokio::spawn(self.run(class, worker, admit, work));
         // Nothing but a panic drops the sender.
@@ -302,12 +350,12 @@ impl Copy {
             .unwrap_or_else(|_| Err(Ended::failed(failed).into()))
     }
 
-    async fn run(
+    async fn run<W: Work>(
         mut self,
         class: String,
         worker: Option<String>,
         admit: oneshot::Sender<Result<(), OperatorError>>,
-        mut work: impl Work,
+        mut work: W,
     ) {
         let class = match self.mark(&class, worker.as_deref()).await {
             Ok(class) => class,
@@ -321,7 +369,9 @@ impl Copy {
         let _ = admit.send(Ok(()));
         let shown = format!(
             "the {} of {} of App {}",
-            self.operation, class.id.class_name, self.name
+            W::NAME,
+            class.id.class_name,
+            self.name
         );
         println!("organismd: {shown} started");
         let stopped = self.watched.clone().ended().now_or_never();
@@ -337,6 +387,9 @@ impl Copy {
                 .await;
         } else {
             println!("organismd: {shown} is whole; starting the App again");
+            if let Some(outcome) = self.outcome.take() {
+                owed.extend_from_slice(&control(&outcome));
+            }
         }
         let (body, tracked) = (self.watched.body.clone(), self.tracked.clone());
         let started = self.finish(ended, stopped).await;
@@ -368,6 +421,10 @@ impl Copy {
             ended = self.watched.clone().ended() => return Err(ended.into()),
             found = found => found?,
         };
+        if self.hold.is_some() {
+            return Ok(class);
+        }
+        self.class = class.id.clone();
         supervisor.copied_entry(&self.name, self.created, |entry| {
             if let Some(copy) = &mut entry.copying {
                 copy.mark.class = class.id.clone();
@@ -378,9 +435,13 @@ impl Copy {
         Ok(class)
     }
 
-    /// Ends a copy that the App wasn't stopped for.
+    /// Ends a copy that the App wasn't stopped for, or that found it held.
     fn withdraw(self) {
         let supervisor = self.supervisor();
+        if let Some(why) = &self.hold {
+            let _ = supervisor.fail_copy(&self.name, self.created, why);
+            return;
+        }
         let _ = supervisor.copied_entry(&self.name, self.created, |entry| entry.copying = None);
         supervisor.changed.notify_one();
         self.resume();
@@ -448,7 +509,23 @@ impl Copy {
         }
         self.recorded = Instant::now();
         self.watched.writing = true;
+        // From here on, why this import ends is what counts.
+        self.hold = None;
         self.enter(Phase::Writing);
+        Ok(())
+    }
+
+    /// Goes on to empty `objects` objects for a discard, which from here on
+    /// needs neither the client nor its token. The mark already says that not
+    /// every object is whole.
+    pub(super) fn begin_emptying(&mut self, objects: u64) -> Result<(), Ended> {
+        if let Some(ended) = self.watched.clone().ended().now_or_never() {
+            return Err(ended);
+        }
+        self.watched.writing = true;
+        self.progress.objects = objects;
+        self.progress.objects_done = 0;
+        self.enter(Phase::Emptying);
         Ok(())
     }
 
@@ -513,11 +590,15 @@ impl Copy {
         {
             self.unconfirmed = true;
         }
-        let failed = (ended.as_ref()).filter(|_| held).map(|ended| match ended {
-            // Seen only when that DELETE fails.
-            Ended::Deleted => "a DELETE ended it".to_owned(),
-            _ => ended.logged().to_owned(),
-        });
+        let hold = self.hold.take();
+        let failed = (ended.as_ref())
+            .filter(|_| held)
+            .map(|ended| match (hold, ended) {
+                (Some(before), _) => before,
+                // Seen only when that DELETE fails.
+                (None, Ended::Deleted) => "a DELETE ended it".to_owned(),
+                (None, _) => ended.logged().to_owned(),
+            });
         if let Some(why) = &failed {
             let _ = supervisor.fail_copy(&name, created, why);
         }
@@ -528,6 +609,9 @@ impl Copy {
                 self.record_written().await;
             }
             return Err(down(self.hold()));
+        }
+        if stopped && self.operation == CopyOperation::Import {
+            self.waiting(supervisor.delete_rehearsal(&name)).await;
         }
         if let Some(why) = failed {
             if *self.watched.operators.borrow() {
@@ -946,8 +1030,7 @@ mod tests {
         let stopping = watch::Sender::new(false);
         let admitted = supervisor.admit_copy(
             "shop",
-            ClassId::new("shop", "Room"),
-            CopyOperation::Import,
+            Admission::New(ClassId::new("shop", "Room"), CopyOperation::Import),
             None,
             validity,
             stopping.subscribe(),
@@ -1079,6 +1162,91 @@ mod tests {
         assert!(copying(&import.supervisor));
         assert!(stored(&import.store)["copying"]["writing"].is_object());
         assert!(import.supervisor.refuse_held_delete("shop").is_ok());
+    }
+
+    /// A discard for an App held since an import of it ended.
+    async fn discarding() -> Admitted {
+        let mut import = admitted().await;
+        assert!(import.copy.begin_writing(writing(1)).await.is_ok());
+        let ended = Some(Ended::failed("the disk is full"));
+        assert!(import.copy.finish(ended, false).await.is_err());
+        let (validity, revoked) = Validity::revocable("t");
+        let stopping = import.stopping.subscribe();
+        let admitted =
+            (import.supervisor).admit_copy("shop", Admission::Held, None, validity, stopping);
+        let (copy, client) = admitted.unwrap_or_else(|_| panic!("refused"));
+        Admitted {
+            copy,
+            client,
+            revoked,
+            ..import
+        }
+    }
+
+    fn refusal(supervisor: &Supervisor) -> Option<String> {
+        let apps = supervisor.apps.lock().unwrap();
+        apps["shop"].copying.as_ref()?.refusal("shop")
+    }
+
+    #[tokio::test]
+    async fn a_discard_is_admitted_once_and_only_for_a_held_app() {
+        let discard = discarding().await;
+        let again = || {
+            let stopping = discard.stopping.subscribe();
+            let admitted = (discard.supervisor).admit_copy(
+                "shop",
+                Admission::Held,
+                None,
+                Validity::default(),
+                stopping,
+            );
+            match admitted {
+                Err(OperatorError::Failure(Error::Conflict(why))) => why,
+                _ => panic!("no conflict"),
+            }
+        };
+        assert!(again().contains("another exclusive operation"));
+        let held = |supervisor: &Supervisor| supervisor.hold_copy("shop", 1, "no exit was seen");
+        assert!(held(&discard.supervisor).is_ok());
+        assert!(again().contains("no exit was seen"));
+        let none = |entry: &mut Entry| entry.copying = None;
+        assert!(discard.supervisor.copied_entry("shop", 1, none).is_ok());
+        assert!(again().contains("no failed import to discard"));
+    }
+
+    #[tokio::test]
+    async fn a_discard_that_ends_early_leaves_the_app_held_as_it_was() {
+        let why = "at least 1 of 3: the disk is full.";
+        let mut discard = discarding().await;
+        assert!(refusal(&discard.supervisor).is_none());
+        discard.copy.withdraw();
+        assert!(refusal(&discard.supervisor).unwrap().contains(why));
+
+        // Before it empties anything the client ends it, and not from then on.
+        discard = discarding().await;
+        discard.revoked.cancel();
+        assert!(reason(discard.copy.begin_emptying(1)).contains("revoked"));
+        discard = discarding().await;
+        assert!(discard.copy.begin_emptying(1).is_ok());
+        discard.revoked.cancel();
+        drop(discard.client);
+        assert!(discard.copy.until(tokio::time::sleep(SOON)).await.is_ok());
+        let ended = Some(Ended::failed("the copier exited"));
+        let down = discard.copy.finish(ended, false).await;
+        assert!(matches!(down, Err(Down::Held(why)) if why == "the disk is full"));
+        assert!(refusal(&discard.supervisor).unwrap().contains(why));
+        let record = stored(&discard.store);
+        assert_eq!(record["copying"]["writing"]["done"], 1, "{record}");
+    }
+
+    #[tokio::test]
+    async fn a_complete_discard_ends_the_hold() {
+        let mut discard = discarding().await;
+        assert!(discard.copy.begin_emptying(0).is_ok());
+        discard.copy.finish(None, false).await.err();
+        assert!(!copying(&discard.supervisor));
+        let record = stored(&discard.store);
+        assert!(record.get("copying").is_none(), "{record}");
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@
 //! nothing beside one that outlived the organismd before.
 
 mod class;
+mod discard;
 mod export;
 mod launch;
 mod list;
@@ -33,7 +34,8 @@ pub(super) struct CopyState {
     /// Until that is settled the App is neither started nor deleted.
     pub held: Option<String>,
     /// Why an import ended that had begun to write. None runs any more, but
-    /// not every object is whole, so the App is only deleted.
+    /// not every object is whole, so the App is only deleted, or the import
+    /// repeated or discarded.
     pub failed: Option<String>,
 }
 
@@ -85,6 +87,8 @@ enum Phase {
     Exporting,
     /// Objects change from here on, whatever the client does.
     Writing,
+    /// A discard empties the objects that the import left half written.
+    Emptying,
     /// The copier is being stopped, and the App started again.
     Finishing,
 }
@@ -205,6 +209,9 @@ impl Supervisor {
                     return Ok(false);
                 }
                 // It changed nothing, so the App's data is whole.
+                Some(mark) if mark.operation == CopyOperation::Import => {
+                    self.delete_rehearsal(name).await;
+                }
                 Some(_) => {}
                 None => return Ok(true),
             }
