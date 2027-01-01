@@ -30,12 +30,16 @@ use super::{Invocation, Metrics, Source, otlp};
 
 /// The largest body taken. workerd's batches can near 2 MiB.
 const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
-/// Bodies being read, waiting or decoding, across all Instances.
+/// Bytes of bodies being read, waiting or decoding, across all Instances.
 const BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// Of those, one Instance's.
+const SHARE_BYTES: usize = 24 * 1024 * 1024;
 /// workerd makes at most 16 exports at once.
 const MAX_CONNECTIONS: usize = 16;
-/// Batches of one Instance being read, waiting or decoding.
-const MAX_WAITING: usize = 8;
+/// Batches of one Instance being read, waiting or decoding: every export
+/// workerd has under way, and some that still wait. Their bytes are bounded by
+/// [`SHARE_BYTES`].
+const MAX_WAITING: usize = 24;
 /// Batches decoding at once, across all Instances.
 const MAX_DECODING: usize = 2;
 /// How long a connection has to send its one request and take the answer.
@@ -159,6 +163,7 @@ impl Socket {
             receivers: self.receivers.clone(),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             slots: Arc::new(Semaphore::new(MAX_WAITING)),
+            share: Arc::new(Semaphore::new(SHARE_BYTES)),
             batches,
             _recording: self.receivers.recording.subscribe(),
         });
@@ -212,6 +217,7 @@ struct Instance {
     receivers: Receivers,
     connections: Arc<Semaphore>,
     slots: Arc<Semaphore>,
+    share: Arc<Semaphore>,
     batches: mpsc::Sender<Batch>,
     _recording: watch::Receiver<()>,
 }
@@ -226,7 +232,28 @@ impl Instance {
 struct Batch {
     body: Vec<u8>,
     _slot: OwnedSemaphorePermit,
-    _bytes: OwnedSemaphorePermit,
+    _bytes: Taken,
+}
+
+/// The bytes a body holds of its Instance's share and of the shared budget.
+struct Taken {
+    share: OwnedSemaphorePermit,
+    budget: OwnedSemaphorePermit,
+}
+
+impl Taken {
+    fn new(instance: &Instance, bytes: usize) -> Option<Self> {
+        let take = |from: &Arc<Semaphore>| from.clone().try_acquire_many_owned(bytes as u32).ok();
+        Some(Self {
+            share: take(&instance.share)?,
+            budget: take(&instance.receivers.budget)?,
+        })
+    }
+
+    fn add(&mut self, more: Self) {
+        self.share.merge(more.share);
+        self.budget.merge(more.budget);
+    }
 }
 
 async fn accept(
@@ -313,7 +340,7 @@ async fn receive(request: Request<Incoming>, instance: &Instance) -> StatusCode 
     {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE;
     }
-    // Known up front, so that its memory is taken before it is read.
+    // A body of unknown length is refused before it is read.
     let Some(length) = request.body().size_hint().exact() else {
         return StatusCode::LENGTH_REQUIRED;
     };
@@ -323,24 +350,35 @@ async fn receive(request: Request<Incoming>, instance: &Instance) -> StatusCode 
     let Ok(slot) = instance.slots.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE;
     };
-    let budget = instance.receivers.budget.clone();
-    let Ok(bytes) = budget.try_acquire_many_owned(length as u32) else {
+    // Memory is taken as it arrives: a declared length holds nothing, so a
+    // client that sends headers and no more keeps none from the others.
+    let Some(mut taken) = Taken::new(instance, 0) else {
         return StatusCode::SERVICE_UNAVAILABLE;
     };
-    let mut body = Vec::with_capacity(length as usize);
+    let mut body = Vec::new();
     let mut incoming = request.into_body();
     while let Some(frame) = incoming.frame().await {
         let Ok(frame) = frame else {
             return StatusCode::BAD_REQUEST;
         };
-        if let Ok(data) = frame.into_data() {
-            body.extend_from_slice(&data);
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        let Some(more) = Taken::new(instance, data.len()) else {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        };
+        taken.add(more);
+        // Doubling, but never past what was declared.
+        let end = body.len() + data.len();
+        if end > body.capacity() {
+            body.reserve_exact((2 * end).min(length as usize) - body.len());
         }
+        body.extend_from_slice(&data);
     }
     let batch = Batch {
         body,
         _slot: slot,
-        _bytes: bytes,
+        _bytes: taken,
     };
     // The slots keep the queue from filling.
     match instance.batches.try_send(batch) {
@@ -630,6 +668,92 @@ pub(crate) mod tests {
         eventually(|| served.recorded.counted() == MAX_WAITING).await;
         eventually(|| served.receivers.budget.available_permits() == BUDGET_BYTES).await;
         assert_eq!(export(&served.path, &body).await, 200);
+    }
+
+    /// A batch of about a mebibyte.
+    fn large() -> (Vec<u8>, usize) {
+        let spans = (1 << 20) / fetch(&[]).len();
+        let body = request("shop", &vec![fetch(&[]); spans]);
+        assert!(body.len() >= 1 << 20, "{}", body.len());
+        (body, spans)
+    }
+
+    /// Sends `count` exports of `body` at once, and returns their statuses.
+    async fn at_once(path: &Path, body: &[u8], count: usize) -> Vec<u16> {
+        let mut exports = tokio::task::JoinSet::new();
+        for _ in 0..count {
+            let (path, body) = (path.to_owned(), body.to_vec());
+            exports.spawn(async move { export(&path, &body).await });
+        }
+        exports.join_all().await
+    }
+
+    #[tokio::test]
+    async fn takes_every_export_workerd_makes_at_once() {
+        let served = served();
+        let decoding = served.receivers.decoding.clone();
+        let held = decoding
+            .acquire_many_owned(MAX_DECODING as u32)
+            .await
+            .unwrap();
+        let (body, spans) = large();
+        let statuses = at_once(&served.path, &body, MAX_CONNECTIONS).await;
+        assert_eq!(statuses, [200; MAX_CONNECTIONS]);
+        drop(held);
+        let all = MAX_CONNECTIONS * spans;
+        eventually(|| served.recorded.counted() == all).await;
+        assert_eq!(served.recorded.drops(), 0);
+    }
+
+    #[tokio::test]
+    async fn one_instance_holds_only_its_share_of_the_budget() {
+        let served = served();
+        let decoding = served.receivers.decoding.clone();
+        let _held = decoding
+            .acquire_many_owned(MAX_DECODING as u32)
+            .await
+            .unwrap();
+        let body = vec![0; MAX_BODY_BYTES];
+        let fit = SHARE_BYTES / MAX_BODY_BYTES;
+        for _ in 0..fit {
+            assert_eq!(export(&served.path, &body).await, 200);
+        }
+        assert_eq!(export(&served.path, &body).await, 503);
+        assert_eq!(served.recorded.drops(), 1);
+        let used = BUDGET_BYTES - served.receivers.budget.available_permits();
+        assert_eq!(used, fit * MAX_BODY_BYTES);
+    }
+
+    #[tokio::test]
+    async fn instances_that_declare_or_trickle_take_nothing_from_another() {
+        let served = served_with(|receivers| {
+            receivers.request_timeout = Duration::from_secs(60);
+        });
+        // Every connection of three Instances declares the largest body, and
+        // none or a byte of it follows.
+        let head = head(MAX_BODY_BYTES);
+        let mut stalled = Vec::new();
+        let mut others = Vec::new();
+        for sent in [&b""[..], b"x", b"x"] {
+            let socket = served.receivers.bind().unwrap();
+            let path = socket.path().to_owned();
+            others.push(socket.serve(source()));
+            for _ in 0..MAX_CONNECTIONS {
+                let mut stream = UnixStream::connect(&path).await.unwrap();
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(sent).await.unwrap();
+                stalled.push(stream);
+            }
+        }
+        // The bytes that did arrive are taken.
+        let trickled = 2 * MAX_CONNECTIONS;
+        eventually(|| served.receivers.budget.available_permits() <= BUDGET_BYTES - trickled).await;
+        let (body, spans) = large();
+        let statuses = at_once(&served.path, &body, MAX_CONNECTIONS).await;
+        assert_eq!(statuses, [200; MAX_CONNECTIONS]);
+        let all = MAX_CONNECTIONS * spans;
+        eventually(|| served.recorded.counted() == all).await;
+        assert_eq!(served.recorded.drops(), 0);
     }
 
     #[tokio::test]
