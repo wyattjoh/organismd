@@ -100,16 +100,33 @@ test("loading, unsupported, oversized and failed each say so", async () => {
   }
 });
 
-test("nothing counted is never shown as zero, and CPU and memory still show", async () => {
+test("an App that counted nothing says so, and CPU and memory still show", async () => {
   const markup = await page(ready("console-a41f"));
   expect(text(markup)).toContain("No requests counted in the last 24 hours.");
   expect(regions(markup)).toEqual([ERRORS, "Memory", "CPU, of one core"]);
   const small = text(await card(ready("console-a41f")));
   expect(small).toContain("No requests counted in the last 24 hours.");
   expect(small).not.toContain("Invocations");
-  expect(totalsOf(figures("console-a41f")).map(({ value }) => value)).toEqual(
-    Array.from({ length: 6 }, () => "—"),
-  );
+  // Idle, not unknown; unknown is never shown as zero.
+  expect(totalsOf(figures("console-a41f")).map(({ value }) => value)).toEqual([
+    "0",
+    "0",
+    "—",
+    "—",
+    "—",
+    "—",
+  ]);
+  const off = figures("console-a41f", {
+    total: {
+      ...figures("jobs-2d9c").total,
+      count: null,
+      errors: null,
+      p50: null,
+      p90: null,
+      p99: null,
+    },
+  });
+  expect(totalsOf(off).map(({ value }) => value)).toEqual(Array.from({ length: 6 }, () => "—"));
 });
 
 test("recording off says how to turn it on and keeps the figures from before", async () => {
@@ -135,10 +152,58 @@ test("figures that begin within the range say since when", async () => {
   }
 });
 
-test("dropped requests are said in a sentence", async () => {
+test("dropped requests are said in a sentence, with how many batches", async () => {
   for (const view of [page, card]) {
-    expect(text(await view(ready("shop-8f3a")))).toContain("so the counts can be low");
+    expect(text(await view(ready("shop-8f3a")))).toContain(
+      "17 batches of requests weren't counted, and the runtime dropped some requests before sending them, so the counts can be low.",
+    );
+    const one = ready("sample", { dropped: { batches: 1, exporter: false } });
+    expect(text(await view(one))).toContain(
+      "1 batch of requests wasn't counted, so the counts can be low.",
+    );
+    const runtime = ready("sample", { dropped: { batches: 0, exporter: true } });
+    expect(text(await view(runtime))).toContain(
+      "The runtime dropped some requests before sending them, so the counts can be low.",
+    );
   }
+});
+
+test("figures still loading or an Instance not recorded are said", async () => {
+  for (const view of [page, card]) {
+    expect(text(await view(ready("sample", { complete: false })))).toContain("Still loading");
+    expect(text(await view(ready("sample", { unrecorded: true })))).toContain("Not recording");
+    const whole = text(await view(ready("sample")));
+    expect(whole).not.toContain("Still loading");
+    expect(whole).not.toContain("Not recording");
+  }
+});
+
+test("no errors is said only of requests that were counted", async () => {
+  const errorless = (overrides: Partial<MetricsFigures>) => {
+    const { total } = figures("sample");
+    return ready("sample", { total: { ...total, errors: 0 }, errorTypes: [], ...overrides });
+  };
+  expect(text(await page(errorless({})))).toContain("No errors in the last 24 hours.");
+  const dropped = errorless({ dropped: { batches: 2, exporter: false } });
+  expect(text(await page(dropped))).toContain(
+    "No errors among the requests counted in the last 24 hours.",
+  );
+  const none = { count: null, errors: null, p50: null, p90: null, p99: null };
+  const uncounted = text(await page(errorless({ total: none, recording: false })));
+  expect(uncounted).not.toContain("No errors");
+});
+
+test("the percentiles, and Instances past the hues, differ by more than colour", () => {
+  const duration = chartsOf(figures("sample"), []).requests.find(
+    ({ label }) => label === "Duration",
+  )!;
+  expect(duration.series.map(({ stroke }) => stroke)).toEqual(["solid", "dashed", "dotted"]);
+  const measured = figures("docs-6b1f");
+  const many = Array.from({ length: 16 }, (_, i) => ({ ...measured.instances[0]!, id: `${i}` }));
+  const [memory] = chartsOf({ ...measured, instances: many }, []).instances;
+  const looks = memory!.series.map(({ color, stroke }) => `${color} ${stroke}`);
+  expect(new Set(looks).size).toBe(16);
+  expect(new Set(memory!.series.slice(0, 4).map(({ stroke }) => stroke)).size).toBe(4);
 });
 
 test("an App without CPU or memory figures says so", async () => {

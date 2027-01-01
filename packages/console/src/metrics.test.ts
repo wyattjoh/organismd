@@ -333,7 +333,7 @@ test("each fixture App stands for its state", () => {
   expect(sample.triggers.map(({ name }) => name)).toEqual(["http", "service", "queue", "cron"]);
   expect(sample.total.errors).toBeGreaterThan(0);
   expect(figures("docs-6b1f").instances).toHaveLength(2);
-  expect(figures("console-a41f").total.count).toBeNull();
+  expect(figures("console-a41f").total.count).toBe(0);
   const young = figures("shop-1c2d");
   expect(young.since).toBe(now - 60 * MINUTE);
   expect(young.count[0]).toBeNull();
@@ -459,8 +459,43 @@ test("an organismd without error types is told apart from one with no errors", (
   expect(read(typed([])).errorTypes).toEqual([]);
 });
 
+test("errors summed over a range may pass what one of organismd's counts holds", () => {
+  expect(read(typed([named("TypeError", 2 ** 33)])).errorTypes![0]!.count).toBe(2 ** 33);
+});
+
+test("time organismd kept figures in, with none counted, is zero, and only before it null", () => {
+  const figures = (extra: Record<string, unknown> = {}) =>
+    read(
+      answer({
+        since: NEWEST - 2 * STEP,
+        series: [series("shop", "v1", [point(NEWEST, 4)])],
+        ...extra,
+      }),
+    );
+  const idle = figures();
+  expect(idle.count.slice(-4)).toEqual([null, 0, 0, 4]);
+  expect(idle.errors.slice(-4)).toEqual([null, 0, 0, 0]);
+  expect(idle.versions[0]!.count.slice(-4)).toEqual([null, 0, 0, 4]);
+  expect(idle.triggers[0]!.count.slice(-4)).toEqual([null, 0, 0, 4]);
+  expect(idle.p50.slice(-4)).toEqual([null, null, null, expect.any(Number)]);
+
+  // A quiet App counted nothing, which is a figure.
+  const quiet = figures({ series: [] });
+  expect(quiet.total).toMatchObject({ count: 0, errors: 0, p50: null });
+  expect(quiet.count.slice(-4)).toEqual([null, 0, 0, 0]);
+
+  // Where figures may be missing, no count says nothing.
+  for (const extra of [{ recording: false }, { complete: false }, { unrecorded: true }]) {
+    expect(figures(extra).count.slice(-4)).toEqual([null, null, null, 4]);
+    expect(figures({ ...extra, series: [] }).total.count).toBeNull();
+  }
+  expect(figures({ complete: false }).complete).toBe(false);
+  expect(figures({ unrecorded: true }).unrecorded).toBe(true);
+  expect(idle).toMatchObject({ complete: true, unrecorded: false });
+});
+
 test("a count that isn't one fails the read", () => {
-  for (const count of [-1, 1.5, 2 ** 32, "3", null]) {
+  for (const count of [-1, 1.5, 2 ** 53, "3", null]) {
     expect(() => read(typed([{ type: "TypeError", count }]))).toThrow();
   }
 });

@@ -1092,6 +1092,7 @@ test("figures wait for a snapshot, name one of its Apps, and stop when no one wa
     expect(h.measures[0]!.signal.aborted).toBe(true);
     // An App that goes takes its read with it.
     h.feed.watchMetrics(h.viewer, all);
+    await Bun.sleep(5);
     await h.emit({ ...fixtureStatus, apps: [] });
     expect(h.measures[1]!.signal.aborted).toBe(true);
     await h.emit(fixtureStatus);
@@ -1105,7 +1106,7 @@ test("figures wait for a snapshot, name one of its Apps, and stop when no one wa
 test("at most MAX_METRICS_READS answers are read at once, and the rest wait their turn", async () => {
   const h = harness();
   await h.emit(fixtureStatus);
-  const apps = fixtureStatus.apps.slice(0, MAX_METRICS_READS + 2).map(({ name }) => name);
+  const apps = fixtureStatus.apps.slice(0, MAX_METRICS_READS + 3).map(({ name }) => name);
   const viewers = apps.map((app) => {
     const viewer = recorder();
     h.feed.add(viewer);
@@ -1125,14 +1126,40 @@ test("at most MAX_METRICS_READS answers are read at once, and the rest wait thei
     // A failed read makes room too.
     h.measures[1]!.fail(new Error("refused"));
     await Bun.sleep(10);
-    expect(metricsFrames(viewers.at(-1)!.messages)).toEqual([]);
+    expect(h.measures.map(({ app }) => app)).toEqual([
+      ...apps.slice(0, MAX_METRICS_READS),
+      apps[MAX_METRICS_READS + 1]!,
+      apps[MAX_METRICS_READS + 2]!,
+    ]);
   } finally {
     for (const viewer of viewers) h.feed.remove(viewer);
     await h.stop();
   }
 });
 
-test("past MAX_METRICS_FOLLOWS a viewer waits, told nothing, until another read ends", async () => {
+test("reads of 24 hours go before longer ones that asked first", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  const ranges = ["24h", "30d", "7d", "24h"] as const;
+  const viewers = ranges.map((range, i) => {
+    const viewer = recorder();
+    h.feed.add(viewer);
+    h.feed.watchMetrics(viewer, { ...all, app: fixtureStatus.apps[i]!.name, range });
+    return viewer;
+  });
+  try {
+    for (let i = 0; i < ranges.length; i++) {
+      h.measures[i]!.answer(measured(h.measures[i]!.app));
+      await Bun.sleep(10);
+    }
+    expect(h.measures.map(({ range }) => range)).toEqual(["24h", "24h", "30d", "7d"]);
+  } finally {
+    for (const viewer of viewers) h.feed.remove(viewer);
+    await h.stop();
+  }
+});
+
+test("past MAX_METRICS_FOLLOWS a viewer is told it waits, until another read ends", async () => {
   const h = harness();
   await h.emit(fixtureStatus);
   const apps = fixtureStatus.apps.slice(0, MAX_METRICS_FOLLOWS + 1).map(({ name }) => name);
@@ -1152,11 +1179,11 @@ test("past MAX_METRICS_FOLLOWS a viewer waits, told nothing, until another read 
     await answerAll();
     expect(h.measures).toHaveLength(MAX_METRICS_FOLLOWS);
     const waiting = viewers.at(-1)!;
-    expect(metricsFrames(waiting.messages)).toEqual([]);
+    expect(metricsFrames(waiting.messages).map(({ state }) => state)).toEqual(["waiting"]);
     h.feed.remove(viewers[0]!);
     await answerAll();
     expect(h.measures).toHaveLength(MAX_METRICS_FOLLOWS + 1);
-    expect(metricsFrames(waiting.messages).map(({ state }) => state)).toEqual(["ready"]);
+    expect(metricsFrames(waiting.messages).map(({ state }) => state)).toEqual(["waiting", "ready"]);
   } finally {
     for (const viewer of viewers) h.feed.remove(viewer);
     await h.stop();

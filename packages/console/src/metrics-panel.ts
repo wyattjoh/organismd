@@ -88,7 +88,11 @@ const series = (
   color: string,
   values: Bins,
   total: string | null = formatValue("count", sum(values)),
-): ChartSeries => ({ name, color, values, total, dashed: false, peaks: null });
+  stroke: ChartSeries["stroke"] = "solid",
+): ChartSeries => ({ name, color, values, total, stroke, peaks: null });
+
+// So that lines are told apart without their colours.
+const STROKES = ["solid", "dashed", "dotted", "dash-dot"] as const;
 
 const cut = (name: string) => (name.length > 14 ? `${name.slice(0, 13)}…` : name);
 
@@ -134,46 +138,51 @@ export const chartsOf = (
       ["99%", figures.p99, figures.total.p99],
     ] as const
   ).map(([name, values, total], i) =>
-    series(name, RANKS[i]!, values, total === null ? null : formatValue("duration", total)),
+    series(
+      name,
+      RANKS[i]!,
+      values,
+      total === null ? null : formatValue("duration", total),
+      STROKES[i],
+    ),
   );
   const rate = figures.count.map((count, bin) => {
     const errors = figures.errors[bin] ?? null;
     return count === null || count === 0 || errors === null ? null : (errors / count) * 100;
   });
-  const requests =
-    figures.total.count === null
-      ? []
-      : [
-          chart(
-            "Invocations by Version",
-            "count",
-            true,
-            figures.versions.map(({ name, count }, i) =>
-              name === "other"
-                ? series("Other", REST, count)
-                : series(cut(name), HUES[i % HUES.length]!, count),
-            ),
+  const requests = !figures.total.count
+    ? []
+    : [
+        chart(
+          "Invocations by Version",
+          "count",
+          true,
+          figures.versions.map(({ name, count }, i) =>
+            name === "other"
+              ? series("Other", REST, count)
+              : series(cut(name), HUES[i % HUES.length]!, count),
           ),
-          chart(
-            "Invocations by trigger",
-            "count",
-            true,
-            figures.triggers.map(({ name, count }) =>
-              series(TRIGGER_NAMES[name], TRIGGER_COLORS[name], count),
-            ),
+        ),
+        chart(
+          "Invocations by trigger",
+          "count",
+          true,
+          figures.triggers.map(({ name, count }) =>
+            series(TRIGGER_NAMES[name], TRIGGER_COLORS[name], count),
           ),
-          chart(
-            "Responses by status",
-            "count",
-            true,
-            figures.statuses.map(({ name, count }) =>
-              series(name === "none" ? "No response" : name, STATUS_COLORS[name], count),
-            ),
+        ),
+        chart(
+          "Responses by status",
+          "count",
+          true,
+          figures.statuses.map(({ name, count }) =>
+            series(name === "none" ? "No response" : name, STATUS_COLORS[name], count),
           ),
-          chart("Errors", "count", true, [series("Errors", ERROR, figures.errors)]),
-          chart("Error rate", "percent", false, [series("Error rate", ERROR, rate, null)]),
-          chart("Duration", "duration", false, percentiles),
-        ];
+        ),
+        chart("Errors", "count", true, [series("Errors", ERROR, figures.errors)]),
+        chart("Error rate", "percent", false, [series("Error rate", ERROR, rate, null)]),
+        chart("Duration", "duration", false, percentiles),
+      ];
 
   const labels = drawn.map(({ id, version }) => {
     const known = names.find((instance) => instance.id === id);
@@ -195,8 +204,8 @@ export const chartsOf = (
         {
           name: label(i),
           color: HUES[i % HUES.length]!,
-          // Past the hues, dashes tell the Instances apart.
-          dashed: Math.floor(i / HUES.length) % 2 === 1,
+          // Past the hues, the strokes shift, so no two lines look alike.
+          stroke: STROKES[(i + Math.floor(i / HUES.length)) % STROKES.length]!,
           values: mean,
           peaks: max,
           total: `peak ${formatValue(unit, peak)}`,
@@ -283,7 +292,12 @@ const ErrorTypes = <M>(
     // The picked Worker's errors are among the App's, but that it had none
     // doesn't say the App had none.
     if (errors > 0) return "organismd has no types for these errors.";
-    return filtered ? `organismd has no error types for the ${last}.` : `No errors in the ${last}.`;
+    if (filtered) return `organismd has no error types for the ${last}.`;
+    // With nothing counted there is nothing to say about errors.
+    if (!figures.total.count) return `No requests counted in the ${last}.`;
+    return mayBeMissing(figures)
+      ? `No errors among the requests counted in the ${last}.`
+      : `No errors in the ${last}.`;
   };
   const about = [
     filtered && "These are the whole App's errors: types aren't kept for each Worker.",
@@ -356,6 +370,9 @@ const ErrorTypes = <M>(
 // Why there are no figures to draw.
 const unread = (state: MetricsState | null, range: MetricsRange): string | undefined => {
   if (state === null) return "Loading metrics…";
+  if (state.state === "waiting") {
+    return "The console is reading as many Apps' figures as it does at once. These appear when another page stops being watched.";
+  }
   if (state.state === "unsupported") {
     return "This organismd doesn't keep metrics. Upgrade it to see this App's figures.";
   }
@@ -369,6 +386,24 @@ const unread = (state: MetricsState | null, range: MetricsRange): string | undef
 };
 
 type Note = { tag: string | undefined; text: string };
+
+// Whether requests of the range may not be in the figures.
+const mayBeMissing = ({ recording, complete, unrecorded, dropped }: MetricsFigures) =>
+  !recording || !complete || unrecorded || dropped.batches > 0 || dropped.exporter;
+
+// What organismd or the runtime did not count, if anything.
+const uncounted = ({ batches, exporter }: MetricsFigures["dropped"]) => {
+  const lost = [
+    batches > 0 &&
+      (batches === 1
+        ? "1 batch of requests wasn't counted"
+        : `${batches.toLocaleString("en-US")} batches of requests weren't counted`),
+    exporter && "the runtime dropped some requests before sending them",
+  ].filter((part) => part !== false);
+  if (lost.length === 0) return undefined;
+  const said = lost.join(", and ");
+  return `${said[0]!.toUpperCase()}${said.slice(1)}, so the counts can be low.`;
+};
 
 // What a reader has to know before believing the figures.
 const notesOf = (
@@ -395,12 +430,20 @@ const notesOf = (
     });
   }
   if (figures === null) return notes;
-  if (figures.dropped.batches > 0 || figures.dropped.exporter) {
+  if (figures.unrecorded) {
     notes.push({
-      tag: "Low counts",
-      text: "Some requests went uncounted while this App was saturated, so the counts can be low.",
+      tag: "Not recording",
+      text: "An Instance that is running isn't recorded, so its requests are missing. The next deploy or restart tries again.",
     });
   }
+  if (!figures.complete) {
+    notes.push({
+      tag: "Still loading",
+      text: "organismd hasn't loaded all the figures it stored, so some are missing for now.",
+    });
+  }
+  const low = uncounted(figures.dropped);
+  if (low !== undefined) notes.push({ tag: "Low counts", text: low });
   const { since, start, step } = figures;
   if (since !== null && since >= start + step) {
     const from = `Figures start at ${formatTime(since)}.`;
@@ -618,7 +661,9 @@ export const CardView = <M>(
   const figures = state?.metrics ?? null;
   const why =
     unread(state, "24h") ??
-    (figures?.total.count === null ? "No requests counted in the last 24 hours." : undefined);
+    (figures !== null && !figures.total.count
+      ? "No requests counted in the last 24 hours."
+      : undefined);
   const notes = notesOf(state, recordRequests, true);
   return h.section
     .attr("aria-label", "Metrics")

@@ -67,10 +67,12 @@ export const MAX_LOG_FOLLOWS = 8;
 export const MAX_METRICS_FOLLOWS = 8;
 
 /**
- * The most answers the feed reads and reduces at once, since each takes many
- * times its size in memory; further reads wait their turn.
+ * The most answers the feed reads and reduces at once; further reads wait
+ * their turn, those of 24 hours before longer ones. One, since each takes many
+ * times its size in memory, and organismd answers a token one at a time: a
+ * second would wait there, and be refused behind a slow one.
  */
-export const MAX_METRICS_READS = 2;
+export const MAX_METRICS_READS = 1;
 
 /**
  * How often figures are read again while a viewer watches them.
@@ -122,6 +124,7 @@ export const deploysFrame = (
 type MetricsRead =
   | { state: "ready"; reading: MetricsReading; readAt: number; stale?: boolean }
   | { state: "unsupported" }
+  | { state: "waiting" }
   | { state: "no-range" }
   | { state: "oversized" }
   | { state: "failed" };
@@ -522,18 +525,21 @@ export const createFeed = (
     }
   };
 
-  // Reads in turn, at most MAX_METRICS_READS at once, in the order asked for.
-  // A read that ends passes its slot to the next in line.
+  // Reads in turn, at most MAX_METRICS_READS at once: those of 24 hours, which
+  // are quick, before longer ones, else in the order asked for. A read that
+  // ends passes its slot to the next in line.
   let reading = 0;
-  const waiting = new Set<() => void>();
+  const day = new Set<() => void>();
+  const longer = new Set<() => void>();
   const release = () => {
+    const waiting = day.size > 0 ? day : longer;
     const [next] = waiting;
     if (next === undefined) return void reading--;
     waiting.delete(next);
     next();
   };
   // Resolves `true` with a slot to release, or `false` once `signal` aborts.
-  const slot = (signal: AbortSignal) => {
+  const slot = (signal: AbortSignal, waiting: Set<() => void>) => {
     // A free slot is taken at once, so the read starts with its request.
     if (reading < MAX_METRICS_READS) {
       reading++;
@@ -553,8 +559,12 @@ export const createFeed = (
       waiting.add(take);
     });
   };
-  const turn = async <A>(signal: AbortSignal, read: () => Promise<A>): Promise<A | undefined> => {
-    const free = slot(signal);
+  const turn = async <A>(
+    signal: AbortSignal,
+    range: MetricsRange,
+    read: () => Promise<A>,
+  ): Promise<A | undefined> => {
+    const free = slot(signal, range === "24h" ? day : longer);
     if (free !== true && !(await free)) return undefined;
     try {
       return signal.aborted ? undefined : await read();
@@ -583,7 +593,7 @@ export const createFeed = (
     const retry = backoff();
     while (!signal.aborted) {
       try {
-        const read = await turn(signal, async (): Promise<MetricsRead> => {
+        const read = await turn(signal, follow.range, async (): Promise<MetricsRead> => {
           const raw = await source.metrics(follow.app, follow.range, signal);
           if (raw === undefined) return { state: "unsupported" };
           if (raw === NO_RANGE) return { state: "no-range" };
@@ -617,8 +627,8 @@ export const createFeed = (
 
   // Has a connected viewer receive the figures of `target`, in place of any
   // before, or none with `null`. As with logs it waits for the first snapshot,
-  // which must hold the App. Past MAX_METRICS_FOLLOWS it waits, told nothing,
-  // until another read ends.
+  // which must hold the App. Past MAX_METRICS_FOLLOWS it is told that it
+  // waits, until another read ends.
   const watchMetrics = (viewer: Viewer, target: MetricsTarget | null) => {
     if (!viewers.has(viewer)) return;
     pendingMetrics.delete(viewer);
@@ -632,7 +642,10 @@ export const createFeed = (
       if (known === undefined) pendingMetrics.set(viewer, target);
       else if (!known.has(target.app)) unmeasure(viewer);
       else if (hasRoom(target)) measure(viewer, target);
-      else refused.set(viewer, target);
+      else {
+        refused.set(viewer, target);
+        send(viewer, metricsFrame(target, { state: "waiting" }));
+      }
     }
     admitRefused();
   };

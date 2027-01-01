@@ -64,6 +64,8 @@ organismctl app delete shop [--yes]
 | `--env KEY=VALUE` | Replace all stored entries. Repeat it for every entry to keep. |
 | `--clear-env` | Remove all entries. Cannot be combined with `--env`. |
 
+If a stack manages the app, a later deploy puts back the `--record-requests` value the stack declares, on when it declares none, so set `recordRequests` there too.
+
 **`errors`** lists the app's [errors by type](/docs/observability#errors-by-type), with cleaned messages.
 
 **To restart an app**, set its memory limit to a different value. That starts a new process with the same version, even if the old one hangs. Set it back afterwards if you like, which restarts the app once more. Changing only `--env` does not restart it.

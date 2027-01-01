@@ -853,8 +853,10 @@ export const fixtureMetrics = (name: string, range: MetricsRange, now: number) =
   const start = now - length;
   const age =
     name === "shop-1c2d" ? HOUR : name === "docs-6b1f" && range !== "24h" ? 3 * 24 * HOUR : length;
-  // organismd's longer ranges hold whole hours, so they are kept since one.
-  const since = range === "24h" ? now - age : Math.ceil((now - age) / step) * step;
+  // As organismd says it: figures are kept from here on, at a whole hour over
+  // the longer ranges, and never from before the range.
+  const since =
+    range === "24h" ? now - age : Math.max(Math.floor((now - age) / step) * step, start);
   const times: number[] = [];
   for (let t = Math.ceil(since / step) * step; t < now; t += step) times.push(t);
   const series = fixtureTraffic(name).flatMap((spec) =>
@@ -958,7 +960,7 @@ export const fixtureMetrics = (name: string, range: MetricsRange, now: number) =
     stepSeconds,
     start,
     end: now,
-    since: series.length === 0 && instances.length === 0 ? null : since,
+    since,
     recording: name !== "blog-91be",
     histogram: { scale: 3, unit: "us" },
     dropped:

@@ -14,7 +14,7 @@ const spec = (overrides: Partial<ChartSpec> = {}): ChartSpec => ({
     {
       name: "Median",
       color: "#fff",
-      dashed: false,
+      stroke: "solid",
       values: [1_000, null, 3_000],
       peaks: null,
       total: "2 ms",
@@ -25,6 +25,15 @@ const spec = (overrides: Partial<ChartSpec> = {}): ChartSpec => ({
   markers: [],
   compact: false,
   ...overrides,
+});
+
+test("a series with peaks is described by its peak alone", () => {
+  const [series] = spec().series;
+  const words = summary(
+    spec({ series: [{ ...series!, peaks: [1_000, null, 9_000], total: "peak 9 ms" }] }),
+  );
+  expect(words).toContain("Median: peak 9 ms.");
+  expect(words).not.toContain("highest");
 });
 
 const view = (chart: ChartSpec, active: number | null = null, width?: number) =>
