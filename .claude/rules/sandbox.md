@@ -2,10 +2,13 @@
 paths:
   - "src/sandbox.rs"
   - "src/sandbox/**"
+  - "src/outbound.rs"
+  - "src/outbound/**"
   - "src/process.rs"
   - "src/daemon.rs"
   - "src/supervisor.rs"
   - "src/supervisor/change.rs"
+  - "src/supervisor/outbound.rs"
   - "src/config.rs"
   - "tests/sandbox.rs"
   - "tests/harness/mod.rs"

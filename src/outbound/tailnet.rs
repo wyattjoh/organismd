@@ -6,7 +6,8 @@
 //! for some addresses it should decline and answers as for a success.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::path::Path;
 
 use base64::Engine as _;
@@ -68,6 +69,21 @@ pub(super) async fn dial(
 }
 
 const DIAL_SELF: HeaderName = HeaderName::from_static("dial-self");
+
+/// Whether an interface of this host has `address` now: only such a one can be
+/// bound, unless the host allows others (`ip_nonlocal_bind`), where every
+/// address passes for one. Any doubt counts as yes. A UDP socket, since the Sandbox lets the
+/// filter bind no TCP port.
+fn on_this_host(address: IpAddr) -> bool {
+    match UdpSocket::bind((address, 0)) {
+        Ok(_) => true,
+        Err(error) => {
+            error.kind() != ErrorKind::AddrNotAvailable
+                // A host without IPv6 has none of its addresses.
+                && error.raw_os_error() != Some(libc::EAFNOSUPPORT)
+        }
+    }
+}
 
 /// The whole name and the address of `target`, as the machine sees the
 /// tailnet now.
@@ -209,6 +225,12 @@ impl Status {
             }
         }
         if let Some(reason) = policy.refuse_peer(target, addresses, port, call) {
+            return Err(reason);
+        }
+        // The host's own `tailscaled`, which organismd doesn't run.
+        if let Some(reason) = policy.refuse_port(port)
+            && addresses.iter().any(|address| on_this_host(*address))
+        {
             return Err(reason);
         }
         (addresses.iter().copied())
@@ -378,6 +400,37 @@ mod tests {
         let mut blind = status();
         blind.own = None;
         assert_eq!(confirmed(&blind, "db"), Err(Reason::Unseen));
+    }
+
+    #[test]
+    fn organisms_own_ports_are_refused_on_a_peer_that_is_this_host() {
+        let policy = Policy {
+            api_port: Some(7000),
+            ..Policy::default()
+        };
+        // Loopback stands in for the address of the host's own tailscaled.
+        let mut status = status();
+        let host = Peer {
+            dns_name: "host.tailnet-1234.ts.net.".into(),
+            addresses: Some(vec![
+                "127.0.0.1".parse().unwrap(),
+                "100.64.0.10".parse().unwrap(),
+            ]),
+            routes: None,
+            in_network_map: true,
+            sharee_node: false,
+        };
+        (status.peer.as_mut().unwrap()).insert("nodekey:6".into(), host);
+        let confirmed = |label: &str, port| {
+            let name = format!("{label}.tailnet-1234.ts.net");
+            let target = target(label, false);
+            (status.confirmed(&policy, &target, &name, &[], port, Call::Connect))
+                .map(|address| address.to_string())
+        };
+        assert_eq!(confirmed("host", 7000), Err(Reason::Api));
+        assert_eq!(confirmed("host", 5432).as_deref(), Ok("100.64.0.10"));
+        // Another host's port of that number is an ordinary one.
+        assert_eq!(confirmed("db", 7000).as_deref(), Ok("100.64.0.2"));
     }
 
     #[test]
