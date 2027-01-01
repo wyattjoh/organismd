@@ -54,6 +54,9 @@ Access to the socket is administrator access. The TCP listener needs a [token](/
 | `storageCredentials.adminSecretKeyFile` | none | File with that identity's secret. Set both or neither. |
 | `storageCredentials.accountId` | none | Cloudflare account. Required by `r2`, refused elsewhere. |
 | `storageCredentials.apiTokenFile` | none | File with a Cloudflare API token. Required by `r2`, refused elsewhere. |
+<!-- agents -->
+| `storageCredentials.apiUrl` | Cloudflare's API | For testing only. |
+<!-- /agents -->
 
 Both files must be owned by the daemon's user and readable by no one else. `prefix` and `bucketPerApp` need the `secrets` section, and `minio` and `seaweedfs` need `endpoint`. MinIO is not recommended: on Linux, workerd can fail to join its cluster or renew its lease on it.
 

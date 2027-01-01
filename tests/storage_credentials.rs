@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, Harness, KeyAccess, Proxy, TestBucket, counter, greeter, process_environ,
-    try_http_get, wait_until,
+    Daemon, DaemonConfig, FakeCloudflare, Harness, KeyAccess, Proxy, TestBucket, counter, greeter,
+    process_environ, try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -1402,8 +1402,11 @@ fn bucket_per_app_is_refused_at_startup_while_apps_keep_their_data_in_prefixes()
             ..DaemonConfig::default()
         },
     );
-    daemon.create_app("shop");
-    daemon.create_app("shop-2");
+    for app in ["shop", "shop-2"] {
+        daemon.create_app(app);
+        daemon.commit_artifact(app, counter());
+        assert_eq!(daemon.app_get(app, "/?name=kept"), (200, "1".into()));
+    }
     daemon.stop();
 
     // Refused before organismd ever calls Cloudflare.
@@ -1432,4 +1435,52 @@ fn bucket_per_app_is_refused_at_startup_while_apps_keep_their_data_in_prefixes()
         ))
     });
     assert!(refused, "{stderr}");
+}
+
+#[test]
+fn bucket_per_app_restarts_with_an_app_in_a_bucket_of_its_own() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let cloudflare = FakeCloudflare::start();
+    let data = tempfile::TempDir::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let token = private_file(&dir, "cloudflare-token", "api-token");
+    let identity = identity();
+    let start = || {
+        harness.daemon_with(
+            &bucket,
+            DaemonConfig {
+                data_dir: Some(data.path().to_path_buf()),
+                storage_credentials: Some(json!({
+                    "mode": "bucketPerApp",
+                    "backend": "r2",
+                    "accountId": "acct",
+                    "apiTokenFile": token,
+                    "apiUrl": cloudflare.url,
+                })),
+                secrets_identity: Some(identity.clone()),
+                ..DaemonConfig::default()
+            },
+        )
+    };
+    let mut daemon = start();
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", counter());
+    assert_eq!(daemon.app_get("shop", "/?name=kept"), (200, "1".into()));
+    let (key, ..) = instance_key(&daemon, "shop");
+    let buckets = cloudflare.buckets();
+    assert_eq!(buckets.len(), 1, "{buckets:?}");
+    assert_eq!(bucket.keys("shop"), Vec::<String>::new());
+    daemon.stop();
+
+    let daemon = start();
+    daemon.wait_restored();
+    // The same Durable Object in the same bucket, reached with the same key.
+    assert_eq!(daemon.app_get("shop", "/?name=kept"), (200, "2".into()));
+    assert_eq!(instance_key(&daemon, "shop").0, key);
+    assert_eq!(cloudflare.buckets(), buckets);
+
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}");
+    assert_eq!(cloudflare.buckets(), Vec::<String>::new());
 }

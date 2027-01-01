@@ -55,6 +55,52 @@ pub fn delete_bucket(name: &str) {
     shell(&format!("s3.bucket.delete -name {name}"));
 }
 
+/// Deletes the bucket `name` with whatever it holds.
+pub fn remove_bucket(name: &str) {
+    shell(&format!("s3.bucket.delete -name {name}"));
+}
+
+/// Creates a user whose key `id`/`secret` reaches the objects of `bucket` and
+/// nothing else.
+pub fn create_user(id: &str, secret: &str, bucket: &str) {
+    let policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": [
+                    "s3:GetObject",
+                    "s3:PutObject",
+                    "s3:DeleteObject",
+                    "s3:AbortMultipartUpload",
+                ],
+                "Resource": [format!("arn:aws:s3:::{bucket}/*")],
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["s3:ListBucket"],
+                "Resource": [format!("arn:aws:s3:::{bucket}")],
+            },
+        ],
+    });
+    let mut file = tempfile::NamedTempFile::new().expect("create the policy file");
+    file.write_all(policy.to_string().as_bytes()).unwrap();
+    shell(&format!(
+        "s3.policy -put -name={id} -file={}",
+        file.path().display()
+    ));
+    shell(&format!(
+        "s3.user.create -name {id} -access_key {id} -secret_key {secret}"
+    ));
+    shell(&format!("s3.policy.attach -policy {id} -user {id}"));
+}
+
+/// Deletes the user and policy [`create_user`] made.
+pub fn delete_user(id: &str) {
+    shell(&format!("s3.user.delete -name {id}"));
+    shell(&format!("s3.policy -delete -name={id}"));
+}
+
 pub fn bucket_exists(name: &str) -> bool {
     bucket_names().iter().any(|bucket| bucket == name)
 }
