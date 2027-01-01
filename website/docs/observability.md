@@ -122,7 +122,7 @@ The App setting is `recordRequests` (boolean, default `true`): `POST /apps`, `PA
 
 ## The console
 
-The web console in `packages/console` is an app you deploy to Organism. It shows each app's health, memory, workers, bindings and [recent deploys](/docs/deploys) live, and cannot change anything. Each app's Metrics page, and a card on its overview, graph the last 24 hours of its [request metrics](#request-metrics) and its CPU and memory, refreshed about once a minute. Before you deploy it:
+The web console in `packages/console` is an app you deploy to Organism. It shows each app's health, memory, workers, bindings and [recent deploys](/docs/deploys) live, and cannot change anything. Each app's Metrics page, and a card on its overview, graph its [request metrics](#request-metrics) and its CPU and memory, refreshed about once a minute. The card covers 24 hours; the page also offers 7 and 30 days, marks each recorded deploy and shades the time before its figures begin. Before you deploy it:
 
 - **It has no login.** Anyone who can open its address sees your apps, their workers, the names (not values) of their bindings, variables and secrets, and the commit and repository address of each deploy. Keep it on your tailnet and use grants to choose who can reach it.
 - **It needs to reach the API.** Set `api.listen` to a specific address, not `0.0.0.0`, and add `"console"` to `sandbox.apiApps`.

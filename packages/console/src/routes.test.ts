@@ -20,6 +20,13 @@ test("every page of an App has its own path, which reads back as that page", () 
   }
 });
 
+test("the Metrics page's range sits beside the Worker in its address", () => {
+  const path = "/apps/store-4b7e/metrics?worker=store-api&range=7d";
+  expect(parse(path)).toMatchObject({ search: { worker: "store-api", range: "7d" } });
+  expect(AppRoute.print(parse(path))).toBe(path);
+  expect(parse("/apps/store-4b7e/metrics?range=1y")).toMatchObject({ search: { range: "1y" } });
+});
+
 test("the root lists Apps, and any other path is not found", () => {
   expect(parse("/")._tag).toBe("Apps");
   expect(parse("/apps/store-4b7e/nope")._tag).toBe("NotFound");

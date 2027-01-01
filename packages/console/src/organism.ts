@@ -13,7 +13,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { CommittedWorkers } from "./config.ts";
 import type { LogTarget } from "./feed.ts";
-import { OVERSIZED, type MetricsRange } from "./metrics.ts";
+import { NO_RANGE, OVERSIZED, type MetricsRange } from "./metrics.ts";
 
 /**
  * The most of a metrics answer that is read. Decoding takes many times an
@@ -124,7 +124,8 @@ export const Organism = Effect.gen(function* () {
       }).pipe(Effect.timeout("10 seconds")),
     /**
      * An App's metrics over `range` as organismd sends them, or `undefined`
-     * for a 404, as an organismd from before the route answers. An answer over
+     * for a 404, as an organismd from before the route answers, and
+     * {@link NO_RANGE} for one from before `range`, which answers 400. An answer over
      * {@link MAX_METRICS_BYTES} is dropped as soon as it is, giving
      * {@link OVERSIZED}.
      */
@@ -134,6 +135,7 @@ export const Organism = Effect.gen(function* () {
           `/apps/${encodeURIComponent(name)}/metrics?range=${range}`,
         );
         if (response.status === 404) return undefined;
+        if (response.status === 400 && range !== "24h") return NO_RANGE;
         const ok = yield* HttpClientResponse.filterStatusOk(response);
         const chunks: Uint8Array[] = [];
         let size = 0;

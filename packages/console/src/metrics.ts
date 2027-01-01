@@ -26,7 +26,8 @@ export const BINS: Record<MetricsRange, { step: number; bins: number }> = {
   "30d": { step: 4 * HOUR, bins: 180 },
 };
 
-const MAX_BINS = 180;
+// A range's bins, and the one before them that a range of hours may reach into.
+const MAX_BINS = 181;
 
 /**
  * The Versions drawn by name; the rest are `other`.
@@ -149,6 +150,8 @@ export const MetricsFigures = Schema.Struct({
   statuses: Counted(STATUSES),
   /** The App's, whichever Worker is asked for. */
   instances: Schema.Array(MetricsInstance).check(Schema.isMaxLength(INSTANCES_KEPT)),
+  /** How many Instances have figures, more than are held past the most. */
+  instanceCount: Count,
 });
 
 /**
@@ -162,10 +165,28 @@ export type MetricsFigures = typeof MetricsFigures.Type;
 export const OVERSIZED: unique symbol = Symbol("oversized metrics answer");
 
 /**
- * Whether figures were read, can't be from this organismd, are too much to
- * read, or couldn't be read yet.
+ * What stands in for the answer of an organismd from before the range asked
+ * for.
  */
-export const MetricsStatus = Schema.Literals(["ready", "unsupported", "oversized", "failed"]);
+export const NO_RANGE: unique symbol = Symbol("unsupported metrics range");
+
+/**
+ * The range a page's address asks for, 24 hours unless it names another.
+ */
+export const rangeOf = (value: string | undefined): MetricsRange =>
+  Schema.is(MetricsRange)(value) ? value : "24h";
+
+/**
+ * Whether figures were read, can't be from this organismd, not at all or not
+ * over this range, are too much to read, or couldn't be read yet.
+ */
+export const MetricsStatus = Schema.Literals([
+  "ready",
+  "unsupported",
+  "no-range",
+  "oversized",
+  "failed",
+]);
 
 /**
  * Decoded type of {@link MetricsStatus}.
@@ -262,7 +283,15 @@ type Series = { worker: string; version: string; cells: (Cell | undefined)[] };
  */
 export type MetricsReading = Pick<
   MetricsFigures,
-  "recording" | "start" | "step" | "bins" | "partial" | "since" | "dropped" | "instances"
+  | "recording"
+  | "start"
+  | "step"
+  | "bins"
+  | "partial"
+  | "since"
+  | "dropped"
+  | "instances"
+  | "instanceCount"
 > & { series: Series[] };
 
 const emptyCell = (): Cell => ({
@@ -370,7 +399,7 @@ const gauge = (samples: readonly (Samples | undefined)[]): typeof Gauge.Type => 
 
 // organismd says how many samples no mean is of, so a bin's mean is that of
 // its points' means.
-const instancesOf = (answer: Answer, window: Window): MetricsInstance[] => {
+const instancesOf = (answer: Answer, window: Window) => {
   type Held = {
     id: string;
     version: string;
@@ -419,7 +448,7 @@ const instancesOf = (answer: Answer, window: Window): MetricsInstance[] => {
       if (point.memory) add(instance.memory, bin, point.memory);
     }
   }
-  return [...held.values()]
+  const instances: MetricsInstance[] = [...held.values()]
     .sort((a, b) => b.last - a.last)
     .slice(0, INSTANCES_KEPT)
     .sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }) || a.last - b.last)
@@ -430,6 +459,20 @@ const instancesOf = (answer: Answer, window: Window): MetricsInstance[] => {
       cpu: gauge(cpu),
       memory: gauge(memory),
     }));
+  return { instances, instanceCount: held.size };
+};
+
+// Whether the answer counted or measured something in the bin before
+// `window`: organismd's hours start `range` before now, which is not always
+// where a bin of several hours does.
+const heldBefore = (answer: Answer, { start, step }: Window) => {
+  const before = (t: number) => t >= start - step && t < start;
+  return (
+    answer.series.some(
+      ({ worker, points }) =>
+        worker !== ROUTER && points.some(({ t, count }) => (count ?? 0) > 0 && before(t)),
+    ) || (answer.instances ?? []).some(({ points }) => points.some(({ t }) => before(t)))
+  );
 };
 
 /**
@@ -444,15 +487,19 @@ export const readMetrics = (app: string, range: MetricsRange, raw: unknown) =>
     }
     const { step, bins } = BINS[range];
     const newest = Math.floor(Math.max(answer.end - 1, 0) / step) * step;
-    const window = { start: Math.max(newest - (bins - 1) * step, 0), step, bins };
+    let window = { start: Math.max(newest - (bins - 1) * step, 0), step, bins };
+    // Held in a bin of its own, so that the bins add up to the answer.
+    if (range !== "24h" && heldBefore(answer, window)) {
+      window = { start: window.start - step, step, bins: bins + 1 };
+    }
     const reading: MetricsReading = {
       ...window,
       recording: answer.recording,
-      partial: answer.end < newest + step ? bins - 1 : null,
+      partial: answer.end < newest + step ? window.bins - 1 : null,
       since: answer.since ?? null,
       dropped: { batches: answer.dropped.batches, exporter: answer.dropped.exporter },
       series: seriesOf(answer, window),
-      instances: instancesOf(answer, window),
+      ...instancesOf(answer, window),
     };
     return reading;
   });

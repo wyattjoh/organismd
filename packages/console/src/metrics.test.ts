@@ -6,6 +6,8 @@ import {
   BINS,
   INSTANCES_KEPT,
   MetricsFigures,
+  NO_RANGE,
+  rangeOf,
   publicMetrics,
   readMetrics,
   type MetricsRange,
@@ -265,6 +267,47 @@ test("each range has its bins", () => {
   }
 });
 
+// Every request of an answer's points, but the router's.
+const requests = (raw: unknown) =>
+  (raw as { series: { worker: string; points: { count: number }[] }[] }).series
+    .filter(({ worker }) => worker !== "organism-router")
+    .flatMap(({ points }) => points)
+    .reduce((sum, { count }) => sum + count, 0);
+
+test("over 7 and 30 days the bins add up to the answer, whatever the hour", () => {
+  // Every hour of a day, so each offset of the 4 hour bins.
+  for (let hour = 0; hour < 24; hour++) {
+    const now = Date.UTC(2026, 11, 31, hour, 17);
+    for (const range of ["7d", "30d"] as const) {
+      const raw = fixtureMetrics("sample", range, now);
+      const figures = Effect.runSync(
+        readMetrics("sample", range, raw).pipe(
+          Effect.map((reading) => publicMetrics(reading, null)),
+          Effect.tap((held) => Schema.encodeEffect(MetricsFigures)(held)),
+        ),
+      );
+      const binned = figures.count.reduce<number>((sum, count) => sum + (count ?? 0), 0);
+      expect(binned).toBe(requests(raw));
+      expect(figures.total.count).toBe(binned);
+      // One bin more than the range's where it reaches into the one before.
+      expect(figures.bins - BINS[range].bins).toBe(range === "30d" && hour % 4 !== 3 ? 1 : 0);
+      expect(figures.partial).toBe(figures.bins - 1);
+    }
+  }
+});
+
+test("an address's range is 24 hours unless it names another", () => {
+  expect([undefined, "", "1y", "7D", "24h", "7d", "30d"].map(rangeOf)).toEqual([
+    "24h",
+    "24h",
+    "24h",
+    "24h",
+    "24h",
+    "7d",
+    "30d",
+  ]);
+});
+
 test("each fixture App stands for its state", () => {
   const now = Date.now();
   const figures = (app: string, worker: string | null = null) =>
@@ -290,6 +333,8 @@ test("each fixture App stands for its state", () => {
   expect(figures("shop-8f3a").dropped).toEqual({ batches: 17, exporter: true });
   expect(figures("jobs-2d9c").instances).toEqual([]);
   expect(fixtureMetrics("legacy-3310", "24h", now)).toBeUndefined();
+  expect(fixtureMetrics("store-4b7e", "7d", now)).toBe(NO_RANGE);
+  expect(fixtureMetrics("store-4b7e", "24h", now)).not.toBe(NO_RANGE);
   expect(() => figures("metrics-55d0")).toThrow();
 });
 

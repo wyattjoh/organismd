@@ -104,6 +104,29 @@ test("the time axis marks round times of the viewer's own clock", () => {
   expect(timeTicks(start, start)).toEqual([]);
 });
 
+test("a range of days is marked at local midnights through a clock change", () => {
+  const zone = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    // Clocks there went back on 1 November 2026, a day of 25 hours.
+    const start = Date.UTC(2026, 9, 29, 12);
+    const ticks = timeTicks(start, start + 7 * 24 * 3_600_000, 7);
+    expect(ticks.map(({ label }) => label)).toEqual([
+      "Oct 30",
+      "Oct 31",
+      "Nov 1",
+      "Nov 2",
+      "Nov 3",
+      "Nov 4",
+      "Nov 5",
+    ]);
+    expect(ticks.map(({ time }) => new Date(time).getHours())).toEqual([0, 0, 0, 0, 0, 0, 0]);
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
 test("a bin names its times, with both dates across midnight", () => {
   expect(formatBin(Date.UTC(2026, 11, 31, 14, 20), 600_000)).toBe("Dec 31, 14:20 – 14:30");
   expect(formatBin(Date.UTC(2026, 11, 31, 23, 50), 600_000)).toBe("Dec 31, 23:50 – Jan 1, 00:00");

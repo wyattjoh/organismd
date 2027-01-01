@@ -3,10 +3,12 @@ import { Route } from "effect/ui";
 
 // Every page of an App carries the picked Worker, so moving between them keeps
 // it. Without one the Overview opens the primary Worker and Logs shows every Worker.
+// The Metrics page's range rides along; without one it is 24 hours.
 const appPage = {
   params: { app: Schema.String },
   search: {
     worker: Schema.optional(Schema.String),
+    range: Schema.optional(Schema.String),
   },
 };
 

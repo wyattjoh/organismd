@@ -7,7 +7,7 @@ import {
   MAX_METRICS_READS,
   type Viewer,
 } from "./feed.ts";
-import { OVERSIZED } from "./metrics.ts";
+import { NO_RANGE, OVERSIZED } from "./metrics.ts";
 import { fixtureCommittedWorkers, fixtureStatus } from "./fixture.ts";
 import { LOG_BYTES_KEPT, ServerMessage, type LogLine } from "./messages.ts";
 
@@ -1151,6 +1151,20 @@ test("past MAX_METRICS_FOLLOWS a viewer waits, told nothing, until another read 
     expect(metricsFrames(waiting.messages).map(({ state }) => state)).toEqual(["ready"]);
   } finally {
     for (const viewer of viewers) h.feed.remove(viewer);
+    await h.stop();
+  }
+});
+
+test("an organismd from before the range says so, to those who asked for it", async () => {
+  const h = harness(20);
+  await h.emit(fixtureStatus);
+  try {
+    h.feed.watchMetrics(h.viewer, { ...all, range: "7d" });
+    h.measures[0]!.answer(NO_RANGE);
+    await Bun.sleep(10);
+    const [frame] = metricsFrames(h.messages);
+    expect([frame?.range, frame?.state, frame?.metrics]).toEqual(["7d", "no-range", null]);
+  } finally {
     await h.stop();
   }
 });

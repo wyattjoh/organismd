@@ -23,6 +23,7 @@ import { showsPage } from "./features.ts";
 import { AppJson } from "./json-panel.ts";
 import { LogsPanel } from "./logs-panel.ts";
 import { MetricsCard, MetricsPage } from "./metrics-panel.ts";
+import { MetricsRange, rangeOf } from "./metrics.ts";
 import { AppRoute, type AppPage } from "./routes.ts";
 import { APP_PAGES, NavigationMenu, Sidebar } from "./sidebar.ts";
 import {
@@ -358,15 +359,17 @@ const AppDetail = <M>(
     config: ConfigState;
     page: AppPage;
     onSelectWorker: (script: string | undefined) => M;
+    onSelectRange: (range: MetricsRange) => M;
   },
 ) => {
-  const { app, config, page, onSelectWorker } = options;
+  const { app, config, page, onSelectWorker, onSelectRange } = options;
   const { worker } = page.search;
   if (page._tag === "AppLogs") {
     return LogsPanel(h, { app: app.name, config, worker, onSelectWorker });
   }
   if (page._tag === "AppMetrics") {
-    return MetricsPage(h, { app, config, worker, onSelectWorker });
+    const range = rangeOf(page.search.range);
+    return MetricsPage(h, { app, config, worker, range, onSelectWorker, onSelectRange });
   }
   if (page._tag === "AppDeploys") return DeploysPanel(h, app.name);
   if (page._tag === "AppInstances") return AppInstances(h, app);
@@ -387,7 +390,7 @@ const AppDetail = <M>(
         href: AppRoute.print({
           ...page,
           _tag: "AppMetrics",
-          search: app.workers.length > 1 ? { worker: shown.script } : page.search,
+          search: app.workers.length > 1 ? { ...page.search, worker: shown.script } : page.search,
         }),
       }),
   );
@@ -397,6 +400,7 @@ const ConsoleMessage = UiSchema.TaggedEnum({
   ChangedRoute: { route: AppRoute },
   ReceivedFeed: { feed: Feed },
   SelectedWorker: { worker: Schema.NullOr(Schema.String) },
+  SelectedRange: { range: MetricsRange },
 });
 
 /**
@@ -557,6 +561,19 @@ export const Console = Html.component({
       return slide === undefined ? next : next.viewTransition([slide]);
     },
     ReceivedFeed: ($, { feed }) => ({ ...$.model, feed }),
+    SelectedRange: ($, { range }) => {
+      const { route } = $.model;
+      if (route._tag === "Apps" || route._tag === "NotFound") return $.model;
+      return $.run(
+        Router.patchSearch(
+          AppRoute,
+          route,
+          // 24 hours is what an address without a range shows.
+          { range: range === "24h" ? undefined : range },
+          { history: "push" },
+        ).pipe(Command.asNoop),
+      );
+    },
     SelectedWorker: ($, { worker }) => {
       const { route } = $.model;
       if (route._tag === "Apps" || route._tag === "NotFound") return $.model;
@@ -614,6 +631,7 @@ export const Console = Html.component({
                 page,
                 onSelectWorker: (script) =>
                   ConsoleMessage.SelectedWorker({ worker: script ?? null }),
+                onSelectRange: (range) => ConsoleMessage.SelectedRange({ range }),
               })
             : Overview(h, { props: { status } }),
         ),

@@ -56,7 +56,9 @@ export const ChartSpec = Schema.Struct({
   series: Schema.Array(ChartSeries),
   /** Levels drawn across the chart, such as a Ceiling. */
   limits: Schema.Array(Labelled),
-  /** Times drawn down it. */
+  /** Before this nothing was kept, which is not nothing counted. */
+  since: Schema.NullOr(Schema.Number),
+  /** Times drawn down it, each named in its bin's reading. */
   markers: Schema.Array(Schema.Struct({ time: Schema.Number, label: Schema.String })),
   /** A small chart with no axes or legend, in a card. */
   compact: Schema.Boolean,
@@ -73,13 +75,47 @@ const counted = ({ bins, series }: ChartSpec) =>
     series.some(({ values }) => (values[bin] ?? null) !== null),
   );
 
+// The bins wholly before anything was kept.
+const unkept = ({ since, start, step, bins }: ChartSpec) =>
+  since === null ? 0 : Math.min(Math.max(Math.floor((since - start) / step), 0), bins);
+
 // CPU and memory are sampled, not counted.
-const absent = ({ unit }: ChartSpec) =>
-  unit === "bytes" || unit === "cpu" ? "not measured" : "nothing counted";
+const absent = (spec: ChartSpec, bin: number) => {
+  if (bin < unkept(spec)) return "no data";
+  return spec.unit === "bytes" || spec.unit === "cpu" ? "not measured" : "nothing counted";
+};
+
+// The markers in the range, by the bin that holds each, in time order.
+const marked = ({ markers, start, step, bins }: ChartSpec) => {
+  const held = new Map<number, { time: number; label: string }[]>();
+  for (const marker of markers.toSorted((a, b) => a.time - b.time)) {
+    const bin = Math.floor((marker.time - start) / step);
+    if (bin < 0 || bin >= bins) continue;
+    held.set(bin, [...(held.get(bin) ?? []), marker]);
+  }
+  return held;
+};
+
+// The least room between two deploy lines, as a share of the plot: a few
+// pixels on a phone. Nearer ones share the first's line.
+const LINE_GAP = 0.025;
+
+// Where the deploy lines go, as shares of the way across the plot.
+const markerLines = (spec: ChartSpec) => {
+  const lines: number[] = [];
+  for (const { time } of [...marked(spec).values()].flat()) {
+    const at = (time - spec.start) / (spec.bins * spec.step);
+    if (lines.length === 0 || at - lines.at(-1)! >= LINE_GAP) lines.push(at);
+  }
+  return lines;
+};
+
+const deployed = ({ time, label }: { time: number; label: string }) =>
+  `${label} at ${formatTime(time)}`;
 
 const reading = (spec: ChartSpec, series: ChartSeries, bin: number) => {
   const value = series.values[bin] ?? null;
-  if (value === null) return absent(spec);
+  if (value === null) return absent(spec, bin);
   const peak = series.peaks?.[bin] ?? null;
   const text = formatValue(spec.unit, value);
   return peak === null ? text : `${text}, peak ${formatValue(spec.unit, peak)}`;
@@ -94,9 +130,11 @@ const whenOf = (spec: ChartSpec, bin: number) => {
  * What a bin holds, in words.
  */
 export const readout = (spec: ChartSpec, bin: number): string =>
-  `${whenOf(spec, bin)}. ${spec.series
-    .map((series) => `${series.name}: ${reading(spec, series, bin)}`)
-    .join(". ")}`;
+  [
+    whenOf(spec, bin),
+    ...spec.series.map((series) => `${series.name}: ${reading(spec, series, bin)}`),
+    ...(marked(spec).get(bin) ?? []).map((marker) => `Deploy: ${deployed(marker)}`),
+  ].join(". ");
 
 /**
  * The chart in words, for those who can't see it.
@@ -104,13 +142,20 @@ export const readout = (spec: ChartSpec, bin: number): string =>
 export const summary = (spec: ChartSpec): string => {
   const bins = counted(spec);
   const range = `${formatTime(spec.start)} to ${formatTime(spec.start + spec.bins * spec.step)}`;
-  if (bins.length === 0) return `${spec.label}, ${range}. Nothing counted.`;
+  const marks = [...marked(spec).values()].reduce((sum, held) => sum + held.length, 0);
+  const notes = [
+    ...(unkept(spec) === 0 ? [] : [`No data before ${formatTime(spec.since!)}`]),
+    ...(marks === 0 ? [] : [`${marks} ${marks === 1 ? "deploy" : "deploys"} marked`]),
+  ];
+  if (bins.length === 0) {
+    return `${[`${spec.label}, ${range}`, "Nothing counted", ...notes].join(". ")}.`;
+  }
   const series = spec.series.map(({ name, values, total }) => {
     const highest = formatValue(spec.unit, highestOf([values]));
     return `${name}: ${total === null ? "" : `${total}, `}highest ${highest}`;
   });
   const limits = spec.limits.map(({ label, value }) => `${label} ${formatValue(spec.unit, value)}`);
-  return `${spec.label}, ${range}. ${[...series, ...limits].join(". ")}.`;
+  return `${spec.label}, ${range}. ${[...series, ...limits, ...notes].join(". ")}.`;
 };
 
 /**
@@ -159,6 +204,7 @@ const Tooltip = <M>(h: Html.H<M>, spec: ChartSpec, bin: number) => {
   // Series with no figure here would only crowd out those with one.
   const held = spec.series.filter((series) => (series.values[bin] ?? null) !== null);
   const rows = held.length === 0 && spec.series.length === 1 ? spec.series : held;
+  const deploys = marked(spec).get(bin) ?? [];
   return (
     h.div
       .key("tooltip")
@@ -170,7 +216,7 @@ const Tooltip = <M>(h: Html.H<M>, spec: ChartSpec, bin: number) => {
       .style({ left: `clamp(0px, calc(${xOf(bin, spec.bins)}% - 8rem), calc(100% - 16rem))` })
       .children(
         h.span.class("text-muted").children(whenOf(spec, bin)),
-        rows.length === 0 && h.span.key("absent").children(absent(spec)),
+        rows.length === 0 && h.span.key("absent").children(absent(spec, bin)),
         rows.slice(0, ROWS).map((series) =>
           h.span
             .key(series.name)
@@ -190,6 +236,17 @@ const Tooltip = <M>(h: Html.H<M>, spec: ChartSpec, bin: number) => {
             .key("more")
             .class("text-muted")
             .children(`and ${rows.length - ROWS} more`),
+        deploys.slice(0, ROWS).map((marker, i) =>
+          h.span
+            .key(`deploy-${i}`)
+            .class("break-words text-soft")
+            .children(`Deploy: ${deployed(marker)}`),
+        ),
+        deploys.length > ROWS &&
+          h.span
+            .key("more-deploys")
+            .class("text-muted")
+            .children(`and ${deploys.length - ROWS} more deploys`),
       )
   );
 };
@@ -220,6 +277,7 @@ export const ChartView = <M>(
     unit,
   );
   const end = spec.start + bins * spec.step;
+  const before = (unkept(spec) / Math.max(bins, 1)) * 100;
   const line = (y: number) =>
     h.path.key(`grid-${y}`).attrs({
       d: `M0,${y}H100`,
@@ -293,6 +351,16 @@ export const ChartView = <M>(
                 }),
               ),
         ),
+      before > 0 &&
+        h.span
+          .key("unkept")
+          .attr("aria-hidden", "true")
+          .class(
+            "pointer-events-none absolute inset-y-0 left-0 flex items-center justify-center overflow-hidden border-r border-dashed border-muted bg-edge/30 text-[11px] whitespace-nowrap text-muted",
+          )
+          .style({ width: `${before}%` })
+          // A narrow stretch has no room for the words.
+          .children(!compact && before >= 20 && "No data"),
       spec.limits.map(({ label, value }) =>
         h.span
           .key(`limit-${label}-${value}`)
@@ -302,21 +370,13 @@ export const ChartView = <M>(
           .style({ top: `${yOf(value, top)}%` })
           .children(`${label} ${formatValue(unit, value)}`),
       ),
-      spec.markers.map(({ time, label }, i) => {
-        const at = (time - spec.start) / (end - spec.start);
-        return (
-          at >= 0 &&
-          at <= 1 &&
-          h.span
-            .key(`marker-${i}`)
-            .class(
-              "pointer-events-none absolute inset-y-0 border-l border-muted text-[10px] whitespace-nowrap text-muted",
-              at > 0.8 ? "-translate-x-full border-r border-l-0 pr-1" : "pl-1",
-            )
-            .style({ left: `${at * 100}%` })
-            .children(label)
-        );
-      }),
+      markerLines(spec).map((at) =>
+        h.span
+          .key(`marker-${at}`)
+          .attr("aria-hidden", "true")
+          .class("pointer-events-none absolute inset-y-0 border-l border-dashed border-soft/60")
+          .style({ left: `${at * 100}%` }),
+      ),
       active !== null &&
         h.span
           .key("cursor")
@@ -360,12 +420,14 @@ export const ChartView = <M>(
         .attr("aria-hidden", "true")
         .class("relative h-6 text-[11px] text-muted tabular-nums")
         .children(
-          timeTicks(spec.start, end).map(({ time, at, label }) =>
+          timeTicks(spec.start, end).map(({ time, at, label }, i, ticks) =>
             h.span
               .key(String(time))
               .class(
                 "absolute top-2 whitespace-nowrap",
                 at < 0.08 ? "" : at > 0.92 ? "-translate-x-full" : "-translate-x-1/2",
+                // A phone has room for every other one, the latest among them.
+                ticks.length > 3 && (ticks.length - 1 - i) % 2 === 1 && "max-sm:hidden",
               )
               .style({ left: `${at * 100}%` })
               .children(label),

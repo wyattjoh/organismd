@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
-import { OVERSIZED } from "./metrics.ts";
+import { NO_RANGE, OVERSIZED } from "./metrics.ts";
 import { MAX_METRICS_BYTES, Organism } from "./organism.ts";
 
 test("the private API does not redirect or fall back to the configured URL", async () => {
@@ -66,17 +66,19 @@ test("metrics are read up to a size, and a 404 is an organismd without them", as
       const { pathname, search } = new URL(request.url);
       visited.push(pathname + search);
       if (pathname === "/apps/old/metrics") return new Response(null, { status: 404 });
+      // From before the longer ranges.
+      if (pathname === "/apps/early/metrics") return new Response(null, { status: 400 });
       if (pathname === "/apps/huge/metrics") {
         return new Response(new Uint8Array(MAX_METRICS_BYTES + 1));
       }
       return Response.json({ app: "shop" });
     },
   });
-  const metrics = (app: string) =>
+  const metrics = (app: string, range: "24h" | "7d" = "24h") =>
     Effect.runPromise(
       Effect.gen(function* () {
         const organism = yield* Organism;
-        return yield* organism.metrics(app, "24h");
+        return yield* organism.metrics(app, range);
       }).pipe(
         Effect.provide(FetchHttpClient.layer),
         Effect.provideService(
@@ -92,6 +94,9 @@ test("metrics are read up to a size, and a 404 is an organismd without them", as
     expect(await metrics("shop")).toEqual({ app: "shop" });
     expect(await metrics("old")).toBeUndefined();
     expect(await metrics("huge")).toBe(OVERSIZED);
+    expect(await metrics("early", "7d")).toBe(NO_RANGE);
+    // A 400 for 24 hours, which every organismd with the route serves, is a failure.
+    await expect(metrics("early")).rejects.toThrow();
     expect(visited[0]).toBe("/apps/shop/metrics?range=24h");
   } finally {
     server.stop(true);
