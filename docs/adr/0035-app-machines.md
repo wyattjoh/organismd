@@ -21,7 +21,7 @@ _Amends [ADR 0009](0009-managed-tailscaled.md), [ADR 0010](0010-services-proxy-t
 
 ### Outbound
 
-**The filter's own check is the boundary, not `dial`.** `dial` connects from the host for some addresses it should decline, and answers 101 as for a success. The filter therefore dials only a literal IP address that LocalAPI status lists under `Peer`, or an approved Service's. It reads status again before every dial, including the second attempt it makes when a connection gets no answer. Only a 101 counts as a success, but a 101 is no evidence that the target was allowed. "Dial it yourself" is a refusal.
+**The filter's own check is the boundary, not `dial`.** `dial` connects from the host for some addresses it should decline, and answers 101 as for a success. The filter therefore dials only a literal IP address that LocalAPI status lists under `Peer`, or an approved Service's. It reads status again before every dial, including the second attempt it makes when a connection gets no answer, and before it sends another request on a connection it kept: unless the destination still has the address that was dialed, it dials again. Only a 101 counts as a success, but a 101 is no evidence that the target was allowed. "Dial it yourself" is a refusal.
 
 Three addresses `dial` would reach, and why the filter refuses them:
 
