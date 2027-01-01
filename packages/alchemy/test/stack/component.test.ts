@@ -567,8 +567,7 @@ export default Alchemy.Stack(
 test(
   "a destroy refused after a first deploy still names the App once protection is off",
   async () => {
-    const shop = stack({
-      "alchemy.run.ts": `
+    const source = (roots: string[]) => `
 import * as Alchemy from "alchemy";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
@@ -583,20 +582,27 @@ export default Alchemy.Stack(
       compatibility: { date: "2026-09-01" },
       organism: { protect: true },
     });
-    yield* Cloudflare.Worker("Api", {
-      main: "./api.js",
-      compatibility: { date: "2026-09-01" },
-      env: { GREETER: greeter },
-    });
+    for (const id of ${JSON.stringify(roots)}) {
+      yield* Cloudflare.Worker(id, {
+        main: "./api.js",
+        compatibility: { date: "2026-09-01" },
+        env: { GREETER: greeter },
+      });
+    }
   }),
 );
-`,
+`;
+    const shop = stack({
+      "alchemy.run.ts": source(["Api", "Web"]),
       "api.js": API,
       "greeter.js": greeterSource("hello"),
     });
     try {
       expectSuccess("alchemy deploy", await shop.deploy());
-      const name = (await attributes(shop.stage, "Api")).workerName;
+      const name = (await attributes(shop.stage, "Api")).organism.app;
+      // Removing a Worker deletes no App, so protection doesn't stop it.
+      shop.write("alchemy.run.ts", source(["Api"]));
+      expectSuccess("alchemy deploy", await shop.deploy());
       const refused = await shop.destroy();
       expect(refused.exitCode).not.toBe(0);
       expect(refused.output).toContain(`organismctl app update ${name} --protect off`);

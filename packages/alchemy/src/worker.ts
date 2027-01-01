@@ -1229,16 +1229,21 @@ export const WorkerLive = () =>
           const remaining = recorded.filter(
             (worker) => appOf(worker.fqn) === app && !deleting.has(worker.fqn),
           );
-          // A member that records no App yet is named only by the row this
-          // delete drops, so were the App's delete refused at that member,
-          // nothing would name the App again. Refuse it here instead.
+          // When the whole App is going, a member that records no App yet is
+          // named only by the row this delete drops, so were the App's delete
+          // refused at that member, nothing would name the App again. Refuse
+          // it here instead. A member the stack keeps records it itself.
+          const { resources } = yield* Stack;
           if (
             remaining.some((worker) => worker.app === undefined) &&
-            (yield* client.getApp(app))?.protect === true
+            remaining.every((worker) => resources[worker.fqn] === undefined)
           ) {
-            return yield* new AppConflictError({
-              message: `Organism: App ${app} is protected from deletion; turn protection off with \`organismctl app update ${app} --protect off\``,
-            });
+            const view = yield* client.getApp(app);
+            if (view?.protect === true && (yield* ownedByStack(view))) {
+              return yield* new AppConflictError({
+                message: `Organism: App ${app} is protected from deletion; turn protection off with \`organismctl app update ${app} --protect off\``,
+              });
+            }
           }
           if (remaining.length > 0 || deletedApps.has(app)) {
             return;
