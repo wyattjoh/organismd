@@ -197,7 +197,7 @@ What happens, in order:
 
 **Memory.** The copier runs under the App's Ceiling and needs 160 MB and 19 MB for each MiB of the file's largest row or key-value value, at least 256 MB. To that come 72 MB for each MiB of the largest schema and 1 MB for every 16 of its tables, indexes, views and triggers. Less is refused before the App stops, with the `memoryMb` to set. An object with an external-content FTS5 table needs 160 MB and 33 MB for each MiB of its rows, and at most 64 MiB of them; that is refused in step 3. Under `limits.mode` `none` only the 64 MiB hold.
 
-**The upload.** organismd takes one at a time (else 503 with `Retry-After`). It may take 10 minutes plus the file's size at 64 KiB/s, and may not pause for 30 seconds. The disk of `dataDir` needs twice the file's size and 1 GiB free (else 507).
+**The upload.** organismd takes one at a time (else 503 with `Retry-After`). It may take 10 minutes plus the file's size at 64 KiB/s, is ended (408) once it falls behind that, and may not pause for 30 seconds. The disk of `dataDir` needs twice the file's size and 1 GiB free (else 507).
 
 Other refusals before the App stops: a damaged, cut or unknown file, over 1,000,000 objects, a file from a class with SQLite storage for a class without it, an object that has the key `__organismd_import` (organismd's own mark), and an App that is being Rolled, changed or copied (409).
 
