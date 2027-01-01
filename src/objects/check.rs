@@ -100,9 +100,10 @@ pub struct Object {
     pub text: u64,
     /// How many indexes its schema creates.
     pub indexes: u32,
-    /// The largest tables, whose indexes must be created before their rows. To create one afterwards
-    /// takes memory for all of it at once, so the other tables have at most 16 MiB together.
-    pub large: Box<[Box<str>]>,
+    /// For each table of its schema, in order, whether it is one of the largest, whose indexes must
+    /// be created before their rows. To create one afterwards takes memory for all of it at once, so
+    /// the other tables have at most 16 MiB together. Empty if that holds for all.
+    pub large: Box<[bool]>,
 }
 
 /// Checks all of `file`, which starts with its header.
@@ -173,6 +174,24 @@ pub(super) struct ObjectLine<'a> {
 }
 
 impl<'a> ObjectLine<'a> {
+    /// The names of the tables that `large` marks ([`Object::large`]).
+    pub(super) fn large(&self, large: &[bool]) -> Result<Vec<String>, String> {
+        let mut names = Vec::new();
+        if large.is_empty() {
+            return Ok(names);
+        }
+        let mut large = large.iter();
+        each(self.schema, MAX_SCHEMA, "entries in a schema", |entry| {
+            let [kind, entry_name, ..] = fields(entry.get(), ["type", "name", "sql", "settings"])?;
+            let is_table = text(present("type", kind)?, |kind| Ok(kind == "table"))?;
+            if is_table && large.next() == Some(&true) {
+                names.push(name(present("name", entry_name)?)?);
+            }
+            Ok(())
+        })?;
+        Ok(names)
+    }
+
     pub(super) fn read(line: &'a str) -> Result<Self, String> {
         let [_, id, schema, sequence] = all_fields(line, ["kind", "id", "schema", "sequence"])?;
         Ok(Self {
@@ -508,7 +527,7 @@ impl Open {
             return Err("its rows come after the object's keys".into());
         }
         let mut columns = Vec::new();
-        each(page.columns, MAX_COLUMNS, "columns", |column| {
+        each_packed(page.columns, MAX_COLUMNS, "columns", |column| {
             columns.push(name(column)?);
             Ok(())
         })?;
@@ -613,16 +632,19 @@ impl Open {
             return Err(format!("its alarm is at {alarm}, which is no time"));
         }
         object.alarm = end.alarm;
-        self.sizes.sort_by_key(|(_, bytes)| Reverse(*bytes));
-        let mut rest = object.text;
-        object.large = (self.sizes.iter())
-            .take_while(|(_, bytes)| {
-                let early = rest > late;
+        if object.text > late {
+            let mut large = vec![false; self.tables.len()];
+            self.sizes.sort_by_key(|(_, bytes)| Reverse(*bytes));
+            let mut rest = object.text;
+            for (index, bytes) in &self.sizes {
+                if rest <= late {
+                    break;
+                }
+                large[*index] = true;
                 rest -= bytes;
-                early
-            })
-            .map(|(index, _)| self.tables[*index].clone())
-            .collect();
+            }
+            object.large = large.into();
+        }
         Ok(())
     }
 }
@@ -648,7 +670,7 @@ fn reserved(name: &str) -> bool {
 }
 
 fn check_sequence(sequence: &RawValue) -> Result<(), String> {
-    each(sequence, MAX_SCHEMA, "counters", |counter| {
+    each_packed(sequence, MAX_SCHEMA, "counters", |counter| {
         let (table, value) = pair(counter).ok_or("a counter isn't a table and its value")?;
         let table = text(table, |table| Ok(shown(table)))?;
         text(value, |value| check_value("integer", value))
@@ -671,24 +693,15 @@ fn check_page<'a>(
     list: &'a RawValue,
     sha256: &RawValue,
     what: &str,
-    mut check: impl FnMut(&'a RawValue) -> Result<(), String>,
+    check: impl FnMut(&'a RawValue) -> Result<(), String>,
 ) -> Result<usize, String> {
     let digest = sha256_hex(list.get().as_bytes());
     if !text(sha256, |sha256| Ok(digest == sha256))? {
         return Err("a page is damaged: it doesn't match its digest".into());
     }
-    // With its brackets and a comma after each element but the last.
-    let mut length = 1;
-    let count = each(list, MAX_PAGE, &format!("{what} in a page"), |element| {
-        length += element.get().len() + 1;
-        check(element)
-    })?;
+    let count = each_packed(list, MAX_PAGE, &format!("{what} in a page"), check)?;
     if count == 0 {
         return Err("a page is empty".into());
-    }
-    // What is cut from a page later is the text between two elements.
-    if length != list.get().len() {
-        return Err("a page has spaces between its elements".into());
     }
     Ok(count)
 }
@@ -857,6 +870,26 @@ fn each<'a>(
     serde_json::Deserializer::from_str(list.get())
         .deserialize_seq(Each { max, what, visit })
         .map_err(|error| unplaced(&error))
+}
+
+/// The same of a list whose text goes to the copier as it is: nothing may stand between two elements
+/// but a comma, or spaces could make a request of any size.
+fn each_packed<'a>(
+    list: &'a RawValue,
+    max: usize,
+    what: &str,
+    mut visit: impl FnMut(&'a RawValue) -> Result<(), String>,
+) -> Result<usize, String> {
+    // With its brackets and a comma after each element but the last.
+    let mut length = 1;
+    let count = each(list, max, what, |element| {
+        length += element.get().len() + 1;
+        visit(element)
+    })?;
+    if length.max(2) != list.get().len() {
+        return Err("a list has spaces between its elements".into());
+    }
+    Ok(count)
 }
 
 /// Both elements of a list of two.

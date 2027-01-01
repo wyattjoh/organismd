@@ -31,6 +31,7 @@ pub struct Requests<'a, R> {
     rehearses: bool,
     schema: String,
     sequence: String,
+    early: Vec<String>,
     /// The last key handed over, as JSON.
     after: String,
 }
@@ -79,6 +80,7 @@ impl Steps {
             rehearses,
             schema: String::new(),
             sequence: String::new(),
+            early: Vec::new(),
             after: "null".into(),
         }
     }
@@ -109,7 +111,9 @@ impl<R: BufRead> Requests<'_, R> {
                 Ahead::Object => (0, 0),
                 Ahead::List { bytes, weight } => (bytes, weight),
                 // With rows, building the indexes would be too much for one transaction.
-                Ahead::End if whole || self.rehearses => (self.schema.len(), 0),
+                Ahead::End if whole || self.rehearses => {
+                    (self.schema.len() + self.sequence.len(), 0)
+                }
                 Ahead::End => (MAX_BYTES, 0),
             };
             let full = body.len() + bytes > MAX_BYTES || weight + more > MAX_PAGE;
@@ -118,7 +122,12 @@ impl<R: BufRead> Requests<'_, R> {
             }
             weight += more;
             match self.parts.next()? {
-                Some(Part::Object { schema, sequence }) => {
+                Some(Part::Object {
+                    schema,
+                    sequence,
+                    early,
+                }) => {
+                    self.early = early.to_vec();
                     whole = true;
                     (self.schema, self.sequence) = (schema.into(), sequence.into());
                     if !self.rehearses {
@@ -176,13 +185,13 @@ impl<R: BufRead> Requests<'_, R> {
     }
 
     fn begin(&self) -> String {
-        let Object { text, large, .. } = self.object;
+        let text = self.object.text;
         format!(
             "{{\"step\":\"begin\",\"import\":{},\"schema\":{},\"early\":{},\"text\":{text},\
              \"external\":{}}}\n",
             json!(self.steps.import),
             self.schema,
-            json!(large),
+            json!(self.early),
             self.steps.external
         )
     }

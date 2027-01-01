@@ -26,14 +26,19 @@ impl Checked {
     /// Why `app` can't import the file under its Ceiling, which is `None` if nothing enforces one.
     pub fn over_ceiling(&self, app: &str, ceiling_mb: Option<u64>) -> Option<String> {
         let (needed, ceiling) = (self.memory_mb(), ceiling_mb?);
-        (ceiling < needed).then(|| {
-            format!(
-                "App {app} has {ceiling} MB of memory, and the import needs {needed} MB, since the \
-                 file's largest row or key-value value takes {} MiB: first run `organismctl app \
-                 update {app} --memory-mb {needed}`",
-                self.largest.div_ceil(MIB)
-            )
-        })
+        if ceiling >= needed {
+            return None;
+        }
+        let cause = if needed > LEAST_MB {
+            let element = self.largest.div_ceil(MIB);
+            format!(" for the file's largest row or key-value value, of {element} MiB")
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "App {app} has {ceiling} MB of memory, and the import needs {needed} MB{cause}: first \
+             run `organismctl app update {app} --memory-mb {needed}`"
+        ))
     }
 }
 
@@ -68,9 +73,14 @@ mod tests {
         }
         assert_eq!(
             checked.over_ceiling("shop", Some(512)).unwrap(),
-            "App shop has 512 MB of memory, and the import needs 768 MB, since the file's largest \
-             row or key-value value takes 32 MiB: first run `organismctl app update shop \
-             --memory-mb 768`"
+            "App shop has 512 MB of memory, and the import needs 768 MB for the file's largest row \
+             or key-value value, of 32 MiB: first run `organismctl app update shop --memory-mb 768`"
+        );
+        checked.largest = 1;
+        assert_eq!(
+            checked.over_ceiling("shop", Some(128)).unwrap(),
+            "App shop has 128 MB of memory, and the import needs 256 MB: first run `organismctl \
+             app update shop --memory-mb 256`"
         );
     }
 
