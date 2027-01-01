@@ -287,8 +287,8 @@ fn import(daemon: &Daemon, path: &str, file: &[Vec<u8>]) -> Value {
 
 /// The reasons and messages of an import that is refused, after which the App
 /// serves again.
-fn refused_import(daemon: &Daemon, file: &[Vec<u8>]) -> Vec<(String, String)> {
-    let control = lines(&mut send(daemon, IMPORT, file));
+fn refused_import(daemon: &Daemon, path: &str, file: &[Vec<u8>]) -> Vec<(String, String)> {
+    let control = lines(&mut send(daemon, path, file));
     let done = control.last().unwrap();
     assert_eq!(
         *done,
@@ -542,7 +542,7 @@ fn what_the_app_cannot_take_is_refused_before_any_write() {
             _ => return,
         });
     });
-    let mut refusals = refused_import(&daemon, &file);
+    let mut refusals = refused_import(&daemon, IMPORT, &file);
     refusals.sort();
     let [data, a, b] = &refusals[..] else {
         panic!("{refusals:?}");
@@ -576,6 +576,88 @@ fn what_the_app_cannot_take_is_refused_before_any_write() {
     sql(&address, "d", "CREATE TABLE gone (x)");
     import(&daemon, &format!("{IMPORT}?replace=true"), &good);
     assert_same(&daemon, EXPORT, &good);
+}
+
+/// Hall has another unique key than Room, so only its name leads to an object.
+#[test]
+fn objects_move_to_another_class_by_their_names() {
+    let harness = Harness::start();
+    let later = now_ms() + 3_600_000;
+    let file = exported(&harness, "Room", |address| {
+        ask(address, "/put?name=lamp&key=k&value=theirs");
+        sql(address, "lamp", "CREATE TABLE notes (body)");
+        sql(address, "lamp", "INSERT INTO notes VALUES ('red')");
+        ask(address, "/put?name=caf%C3%A9%20%22x%22&key=k&value=quoted");
+        ask(
+            address,
+            &format!("/arm?name=caf%C3%A9%20%22x%22&at={later}"),
+        );
+        let id = ask(address, "/fresh").as_str().unwrap().to_owned();
+        ask(address, &format!("/put?id={id}&key=k&value=nameless"));
+    });
+    let named = |names: &[&str]| -> Vec<Vec<u8>> {
+        let lines = (names.iter()).map(|name| {
+            format!("{{\"control\":\"name\",\"name\":{}}}\n", json!(name)).into_bytes()
+        });
+        lines.chain(file.iter().cloned()).collect()
+    };
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let address = store_app(&daemon);
+    ask(&address, "/hall/put?name=other&key=k&value=kept");
+    ask(&address, "/hall/put?name=lamp&key=old&value=ours");
+    ask(&address, &format!("/hall/arm?name=lamp&at={later}"));
+    ask(
+        &address,
+        "/hall/sql?name=lamp&q=CREATE%20TABLE%20gone%20(x)",
+    );
+    let path = "/apps/shop/durable-objects/Hall/import?names=true";
+
+    // Both are known from the file alone, so the App goes on.
+    let pid = workerd_pid(&daemon);
+    let refusals = refused_import(&daemon, path, &named(&["lamp", "ghost"]));
+    let reasons: Vec<_> = refusals.iter().map(|(reason, _)| reason.as_str()).collect();
+    assert_eq!(
+        reasons,
+        ["unknownName", "unnamed", "unnamed"],
+        "{refusals:?}"
+    );
+    assert!(refusals[0].1.contains("ghost"), "{refusals:?}");
+    assert_eq!(workerd_pid(&daemon), pid);
+
+    let path = format!("{path}&skipUnnamed=true");
+    let upload = named(&["lamp", "café \"x\""]);
+    let control = lines(&mut send(&daemon, &path, &upload));
+    let refusals: Vec<_> = (control.iter())
+        .filter(|line| line["control"] == "refusal")
+        .map(|line| (&line["reason"], &line["name"]))
+        .collect();
+    let held = (&json!("holdsData"), &json!("lamp"));
+    assert_eq!(refusals, [held], "{control:?}");
+    let address = serving(&daemon, "shop");
+    assert_eq!(ask(&address, "/hall/get?name=lamp&key=old"), "ours");
+
+    let imported = import(&daemon, &format!("{path}&replace=true"), &upload);
+    assert_eq!(imported["objects"], 2, "{imported}");
+    let address = serving(&daemon, "shop");
+    let hall = |path: &str| ask(&address, &format!("/hall/{path}"));
+    assert_eq!(hall("get?name=lamp&key=k"), "theirs");
+    assert_eq!(
+        hall("sql?name=lamp&q=SELECT%20body%20FROM%20notes"),
+        json!([{ "body": "red" }])
+    );
+    assert_eq!(hall("get?name=caf%C3%A9%20%22x%22&key=k"), "quoted");
+    assert_eq!(hall("armed?name=caf%C3%A9%20%22x%22"), later);
+    // Nothing is left of what lamp held.
+    assert_eq!(hall("get?name=lamp&key=old"), Value::Null);
+    assert_eq!(hall("armed?name=lamp"), Value::Null);
+    let gone = "SELECT%20name%20FROM%20sqlite_master%20WHERE%20name%20%3D%20'gone'";
+    assert_eq!(hall(&format!("sql?name=lamp&q={gone}")), json!([]));
+    assert_eq!(hall("get?name=other&key=k"), "kept");
+    // The nameless one is in neither class: Hall has the three, and Room none.
+    let halls = export(&daemon, "/apps/shop/durable-objects/Hall/export");
+    assert_eq!(halls[0]["objects"], 3, "{}", halls[0]);
+    assert_eq!(export(&daemon, EXPORT)[0]["objects"], 0);
 }
 
 /// An import would leave a facet's database beside what it writes.
