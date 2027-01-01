@@ -41,6 +41,20 @@ impl Ndjson {
         Self::request(Box::new(socket), "POST", path, headers)
     }
 
+    /// As [`Self::post_local`], with `body`.
+    pub fn send_local(socket: &Path, path: &str, body: &[u8], read_timeout: Duration) -> Self {
+        let mut socket = UnixStream::connect(socket).unwrap();
+        socket.set_read_timeout(Some(read_timeout)).unwrap();
+        let length = body.len();
+        write!(
+            socket,
+            "POST {path} HTTP/1.1\r\nHost: organismd\r\nContent-Length: {length}\r\n\r\n"
+        )
+        .unwrap();
+        socket.write_all(body).unwrap();
+        Self::answer(Box::new(socket), "POST", path)
+    }
+
     /// As [`Self::open`], for a `POST` with no body.
     pub fn post(address: SocketAddr, path: &str, token: &str, read_timeout: Duration) -> Self {
         let socket = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap();
@@ -67,6 +81,10 @@ impl Ndjson {
         headers: &str,
     ) -> Self {
         write!(socket, "{method} {path} HTTP/1.1\r\n{headers}\r\n").unwrap();
+        Self::answer(socket, method, path)
+    }
+
+    fn answer(socket: Box<dyn Connection + Send>, method: &str, path: &str) -> Self {
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();

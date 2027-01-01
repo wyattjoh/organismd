@@ -3,7 +3,6 @@
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek as _};
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,7 +24,7 @@ use crate::objects::check::{Checked, Failed, check, header as read_header};
 use crate::objects::ids::Id;
 use crate::objects::plan::{Names, Options, Plan, Reason, Refusal, plan};
 use crate::supervisor::operator::OperatorError;
-use crate::supervisor::{self, Destination, Staged, Supervisor};
+use crate::supervisor::{self, Destination, Staged, Supervisor, free_space};
 
 /// What stays free on the disk beside an upload and the copier's databases.
 const RESERVE: u64 = 1 << 30;
@@ -186,29 +185,6 @@ fn check_space(free: u64, length: u64) -> Result<(), Refused> {
         mebibytes(needed),
         free >> 20
     )))
-}
-
-/// The bytes that organismd may still write to the disk of `dir`. A debug build
-/// takes `ORGANISM_TEST_FREE_BYTES` instead, for tests that can't fill a disk.
-fn free_space(dir: &Path) -> io::Result<u64> {
-    if cfg!(debug_assertions)
-        && let Ok(free) = std::env::var("ORGANISM_TEST_FREE_BYTES")
-    {
-        return free.parse().map_err(io::Error::other);
-    }
-    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: `path` ends with a zero byte, and `statvfs` fills `stat` when it answers 0.
-    let stat = unsafe {
-        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        stat.assume_init()
-    };
-    // Their types differ between platforms.
-    #[allow(clippy::unnecessary_cast)]
-    let free = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
-    Ok(free)
 }
 
 /// Writes the file, and reads the name lines before it.

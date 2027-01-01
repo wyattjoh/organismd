@@ -129,6 +129,7 @@ pub(super) async fn copied() -> (Supervisor, Shared) {
         progress: None,
         held: None,
         failed: None,
+        last: None,
     });
     (supervisor.apps.lock().unwrap()).insert("shop".to_string(), entry);
     (supervisor, store)

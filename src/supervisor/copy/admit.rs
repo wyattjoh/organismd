@@ -1,22 +1,21 @@
 //! What an import is admitted with: the class that its objects go to, found while
 //! the App still serves, and then the file, once all of it is checked.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::Context as _;
-use bytes::Bytes;
-use tokio::sync::{mpsc, watch};
 
 use super::super::operator::OperatorError;
 use super::super::resources::ceiling_mb;
 use super::super::{
-    Error, Supervisor, busy, check_incarnation, live, live_in, not_found, present_in,
+    Entry, Error, Supervisor, busy, check_incarnation, live, live_in, not_found, present_in,
 };
 use super::class::Class;
 use super::list;
-use crate::access::{Scope, Validity, reach_app};
+use crate::access::{Scope, reach_app};
 use crate::objects::Header;
 use crate::objects::check::{Checked, shown};
 use crate::objects::ids::Id;
@@ -26,6 +25,29 @@ use crate::objects::plan::{Options, Plan, same_key};
 /// outlives organismd. No Instance may read it.
 pub(crate) fn imports_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("imports")
+}
+
+/// The bytes that organismd may still write to the disk of `dir`. A debug build
+/// takes `ORGANISM_TEST_FREE_BYTES` instead, for tests that can't fill a disk.
+pub(crate) fn free_space(dir: &Path) -> io::Result<u64> {
+    if cfg!(debug_assertions)
+        && let Ok(free) = std::env::var("ORGANISM_TEST_FREE_BYTES")
+    {
+        return free.parse().map_err(io::Error::other);
+    }
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` ends with a zero byte, and `statvfs` fills `stat` when it answers 0.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        stat.assume_init()
+    };
+    // Their types differ between platforms.
+    #[allow(clippy::unnecessary_cast)]
+    let free = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    Ok(free)
 }
 
 /// The App and class that an import is for, as they were before its file was
@@ -39,7 +61,6 @@ pub(crate) struct Destination {
 }
 
 /// A file that is whole and checked, with its plan.
-#[expect(dead_code, reason = "import_objects doesn't write yet")]
 pub(crate) struct Staged {
     /// Starts with the file's header, as [`Checked`]'s offsets count.
     pub file: std::fs::File,
@@ -103,6 +124,19 @@ impl Destination {
 }
 
 impl Supervisor {
+    /// The Ceiling that an Instance of the App would get now. Without a cgroup
+    /// there is none to stay under.
+    pub(super) fn enforced_ceiling(
+        &self,
+        apps: &BTreeMap<String, Entry>,
+        entry: &Entry,
+    ) -> Result<Option<u64>, Error> {
+        (self.cgroup_parent.as_ref())
+            .map(|_| ceiling_mb(&self.budget, &live(apps).collect::<Vec<_>>(), &entry.app))
+            .transpose()
+            .map_err(Error::Conflict)
+    }
+
     /// Finds what an import is for. Refuses what can be refused before its file
     /// is read, but lets an App through that an import left stopped: whether
     /// this is the same one is known only from the file.
@@ -130,11 +164,7 @@ impl Supervisor {
             if entry.roll_lock.try_lock().is_err() {
                 return Err(busy(name).into());
             }
-            // Without a cgroup there is no Ceiling to stay under.
-            let ceiling = (self.cgroup_parent.as_ref())
-                .map(|_| ceiling_mb(&self.budget, &live(&apps).collect::<Vec<_>>(), &entry.app))
-                .transpose()
-                .map_err(Error::Conflict)?;
+            let ceiling = self.enforced_ceiling(&apps, entry)?;
             (entry.record(), deployed, ceiling)
         };
         let class = self.class_to_copy(&record, &deployed, class, worker);
@@ -188,20 +218,6 @@ impl Supervisor {
         })
         .ok()
         .flatten()
-    }
-
-    /// Stands in for the import until it is built.
-    pub(crate) async fn import_objects(
-        self: &Arc<Self>,
-        _to: Destination,
-        _staged: Staged,
-        _scope: Option<&Scope>,
-        _validity: Validity,
-        _stopping: watch::Receiver<bool>,
-    ) -> Result<mpsc::Receiver<Bytes>, OperatorError> {
-        Err(OperatorError::Unavailable(
-            "this organismd can only check an import (`--check`), not run it".into(),
-        ))
     }
 }
 

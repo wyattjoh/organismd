@@ -116,7 +116,7 @@ impl Export {
                 tokio::select! {
                     biased;
                     frame = body.frame() => Ok(frame),
-                    () = tokio::time::sleep(COPIER_IDLE) => Err(silent(COPIER_IDLE)),
+                    () = tokio::time::sleep(COPIER_IDLE) => Err(silent(id, COPIER_IDLE)),
                 }
             };
             let Some(frame) = copy.until(frame).await?? else {

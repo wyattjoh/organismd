@@ -12,7 +12,7 @@ mod metrics;
 pub use commit::{CommitSecrets, CommitWorker, WorkerView};
 pub(crate) use commit::{WorkerRole, worker_views};
 pub use convert::Unsettled;
-pub(crate) use copy::{Destination, Staged, imports_dir};
+pub(crate) use copy::{Destination, Staged, free_space, imports_dir};
 pub use metrics::Range as MetricsRange;
 pub(crate) mod d1;
 mod deploys;
