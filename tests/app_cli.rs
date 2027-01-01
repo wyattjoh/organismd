@@ -2430,20 +2430,20 @@ enum Pace {
 
 /// The scripted API behind a socket or a TCP listener, and a directory with
 /// `rooms.ndjson` to import.
-struct Import {
+struct ObjectsImport {
     env: Vec<(&'static str, String)>,
     taken: Arc<Mutex<Vec<Taken>>>,
     task: JoinHandle<()>,
     dir: TempDir,
 }
 
-impl Drop for Import {
+impl Drop for ObjectsImport {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
-impl Import {
+impl ObjectsImport {
     async fn both(reply: impl Fn() -> Reply) -> [Self; 2] {
         Self::both_at(Pace::Fast, reply).await
     }
@@ -2610,7 +2610,7 @@ async fn take(State((reply, taken, log, pace)): State<Script>, request: Request)
 #[tokio::test]
 async fn an_import_sends_the_names_and_then_the_file() {
     let reply = || streamed(vec![imported(), send(STARTED)]);
-    for import in Import::both(reply).await {
+    for import in ObjectsImport::both(reply).await {
         let names = import.dir.path().join("names");
         std::fs::write(&names, "lobby\n\n\"two\\nlines\"\n").unwrap();
         let flags = ["--worker", "shop/a b", "--names", "names"];
@@ -2648,7 +2648,7 @@ async fn an_import_sends_the_names_and_then_the_file() {
 #[tokio::test]
 async fn an_import_without_options_asks_for_none() {
     let reply = || streamed(vec![imported(), send(STARTED)]);
-    for import in Import::both(reply).await {
+    for import in ObjectsImport::both(reply).await {
         let ran = import.run(&[]).await;
         assert_eq!(ran.code, Some(0), "{}", ran.stderr);
         assert!(!ran.stderr.contains("brought back"), "{}", ran.stderr);
@@ -2792,7 +2792,7 @@ async fn each_end_of_an_import_is_told_apart() {
         ),
     ];
     for (name, steps, expected) in cases {
-        for import in Import::both(|| streamed(steps())).await {
+        for import in ObjectsImport::both(|| streamed(steps())).await {
             let ran = import
                 .run(&["--timeout-seconds", "1", "--worker", "a b", "--replace"])
                 .await;
@@ -2809,7 +2809,7 @@ async fn each_end_of_an_import_is_told_apart() {
 #[tokio::test]
 async fn a_held_apps_commands_can_be_pasted() {
     let reply = streamed(vec![progress("writing"), held()]);
-    let import = Import::new(false, Pace::Fast, reply).await;
+    let import = ObjectsImport::new(false, Pace::Fast, reply).await;
     std::fs::write(import.dir.path().join("-rooms"), PLAIN).unwrap();
     let args = ["--socket", "api.sock", "import", "Room", "--", "-rooms"];
     let mut command = import.command(&args);
@@ -2827,7 +2827,7 @@ async fn a_held_apps_commands_can_be_pasted() {
 async fn a_refused_or_unanswered_import_says_why() {
     for status in [400, 403, 404, 408, 409, 411, 500, 503, 507] {
         let reply = || Reply::new(status, json!({ "error": "not now\u{9b}" }));
-        for import in Import::both(reply).await {
+        for import in ObjectsImport::both(reply).await {
             let ran = import.run(&[]).await;
             assert_eq!(ran.code, Some(1), "{}", ran.stderr);
             let told = [&status.to_string(), "not now"];
@@ -2842,7 +2842,7 @@ async fn a_refused_or_unanswered_import_says_why() {
         delay: Duration::from_secs(5),
         ..streamed(vec![])
     };
-    for import in Import::both(late).await {
+    for import in ObjectsImport::both(late).await {
         let ran = import.run(&["--timeout-seconds", "1"]).await;
         assert_eq!(ran.code, Some(1), "{}", ran.stderr);
         for expected in ["timed out after 1 seconds", NOT_KNOWN, AGAIN] {
@@ -2905,7 +2905,7 @@ async fn a_check_reports_and_says_what_it_left_out() {
         ),
     ];
     for (flags, steps, code, expected) in cases {
-        for import in Import::both(|| streamed(steps())).await {
+        for import in ObjectsImport::both(|| streamed(steps())).await {
             let ran = import.run(&[flags, &["--check"]].concat()).await;
             assert_eq!(ran.code, Some(code), "{}", ran.stderr);
             assert!(ran.stderr.contains(expected), "{}", ran.stderr);
@@ -2929,7 +2929,7 @@ async fn a_check_reports_and_says_what_it_left_out() {
 
 #[tokio::test]
 async fn a_file_that_cannot_be_imported_is_refused_before_any_request() {
-    let import = Import::new(false, Pace::Fast, streamed(vec![])).await;
+    let import = ObjectsImport::new(false, Pace::Fast, streamed(vec![])).await;
     let write =
         |name: &str, text: &[u8]| std::fs::write(import.dir.path().join(name), text).unwrap();
     write("damaged", PLAIN.replace("first", "worst").as_bytes());
@@ -3049,7 +3049,7 @@ async fn a_refusal_is_shown_though_the_upload_was_cut() {
 async fn a_slow_upload_outlasts_the_idle_limit_while_bytes_flow() {
     let file = large(48);
     let pace = Pace::Slow(Duration::from_millis(100));
-    for import in Import::both_at(pace, || streamed(vec![imported(), send(STARTED)])).await {
+    for import in ObjectsImport::both_at(pace, || streamed(vec![imported(), send(STARTED)])).await {
         std::fs::write(import.dir.path().join("rooms.ndjson"), &file).unwrap();
         let started = std::time::Instant::now();
         let ran = import.run(&["--timeout-seconds", "2"]).await;
@@ -3057,7 +3057,7 @@ async fn a_slow_upload_outlasts_the_idle_limit_while_bytes_flow() {
         assert!(started.elapsed() > Duration::from_secs(4));
         assert_eq!(import.taken.lock().unwrap()[0].bytes, file.len() as u64);
     }
-    for import in Import::both_at(Pace::Never, || streamed(vec![])).await {
+    for import in ObjectsImport::both_at(Pace::Never, || streamed(vec![])).await {
         std::fs::write(import.dir.path().join("rooms.ndjson"), &file).unwrap();
         let ran = import.run(&["--timeout-seconds", "1"]).await;
         assert_eq!(ran.code, Some(1), "{}", ran.stderr);
@@ -3083,7 +3083,7 @@ async fn an_import_does_not_hold_the_file_in_memory() {
         let look = move || *peak.lock().unwrap() = peak_memory(*pid.lock().unwrap());
         streamed(vec![imported(), Step::Do(Box::new(look)), send(STARTED)])
     };
-    for import in Import::both(reply).await {
+    for import in ObjectsImport::both(reply).await {
         std::fs::write(import.dir.path().join("rooms.ndjson"), &file).unwrap();
         let mut command = import.command(&["import", "Room", "rooms.ndjson"]);
         let child = command.spawn().unwrap();
@@ -3113,7 +3113,7 @@ async fn an_interrupted_import_says_what_becomes_of_it() {
         (libc::SIGHUP, Pace::Fast, "writing", finishes),
     ] {
         let reply = || streamed(vec![progress(phase), Step::Hang]);
-        for import in Import::both_at(pace, reply).await {
+        for import in ObjectsImport::both_at(pace, reply).await {
             if let Pace::Never = pace {
                 std::fs::write(import.dir.path().join("rooms.ndjson"), large(48)).unwrap();
             }
@@ -3156,7 +3156,7 @@ async fn an_import_runs_over_https() {
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 
     let reply = streamed(vec![imported(), send(STARTED)]);
-    let import = Import::new(true, Pace::Fast, reply).await;
+    let import = ObjectsImport::new(true, Pace::Fast, reply).await;
     let dir = import.dir.path();
     make_certificate(dir).await;
     let certificate = CertificateDer::from_pem_file(dir.join("cert.pem")).unwrap();
@@ -3216,7 +3216,7 @@ async fn an_import_interrupted_before_any_answer_claims_nothing() {
         delay: Duration::from_secs(60),
         ..streamed(vec![])
     };
-    for import in Import::both(late).await {
+    for import in ObjectsImport::both(late).await {
         let mut command = import.command(&["import", "Room", "rooms.ndjson"]);
         let child = command.spawn().unwrap();
         let pid = child.id().unwrap() as i32;
@@ -3243,7 +3243,9 @@ async fn a_file_that_changes_while_it_is_sent_never_arrives_whole() {
     let whole = large(48);
     let pace = Pace::Slow(Duration::from_millis(50));
     for shrink in [false, true] {
-        for import in Import::both_at(pace, || streamed(vec![imported(), send(STARTED)])).await {
+        for import in
+            ObjectsImport::both_at(pace, || streamed(vec![imported(), send(STARTED)])).await
+        {
             let path = import.dir.path().join("rooms.ndjson");
             std::fs::write(&path, &whole).unwrap();
             let child = (import.command(&["import", "Room", "rooms.ndjson"]).spawn()).unwrap();
@@ -3322,7 +3324,7 @@ async fn a_discard_says_what_stays() {
         ),
     ];
     for (steps, code, expected) in cases {
-        for import in Import::both(|| streamed(steps())).await {
+        for import in ObjectsImport::both(|| streamed(steps())).await {
             let command = import.command(&["discard", "--timeout-seconds", "1"]);
             let ran = run(command, import.dir.path()).await;
             assert_eq!(ran.code, Some(code), "{}", ran.stderr);
@@ -3334,7 +3336,8 @@ async fn a_discard_says_what_stays() {
             assert_eq!(import.taken.lock().unwrap()[0].bytes, 0);
         }
     }
-    for import in Import::both(|| Reply::new(409, json!({ "error": "no import to discard" }))).await
+    for import in
+        ObjectsImport::both(|| Reply::new(409, json!({ "error": "no import to discard" }))).await
     {
         let ran = run(import.command(&["discard"]), import.dir.path()).await;
         assert_eq!(ran.code, Some(1));
