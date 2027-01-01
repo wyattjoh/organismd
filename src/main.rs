@@ -118,7 +118,7 @@ enum Command {
         #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_seconds: Option<u64>,
     },
-    /// Copy an App's Durable Objects to a file.
+    /// Export an App's Durable Objects to a file, and import them.
     Do {
         app: String,
         #[command(subcommand)]
@@ -128,7 +128,7 @@ enum Command {
         /// socket, else the default socket is used.
         #[arg(long, global = true)]
         socket: Option<PathBuf>,
-        /// Maximum seconds to wait for organismd to send anything more.
+        /// Maximum seconds to wait for organismd to send or take anything more.
         #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_seconds: u64,
     },
@@ -195,12 +195,14 @@ async fn run(command: Command) -> ExitCode {
             socket,
             timeout_seconds,
         } => {
-            let inputs = client::connection::Inputs::from_env(socket);
+            let inputs = client::connection::Inputs::from_env(socket.clone());
             let timeout = std::time::Duration::from_secs(timeout_seconds);
             match client::connection::resolve(inputs, timeout) {
-                Ok(connection) => client::objects::run(connection, &app, command)
-                    .await
-                    .map(|()| 0),
+                Ok(connection) => {
+                    client::objects::run(connection, socket.as_deref(), &app, command)
+                        .await
+                        .map(|()| 0)
+                }
                 Err(error) => Err(error),
             }
         }

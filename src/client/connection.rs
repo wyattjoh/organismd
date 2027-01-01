@@ -1,7 +1,10 @@
 //! Where organismctl reaches organismd: its Unix socket, or its TCP API with
 //! an API token.
 
-use std::{ffi::OsString, fmt, path::PathBuf, time::Duration};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, ready};
+use std::{ffi::OsString, fmt, io, path::PathBuf, time::Duration};
 
 use anyhow::{Context as _, anyhow, bail};
 use axum::body::Body;
@@ -9,7 +12,13 @@ use bytes::Bytes;
 use http_body_util::BodyExt as _;
 use hyper::{Method, Request, StatusCode, header};
 use reqwest::{Url, header::HeaderValue, redirect};
+use rustls_platform_verifier::ConfigVerifierExt as _;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::time::Instant;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::ClientConfig;
+use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::config::{self, API_TOKEN_ENV};
 
@@ -17,6 +26,9 @@ const URL_ENV: &str = "ORGANISM_URL";
 const SOCKET_ENV: &str = "ORGANISM_SOCKET";
 /// The longest that opening a connection takes, however long an answer may.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long one address of a host has to answer before the next is tried too.
+const NEXT_ADDRESS: Duration = Duration::from_millis(300);
 
 /// What decides where organismd is. It has no `Debug`, as it holds the token.
 pub struct Inputs {
@@ -73,6 +85,26 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+impl Failure {
+    /// Whether organismd fell silent on a connection that may still be open, so that what it sent
+    /// last may not have arrived.
+    pub fn is_silence(&self) -> bool {
+        matches!(self, Self::Unanswered(error) if error.is::<Silence>())
+    }
+}
+
+/// For how many seconds organismd sent nothing.
+#[derive(Debug)]
+struct Silence(u64);
+
+impl fmt::Display for Silence {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "organismd sent nothing for {} seconds", self.0)
+    }
+}
+
+impl std::error::Error for Silence {}
+
 /// An answer whose body is read as it comes.
 pub struct Reply {
     pub status: StatusCode,
@@ -99,9 +131,7 @@ impl Reply {
                 let error = anyhow::Error::new(error);
                 Failure::Unanswered(error.context("the connection ended before the answer did"))
             }),
-            Err(_) => Err(Failure::Unanswered(anyhow!(
-                "organismd sent nothing for {seconds} seconds"
-            ))),
+            Err(_) => Err(Failure::Unanswered(Silence(seconds).into())),
         }
     }
 }
@@ -231,8 +261,19 @@ impl Connection {
 
     /// Like [`Connection::request`], but returns at the answer's head. The
     /// timeout bounds the wait for that and for each chunk, not the whole.
-    pub async fn stream(&self, method: Method, path: &str) -> Result<Reply, Failure> {
+    /// It starts again whenever some of `body`, which comes with its exact
+    /// length, was sent. An answer before all of it was sent is read too.
+    pub async fn stream(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<(Body, u64)>,
+    ) -> Result<Reply, Failure> {
         let idle = self.timeout;
+        if let Some((body, length)) = body {
+            let (status, body) = self.upload(method, path, body, length).await?;
+            return Ok(Reply { status, body, idle });
+        }
         let seconds = idle.as_secs();
         let timed_out = || anyhow!("{method} {path} timed out after {seconds} seconds");
         let (status, body) = match &self.target {
@@ -270,6 +311,192 @@ impl Connection {
         };
         Ok(Reply { status, body, idle })
     }
+
+    /// Not through reqwest, which reports a failed write rather than the
+    /// answer that came before it.
+    async fn upload(
+        &self,
+        method: Method,
+        path: &str,
+        body: Body,
+        length: u64,
+    ) -> Result<(StatusCode, Body), Failure> {
+        let idle = self.timeout;
+        let seconds = idle.as_secs();
+        let timed_out = anyhow!("{method} {path} timed out after {seconds} seconds");
+        let request = Request::builder()
+            .method(method)
+            .header(header::CONTENT_LENGTH, length);
+        let invalid = |error: hyper::http::Error| Failure::NotSent(error.into());
+        match &self.target {
+            Target::Socket(socket) => {
+                let request = request
+                    .uri(path)
+                    .header(header::HOST, "organismd")
+                    .body(body)
+                    .map_err(invalid)?;
+                match tokio::time::timeout(idle, super::connect(socket)).await {
+                    Ok(stream) => {
+                        let stream = stream.map_err(Failure::NotSent)?;
+                        exchange(stream, request, idle, timed_out).await
+                    }
+                    Err(_) => Err(Failure::NotSent(timed_out)),
+                }
+            }
+            Target::Api {
+                base,
+                authorization,
+                ..
+            } => {
+                check_path(path)?;
+                let url = Url::parse(base).expect("checked by `base_url`");
+                let host = url.host_str().expect("checked by `base_url`");
+                let authority = match url.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_string(),
+                };
+                let request = request
+                    .uri(format!("{}{path}", url.path().trim_end_matches('/')))
+                    .header(header::HOST, authority)
+                    .header(header::AUTHORIZATION, authorization.clone())
+                    .body(body)
+                    .map_err(invalid)?;
+                let unopened = |error: anyhow::Error| {
+                    Failure::NotSent(error.context(format!("connect to organismd at {base}")))
+                };
+                let host = host.trim_start_matches('[').trim_end_matches(']');
+                let port = url.port_or_known_default().expect("http or https");
+                let opened = async {
+                    let stream = connect(host, port).await?;
+                    if url.scheme() == "http" {
+                        return Ok(Stream::Left(stream));
+                    }
+                    let name = ServerName::try_from(host.to_string())?;
+                    let config = ClientConfig::with_platform_verifier()?;
+                    let tls = TlsConnector::from(Arc::new(config));
+                    Ok(Stream::Right(tls.connect(name, stream).await?))
+                };
+                match tokio::time::timeout(idle, opened).await {
+                    Ok(stream) => {
+                        exchange(stream.map_err(unopened)?, request, idle, timed_out).await
+                    }
+                    Err(_) => Err(unopened(timed_out)),
+                }
+            }
+        }
+    }
+}
+
+type Stream = tokio_util::either::Either<TcpStream, tokio_rustls::client::TlsStream<TcpStream>>;
+
+/// Connects to whichever address of `host` answers first, each tried a little
+/// after the one before.
+async fn connect(host: &str, port: u16) -> anyhow::Result<TcpStream> {
+    let addresses = tokio::net::lookup_host((host, port)).await?;
+    let attempts: Vec<_> = (0..)
+        .zip(addresses)
+        .map(|(before, address)| {
+            Box::pin(async move {
+                tokio::time::sleep(NEXT_ADDRESS * before).await;
+                TcpStream::connect(address).await
+            })
+        })
+        .collect();
+    if attempts.is_empty() {
+        bail!("{host} has no address");
+    }
+    let (stream, _) = futures::future::select_ok(attempts).await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// Sends `request` over `stream` and answers at the answer's head, or fails
+/// with `timed_out` once nothing was sent for `idle`.
+async fn exchange<S>(
+    stream: S,
+    request: Request<Body>,
+    idle: Duration,
+    timed_out: anyhow::Error,
+) -> Result<(StatusCode, Body), Failure>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let sent = Arc::new(Mutex::new(Instant::now()));
+    let stream = Sending {
+        stream,
+        sent: sent.clone(),
+        cut: false,
+    };
+    let answer = crate::http::send_request(stream, request);
+    tokio::pin!(answer);
+    loop {
+        let left = idle.saturating_sub(sent.lock().unwrap().elapsed());
+        if let Ok(answer) = tokio::time::timeout(left, &mut answer).await {
+            let answer = answer.map_err(Failure::Unanswered)?;
+            return Ok((answer.status(), Body::new(answer.into_body())));
+        }
+        if sent.lock().unwrap().elapsed() >= idle {
+            return Err(Failure::Unanswered(timed_out));
+        }
+    }
+}
+
+/// A connection that a large body is sent over. A peer may answer and close it
+/// while the body is still on its way, and hyper would give up at the write
+/// that fails, without reading that answer. So such a write never ends here,
+/// and the reads say how the connection did.
+struct Sending<S> {
+    stream: S,
+    /// When bytes were last sent.
+    sent: Arc<Mutex<Instant>>,
+    cut: bool,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Sending<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buffer)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Sending<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.cut {
+            return Poll::Pending;
+        }
+        // hyper reads before it writes, so the end of the connection wakes it.
+        let Ok(written) = ready!(Pin::new(&mut self.stream).poll_write(cx, bytes)) else {
+            self.cut = true;
+            return Poll::Pending;
+        };
+        *self.sent.lock().unwrap() = Instant::now();
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.cut {
+            return Poll::Pending;
+        }
+        if ready!(Pin::new(&mut self.stream).poll_flush(cx)).is_err() {
+            self.cut = true;
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.cut {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 /// A request to the TCP API, with the token.
@@ -280,6 +507,13 @@ fn api_request(
     method: &Method,
     path: &str,
 ) -> Result<reqwest::RequestBuilder, Failure> {
+    check_path(path)?;
+    Ok(client
+        .request(method.clone(), format!("{base}{path}"))
+        .header(header::AUTHORIZATION, authorization.clone()))
+}
+
+fn check_path(path: &str) -> Result<(), Failure> {
     // A URL drops these segments, which would name another route.
     let dots = |segment: &str| {
         ["%2e", "%2e%2e"]
@@ -290,9 +524,7 @@ fn api_request(
         let error = anyhow!("a URL can't carry the name . or .. in {path}");
         return Err(Failure::NotSent(error));
     }
-    Ok(client
-        .request(method.clone(), format!("{base}{path}"))
-        .header(header::AUTHORIZATION, authorization.clone()))
+    Ok(())
 }
 
 fn api_failure(error: reqwest::Error, base: &str, timed_out: anyhow::Error) -> Failure {
