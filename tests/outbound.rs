@@ -702,7 +702,7 @@ fn an_app_takes_the_filter_up_or_drops_it_at_its_next_commit() {
 }
 
 /// KV, Durable Objects and another Worker of the App never touch the filter,
-/// which also runs with no Sandbox.
+/// with no Sandbox or in one that leaves workerd only the ports it needs.
 #[test]
 fn bindings_work_without_the_filter() {
     let worker = |content: &str, config: Value| json!({ "module": { "name": "worker.js", "content": content }, "config": config });
@@ -744,19 +744,27 @@ export default {
         r#"export default { fetch: () => new Response("other") };"#,
         json!({ "compatibility_date": "2026-09-01" }),
     );
+    bindings_work("none", &main, &other);
+    match harness::sandbox_mode().as_str() {
+        "none" => println!("SKIPPED bindings_work_without_the_filter: the Sandbox is off"),
+        mode => bindings_work(mode, &main, &other),
+    }
+}
+
+fn bindings_work(sandbox: &str, main: &Value, other: &Value) {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let tailnet = Tailnet::new();
     let daemon = harness.daemon_with(
         &bucket,
         DaemonConfig {
-            sandbox: Some("none".into()),
+            sandbox: Some(sandbox.into()),
             ..tailnet.config(true)
         },
     );
     daemon.create_app("shop");
     let workers = [("shop", main), ("other", other)]
-        .map(|(script, artifact)| json!({ "script": script, "artifact": daemon.stage(artifact) }));
+        .map(|(script, artifact)| json!({ "script": script, "artifact": daemon.stage(artifact.clone()) }));
     let commit = json!({ "workers": workers, "defaultScript": "shop" });
     let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(commit));
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
