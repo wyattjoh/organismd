@@ -570,20 +570,29 @@ impl Copy {
     /// this returned `Ok` nothing may be written, and whatever ends the import
     /// leaves the App as it was. From then on the client no longer matters,
     /// and only a complete import, a repeat or a discard lets the App start.
+    /// The client is told first, so that it never says that nothing was
+    /// written once something may be.
     pub(super) async fn begin_writing(&mut self, writing: Writing) -> Result<(), Ended> {
-        if let Some(ended) = self.watched.clone().ended().now_or_never() {
-            return Err(ended);
-        }
+        self.progress.objects = writing.objects;
+        self.progress.objects_done = writing.done;
+        let told = Progress {
+            phase: Phase::Writing,
+            ..self.progress.clone()
+        };
+        self.send(progress_line(&told)).await?;
         let supervisor = self.supervisor();
         let (name, created) = (self.name.clone(), self.created);
         let authority = Authority::new(None, self.watched.validity.clone());
-        self.progress.objects = writing.objects;
-        self.progress.objects_done = writing.done;
         let recorded = supervisor.record_writing(&name, created, writing, &authority);
         if let Err(error) = self.waiting(recorded).await {
             let logged = "could not record that the import begins to write";
             let reason = format!("{logged}: {}", error.message());
             return Err(Ended::told(logged, reason));
+        }
+        // The record may have taken long, and nothing is written yet.
+        if let Some(ended) = self.watched.clone().ended().now_or_never() {
+            self.unrecord_writing().await;
+            return Err(ended);
         }
         self.recorded = Instant::now();
         self.watched.writing = true;
@@ -591,6 +600,29 @@ impl Copy {
         self.hold = None;
         self.enter(Phase::Writing);
         Ok(())
+    }
+
+    /// Takes back that the import writes, before it wrote anything. The mark of
+    /// a repeat stays, as the import before it did write.
+    async fn unrecord_writing(&mut self) {
+        if self.hold.is_some() {
+            return;
+        }
+        let supervisor = self.supervisor();
+        let (name, created) = (self.name.clone(), self.created);
+        let _ = supervisor.copied_entry(&name, created, |entry| {
+            if let Some(copy) = &mut entry.copying {
+                copy.mark.writing = None;
+            }
+        });
+        // Now, as the mark is cleared only once the copier has stopped.
+        let recorded = self.waiting(supervisor.record_written(&name, created));
+        if let Err(error) = recorded.await {
+            eprintln!(
+                "organismd: could not record that the import of App {name} wrote nothing: {}",
+                error.message()
+            );
+        }
     }
 
     /// Goes on to empty `objects` objects for a discard, which from here on
@@ -971,12 +1003,7 @@ impl Copy {
         self.told = Instant::now();
         self.show();
         self.supervisor().changed.notify_one();
-        let mut line = json!({ "control": "progress" });
-        let progress = serde_json::to_value(&self.progress).expect("numbers and a name");
-        for (key, value) in progress.as_object().expect("a map") {
-            line[key] = value.clone();
-        }
-        control(&line)
+        progress_line(&self.progress)
     }
 
     /// Starts `phase`, which the client and the App's view are told.
@@ -1064,6 +1091,15 @@ fn is_tight(free: u64, bytes: u64, before: u64) -> bool {
 /// one gets them too.
 async fn hand_over(body: &mpsc::Sender<Bytes>, lines: Vec<u8>) {
     let _ = timeout(CLIENT_STALL, body.send(lines.into())).await;
+}
+
+fn progress_line(progress: &Progress) -> Bytes {
+    let mut line = json!({ "control": "progress" });
+    let progress = serde_json::to_value(progress).expect("numbers and a name");
+    for (key, value) in progress.as_object().expect("a map") {
+        line[key] = value.clone();
+    }
+    control(&line)
 }
 
 pub(super) fn control(line: &Value) -> Bytes {
@@ -1221,6 +1257,85 @@ mod tests {
             let record = stored(&store);
             assert!(record["copying"].get("writing").is_none(), "{record}");
         }
+    }
+
+    /// Begins to write, and has `end` end the import while the bucket hasn't
+    /// yet answered. Returns why it ended.
+    async fn ended_while_recording(
+        copy: &mut Copy,
+        store: &Shared,
+        mut client: mpsc::Receiver<Bytes>,
+        done: u64,
+        end: impl FnOnce(mpsc::Receiver<Bytes>),
+    ) -> Ended {
+        let answers = store.lock().unwrap().answers.clone();
+        let holding = answers.lock().await;
+        let beginning = copy.begin_writing(writing(done));
+        tokio::pin!(beginning);
+        assert!(timeout(6 * SOON, &mut beginning).await.is_err());
+        // The client knew before the bucket did.
+        let line = client.try_recv().expect("a line");
+        let line: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(line["phase"], "writing", "{line}");
+        assert!(stored(store)["copying"]["writing"].is_object());
+        end(client);
+        drop(holding);
+        match beginning.await {
+            Ok(()) => panic!("not ended"),
+            Err(ended) => ended,
+        }
+    }
+
+    #[tokio::test]
+    async fn who_ends_an_import_while_writing_is_recorded_has_nothing_written() {
+        for revokes in [false, true] {
+            let Admitted {
+                supervisor,
+                store,
+                mut copy,
+                client,
+                revoked,
+                stopping: _stopping,
+            } = admitted().await;
+            let mut kept = None;
+            let end = |client| match revokes {
+                true => {
+                    kept = Some(client);
+                    revoked.cancel();
+                }
+                false => drop(client),
+            };
+            let ended = ended_while_recording(&mut copy, &store, client, 0, end).await;
+            let expected = ["the client went away", "was revoked"][usize::from(revokes)];
+            assert!(ended.reason().contains(expected), "{}", ended.reason());
+            let record = stored(&store);
+            assert!(record["copying"].get("writing").is_none(), "{record}");
+            let down = copy.finish(Some(ended), false).await;
+            assert!(matches!(down, Err(Down::NotStarted(_))));
+            assert!(!copying(&supervisor));
+            drop(kept);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeat_that_ends_while_writing_is_recorded_stays_held() {
+        let mut import = admitted().await;
+        assert!(import.copy.begin_writing(writing(1)).await.is_ok());
+        let ended = Some(Ended::failed("the disk is full"));
+        assert!(import.copy.finish(ended, false).await.is_err());
+        let same = Admission::Import {
+            created: 1,
+            class: ClassId::new("shop", "Room"),
+            plan: "0b".into(),
+        };
+        let (validity, stopping) = (Validity::revocable("t").0, import.stopping.subscribe());
+        let admitted = (import.supervisor).admit_copy("shop", same, None, validity, stopping);
+        let (mut copy, client) = admitted.unwrap_or_else(|_| panic!("refused"));
+        let ended = ended_while_recording(&mut copy, &import.store, client, 1, drop).await;
+        let down = copy.finish(Some(ended), false).await;
+        assert!(matches!(down, Err(Down::Held(why)) if why == "the disk is full"));
+        let record = stored(&import.store);
+        assert_eq!(record["copying"]["writing"]["done"], 1, "{record}");
     }
 
     #[tokio::test]

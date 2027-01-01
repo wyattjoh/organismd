@@ -881,6 +881,10 @@ fn an_import_that_began_writing_finishes_without_its_client() {
     store_app(&daemon);
     let mut stream = send(&daemon, IMPORT, &file);
     stream.until(EXPORT_TIMEOUT, |line| line["phase"] == "writing");
+    // The client hears of it before it is recorded.
+    wait_until("the import to write", TIMEOUT, || {
+        (copying(&daemon)["phase"] == "writing").then_some(())
+    });
     drop(stream);
     daemon.wait_for_log("is whole; starting the App again", TIMEOUT);
     serving(&daemon, "shop");
