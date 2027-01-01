@@ -782,8 +782,12 @@ fn read_names(path: &Path) -> anyhow::Result<Vec<u8>> {
     if source.version.length > MAX_NAMES {
         bail!("{} is over {}", source.path, mebibytes(MAX_NAMES));
     }
-    name_lines(BufReader::new(source.file.take(MAX_NAMES)))
-        .with_context(|| format!("names in {}", source.path))
+    let lines = name_lines(BufReader::new(source.file.take(MAX_NAMES)))
+        .with_context(|| format!("names in {}", source.path))?;
+    if lines.is_empty() {
+        bail!("{} holds no names", source.path);
+    }
+    Ok(lines)
 }
 
 fn name_lines(mut file: impl io::BufRead) -> anyhow::Result<Vec<u8>> {

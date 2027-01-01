@@ -2943,6 +2943,7 @@ async fn a_file_that_cannot_be_imported_is_refused_before_any_request() {
     write("good", PLAIN.as_bytes());
     write("twice", b"lobby\nhall\nlobby\n");
     write("bad", b"lobby\n\"hall\n");
+    write("blank", b"\n\n");
     std::fs::create_dir(import.dir.path().join("directory")).unwrap();
     let pipe = import.dir.path().join("pipe");
     let made = Command::new("mkfifo").arg(&pipe).status().await.unwrap();
@@ -2967,6 +2968,7 @@ async fn a_file_that_cannot_be_imported_is_refused_before_any_request() {
             &["good", "--names", "bad"],
             "names in bad: line 2 starts with a double quote",
         ),
+        (&["good", "--names", "blank"], "blank holds no names"),
         (
             &["good", "--names", "missing"],
             "open missing: No such file",
