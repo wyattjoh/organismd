@@ -12,6 +12,8 @@ const SELECT_CHARS = 30_000;
 
 const utf8 = new TextEncoder();
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+// SQLite takes no two letters for one but ASCII's.
+const folded = (name) => name.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
 const quote = (name) => `"${name.replaceAll('"', '""')}"`;
 const reason = (error) => (error instanceof Error ? error.message : String(error));
 // organismd reads a message as one short line, so a long name or reason is cut.
@@ -149,16 +151,18 @@ export class Copier {
     try {
       // A leg shares the first columns of the key with `after` and is past it in the next: first
       // all but the last column, then ever fewer. SQLite finds the start of each in the key's
-      // index, which it doesn't for a comparison of row values with a COLLATE.
+      // index, which it doesn't for a comparison of row values with a COLLATE. Rows come in the
+      // index's order too, but for a key of over 63 columns: SQLite then sorts them.
       for (let shared = after ? table.key.length - 1 : 0; shared >= 0; shared--) {
         const leg = after ? after.slice(0, shared + 1) : [];
-        const where = leg.map(
-          (value, i) => `${table.key[i].sql} ${i < shared ? "=" : ">"} ${value.sql}`,
-        );
+        const where = leg.map((value, i) => {
+          const { sql, past } = table.key[i];
+          return `${sql} ${i < shared ? "=" : past} ${value.sql}`;
+        });
         const bound = leg.filter((value) => "value" in value).map(({ value }) => value);
         const rest = [
-          where.length ? `WHERE ${where.join(" AND ")}` : "",
-          `ORDER BY ${table.key.map(({ sql }) => sql).join(",")}`,
+          where.length ? `WHERE ${every(where)}` : "",
+          `ORDER BY ${table.key.map(({ sql, past }) => sql + (past === "<" ? " DESC" : "")).join(",")}`,
           `LIMIT ${limit - rows.length}`,
         ].join(" ");
         const cursors = table.selects.map((select) =>
@@ -263,6 +267,18 @@ export class Copier {
   }
 }
 
+// The conditions as a balanced tree, since SQLite limits how deep one may be.
+function every(conditions) {
+  if (conditions.length === 1) return conditions[0];
+  const half = conditions.length >> 1;
+  return `(${every(conditions.slice(0, half))} AND ${every(conditions.slice(half))})`;
+}
+
+// What `cell` takes of a column. An integer comes as text, and text as its bytes.
+const typed = (column) =>
+  `typeof(${column}),CASE typeof(${column}) WHEN 'integer' THEN CAST(${column} AS TEXT) ` +
+  `WHEN 'text' THEN CAST(${column} AS BLOB) ELSE ${column} END`;
+
 // A value as its storage type and text, which keeps what a JSON number can't.
 function cell(type, value) {
   switch (type) {
@@ -313,9 +329,17 @@ function readSchema(sql) {
   // SQLite calls a table a shadow by its name alone, so go by what each module creates: with
   // external content, "docs_content" may well be the App's own table.
   const shadows = new Set([...virtual.values()].flatMap((table) => table.shadows));
-  const entries = master.filter(
-    ({ type, name }) => type !== "table" || !shadows.has(name.toLowerCase()),
-  );
+  const entries = master.filter(({ type, name }) => type !== "table" || !shadows.has(folded(name)));
+  // FTS5 keeps what an App set, such as its ranking, where neither its SQL nor a rebuild has it.
+  for (const entry of entries) {
+    if (entry.type !== "table" || virtual.get(entry.name)?.module !== "fts5") continue;
+    const settings = [
+      ...sql.exec(`SELECT k, ${typed("v")} FROM ${quote(entry.name + "_config")} ORDER BY k`).raw(),
+    ].filter(([name]) => name !== "version");
+    if (settings.length) {
+      entry.settings = settings.map(([name, ...value]) => [name, cell(...value)]);
+    }
+  }
   const tables = [];
   for (const { type, name } of entries) {
     if (type !== "table" || virtual.get(name)?.rows === false) continue;
@@ -340,7 +364,10 @@ function readTable(sql, name, { wr }, virtual) {
     .toArray()
     .find(({ origin }) => origin === "pk");
   const keyed = info.filter(({ pk }) => pk > 0);
+  // Each part of the key in the order of its index, or SQLite would sort whole rows for a page.
   let key;
+  let source = quote(name);
+  const joined = virtual?.module === "rtree";
   if (wr) {
     // The key can have another collation than its column, and tell apart what the column doesn't.
     key = sql
@@ -349,32 +376,34 @@ function readTable(sql, name, { wr }, virtual) {
       .filter((column) => column.key === 1)
       .map((column) => ({
         sql: `${quote(column.name)} COLLATE ${quote(column.coll)}`,
+        past: column.desc ? "<" : ">",
         index: columns.indexOf(column.name),
       }));
-  } else if (virtual?.module === "rtree") {
-    key = [{ sql: quote(columns[0]), index: 0 }];
-  } else if (keyed.length === 1 && keyed[0].type.toUpperCase() === "INTEGER" && !primary) {
+  } else if (joined) {
+    // An R-tree finds one ID, but no range of them; the table of its rowids does.
+    const ids = quote(`${name}_rowid`);
+    key = [{ sql: `${ids}.rowid`, past: ">", index: 0 }];
+    source = `${ids} CROSS JOIN ${quote(name)} ON ${quote(name)}.${quote(columns[0])} = ${ids}.rowid`;
+  } else if (keyed.length === 1 && folded(keyed[0].type) === "integer" && !primary) {
     // An INTEGER PRIMARY KEY is the rowid, unless SQLite gave it an index of its own.
-    key = [{ sql: quote(keyed[0].name), index: columns.indexOf(keyed[0].name) }];
+    key = [{ sql: quote(keyed[0].name), past: ">", index: columns.indexOf(keyed[0].name) }];
   } else {
-    const taken = new Set(info.map((column) => column.name.toLowerCase()));
+    const taken = new Set(info.map((column) => folded(column.name)));
     const alias = ["_rowid_", "rowid", "oid"].find((name) => !taken.has(name));
     if (!alias) throw new Refused("its columns hide the rowid under all three of its names");
     columns.unshift(alias);
-    key = [{ sql: quote(alias), index: 0 }];
+    key = [{ sql: quote(alias), past: ">", index: 0 }];
   }
   const selects = [];
   let values = [];
   let length = 0;
   const select = () => {
-    selects.push(`SELECT ${values.join(",")} FROM ${quote(name)}`);
+    selects.push(`SELECT ${values.join(",")} FROM ${source}`);
     values = [];
     length = 0;
   };
-  for (const column of columns.map(quote)) {
-    const value =
-      `typeof(${column}),CASE typeof(${column}) WHEN 'integer' THEN CAST(${column} AS TEXT) ` +
-      `WHEN 'text' THEN CAST(${column} AS BLOB) ELSE ${column} END`;
+  for (const column of columns) {
+    const value = typed(joined ? `${quote(name)}.${quote(column)}` : quote(column));
     if (values.length === SELECT_VALUES || (length && length + value.length > SELECT_CHARS)) {
       select();
     }
@@ -398,8 +427,8 @@ function virtualTable(name, sql) {
   const tokens = sql.match(TOKEN).filter((token) => !/^(?:\s|--|\/\*)/.test(token));
   // CREATE VIRTUAL TABLE <name> USING <module>(<arguments>)
   const using = tokens.findIndex((token, i) => i > 3 && /^using$/i.test(token));
-  const module = unquoted(tokens[using + 1] ?? "").toLowerCase();
-  const shadows = (...suffixes) => suffixes.map((suffix) => `${name}_${suffix}`.toLowerCase());
+  const module = folded(unquoted(tokens[using + 1] ?? ""));
+  const shadows = (...suffixes) => suffixes.map((suffix) => folded(`${name}_${suffix}`));
   if (module === "rtree" || module === "rtree_i32") {
     return { module: "rtree", rows: true, shadows: shadows("node", "parent", "rowid") };
   }
@@ -413,7 +442,7 @@ function virtualTable(name, sql) {
   for (let i = using + 3; i < tokens.length; i++) {
     // An option is <name> = <value> after "(" or ",". FTS5 takes any beginning of the name.
     if (tokens[i + 1] !== "=" || !/^[(,]$/.test(tokens[i - 1])) continue;
-    const option = unquoted(tokens[i]).toLowerCase();
+    const option = folded(unquoted(tokens[i]));
     const value = /^[,)]$/.test(tokens[i + 2]) ? "" : unquoted(tokens[i + 2]);
     if (!option) continue;
     if ("content".startsWith(option)) content = value;

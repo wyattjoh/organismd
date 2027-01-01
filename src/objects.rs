@@ -4,7 +4,8 @@
 //!
 //! - `header`: the class and how its objects are stored ([`Header`]).
 //! - `object`: `id`, `schema` (`type`, `name` and `sql` of everything the object created, in that
-//!   order) and `sequence` (the AUTOINCREMENT counters, as `[table, text]`).
+//!   order) and `sequence` (the AUTOINCREMENT counters, as `[table, text]`). An FTS5 table with
+//!   settings of its own also has `settings`, as `[name, value]`, each to be set by inserting them.
 //! - `rows`: `table`, `columns`, `rows` and `sha256`, the digest of the exact text of `rows`. A value
 //!   is `null` or `[type, text]`: `integer` in decimal, `real` as JavaScript writes it (`-0` and
 //!   `Infinity` too), `text`, `blob` in base64, and `textBytes`, text that isn't valid UTF-8, in

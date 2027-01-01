@@ -58,27 +58,35 @@ export function base64(buffer) {
   return btoa(binary);
 }
 
-// A view on a resizable buffer may follow its length. The value is this
-// reader's own copy, so probe by resizing it.
+// A view on a resizable buffer may follow its length. The value is this reader's own copy, so probe
+// by resizing it: a view of a fixed length is out of bounds once its last byte is gone.
 function tracksLength(view) {
-  const buf = view.buffer;
-  if (!buf.resizable) return false;
-  const size = view.BYTES_PER_ELEMENT ?? 1,
-    old = buf.byteLength,
-    before = view.byteLength;
-  if (old + size <= buf.maxByteLength) {
-    buf.resize(old + size);
-    const t = view.byteLength !== before;
-    buf.resize(old);
-    return t;
+  const { buffer, byteOffset, byteLength } = view;
+  if (!buffer.resizable) return false;
+  const length = buffer.byteLength;
+  if (byteLength === 0) {
+    const grown = byteOffset + (view.BYTES_PER_ELEMENT ?? 1);
+    // One that can never hold anything reads the same either way.
+    if (grown <= length || grown > buffer.maxByteLength) return false;
+    buffer.resize(grown);
+    const tracks = view.byteLength > 0;
+    buffer.resize(length);
+    return tracks;
   }
-  if (old < size) return refuse("view on a resizable buffer that cannot be probed");
-  const tail = new Uint8Array(buf).slice(old - size);
-  buf.resize(old - size);
-  const t = view.byteLength !== 0 && view.byteLength !== before;
-  buf.resize(old);
-  new Uint8Array(buf).set(tail, old - size);
-  return t;
+  const short = byteOffset + byteLength - 1;
+  const tail = new Uint8Array(buffer).slice(short);
+  buffer.resize(short);
+  try {
+    // Both throw out of bounds.
+    if (view instanceof DataView) view.byteLength;
+    else view.at(0);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    buffer.resize(length);
+    new Uint8Array(buffer).set(tail, short);
+  }
 }
 
 export function encode(value) {

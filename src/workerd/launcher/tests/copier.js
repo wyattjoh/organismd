@@ -86,6 +86,7 @@ export class Room extends Alarmed {
     this.exec("CREATE TABLE empty(x)");
     this.exec("CREATE VIRTUAL TABLE notes USING fts5(title, body)");
     this.exec("INSERT INTO notes(rowid, title, body) VALUES (3, 'hello', 'a world')");
+    this.exec("INSERT INTO notes(notes, rank) VALUES ('rank', 'bm25(10.0, 1.0)')");
     this.exec("CREATE VIRTUAL TABLE words USING fts5vocab(notes, 'row')");
     // SQLite takes this table for a part of docs, since its name ends so.
     this.exec("CREATE TABLE docs_content(id INTEGER PRIMARY KEY, body)");
@@ -96,7 +97,11 @@ export class Room extends Alarmed {
     );
     this.exec("INSERT INTO docs(docs) VALUES ('rebuild')");
     this.exec("CREATE VIRTUAL TABLE boxes USING rtree(id, low, high, +label)");
-    this.exec("INSERT INTO boxes VALUES (2, 0.5, 1.5, 'box')");
+    this.exec("INSERT INTO boxes VALUES (7, 2, 3, 'last'), (2, 0.5, 1.5, 'box')");
+    // Two names to SQLite, which folds only ASCII's letters.
+    this.exec('CREATE VIRTUAL TABLE "Ä" USING fts5(body)');
+    this.exec('CREATE TABLE "ä_data"(x)');
+    this.exec("INSERT INTO \"ä_data\" VALUES ('kept')");
   }
 
   async entries() {
@@ -107,6 +112,8 @@ export class Room extends Alarmed {
       loop,
       surrogate: String.fromCharCode(0xd800),
       bytes: new Uint8Array([1, 2]),
+      "full fixed": new DataView(new ArrayBuffer(1, { maxByteLength: 1 }), 0, 1),
+      "full tracking": new Uint8Array(new ArrayBuffer(1, { maxByteLength: 1 })),
     });
   }
 
@@ -129,6 +136,17 @@ export class Room extends Alarmed {
       for (const j of [0, 1]) {
         this.exec("INSERT INTO large VALUES (" + key + "," + j + ", zeroblob(8388600))");
       }
+    }
+    // Were SQLite to sort these rows for a page, each would be too large.
+    this.exec(
+      "CREATE TABLE newest(room TEXT, at INTEGER, v, PRIMARY KEY(room, at DESC)) WITHOUT ROWID",
+    );
+    const columns = Array.from({ length: 99 }, (_, i) => "c" + i);
+    this.exec("CREATE TABLE deep(" + columns + ", v, PRIMARY KEY(" + columns + ")) WITHOUT ROWID");
+    for (const i of [1, 2, 3]) {
+      this.exec("INSERT INTO newest VALUES ('r', " + i + ", zeroblob(8388600))");
+      const key = columns.map((_, column) => (column === 98 ? i : 0));
+      this.exec("INSERT INTO deep VALUES (" + key + ", zeroblob(4194304))");
     }
   }
 
