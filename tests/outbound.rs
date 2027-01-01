@@ -800,6 +800,21 @@ fn bindings_work(sandbox: &str, main: &Value, other: &Value) {
     );
 }
 
+/// Whether test daemons run with the Sandbox, without which organismd refuses a
+/// declared destination; says so when a test skips, and fails it when
+/// `ORGANISM_REQUIRE_SANDBOX` is `1`.
+fn can_declare(test: &str) -> bool {
+    if harness::sandbox_mode() == "landlock" {
+        return true;
+    }
+    assert!(
+        std::env::var("ORGANISM_REQUIRE_SANDBOX").as_deref() != Ok("1"),
+        "{test}: the sandbox is required, but it is off"
+    );
+    println!("SKIPPED {test}: the Sandbox is off");
+    false
+}
+
 /// Commits `caller` as both Workers of `name`, which declares `outbound`.
 fn declare(daemon: &Daemon, name: &str, outbound: Value) -> (u16, String) {
     let artifact = daemon.stage(caller());
@@ -820,11 +835,11 @@ fn declare(daemon: &Daemon, name: &str, outbound: Value) -> (u16, String) {
 
 #[test]
 fn the_tailnet_policy_of_the_committed_apps_prints_through_the_api() {
-    let harness = Harness::start();
-    let bucket = harness.bucket();
-    if harness::sandbox_mode() != "landlock" {
+    if !can_declare("the_tailnet_policy_of_the_committed_apps_prints_through_the_api") {
         return;
     }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
     let tailnet = Tailnet::new();
     let daemon = harness.daemon_with(&bucket, tailnet.config(true));
     daemon.create_app("reports");
@@ -906,6 +921,9 @@ fn echo() -> u16 {
 
 #[test]
 fn an_app_calls_only_the_tailnet_destinations_it_declares() {
+    if !can_declare("an_app_calls_only_the_tailnet_destinations_it_declares") {
+        return;
+    }
     let harness = Harness::start();
     let bucket = harness.bucket();
     let tailnet = Tailnet::new();
@@ -1111,6 +1129,9 @@ fn callee(name: &'static str, silent: Arc<AtomicBool>) -> u16 {
 
 #[test]
 fn a_kept_connection_is_used_only_while_its_destination_has_the_address() {
+    if !can_declare("a_kept_connection_is_used_only_while_its_destination_has_the_address") {
+        return;
+    }
     let harness = Harness::start();
     let bucket = harness.bucket();
     let tailnet = Tailnet::new();
