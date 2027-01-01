@@ -117,6 +117,25 @@ impl Supervisor {
         .then(|| entry.roll_lock.clone())
     }
 
+    /// Readies the storage credentials that an earlier organismd left the App,
+    /// before the first Instance that this one starts for it reads them. A
+    /// shared-to-prefix switch whose new credentials fail keeps the App on
+    /// organismd's own; a rotation a stopped organismd left half done is
+    /// finished or undone. The caller holds the App's Roll lock.
+    pub(in crate::supervisor) async fn settle_credentials(&self, name: &str, created: u64) {
+        let credentials = self.storage.credentials();
+        // Settle first: migrate would issue yet another key beside a pending
+        // rotation's.
+        if let Err(error) = credentials.settle(name, created).await {
+            eprintln!("organismd: could not settle App {name}'s storage rotation: {error:#}");
+        }
+        if let Some(error) = credentials.migrate(name, created).await {
+            eprintln!(
+                "organismd: App {name} stays on organismd's own storage credentials: {error:#}"
+            );
+        }
+    }
+
     async fn try_restore_workerd(
         self: &Arc<Self>,
         name: &str,
@@ -136,20 +155,7 @@ impl Supervisor {
         {
             return None;
         }
-        // A shared-to-prefix switch whose new credentials fail keeps the App
-        // on organismd's own; a rotation a stopped organismd left half done
-        // is finished or undone before the Instance reads the credentials.
-        let credentials = self.storage.credentials();
-        // Settle first: migrate would issue yet another key beside a pending
-        // rotation's.
-        if let Err(error) = credentials.settle(name, created).await {
-            eprintln!("organismd: could not settle App {name}'s storage rotation: {error:#}");
-        }
-        if let Some(error) = credentials.migrate(name, created).await {
-            eprintln!(
-                "organismd: App {name} stays on organismd's own storage credentials: {error:#}"
-            );
-        }
+        self.settle_credentials(name, created).await;
         match self
             .start_committed_workerd(name, created, restarts, previous)
             .await

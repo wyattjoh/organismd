@@ -11,6 +11,7 @@ use super::super::{Error, Supervisor, address_ports};
 use super::class::Class;
 use crate::metrics::Source;
 use crate::registry::{Deployed, Record};
+use crate::state::Authority;
 use crate::workerd::config::copier::{CopierInput, encode_copier_config};
 use crate::workerd::config::{self, ClusterSettings, address_socket};
 use crate::workerd::launcher::{
@@ -43,8 +44,10 @@ impl From<anyhow::Error> for NotStarted {
 impl Supervisor {
     /// Starts a copier for `class` in the slot and generation of the App of
     /// `record`, which `previous`, its last Instance, has left: the caller
-    /// saw it reaped. It may reach the store's port and no other, whether or
-    /// not the App has an Outbound filter, and its requests aren't recorded.
+    /// saw it reaped. Without one, this organismd has started none. An App
+    /// whose ports can't be used any more moves first, as at any start. The
+    /// copier may reach the store's port and no other, whether or not the App
+    /// has an Outbound filter, and its requests aren't recorded.
     /// Only one that `writes` has the code to change an object.
     /// Await it to completion, with the App's Roll lock held.
     pub(super) async fn launch_copier(
@@ -56,6 +59,12 @@ impl Supervisor {
         writes: bool,
         tracked: watch::Receiver<()>,
     ) -> Result<Arc<WorkerdInstance>, NotStarted> {
+        if previous.is_none() {
+            self.settle_credentials(&record.app.name, record.created)
+                .await;
+        }
+        // A copier before this one may have moved the App.
+        let (record, _) = self.copy_records(&record.app.name, record.created)?;
         let (app, generation) = (&record.app.name, record.generation);
         // As the App's own Instance, which Serve's ports lead to.
         let scripts: Vec<&str> = match !record.address_blocks.is_empty() || record.machine.is_some()
@@ -64,8 +73,10 @@ impl Supervisor {
             false => Vec::new(),
         };
         // The reservation may end once this returns: the slot is the one the
-        // App's entry holds.
-        let slot = self.reserve_copier_slot(record, &scripts).await?;
+        // App's entry holds by then.
+        let slot = self.reserve_copier_slot(&record, &scripts).await?;
+        self.record_move(&record, slot.public.port(), &slot.address_blocks)
+            .await?;
         let addresses: Vec<(String, u16)> = (scripts.iter())
             .map(|script| script.to_string())
             .zip(address_ports(&slot.address_blocks, generation))
@@ -204,6 +215,38 @@ impl Supervisor {
             copier.inherit_leases(previous);
         }
         Ok(Arc::new(copier))
+    }
+
+    /// Records the blocks that the App of `record` moves to, if it does, for
+    /// its own start after the copy. The caller holds their reservation.
+    async fn record_move(
+        &self,
+        record: &Record,
+        port: u16,
+        address_blocks: &[u16],
+    ) -> Result<(), Error> {
+        if port == record.port && address_blocks == record.address_blocks {
+            return Ok(());
+        }
+        let moved = Record {
+            port,
+            address_blocks: address_blocks.to_vec(),
+            ..record.clone()
+        };
+        self.write_record(&moved, &Authority::default(), record.clone())
+            .await?;
+        let app = &record.app.name;
+        self.copied_entry(app, record.created, |entry| {
+            entry.port = port;
+            entry.address_blocks = moved.address_blocks;
+        })?;
+        println!(
+            "organismd: App {app} moved to public port {port} and address blocks {address_blocks:?} for its copy, since one of {} and {:?} was taken",
+            record.port, record.address_blocks
+        );
+        self.changed.notify_one();
+        self.publish_services();
+        Ok(())
     }
 }
 

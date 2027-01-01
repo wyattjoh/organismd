@@ -5,6 +5,7 @@ mod harness;
 
 use std::time::Duration;
 
+use age::secrecy::ExposeSecret as _;
 use harness::layouts::*;
 use harness::{
     Daemon, DaemonConfig, Harness, Ndjson, Proxy, TestBucket, child_pids, http_get, now_ms,
@@ -313,4 +314,48 @@ fn a_discard_that_empties_finishes_without_its_client() {
     assert_eq!(app(&daemon, "shop")["copying"]["phase"], "emptying");
     proxy.forward_held();
     assert_discarded(&daemon, &bucket, &left);
+}
+
+/// As when `portRange` has changed, or another process has the ports.
+#[test]
+fn a_held_app_whose_ports_are_taken_moves_before_it_is_discarded() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let left = interrupted(&harness, &bucket);
+    let before = record(&bucket, "shop")["port"].as_u64().unwrap();
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", before as u16)).unwrap();
+    let (proxy, daemon, mut stream) = emptying(&harness, &bucket, &left);
+    // The copier runs there, so that is recorded, and the App still held.
+    let moved = record(&bucket, "shop");
+    assert_ne!(moved["port"], before, "{moved}");
+    assert_eq!(moved["copying"]["writing"]["done"], 1, "{moved}");
+    proxy.forward_held();
+    let lines = rest(&mut stream);
+    let done = json!({ "control": "done", "started": true });
+    assert_eq!(lines.last(), Some(&done), "{lines:?}\n{}", daemon.logs());
+    assert_discarded(&daemon, &bucket, &left);
+    assert_eq!(record(&bucket, "shop")["port"], moved["port"]);
+    assert_eq!(app(&daemon, "shop")["port"], moved["port"]);
+}
+
+#[test]
+fn a_held_app_whose_own_key_is_refused_is_discarded_with_organismds() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let left = interrupted(&harness, &bucket);
+    let proxy = harness.proxy();
+    let identity = age::x25519::Identity::generate().to_string();
+    let config = DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        storage_credentials: Some(json!({ "mode": "prefix", "backend": "seaweedfs" })),
+        secrets_identity: Some(identity.expose_secret().to_owned()),
+        ..DaemonConfig::default()
+    };
+    proxy.refuse_matching(Some("/shop/organism-credentials-probe"));
+    let daemon = harness.daemon_with(&bucket, config);
+    wait_held(&daemon);
+    discard(&daemon);
+    assert_discarded(&daemon, &bucket, &left);
+    let view = app(&daemon, "shop");
+    assert_eq!(view["storageCredentials"]["state"], "error", "{view}");
 }
