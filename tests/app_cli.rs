@@ -34,6 +34,8 @@ struct Reply {
     delay: Duration,
     /// Whether the connection ends before the answer does.
     lost: bool,
+    /// Sent instead of `body`.
+    stream: Option<Body>,
 }
 
 impl Reply {
@@ -43,6 +45,7 @@ impl Reply {
             body,
             delay: Duration::ZERO,
             lost: false,
+            stream: None,
         }
     }
 
@@ -86,6 +89,9 @@ async fn answer(State(api): State<Api>, request: Request) -> Response {
     if reply.lost {
         let cut = Err::<Vec<u8>, _>(std::io::Error::other("cut"));
         return Body::from_stream(futures::stream::iter([cut])).into_response();
+    }
+    if let Some(body) = reply.stream {
+        return (reply.status, body).into_response();
     }
     if reply.status == StatusCode::NO_CONTENT {
         return (reply.status, Body::empty()).into_response();
@@ -1745,4 +1751,523 @@ async fn d1_runs_over_https() {
     let output = organismctl(&env, LIST).await;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(output.stdout, b"[]\n");
+}
+
+/// What the scripted API does next in a streamed answer.
+enum Step {
+    Send(Vec<u8>),
+    /// Runs once everything before it was handed to the connection.
+    Do(Box<dyn FnOnce() + Send>),
+    /// Drops the connection mid-answer.
+    Cut,
+    /// Sends nothing more, and leaves the connection open.
+    Hang,
+}
+
+fn send(text: impl Into<Vec<u8>>) -> Step {
+    Step::Send(text.into())
+}
+
+fn streamed(steps: Vec<Step>) -> Reply {
+    let body = futures::stream::unfold(steps.into_iter(), |mut steps| async move {
+        loop {
+            return match steps.next()? {
+                Step::Send(bytes) => Some((Ok(bytes), steps)),
+                Step::Do(run) => {
+                    run();
+                    continue;
+                }
+                Step::Cut => {
+                    // Lets what was sent before it arrive.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Some((Err(std::io::Error::other("cut")), steps))
+                }
+                Step::Hang => std::future::pending().await,
+            };
+        }
+    });
+    Reply {
+        stream: Some(Body::from_stream(body)),
+        ..Reply::new(200, Value::Null)
+    }
+}
+
+const HEADER: &str = concat!(
+    r#"{"kind":"header","format":1,"class":"Room","uniqueKey":"shop-Room","sqlite":true,"#,
+    r#""compatibilityDate":"2026-03-01","compatibilityFlags":[],"workerd":"1.0.0","objects":1}"#,
+    "\n"
+);
+const OBJECT: &str = concat!(
+    r#"{"kind":"object","id":"ab","schema":[],"sequence":[]}"#,
+    "\n",
+    r#"{"kind":"rows","table":"t","columns":["a"],"rows":[[["text","é"]]],"sha256":""}"#,
+    "\n",
+    r#"{"kind":"objectEnd","id":"ab","rows":1,"keys":0,"alarm":null}"#,
+    "\n"
+);
+const PROGRESS: &str = concat!(
+    r#"{"control":"progress","phase":"exporting","objects":1,"bytes":2097152}"#,
+    "\n"
+);
+const STARTED: &str = concat!(r#"{"control":"done","started":true}"#, "\n");
+
+/// The last line of a file that holds `before`, one object and one row.
+fn end_of(before: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let digest: String = (Sha256::digest(before).iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!(r#"{{"kind":"end","objects":1,"rows":1,"keys":0,"sha256":"{digest}"}}"#) + "\n"
+}
+
+/// A whole file.
+fn exported() -> String {
+    let before = format!("{HEADER}{OBJECT}");
+    let end = end_of(before.as_bytes());
+    format!("{before}{end}")
+}
+
+/// The scripted API behind a socket or a TCP listener, and a directory that
+/// `rooms.ndjson` is exported to.
+struct Export {
+    local: Option<Server>,
+    remote: Option<Remote>,
+    dir: TempDir,
+}
+
+impl Export {
+    /// One over each transport.
+    async fn both(reply: impl Fn() -> Reply) -> [Self; 2] {
+        let dir = || tempfile::tempdir().unwrap();
+        [
+            Self {
+                local: Some(Server::new(vec![reply()])),
+                remote: None,
+                dir: dir(),
+            },
+            Self {
+                local: None,
+                remote: Some(Remote::new(vec![reply()]).await),
+                dir: dir(),
+            },
+        ]
+    }
+
+    fn out(&self) -> PathBuf {
+        self.dir.path().join("rooms.ndjson")
+    }
+
+    fn command(&self, flags: &[&str]) -> Command {
+        let mut command = Command::new(ORGANISMCTL);
+        command
+            .args(["do", "shop", "export", "Room", "--out"])
+            .arg(self.out())
+            .args(flags)
+            .env_remove("ORGANISM_SOCKET")
+            .env_remove("ORGANISM_URL")
+            .env_remove("ORGANISM_API_TOKEN")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(local) = &self.local {
+            command.env("ORGANISM_SOCKET", &local.socket);
+        }
+        if let Some(remote) = &self.remote {
+            command.env("ORGANISM_URL", &remote.url);
+            command.env("ORGANISM_API_TOKEN", TOKEN);
+        }
+        command
+    }
+
+    async fn run(&self, flags: &[&str]) -> std::process::Output {
+        tokio::time::timeout(TEST_TIMEOUT, self.command(flags).output())
+            .await
+            .expect("organismctl did not finish within 10 seconds")
+            .expect("run organismctl")
+    }
+
+    fn requests(&self) -> Vec<(String, String, Value)> {
+        let remote = self.remote.as_ref().map(|remote| &remote.api.requests);
+        let requests = (self.local.as_ref().map(|local| &local.requests)).or(remote);
+        requests.unwrap().lock().unwrap().clone()
+    }
+
+    /// Every name in the directory, a temporary file's included.
+    fn files(&self) -> Vec<std::ffi::OsString> {
+        let entries = std::fs::read_dir(self.dir.path()).unwrap();
+        entries.map(|entry| entry.unwrap().file_name()).collect()
+    }
+}
+
+#[tokio::test]
+async fn an_export_is_written_byte_for_byte_without_control_lines() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let stream = format!("{PROGRESS}{HEADER}{PROGRESS}{OBJECT}{PROGRESS}");
+    let end = exported().split_off(HEADER.len() + OBJECT.len());
+    let stream = format!("{stream}{end}{PROGRESS}{STARTED}").into_bytes();
+    // Cut within lines, and within a character.
+    let steps = || stream.chunks(7).map(send).collect();
+    for export in Export::both(|| streamed(steps())).await {
+        let output = export.run(&["--worker", "shop/a b"]).await;
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(std::fs::read_to_string(export.out()).unwrap(), exported());
+        let mode = std::fs::metadata(export.out()).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o7777, 0o600);
+        assert_eq!(export.files(), ["rooms.ndjson"]);
+        let shown = stderr(&output);
+        let progress = shown.matches("exporting: 1 objects, 2MiB").count();
+        assert_eq!(progress, 1, "{shown}");
+        assert!(!shown.contains(TOKEN), "{shown}");
+        assert_eq!(
+            export.requests(),
+            [(
+                "POST".into(),
+                "/apps/shop/durable-objects/Room/export?worker=shop%2Fa%20b".into(),
+                Value::Null
+            )]
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_export_says_that_the_app_will_be_down_before_it_asks() {
+    let logs = tempfile::tempdir().unwrap();
+    let log = logs.path().join("stderr");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let reply = || {
+        let (log, seen) = (log.clone(), seen.clone());
+        let look = move || {
+            let text = std::fs::read_to_string(log).unwrap();
+            seen.lock().unwrap().push(text);
+        };
+        streamed(vec![
+            Step::Do(Box::new(look)),
+            send(exported()),
+            send(STARTED),
+        ])
+    };
+    for export in Export::both(reply).await {
+        let mut command = export.command(&[]);
+        command.stderr(File::create(&log).unwrap());
+        let status = tokio::time::timeout(TEST_TIMEOUT, command.status()).await;
+        assert!(status.unwrap().unwrap().success());
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for shown in seen.iter() {
+        let notice = "App shop will be down while its Room objects are copied.\n";
+        assert!(shown.contains(notice), "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn an_export_never_replaces_a_file() {
+    let whole = || streamed(vec![send(exported()), send(STARTED)]);
+    for export in Export::both(whole).await {
+        std::fs::write(export.out(), "mine").unwrap();
+        let output = export.run(&[]).await;
+        assert_eq!(output.status.code(), Some(1));
+        let error = stderr(&output);
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read(export.out()).unwrap(), b"mine");
+
+        std::fs::remove_file(export.out()).unwrap();
+        let target = export.dir.path().join("nowhere");
+        std::os::unix::fs::symlink(&target, export.out()).unwrap();
+        let output = export.run(&[]).await;
+        assert_eq!(output.status.code(), Some(1));
+        let error = stderr(&output);
+        assert!(error.contains("already exists"), "{error}");
+        assert!(!target.exists());
+        assert!(export.requests().is_empty());
+        assert_eq!(export.files(), ["rooms.ndjson"]);
+    }
+
+    let appears = Arc::new(Mutex::new(PathBuf::new()));
+    let reply = || {
+        let appears = appears.clone();
+        let appear = move || std::fs::write(&*appears.lock().unwrap(), "mine").unwrap();
+        streamed(vec![
+            send(HEADER),
+            Step::Do(Box::new(appear)),
+            send(&exported()[HEADER.len()..]),
+            send(STARTED),
+        ])
+    };
+    for export in Export::both(reply).await {
+        *appears.lock().unwrap() = export.out();
+        let output = export.run(&[]).await;
+        assert_eq!(output.status.code(), Some(1));
+        let error = stderr(&output);
+        assert!(error.contains("appeared meanwhile"), "{error}");
+        assert_eq!(std::fs::read(export.out()).unwrap(), b"mine");
+        assert_eq!(export.files(), ["rooms.ndjson"]);
+    }
+}
+
+#[tokio::test]
+async fn an_export_that_fails_leaves_no_file() {
+    const CHECK: &str = "check `organismctl app show shop`";
+    let whole = exported();
+    let before = format!("{HEADER}{OBJECT}");
+    let text = |text: String| vec![send(text), send(STARTED)];
+    let damaged = |from: &str, to: &str| {
+        let changed = whole.replacen(from, to, 1);
+        assert_ne!(changed, whole);
+        text(changed)
+    };
+    // A file whose digest is right.
+    let sealed = |before: String| {
+        let end = end_of(before.as_bytes());
+        text(format!("{before}{end}"))
+    };
+    let control = |line: Value| format!("{line}\n");
+    let error = control(json!({
+        "control": "error", "message": "table t \u{1b}[2J\u{202e} of ab"
+    }));
+    let stopped = control(json!({
+        "control": "done", "started": false, "startError": "no\u{7} memory"
+    }));
+    type Case<'a> = (&'a str, Box<dyn Fn() -> Vec<Step> + 'a>, Vec<&'a str>);
+    let cases: Vec<Case> = vec![
+        (
+            "an error",
+            Box::new(|| vec![send(before.clone()), send(error.clone()), send(STARTED)]),
+            vec!["table t \u{fffd}[2J\u{fffd} of ab; App shop runs again"],
+        ),
+        (
+            "an error, and the App is down",
+            Box::new(|| vec![send(error.clone()), send(stopped.clone())]),
+            vec!["of ab", "still being started (no\u{fffd} memory)", CHECK],
+        ),
+        (
+            "an error, then nothing",
+            Box::new(|| vec![send(error.clone())]),
+            vec!["of ab", CHECK],
+        ),
+        (
+            "an error after the end",
+            Box::new(|| vec![send(whole.clone()), send(error.clone()), send(STARTED)]),
+            vec!["of ab"],
+        ),
+        (
+            "a cut connection",
+            Box::new(|| vec![send(before.clone()), Step::Cut]),
+            vec!["the connection ended before", CHECK],
+        ),
+        (
+            "an answer that stops within a line",
+            Box::new(|| vec![send(&before[..before.len() - 9])]),
+            vec!["the connection ended before the export did", CHECK],
+        ),
+        (
+            "an answer without the last control line",
+            Box::new(|| vec![send(whole.clone())]),
+            vec!["the connection ended before the export did", CHECK],
+        ),
+        (
+            "no end",
+            Box::new(|| text(before.clone())),
+            vec!["without the end of the file"],
+        ),
+        (
+            "a changed byte",
+            Box::new(|| damaged("é", "è")),
+            vec!["don't match its digest", CHECK],
+        ),
+        (
+            "a wrong count",
+            Box::new(|| damaged(r#""rows":1,"keys":0,"sha"#, r#""rows":2,"keys":0,"sha"#)),
+            vec!["holds 1 objects, 1 rows and 0 keys, but says 1, 2 and 0"],
+        ),
+        (
+            "another count in the header",
+            Box::new(|| sealed(before.replacen(r#""objects":1"#, r#""objects":2"#, 1))),
+            vec!["2 objects in its header"],
+        ),
+        (
+            "an unknown record",
+            Box::new(|| sealed(format!("{before}{{\"kind\":\"\u{1b}[2J\"}}\n"))),
+            vec!["a line starts with"],
+        ),
+        (
+            "an unknown control line",
+            Box::new(|| text(format!("{{\"control\":\"\u{9b}2J\"}}\n{whole}"))),
+            vec!["a line can't be read"],
+        ),
+        (
+            "an unknown format",
+            Box::new(|| vec![send("{\"kind\":\"header\",\"format\":2}\n"), Step::Hang]),
+            vec!["has format 2"],
+        ),
+        (
+            "no header",
+            Box::new(|| sealed(OBJECT.into())),
+            vec!["a line can't be read"],
+        ),
+        (
+            "bytes after the end",
+            Box::new(|| text(format!("{whole}{OBJECT}"))),
+            vec!["goes on after its end"],
+        ),
+        (
+            "silence",
+            Box::new(|| vec![send(before.clone()), Step::Hang]),
+            vec!["sent nothing for 1 seconds", CHECK],
+        ),
+    ];
+    for (name, steps, expected) in cases {
+        for export in Export::both(|| streamed(steps())).await {
+            let output = export.run(&["--timeout-seconds", "1"]).await;
+            let error = stderr(&output);
+            assert_eq!(output.status.code(), Some(1), "{name}: {error}");
+            for expected in &expected {
+                assert!(error.contains(expected), "{name}: {error}");
+            }
+            let acted_on = |c: char| (c.is_control() && c != '\n') || c == '\u{202e}';
+            assert!(!error.contains(acted_on), "{name}: {error:?}");
+            assert!(export.files().is_empty(), "{name}: {:?}", export.files());
+            assert_eq!(export.requests().len(), 1, "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_or_unanswered_export_leaves_no_file() {
+    for (status, reason) in [
+        (404, "App shop has no class Room"),
+        (409, "Workers a and b each have a class Room"),
+        (500, "write the mark"),
+    ] {
+        let reply = || Reply::new(status, json!({ "error": format!("{reason}\u{9b}") }));
+        for export in Export::both(reply).await {
+            let output = export.run(&[]).await;
+            let error = stderr(&output);
+            assert_eq!(output.status.code(), Some(1), "{error}");
+            assert!(
+                error.contains(&status.to_string()) && error.contains(reason),
+                "{error}"
+            );
+            assert!(!error.contains('\u{9b}'), "{error:?}");
+            assert!(export.files().is_empty());
+        }
+    }
+    let late = || Reply {
+        delay: Duration::from_secs(5),
+        ..streamed(vec![])
+    };
+    for export in Export::both(late).await {
+        let output = export.run(&["--timeout-seconds", "1"]).await;
+        let error = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        assert!(
+            error.contains("timed out after 1 seconds") && error.contains("app show shop"),
+            "{error}"
+        );
+        assert!(export.files().is_empty());
+        assert_eq!(export.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_export_is_kept_when_the_app_does_not_start_again() {
+    let stopped = json!({ "control": "done", "started": false, "startError": "no memory" });
+    let stopped = format!("{stopped}\n");
+    let reply = || streamed(vec![send(exported()), send(stopped.clone())]);
+    for export in Export::both(reply).await {
+        let output = export.run(&[]).await;
+        assert_eq!(output.status.code(), Some(1));
+        let error = stderr(&output);
+        assert!(
+            error.contains("holds the whole export")
+                && error.contains("App shop is still being started (no memory)"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(export.out()).unwrap(), exported());
+        assert_eq!(export.files(), ["rooms.ndjson"]);
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_export_leaves_no_file() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let (sent, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+        let reply = || {
+            let sent = sent.clone();
+            streamed(vec![
+                send(HEADER),
+                Step::Do(Box::new(move || sent.send(()).unwrap())),
+                Step::Hang,
+            ])
+        };
+        for export in Export::both(reply).await {
+            let child = export.command(&[]).stderr(Stdio::piped()).spawn().unwrap();
+            let pid = child.id().unwrap() as i32;
+            let output = tokio::time::timeout(TEST_TIMEOUT, async {
+                waiting.recv().await.unwrap();
+                assert_eq!(export.files().len(), 1, "the temporary file");
+                // SAFETY: the child is not reaped, so the pid is still its own.
+                assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+                child.wait_with_output().await.unwrap()
+            });
+            let output = output.await.expect("organismctl stops when interrupted");
+            let error = stderr(&output);
+            assert_eq!(output.status.code(), Some(1), "{error}");
+            assert!(error.contains("interrupted"), "{error}");
+            assert!(export.files().is_empty(), "{:?}", export.files());
+        }
+    }
+}
+
+// The peak is read from /proc.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_export_does_not_hold_a_long_line_in_memory() {
+    const PIECE: usize = 1 << 20;
+    const PIECES: usize = 128;
+    let start = format!("{HEADER}{{\"kind\":\"rows\",\"rows\":\"");
+    let rest = format!("\"}}\n{OBJECT}");
+    let end = {
+        let mut before = start.clone().into_bytes();
+        before.resize(before.len() + PIECES * PIECE, b'x');
+        before.extend(rest.bytes());
+        end_of(&before)
+    };
+    let pid = Arc::new(Mutex::new(0));
+    let peak = Arc::new(Mutex::new(0));
+    let reply = || {
+        let (pid, peak) = (pid.clone(), peak.clone());
+        let look = move || {
+            let status = format!("/proc/{}/status", pid.lock().unwrap());
+            let status = std::fs::read_to_string(status).unwrap();
+            let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+            let kib = line.unwrap().trim().strip_suffix(" kB").unwrap();
+            *peak.lock().unwrap() = kib.parse::<usize>().unwrap() * 1024;
+        };
+        let mut steps = vec![send(start.clone())];
+        steps.extend((0..PIECES).map(|_| send(vec![b'x'; PIECE])));
+        steps.extend([
+            send(rest.clone()),
+            send(end.clone()),
+            Step::Do(Box::new(look)),
+            send(STARTED),
+        ]);
+        streamed(steps)
+    };
+    for export in Export::both(reply).await {
+        let child = export.command(&[]).stderr(Stdio::piped()).spawn().unwrap();
+        *pid.lock().unwrap() = child.id().unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+            .await
+            .expect("organismctl finishes")
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        let length = start.len() + PIECES * PIECE + rest.len() + end.len();
+        let written = std::fs::metadata(export.out()).unwrap().len();
+        assert_eq!(written, length as u64);
+        let peak = std::mem::take(&mut *peak.lock().unwrap());
+        assert!(peak > 0 && peak < PIECES * PIECE / 2, "{peak}");
+    }
 }

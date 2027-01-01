@@ -3,6 +3,7 @@
 pub mod apps;
 pub mod connection;
 pub mod d1;
+pub mod objects;
 pub mod operator;
 pub mod tailnet;
 pub mod tokens;

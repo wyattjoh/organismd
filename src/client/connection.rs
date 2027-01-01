@@ -4,8 +4,10 @@
 use std::{ffi::OsString, fmt, path::PathBuf, time::Duration};
 
 use anyhow::{Context as _, anyhow, bail};
+use axum::body::Body;
 use bytes::Bytes;
-use hyper::{Method, StatusCode, header};
+use http_body_util::BodyExt as _;
+use hyper::{Method, Request, StatusCode, header};
 use reqwest::{Url, header::HeaderValue, redirect};
 use tokio::time::Instant;
 
@@ -70,6 +72,39 @@ impl fmt::Display for Failure {
 }
 
 impl std::error::Error for Failure {}
+
+/// An answer whose body is read as it comes.
+pub struct Reply {
+    pub status: StatusCode,
+    body: Body,
+    idle: Duration,
+}
+
+impl Reply {
+    /// The body's next bytes, or `None` after a body that ended properly.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, Failure> {
+        let seconds = self.idle.as_secs();
+        let next = async {
+            loop {
+                let Some(frame) = self.body.frame().await.transpose()? else {
+                    return Ok(None);
+                };
+                if let Ok(bytes) = frame.into_data() {
+                    return Ok(Some(bytes));
+                }
+            }
+        };
+        match tokio::time::timeout(self.idle, next).await {
+            Ok(next) => next.map_err(|error: axum::Error| {
+                let error = anyhow::Error::new(error);
+                Failure::Unanswered(error.context("the connection ended before the answer did"))
+            }),
+            Err(_) => Err(Failure::Unanswered(anyhow!(
+                "organismd sent nothing for {seconds} seconds"
+            ))),
+        }
+    }
+}
 
 /// An explicit `--socket`, then `ORGANISM_URL`, then `ORGANISM_SOCKET`, then
 /// the default socket. An empty variable is unset.
@@ -179,43 +214,98 @@ impl Connection {
                 authorization,
                 client,
             } => {
-                // A URL drops these segments, which would name another route.
-                let dots = |segment: &str| {
-                    ["%2e", "%2e%2e"]
-                        .iter()
-                        .any(|dots| segment.eq_ignore_ascii_case(dots))
-                };
-                if path.split(['/', '?']).any(dots) {
-                    let error = anyhow!("a URL can't carry the name . or .. in {path}");
-                    return Err(Failure::NotSent(error));
-                }
-                let mut request = client
-                    .request(method.clone(), format!("{base}{path}"))
-                    .header(header::AUTHORIZATION, authorization.clone())
-                    .timeout(self.timeout);
+                let mut request =
+                    api_request(client, base, authorization, &method, path)?.timeout(self.timeout);
                 if let Some(body) = body {
                     request = request
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(body);
                 }
-                let failed = |error: reqwest::Error| {
-                    let sent = !(error.is_connect() || error.is_builder());
-                    let timeout = error.is_timeout();
-                    let mut error = anyhow::Error::new(error);
-                    if timeout {
-                        error = error.context(timed_out());
-                    }
-                    if sent {
-                        Failure::Unanswered(error)
-                    } else {
-                        Failure::NotSent(error.context(format!("connect to organismd at {base}")))
-                    }
-                };
+                let failed = |error| api_failure(error, base, timed_out());
                 let response = request.send().await.map_err(failed)?;
                 let status = response.status();
                 Ok((status, response.bytes().await.map_err(failed)?))
             }
         }
+    }
+
+    /// Like [`Connection::request`], but returns at the answer's head. The
+    /// timeout bounds the wait for that and for each chunk, not the whole.
+    pub async fn stream(&self, method: Method, path: &str) -> Result<Reply, Failure> {
+        let idle = self.timeout;
+        let seconds = idle.as_secs();
+        let timed_out = || anyhow!("{method} {path} timed out after {seconds} seconds");
+        let (status, body) = match &self.target {
+            Target::Socket(socket) => {
+                let stream = tokio::time::timeout(idle, super::connect(socket))
+                    .await
+                    .map_err(|_| Failure::NotSent(timed_out()))?
+                    .map_err(Failure::NotSent)?;
+                let request = Request::builder()
+                    .method(method.clone())
+                    .uri(path)
+                    .header(header::HOST, "organismd")
+                    .body(Body::empty())
+                    .map_err(|error| Failure::NotSent(error.into()))?;
+                let answer = crate::http::send_request(stream, request);
+                let response = tokio::time::timeout(idle, answer)
+                    .await
+                    .map_err(|_| Failure::Unanswered(timed_out()))?
+                    .map_err(Failure::Unanswered)?;
+                (response.status(), Body::new(response.into_body()))
+            }
+            Target::Api {
+                base,
+                authorization,
+                client,
+            } => {
+                let request = api_request(client, base, authorization, &method, path)?;
+                let response = tokio::time::timeout(idle, request.send())
+                    .await
+                    .map_err(|_| Failure::Unanswered(timed_out()))?
+                    .map_err(|error| api_failure(error, base, timed_out()))?;
+                let status = response.status();
+                (status, Body::new(reqwest::Body::from(response)))
+            }
+        };
+        Ok(Reply { status, body, idle })
+    }
+}
+
+/// A request to the TCP API, with the token.
+fn api_request(
+    client: &reqwest::Client,
+    base: &str,
+    authorization: &HeaderValue,
+    method: &Method,
+    path: &str,
+) -> Result<reqwest::RequestBuilder, Failure> {
+    // A URL drops these segments, which would name another route.
+    let dots = |segment: &str| {
+        ["%2e", "%2e%2e"]
+            .iter()
+            .any(|dots| segment.eq_ignore_ascii_case(dots))
+    };
+    if path.split(['/', '?']).any(dots) {
+        let error = anyhow!("a URL can't carry the name . or .. in {path}");
+        return Err(Failure::NotSent(error));
+    }
+    Ok(client
+        .request(method.clone(), format!("{base}{path}"))
+        .header(header::AUTHORIZATION, authorization.clone()))
+}
+
+fn api_failure(error: reqwest::Error, base: &str, timed_out: anyhow::Error) -> Failure {
+    let sent = !(error.is_connect() || error.is_builder());
+    let timeout = error.is_timeout();
+    let mut error = anyhow::Error::new(error);
+    if timeout {
+        error = error.context(timed_out);
+    }
+    if sent {
+        Failure::Unanswered(error)
+    } else {
+        Failure::NotSent(error.context(format!("connect to organismd at {base}")))
     }
 }
 
