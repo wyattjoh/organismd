@@ -23,7 +23,7 @@ import * as Redacted from "effect/Redacted";
 import { UnsupportedWorkerError, workerAccessWithin } from "./checks.ts";
 import type * as Client from "./client.ts";
 import { accessMarker, type Committed, commitWorkers, type WorkerArtifact } from "./commit.ts";
-import { secretsDigest, sortedByKey } from "./env.ts";
+import { inKeyOrder, secretsDigest, sortedByKey } from "./env.ts";
 import { type AccessStack, type Component, reachedWorkersOf } from "./graph.ts";
 import { type AppService, oneServiceOf, serviceNotice, settledView } from "./service.ts";
 import {
@@ -386,23 +386,10 @@ const commitEntries = Effect.fn(function* (stack: AccessStack, members: readonly
 });
 
 /**
- * The bindings with the keys of every object sorted: a root digests its own
- * as it built them, and the next plan as State returns them, which keeps no
- * key order.
- */
-const inKeyOrder = (secrets: Member["secrets"]): Member["secrets"] =>
-  JSON.parse(
-    JSON.stringify(secrets, (_, value) =>
-      typeof value === "object" && value !== null && !Array.isArray(value)
-        ? sortedByKey(value)
-        : value,
-    ),
-  );
-
-/**
  * A digest of what a Commit holds for each member, by FQN: its Artifact,
- * exposure, Access policy, the tags it sets for the App and secrets, the last
- * through {@link secretsDigest}, so it reveals nothing about them.
+ * exposure, Access policy, the tags and tailnet destinations it sets for the
+ * App, and secrets, the last through {@link secretsDigest}, so it reveals
+ * nothing about them.
  */
 const memberDigests = Effect.fn(function* (
   client: Client.Client,
@@ -420,8 +407,9 @@ const memberDigests = Effect.fn(function* (
           JSON.stringify([
             entries[index],
             secretsDigest(inKeyOrder(member.secrets), key),
-            // Left out without tags, as State from before them was digested.
+            // Left out when unset, as State from before them was digested.
             ...(appTagsOf([member]) ?? []),
+            ...(member.options?.outbound ?? []).map(sortedByKey),
           ]),
         )
         .digest("hex"),
@@ -821,6 +809,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   const policies = workers.flatMap(({ script, access }) =>
     access === undefined ? [] : [[script, access.digest]],
   );
+  const outbound = settings.outbound?.length === 0 ? undefined : settings.outbound;
   const exposure = JSON.stringify({
     defaultScript,
     services: members.map((member) => [
@@ -833,6 +822,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     ...(appTags === undefined ? {} : { appTags }),
     // A policy-only change does not stage a new Artifact.
     ...(policies.length === 0 ? {} : { policies }),
+    ...(outbound === undefined ? {} : { outbound: outbound.map(sortedByKey) }),
   });
   const roots = component.roots.map((fqn) => rootOf(fqn)?.previous ?? memberOf(fqn)?.own);
   const previousExposures = new Set(
@@ -854,6 +844,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       secrets: secretsOf(members),
       defaultScript,
       appTags,
+      outbound,
       settings: current === undefined ? undefined : settingsChange(settings, current),
       exposureChanged:
         outdated ||

@@ -211,6 +211,24 @@ export const sortedByKey = <T>(record: Record<string, T>) =>
   Object.fromEntries(Object.entries(record).sort(([a], [b]) => a.localeCompare(b)));
 
 /**
+ * Bindings or settings with the keys of every object sorted, at any depth:
+ * State returns what a deploy recorded in no particular key order.
+ *
+ * @param value - A JSON value, or `undefined`.
+ * @returns A copy to compare or digest.
+ */
+export const inKeyOrder = <T>(value: T): T =>
+  value === undefined
+    ? value
+    : JSON.parse(
+        JSON.stringify(value, (_, held) =>
+          typeof held === "object" && held !== null && !Array.isArray(held)
+            ? sortedByKey(held)
+            : held,
+        ),
+      );
+
+/**
  * Lower only plain vars into the content-addressed Artifact.
  *
  * @param env - The Worker's classified bindings.

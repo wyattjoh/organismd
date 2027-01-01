@@ -3,6 +3,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as Client from "./client.ts";
 import { secretsDigest } from "./env.ts";
+import type { OutboundDestination } from "./outbound.ts";
 import type { SettingsChange } from "./settings.ts";
 import { type AccessClause, type WorkerAccess, WORKER_ACCESS_VERSION } from "./worker-access.ts";
 
@@ -138,7 +139,9 @@ const sourceFor = Effect.fnUntraced(function* (
  *   exposure, and `exposureChanged` says whether that exposure differs from
  *   the last Commit's, which Commits again even when no Artifact changed.
  *   `appTags` are the tags of the App's machine, part of that exposure.
- *   `settings` names only the changed App-wide settings, if any.
+ *   `settings` names only the changed App-wide settings, if any, and
+ *   `outbound` every tailnet destination the App may call, which
+ *   `exposureChanged` covers too.
  * @param previous - What the App last Committed; `undefined` for a new App.
  * @param onFailedFirstCommit - Runs when the App's first Commit fails, such
  *   as deleting the App just created for it.
@@ -156,6 +159,7 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
     exposureChanged: boolean;
     appTags?: readonly string[] | undefined;
     settings?: SettingsChange | undefined;
+    outbound?: readonly OutboundDestination[] | undefined;
   },
   previous: Committed | undefined,
   onFailedFirstCommit: Effect.Effect<void> = Effect.void,
@@ -213,6 +217,7 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
       want.settings,
       source,
       want.appTags,
+      want.outbound,
     )
     .pipe(Effect.tapError(() => (previous === undefined ? onFailedFirstCommit : Effect.void)));
   return {

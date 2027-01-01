@@ -8,7 +8,8 @@
 import type * as Cloudflare from "@alchemy.run/cloudflare";
 import { UNRESOLVED } from "./bindings.ts";
 import type * as Client from "./client.ts";
-import { sortedByKey } from "./env.ts";
+import { inKeyOrder } from "./env.ts";
+import type { OutboundDestination } from "./outbound.ts";
 import { workersDevOf } from "./url.ts";
 
 /**
@@ -26,6 +27,12 @@ export type OrganismWorkerOptions = {
    * Worker's bindings. App-wide, as `memoryMb` is.
    */
   nodeEnv?: Record<string, string> | undefined;
+  /**
+   * The tailnet destinations the App's Workers may call; every other one is
+   * refused. App-wide, as `memoryMb` is. Needs an Organism with
+   * `tailscale.appMachines` on.
+   */
+  outbound?: OutboundDestination[] | undefined;
   /**
    * The Worker's own Tailscale Service, which it has unless `workersDev` is
    * off, and its App's machine. Refused on an Organism without Tailscale.
@@ -61,7 +68,7 @@ declare module "@alchemy.run/cloudflare" {
 /**
  * The keys of {@link OrganismWorkerOptions}.
  */
-export const OPTION_KEYS = ["memoryMb", "nodeEnv", "tailscale"] as const;
+export const OPTION_KEYS = ["memoryMb", "nodeEnv", "outbound", "tailscale"] as const;
 
 /**
  * The App-wide settings of an App, as its members set them.
@@ -69,9 +76,11 @@ export const OPTION_KEYS = ["memoryMb", "nodeEnv", "tailscale"] as const;
 export type AppSettings = {
   memoryMb: number | undefined;
   nodeEnv: Record<string, string>;
+  /** Part of every Commit, unlike the others. */
+  outbound?: OutboundDestination[] | undefined;
 };
 
-const APP_WIDE = ["memoryMb", "nodeEnv"] as const;
+const APP_WIDE = ["memoryMb", "nodeEnv", "outbound"] as const;
 
 /**
  * One member of an App with the settings it declares.
@@ -82,12 +91,7 @@ export type Declaring = { id: string; options: OrganismWorkerOptions | undefined
  * Settings as they are compared, whatever the order of their keys, which
  * State doesn't keep.
  */
-export const keyOf = (value: unknown) =>
-  JSON.stringify(value, (_, nested: unknown) =>
-    typeof nested === "object" && nested !== null && !Array.isArray(nested)
-      ? sortedByKey(nested as Record<string, unknown>)
-      : nested,
-  );
+export const keyOf = (value: unknown) => JSON.stringify(inKeyOrder(value));
 
 /**
  * A setting of `organism.tailscale`, which may itself not be resolved yet.
@@ -175,6 +179,7 @@ export const appSettingsOf = (members: readonly Declaring[]): AppSettings => {
   return {
     memoryMb: of("memoryMb"),
     nodeEnv: of("nodeEnv") ?? {},
+    outbound: of("outbound"),
   };
 };
 

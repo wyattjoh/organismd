@@ -27,6 +27,11 @@
 // Every fake of one FakeTailscaled shares a tailnet: FAKE_TAILNET_DEVICES
 // maps each device's name to its state directory, and a node that joins under
 // a name another holds gets it with a `-1` suffix, as the real one does.
+// What its machines see of the tailnet beside themselves is in `tailnet.json`
+// next to that file: `peers` (status's `Peer`), `dns` (the addresses
+// `dns-query` gives a name) and `listeners`, the loopback port a `dial` to
+// `<address> <port>` reaches. Any other `dial` is answered with `Dial-Self`, and
+// each is logged.
 // Every logged event names its `statedir`, which tells the nodes apart.
 // It also stands in for Serve: a plain HTTP listener on a loopback port,
 // written to `--statedir`'s `fake-proxy.json` (`{"port": ...}`), proxies a
@@ -37,7 +42,8 @@
 // everything while the node's `ShieldsUp` pref is set.
 
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { connect, createServer, type Socket } from "node:net";
+import { dirname, join } from "node:path";
 
 /**
  * The node identity the fake persists in its state directory.
@@ -51,6 +57,15 @@ type Node = {
   tags: string[];
   authKey: string;
   name: string;
+};
+
+/**
+ * What `tailnet.json` holds.
+ */
+type Tailnet = {
+  peers?: Record<string, unknown>;
+  dns?: Record<string, string[]>;
+  listeners?: Record<string, number>;
 };
 
 const SUFFIX = "fake-tailnet.ts.net";
@@ -85,6 +100,31 @@ const devices = (): Record<string, string> =>
   existsSync(devicesFile)
     ? (JSON.parse(readFileSync(devicesFile, "utf8")) as Record<string, string>)
     : {};
+const tailnet = (): Tailnet => {
+  const path = join(dirname(devicesFile), "tailnet.json");
+  return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Tailnet) : {};
+};
+/**
+ * The address of the device called `name`.
+ */
+const addressOf = (name: string): string => {
+  const [a = 0, b = 0] = new Bun.CryptoHasher("sha256").update(name).digest();
+  return `100.80.${a}.${b}`;
+};
+/**
+ * A DNS message that answers `name` with the A records `addresses`.
+ */
+const dnsAnswer = (name: string, addresses: string[]): string => {
+  const question = [...name.split("."), ""].flatMap((label) => [label.length, ...Buffer.from(label)]);
+  return Buffer.from([
+    ...[0, 0, 0x84, 0, 0, 1, 0, addresses.length, 0, 0, 0, 0],
+    ...[...question, 0, 1, 0, 1],
+    ...addresses.flatMap((address) => [
+      ...[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4],
+      ...address.split(".").map(Number),
+    ]),
+  ]).toString("base64");
+};
 /**
  * The name the tailnet gives a node that asks for `hostname`.
  */
@@ -182,6 +222,7 @@ const status = (): Record<string, unknown> => ({
       : {
           DNSName: `${node.name}.${SUFFIX}.`,
           HostName: node.hostname,
+          TailscaleIPs: [addressOf(node.name)],
           Tags: node.tags.map((tag) => tag.toLowerCase()),
           CapMap:
             approved.length === 0
@@ -192,11 +233,54 @@ const status = (): Record<string, unknown> => ({
                   ],
                 },
         },
+  Peer: node === undefined ? null : (tailnet().peers ?? null),
 });
 
+/**
+ * Answers a `dial`, whose request head is `head`, as the real node does.
+ */
+const dial = (caller: Socket, head: string): void => {
+  const header = (name: string) =>
+    new RegExp(`^${name}: *(.*)$`, "im").exec(head)?.[1]?.trim() ?? "";
+  const address = `${header("dial-host")} ${header("dial-port")}`;
+  log({ event: "dial", address });
+  const port = tailnet().listeners?.[address];
+  if (port === undefined) {
+    caller.end("HTTP/1.1 200 OK\r\nDial-Self: true\r\nContent-Length: 0\r\n\r\n");
+    return;
+  }
+  const server = connect(port, "127.0.0.1", () => {
+    caller.write(
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: ts-dial\r\nConnection: upgrade\r\n\r\n",
+    );
+    caller.pipe(server).pipe(caller);
+  });
+  server.on("error", () => caller.destroy());
+  caller.on("error", () => server.destroy());
+  caller.on("close", () => server.destroy());
+};
+
+// Bun's HTTP server can't switch to another protocol, so a `dial` is answered
+// before it.
+const http = `${socket}.h`;
 rmSync(socket, { force: true });
+rmSync(http, { force: true });
+createServer((caller) => {
+  caller.once("data", (first) => {
+    const head = first.toString("latin1");
+    if (head.startsWith("POST /localapi/v0/dial ")) {
+      dial(caller, head);
+      return;
+    }
+    const server = connect(http);
+    server.write(first);
+    caller.pipe(server).pipe(caller);
+    server.on("error", () => caller.destroy());
+    caller.on("error", () => server.destroy());
+  });
+}).listen(socket);
 Bun.serve({
-  unix: socket,
+  unix: http,
   async fetch(request) {
     if (request.headers.get("host") !== "local-tailscaled.sock") {
       return new Response("invalid localapi request", { status: 403 });
@@ -204,6 +288,12 @@ Bun.serve({
     const path = new URL(request.url).pathname;
     if (request.method === "GET" && path === "/localapi/v0/status") {
       return Response.json(status());
+    }
+    if (request.method === "GET" && path === "/localapi/v0/dns-query") {
+      const query = new URL(request.url).searchParams;
+      const name = query.get("name") ?? "";
+      const addresses = query.get("type") === "A" ? (tailnet().dns?.[name] ?? []) : [];
+      return Response.json({ Bytes: dnsAnswer(name, addresses), Resolvers: [] });
     }
     if (request.method === "POST" && path === "/localapi/v0/start") {
       const body = (await request.json()) as {

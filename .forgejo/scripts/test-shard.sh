@@ -74,6 +74,7 @@ STACKS_SHARD_6=(
   test/stack/domain.test.ts
   test/stack/roll.test.ts
   test/stack/scopes.test.ts
+  test/stack/outbound.test.ts
   test/stack/adopt.test.ts
   test/stack/replacement.test.ts
 )

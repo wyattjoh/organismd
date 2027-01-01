@@ -261,7 +261,7 @@ impl Machine {
     /// tags it serves nothing. Hold `writes`.
     async fn pass(&self, target: Option<Option<ProxyTarget>>) -> anyhow::Result<Next> {
         let node = &self.node;
-        let status = node.local.status().await?;
+        let status = node.status().await?;
         match status.backend_state.as_str() {
             "Running" => {}
             "NeedsLogin" | "Stopped" => return Ok(Next::Join),
@@ -489,6 +489,7 @@ impl Tailscaled {
             state_dir,
             machine_socket_path(&self.data_dir, app),
             self.node.api.clone(),
+            self.hosted.clone(),
         );
         node.served.send_replace(Served {
             known,
@@ -530,6 +531,9 @@ impl Tailscaled {
         // Listed until it has stopped, so a fence meanwhile kills it.
         machine.node.stop(async {}).await;
         self.machines.lock().unwrap().running.remove(app);
+        self.hosted.send_modify(|hosted| {
+            hosted.remove(&Some(app.to_string()));
+        });
         Ok(())
     }
 

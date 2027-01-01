@@ -67,6 +67,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{self, TailscaleConfig};
 use crate::daemon::{check_owned_by_us, ensure_private_dir};
 use crate::log::pass_through;
+use crate::outbound::policy::HostedMachine;
 use crate::process::inherited_env;
 use crate::supervisor::backoff::Backoff;
 
@@ -84,7 +85,7 @@ pub const SECRET_ENV: &str = "ORGANISM_TAILSCALE_CLIENT_SECRET";
 const MIN_VERSION: (u64, u64, u64) = (1, 98, 9);
 
 /// The Host every LocalAPI request names; `tailscaled` refuses others.
-const LOCALAPI_HOST: &str = "local-tailscaled.sock";
+pub const LOCALAPI_HOST: &str = "local-tailscaled.sock";
 
 /// How long `tailscaled` may take to serve its LocalAPI after it starts.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
@@ -230,11 +231,14 @@ pub fn socket_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-/// The LocalAPI socket of the machine of App `app`, in [`socket_dir`]: named
-/// by a hash, so an App name of any length gives a path of the same length.
+/// The LocalAPI socket of the machine of App `app`, in a directory of its own
+/// in [`socket_dir`], which the Sandbox grants that App's Outbound filter: a
+/// grant on the socket itself would end with the `tailscaled` that made it.
+/// Named by a hash, so an App name of any length gives a path of the same
+/// length.
 fn machine_socket_path(data_dir: &Path, app: &str) -> PathBuf {
     let hash = crate::token::hex(&Sha256::digest(app)[..8]);
-    socket_dir(data_dir).join(format!("app-{hash}.sock"))
+    socket_dir(data_dir).join(format!("app-{hash}")).join("s")
 }
 
 /// Refuses a data directory whose App machines' sockets would overflow
@@ -343,6 +347,10 @@ struct NodeDiagnostics {
     error: Option<String>,
     magic_dns_suffix: Option<String>,
 }
+
+/// The machines organismd runs: each App's by its name, the shared node under
+/// `None`.
+type Hosted = BTreeMap<Option<String>, HostedMachine>;
 
 /// Where the services stand.
 #[derive(Default)]
@@ -522,6 +530,8 @@ pub struct Tailscaled {
     /// The tailnet's MagicDNS suffix, once the node knows it, for the Apps'
     /// Outbound filters.
     suffix: watch::Sender<Option<String>>,
+    /// For the filters too.
+    hosted: Arc<watch::Sender<Hosted>>,
     machines: Mutex<Machines>,
     /// The TCP API's bound address, which the API Service proxies to.
     api_listen: OnceLock<SocketAddr>,
@@ -552,11 +562,14 @@ impl Tailscaled {
             ephemeral: false,
             port: config.port,
         };
+        let hosted = Arc::new(watch::Sender::new(Hosted::new()));
+        let state_dir = data_dir.join("tailscale");
         Ok(Self {
             config,
             organism_id,
             data_dir: data_dir.to_path_buf(),
-            node: Node::new(None, join, data_dir.join("tailscale"), socket, api),
+            node: Node::new(None, join, state_dir, socket, api, hosted.clone()),
+            hosted,
             diagnostics: Mutex::default(),
             services: watch::channel(None).0,
             suffix: watch::channel(None).0,
@@ -681,6 +694,20 @@ impl Tailscaled {
     /// The tailnet's MagicDNS suffix, as the node last reported it.
     pub fn suffix(&self) -> watch::Receiver<Option<String>> {
         self.suffix.subscribe()
+    }
+
+    /// The machines organismd runs, as their `tailscaled`s last reported them.
+    pub fn hosted(&self) -> watch::Receiver<Hosted> {
+        self.hosted.subscribe()
+    }
+
+    /// The LocalAPI socket of App `app`'s machine, resolved, whose directory
+    /// now exists whether or not the machine runs.
+    pub fn machine_socket(&self, app: &str) -> anyhow::Result<PathBuf> {
+        let socket = machine_socket_path(&self.data_dir, app);
+        let dir = socket.parent().expect("a directory of its own");
+        ensure_socket_dir(dir)?;
+        Ok(dir.canonicalize()?.join("s"))
     }
 
     fn learn_suffix(&self, suffix: &str) {
@@ -898,7 +925,7 @@ impl Tailscaled {
 
     /// The node as status reports it, read from `tailscaled` now.
     pub async fn view(&self) -> TailscaleView {
-        let read = tokio::time::timeout(STATUS_TIMEOUT, self.node.local.status())
+        let read = tokio::time::timeout(STATUS_TIMEOUT, self.node.status())
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("tailscaled didn't answer in time")));
         let mut diagnostics = self.node.diagnostics.lock().unwrap();
@@ -1061,7 +1088,7 @@ impl Tailscaled {
         defined: &mut BTreeMap<String, Vec<String>>,
         workers: &mut BTreeMap<String, String>,
     ) -> anyhow::Result<Pass> {
-        let status = self.node.local.status().await?;
+        let status = self.node.status().await?;
         match status.backend_state.as_str() {
             "Running" => {}
             "NeedsLogin" | "Stopped" => return Ok(Pass::Rejoin),
@@ -1390,6 +1417,10 @@ impl Join {
 /// One `tailscaled` organismd runs and supervises: the shared Tailnet
 /// node's, or an App machine's.
 struct Node {
+    /// Its key in `hosted`.
+    app: Option<String>,
+    /// Where it tells its addresses.
+    hosted: Arc<watch::Sender<Hosted>>,
     /// Leads its log lines: nothing for the shared node, else its App.
     who: String,
     /// Leads each line `tailscaled` itself prints.
@@ -1425,8 +1456,21 @@ impl Node {
         state_dir: PathBuf,
         socket: PathBuf,
         api: Arc<Api>,
+        hosted: Arc<watch::Sender<Hosted>>,
     ) -> Self {
+        let machine = HostedMachine {
+            // As the calls name it.
+            name: join.hostname.to_ascii_lowercase(),
+            app: app.is_some(),
+            addresses: Vec::new(),
+        };
+        let key = app.map(str::to_string);
+        hosted.send_modify(|hosted| {
+            hosted.insert(key.clone(), machine);
+        });
         Self {
+            app: key,
+            hosted,
             who: app.map(|app| format!("App {app}: ")).unwrap_or_default(),
             prefix: match app {
                 Some(app) => format!("tailscaled[{app}]:"),
@@ -1445,6 +1489,27 @@ impl Node {
             kill: CancellationToken::new(),
             task: Mutex::new(None),
         }
+    }
+
+    /// Reads its status, and tells the filters its addresses.
+    async fn status(&self) -> anyhow::Result<LocalStatus> {
+        let status = self.local.status().await?;
+        let addresses = (status.self_node.as_ref())
+            .and_then(|node| node.addresses.clone())
+            .unwrap_or_default();
+        self.tell_addresses(addresses);
+        Ok(status)
+    }
+
+    fn tell_addresses(&self, addresses: Vec<IpAddr>) {
+        self.hosted.send_if_modified(|hosted| {
+            let Some(machine) = hosted.get_mut(&self.app) else {
+                return false;
+            };
+            let changed = machine.addresses != addresses;
+            machine.addresses = addresses;
+            changed
+        });
     }
 
     /// Drains what the node serves with `drain`, then stops `tailscaled`
@@ -1726,6 +1791,8 @@ impl Node {
 
     fn spawn(&self) -> anyhow::Result<Child> {
         self.create_state_dir()?;
+        // It may come back under others.
+        self.tell_addresses(Vec::new());
         // Again before every start: tailscaled would make a directory lost
         // since then itself, open to everyone.
         if let Some(dir) = self.local.socket.parent() {
@@ -1877,7 +1944,7 @@ impl Node {
     async fn running(&self, holds: impl Fn(&LocalStatus) -> bool) -> anyhow::Result<LocalStatus> {
         let deadline = Instant::now() + RUNNING_TIMEOUT;
         loop {
-            let status = self.local.status().await?;
+            let status = self.status().await?;
             let running = status.backend_state == "Running";
             if running && holds(&status) {
                 return Ok(status);
@@ -1915,7 +1982,7 @@ impl Node {
     ) -> anyhow::Result<LocalStatus> {
         let deadline = Instant::now() + SOCKET_TIMEOUT;
         loop {
-            let status = self.local.status().await;
+            let status = self.status().await;
             match status {
                 Ok(status) if holds(&status) => return Ok(status),
                 Ok(_) | Err(_) if Instant::now() < deadline => {
@@ -2127,6 +2194,8 @@ pub fn same_tags(a: &[String], b: &[String]) -> bool {
 struct SelfNode {
     #[serde(rename = "DNSName", default)]
     dns_name: String,
+    #[serde(rename = "TailscaleIPs", default)]
+    addresses: Option<Vec<IpAddr>>,
     #[serde(default)]
     tags: Option<Vec<String>>,
     /// The node's capabilities; `service-host` lists, in each of its
@@ -2603,10 +2672,12 @@ mod tests {
         let longest = machine_socket_path(data_dir, &"a".repeat(63));
         assert_ne!(short, longest);
         assert_eq!(short.as_os_str().len(), longest.as_os_str().len());
-        assert_eq!(longest.parent(), Some(socket_dir(data_dir).as_path()));
+        // Alone in its directory, which the App's Outbound filter is granted.
+        let own = longest.strip_prefix(socket_dir(data_dir)).unwrap();
+        assert_eq!(own.components().count(), 2);
         // Under a systemd user's runtime directory it fits with room to
         // spare; the App's name itself would not.
-        let name = longest.file_name().unwrap().len();
+        let name = own.as_os_str().len();
         assert!("/run/user/4294967295/organism-0123456789abcdef/".len() + name < 107);
     }
 }

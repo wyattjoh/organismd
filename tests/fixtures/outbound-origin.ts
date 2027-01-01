@@ -15,6 +15,15 @@ const routes = async (request: Request, server: Bun.Server<undefined>) => {
         host: request.headers.get("host"),
         custom: request.headers.get("x-custom"),
       });
+    // Who it is told the caller is.
+    case "/identity":
+      return Response.json({
+        host: request.headers.get("host"),
+        forged: [...request.headers.keys()].filter((name) =>
+          /^(tailscale-|cf-access-|x-forwarded-)/.test(name),
+        ),
+        custom: request.headers.get("x-custom"),
+      });
     case "/ws":
       return server.upgrade(request) ? undefined : new Response("no upgrade", { status: 400 });
     case "/redirect":

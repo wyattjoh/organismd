@@ -6,15 +6,19 @@
 //! socket: `fetch` sends a request line with the whole URL, whose scheme alone
 //! tells https from http, and `connect()` sends a `CONNECT`. The filter
 //! resolves the name, checks every address ([`Policy`]) and dials the address
-//! it checked, so no second lookup can change it. It verifies TLS itself. A
-//! redirect is the Worker's to follow, and comes back as a new request.
+//! it checked, so no second lookup can change it. A tailnet destination the
+//! App declares is called by the App's own machine instead ([`tailnet`]), and
+//! every other one refused. It verifies TLS itself. A redirect is the Worker's
+//! to follow, and comes back as a new request.
 //!
 //! organismd starts it, writes it its [`Policy`] on standard input, one JSON
 //! line each time it changes, and reads what it reports on standard output,
-//! one byte each: [`READY`] once it listens, then a [`Reason`] for each
-//! refusal. It never logs where a call went or what it carried.
+//! one byte each: [`READY`] once it listens and again once it goes by a changed
+//! policy, and a [`Reason`] for each refusal. It never logs where a call went
+//! or what it carried.
 
 pub(crate) mod policy;
+mod tailnet;
 
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::path::{Path, PathBuf};
@@ -39,10 +43,12 @@ use tokio::sync::{Mutex, Notify};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_util::either::Either as Stream;
 
-use policy::{Policy, Reason};
+use policy::{Call, Policy, Reason, Target};
 
-/// What the filter reports once it listens.
+/// What the filter reports once it listens by the first policy, and once for
+/// each later one it has taken up.
 pub(crate) const READY: u8 = b'+';
 
 /// The header that tells a Worker the filter refused its call, and why. It is
@@ -52,6 +58,9 @@ const REFUSED_HEADER: HeaderName = HeaderName::from_static("organism-outbound-re
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// For each address tried, and again for the TLS handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a tailnet connection may stay silent before a second is tried
+/// beside it: a few in a thousand never get an answer.
+const SECOND_ATTEMPT: Duration = Duration::from_secs(1);
 /// How long after a response began its connection may serve another request.
 const REUSE: Duration = Duration::from_secs(5);
 /// How often a tunnel whose caller sent its last byte checks for its leaving.
@@ -62,6 +71,14 @@ const MAX_HEADERS: usize = 1024;
 const WORKER_THREADS: usize = 2;
 
 type Body = Either<Incoming, Full<Bytes>>;
+/// A connection the filter made itself, or the App's machine did.
+struct Dialed {
+    /// `None` when the App's machine made it.
+    address: Option<std::net::SocketAddr>,
+    /// The name its certificate must have.
+    name: String,
+    stream: Stream<TcpStream, TokioIo<Upgraded>>,
+}
 
 /// Runs the filter until organismd closes its standard input.
 pub fn main(socket: &Path) -> ExitCode {
@@ -102,7 +119,8 @@ async fn serve(socket: &Path) -> anyhow::Result<()> {
         policy: RwLock::new(serde_json::from_str(&first).context("decode the policy")?),
         tls,
         refusals: Default::default(),
-        refused: Notify::new(),
+        taken_up: AtomicU64::new(1),
+        news: Notify::new(),
     });
     let listener =
         UnixListener::bind(socket).with_context(|| format!("listen on {}", socket.display()))?;
@@ -124,6 +142,8 @@ async fn serve(socket: &Path) -> anyhow::Result<()> {
         while let Some(line) = policies.next_line().await.context("read the policy")? {
             let policy = serde_json::from_str(&line).context("decode the policy")?;
             *filter.policy.write().unwrap() = policy;
+            filter.taken_up.fetch_add(1, Ordering::Relaxed);
+            filter.news.notify_one();
         }
         anyhow::Ok(())
     };
@@ -157,7 +177,9 @@ struct Filter {
     tls: Option<TlsConnector>,
     /// The refusals not yet reported, by [`Reason`].
     refusals: [AtomicU64; Reason::ALL.len()],
-    refused: Notify,
+    /// The policies taken up and not yet reported.
+    taken_up: AtomicU64,
+    news: Notify,
 }
 
 /// Why a call wasn't made.
@@ -207,7 +229,8 @@ impl Origin {
 /// as workerd makes it on the same connection.
 struct Kept {
     origin: Origin,
-    address: std::net::SocketAddr,
+    /// `None` when the App's machine made it.
+    address: Option<std::net::SocketAddr>,
     sender: SendRequest<Incoming>,
     since: Instant,
 }
@@ -226,7 +249,7 @@ impl Filter {
         match answered {
             Err(Failure::Refused(reason)) => {
                 self.refusals[reason as usize].fetch_add(1, Ordering::Relaxed);
-                self.refused.notify_one();
+                self.news.notify_one();
                 Ok(refusal(reason))
             }
             // workerd fails the `connect()` on any status but a success.
@@ -241,7 +264,7 @@ impl Filter {
         let (Some(host), Some(port)) = (target.host(), target.port_u16()) else {
             return Ok(status(StatusCode::BAD_REQUEST));
         };
-        let (_, stream) = self.dial(&bare_host(host), port).await?;
+        let stream = (self.dial(&bare_host(host), port, Call::Connect).await?).stream;
         let caller = hyper::upgrade::on(&mut request);
         tokio::spawn(async move {
             if let Ok(caller) = caller.await {
@@ -259,6 +282,7 @@ impl Filter {
         let Some(origin) = Origin::of(request.uri()) else {
             return Ok(status(StatusCode::BAD_REQUEST));
         };
+        let target = self.route(&origin.host, origin.port, Call::Fetch)?;
         // As workerd does itself: the URL names the host, whatever `Host` the
         // Worker set.
         let authority = match (request.uri().host(), request.uri().port()) {
@@ -273,6 +297,7 @@ impl Filter {
         *request.version_mut() = Version::HTTP_11;
         let headers = request.headers_mut();
         strip_connection_headers(headers);
+        strip_identity_headers(headers, target.is_some());
         let Ok(host) = HeaderValue::from_str(&authority) else {
             return Ok(status(StatusCode::BAD_REQUEST));
         };
@@ -321,18 +346,21 @@ impl Filter {
         kept: &Mutex<Option<Kept>>,
     ) -> Result<
         (
-            std::net::SocketAddr,
+            Option<std::net::SocketAddr>,
             SendRequest<Incoming>,
             Response<Incoming>,
         ),
         Failure,
     > {
-        self.check_name(&origin.host)?;
+        let target = self.route(&origin.host, origin.port, Call::Fetch)?;
         let kept = kept.lock().await.take().filter(|kept| {
             kept.origin == *origin
                 && kept.since.elapsed() < REUSE
                 && kept.sender.is_ready()
-                && self.check_address(kept.address).is_ok()
+                && match kept.address {
+                    Some(address) => target.is_none() && self.check_address(address).is_ok(),
+                    None => target.is_some(),
+                }
         });
         if let Some(mut kept) = kept {
             match kept.sender.try_send_request(request).await {
@@ -341,13 +369,17 @@ impl Filter {
                 Err(mut error) => request = error.take_message().ok_or(Failure::Unreached)?,
             }
         }
-        let (address, stream) = self.dial(&origin.host, origin.port).await?;
+        let Dialed {
+            address,
+            name,
+            stream,
+        } = (self.dial(&origin.host, origin.port, Call::Fetch)).await?;
         let mut sender = match origin.tls {
             false => handshake(stream).await?,
             true => {
                 let connector = self.tls.as_ref().ok_or(Failure::Unreached)?;
                 // SNI takes no root dot.
-                let name = origin.host.trim_end_matches('.').to_string();
+                let name = name.trim_end_matches('.').to_string();
                 let name = ServerName::try_from(name).map_err(|_| Failure::Unreached)?;
                 let stream = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name, stream))
                     .await
@@ -360,14 +392,18 @@ impl Filter {
         Ok((address, sender, response))
     }
 
-    /// Connects to the first permitted address of `host` that answers. Only
-    /// an address the policy just passed is ever dialed.
-    async fn dial(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Result<(std::net::SocketAddr, TcpStream), Failure> {
-        self.check_name(host)?;
+    /// Connects to `host`: through the App's machine when it is a declared
+    /// tailnet destination, else to its first permitted address that answers.
+    /// Only an address that just passed is ever dialed.
+    async fn dial(&self, host: &str, port: u16, call: Call) -> Result<Dialed, Failure> {
+        if self.route(host, port, call)?.is_some() {
+            let (name, stream) = self.dial_tailnet(host, port, call).await?;
+            return Ok(Dialed {
+                address: None,
+                name,
+                stream: Stream::Right(stream),
+            });
+        }
         let addresses =
             tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host((host, port)))
                 .await
@@ -385,15 +421,57 @@ impl Filter {
                 tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await
             {
                 let _ = stream.set_nodelay(true);
-                return Ok((address, stream));
+                return Ok(Dialed {
+                    address: Some(address),
+                    name: host.to_string(),
+                    stream: Stream::Left(stream),
+                });
             }
         }
         Err(failure.unwrap_or(Failure::Unreached))
     }
 
-    fn check_name(&self, host: &str) -> Result<(), Failure> {
-        let refused = self.policy.read().unwrap().refuse_name(host);
-        refused.map_or(Ok(()), |reason| Err(Failure::Refused(reason)))
+    /// Has the App's machine connect to the declared `host`, a second time
+    /// when it hears nothing for a while. Each attempt goes by the policy and
+    /// the tailnet as they are then, and a refusal of the second ends both.
+    async fn dial_tailnet(
+        &self,
+        host: &str,
+        port: u16,
+        call: Call,
+    ) -> Result<(String, TokioIo<Upgraded>), Failure> {
+        let attempt = || async {
+            let policy = self.policy.read().unwrap().clone();
+            let target = policy.route(host, port, call).map_err(Failure::Refused)?;
+            let (Some(target), Some(socket)) = (target, &policy.machine_socket) else {
+                return Err(Failure::Refused(Reason::Tailnet));
+            };
+            tailnet::dial(&policy, socket, &target, port, call).await
+        };
+        let attempts = async {
+            let first = attempt();
+            tokio::pin!(first);
+            if let Ok(dialed) = tokio::time::timeout(SECOND_ATTEMPT, &mut first).await {
+                return dialed;
+            }
+            let second = attempt();
+            tokio::pin!(second);
+            tokio::select! {
+                dialed = &mut first => match dialed {
+                    Ok(stream) => Ok(stream),
+                    Err(_) => second.await,
+                },
+                dialed = &mut second => match dialed {
+                    Err(Failure::Unreached) => first.await,
+                    dialed => dialed,
+                },
+            }
+        };
+        (tokio::time::timeout(CONNECT_TIMEOUT, attempts).await).unwrap_or(Err(Failure::Unreached))
+    }
+
+    fn route(&self, host: &str, port: u16, call: Call) -> Result<Option<Target>, Failure> {
+        (self.policy.read().unwrap().route(host, port, call)).map_err(Failure::Refused)
     }
 
     fn check_address(&self, address: std::net::SocketAddr) -> Result<(), Failure> {
@@ -401,13 +479,14 @@ impl Filter {
         refused.map_or(Ok(()), |reason| Err(Failure::Refused(reason)))
     }
 
-    /// Tells organismd it listens, then of each refusal.
+    /// Tells organismd it listens, then of each policy it took up and each
+    /// refusal.
     async fn report(&self) -> std::io::Result<()> {
         let mut organismd = tokio::io::stdout();
-        organismd.write_all(&[READY]).await?;
-        organismd.flush().await?;
         loop {
-            self.refused.notified().await;
+            for _ in 0..self.taken_up.swap(0, Ordering::Relaxed) {
+                organismd.write_all(&[READY]).await?;
+            }
             for reason in Reason::ALL {
                 let mut count = self.refusals[reason as usize].swap(0, Ordering::Relaxed);
                 while count > 0 {
@@ -419,6 +498,7 @@ impl Filter {
                 }
             }
             organismd.flush().await?;
+            self.news.notified().await;
         }
     }
 }
@@ -530,6 +610,32 @@ fn strip_connection_headers(headers: &mut HeaderMap) {
     }
 }
 
+/// Removes the headers by which a proxy in front of the destination says who
+/// calls, which a Worker could only forge: Tailscale Serve's everywhere, and
+/// on the tailnet the others that organismd's own Apps and most servers
+/// believe.
+fn strip_identity_headers(headers: &mut HeaderMap, tailnet: bool) {
+    const FORWARDED: [&str; 6] = [
+        "forwarded",
+        "x-forwarded-for",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "cf-connecting-ipv6",
+        "true-client-ip",
+    ];
+    let forged: Vec<HeaderName> = (headers.keys())
+        .filter(|name| {
+            let name = name.as_str();
+            name.starts_with("tailscale-")
+                || tailnet && (name.starts_with("cf-access-") || FORWARDED.contains(&name))
+        })
+        .cloned()
+        .collect();
+    for name in forged {
+        headers.remove(name);
+    }
+}
+
 fn bare_host(host: &str) -> String {
     host.trim_start_matches('[')
         .trim_end_matches(']')
@@ -570,6 +676,7 @@ pub struct Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use tokio::io::AsyncReadExt as _;
 
     #[tokio::test]
@@ -619,5 +726,277 @@ mod tests {
             assert_eq!(answer, "too much");
             assert!(joined.await.unwrap().is_err());
         }
+    }
+
+    /// What the fake `tailscaled` answers a `dial` with.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Connected,
+        /// Connected, as 1 in 300 is, but never heard of.
+        Silent,
+        DialItYourself,
+        /// A success that isn't a protocol upgrade.
+        Ok,
+    }
+
+    /// A `tailscaled` whose LocalAPI answers the filter.
+    struct Machine {
+        _dir: tempfile::TempDir,
+        socket: PathBuf,
+        status: Arc<std::sync::Mutex<serde_json::Value>>,
+        /// The address and port of each `dial`, oldest first.
+        dialed: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Machine {
+        /// `answers` are its next ones to a `dial`, which are `Connected`
+        /// after them.
+        fn start(answers: &[Answer]) -> Self {
+            let dir = tempfile::TempDir::new().unwrap();
+            let socket = dir.path().join("s");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let status = Arc::new(std::sync::Mutex::new(serde_json::json!({
+                "BackendState": "Running",
+                "MagicDNSSuffix": "tailnet-1234.ts.net",
+                "Self": {
+                    "DNSName": "shop.tailnet-1234.ts.net.",
+                    "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"],
+                },
+                "Peer": {
+                    "nodekey:db": {
+                        "DNSName": "db.tailnet-1234.ts.net.",
+                        "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"],
+                        "InNetworkMap": true,
+                    },
+                },
+            })));
+            let dialed = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let answers: VecDeque<Answer> = answers.iter().copied().collect();
+            let answers = Arc::new(std::sync::Mutex::new(answers));
+            tokio::spawn({
+                let (status, dialed) = (status.clone(), dialed.clone());
+                async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        let (status, dialed) = (status.clone(), dialed.clone());
+                        tokio::spawn(answer(stream, status, dialed, answers.clone()));
+                    }
+                }
+            });
+            Self {
+                _dir: dir,
+                socket,
+                status,
+                dialed,
+            }
+        }
+
+        fn filter(&self, ports: &[u16]) -> Filter {
+            Filter {
+                policy: RwLock::new(Policy {
+                    destinations: vec![policy::Destination {
+                        worker: None,
+                        machine: Some("db".into()),
+                        ports: Some(ports.to_vec()),
+                    }],
+                    machine_socket: Some(self.socket.clone()),
+                    ..Policy::default()
+                }),
+                tls: None,
+                refusals: Default::default(),
+                taken_up: AtomicU64::new(0),
+                news: Notify::new(),
+            }
+        }
+
+        fn dialed(&self) -> Vec<String> {
+            self.dialed.lock().unwrap().clone()
+        }
+    }
+
+    async fn answer(
+        mut stream: UnixStream,
+        status: Arc<std::sync::Mutex<serde_json::Value>>,
+        dialed: Arc<std::sync::Mutex<Vec<String>>>,
+        answers: Arc<std::sync::Mutex<VecDeque<Answer>>>,
+    ) {
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap().into());
+        }
+        if !head.starts_with("POST /localapi/v0/dial ") {
+            let body = match head.starts_with("GET /localapi/v0/status ") {
+                true => status.lock().unwrap().to_string(),
+                // No name resolves.
+                false => "{}".to_string(),
+            };
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            stream.write_all((head + &body).as_bytes()).await.unwrap();
+            return;
+        }
+        let header = |name: &str| {
+            let line = (head.lines())
+                .find(|line| line.to_ascii_lowercase().starts_with(&format!("{name}:")));
+            line.unwrap().split_once(": ").unwrap().1.to_string()
+        };
+        assert_eq!(header("dial-network"), "tcp");
+        (dialed.lock().unwrap()).push(format!("{} {}", header("dial-host"), header("dial-port")));
+        let answer = (answers.lock().unwrap().pop_front()).unwrap_or(Answer::Connected);
+        let head = match answer {
+            Answer::Silent => return std::future::pending().await,
+            Answer::Connected => {
+                "101 Switching Protocols\r\nUpgrade: ts-dial\r\nConnection: upgrade\r\n\r\nhello"
+            }
+            Answer::DialItYourself => {
+                "200 OK\r\nDial-Self: true\r\nDial-Addr: 1.2.3.4:80\r\nContent-Length: 0\r\n\r\n"
+            }
+            Answer::Ok => "200 OK\r\nContent-Length: 0\r\n\r\n",
+        };
+        (stream
+            .write_all(format!("HTTP/1.1 {head}").as_bytes())
+            .await)
+            .unwrap();
+    }
+
+    /// What a call to `host` comes to: what the destination says first, or why
+    /// it was refused.
+    async fn call(filter: &Filter, host: &str, port: u16) -> Result<String, Option<Reason>> {
+        match filter.dial(host, port, Call::Connect).await {
+            Ok(mut dialed) => {
+                let mut hello = [0; 5];
+                dialed.stream.read_exact(&mut hello).await.unwrap();
+                Ok(String::from_utf8(hello.to_vec()).unwrap())
+            }
+            Err(Failure::Refused(reason)) => Err(Some(reason)),
+            Err(Failure::Unreached) => Err(None),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_confirmed_address_is_dialed() {
+        let machine = Machine::start(&[]);
+        let filter = machine.filter(&[5432]);
+        let hello = Ok("hello".to_string());
+        assert_eq!(call(&filter, "db", 5432).await, hello);
+        assert_eq!(call(&filter, "DB.tailnet-1234.ts.net.", 5432).await, hello);
+        assert_eq!(machine.dialed(), ["100.64.0.2 5432", "100.64.0.2 5432"]);
+
+        // Undeclared ports, names and addresses.
+        for (host, port) in [
+            ("db.tailnet-1234.ts.net", 5433),
+            ("example.ts.net", 5432),
+            ("100.64.0.2", 5432),
+            ("fd7a:115c:a1e0::2", 5432),
+            ("100.64.0.9", 5432),
+            ("fd7a:115c:a1e0::9", 5432),
+            ("100.100.100.100", 53),
+            ("100.64.0.1", 443),
+            ("fd7a:115c:a1e0::1", 443),
+        ] {
+            let called = call(&filter, host, port).await;
+            assert_eq!(called, Err(Some(Reason::Tailnet)), "{host}:{port}");
+        }
+        // A peer the policy hides, and one at an address that isn't a peer's.
+        for peer in [
+            serde_json::json!({}),
+            serde_json::json!({ "TailscaleIPs": ["100.100.100.100"] }),
+            serde_json::json!({ "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"] }),
+            serde_json::json!({ "TailscaleIPs": null }),
+        ] {
+            let mut peer = peer;
+            peer["DNSName"] = match peer.as_object().unwrap().is_empty() {
+                true => "another.tailnet-1234.ts.net.".into(),
+                false => "db.tailnet-1234.ts.net.".into(),
+            };
+            peer["InNetworkMap"] = true.into();
+            machine.status.lock().unwrap()["Peer"] = serde_json::json!({ "nodekey:db": peer });
+            let called = call(&filter, "db", 5432).await;
+            assert_eq!(called, Err(Some(Reason::Unseen)), "{peer}");
+        }
+        assert_eq!(machine.dialed().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_a_protocol_upgrade_is_a_connection() {
+        for answer in [Answer::DialItYourself, Answer::Ok] {
+            let machine = Machine::start(&[answer]);
+            let called = call(&machine.filter(&[80]), "db", 80).await;
+            assert_eq!(called, Err(Some(Reason::Unseen)));
+            assert_eq!(machine.dialed().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_connection_gets_one_more_attempt() {
+        let machine = Machine::start(&[Answer::Silent]);
+        let began = Instant::now();
+        let called = call(&machine.filter(&[80]), "db", 80).await;
+        assert_eq!(called, Ok("hello".to_string()));
+        assert!(began.elapsed() >= SECOND_ATTEMPT);
+        assert_eq!(machine.dialed(), ["100.64.0.2 80", "100.64.0.2 80"]);
+    }
+
+    #[tokio::test]
+    async fn the_second_attempt_confirms_the_destination_again() {
+        // The peer is gone, its name leads to the machine itself, or the App
+        // no longer declares it.
+        for change in ["gone", "self", "undeclared"] {
+            let machine = Machine::start(&[Answer::Silent]);
+            let filter = machine.filter(&[80]);
+            let calling = call(&filter, "db", 80);
+            let changing = async {
+                while machine.dialed().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let mut status = machine.status.lock().unwrap();
+                match change {
+                    "gone" => status["Peer"] = serde_json::Value::Null,
+                    "self" => {
+                        let own = status["Self"]["TailscaleIPs"].clone();
+                        status["Peer"]["nodekey:db"]["TailscaleIPs"] = own;
+                    }
+                    _ => filter.policy.write().unwrap().destinations.clear(),
+                }
+            };
+            let (called, ()) = tokio::join!(calling, changing);
+            let reason = match change {
+                // No longer declared, the bare name is nothing of the tailnet.
+                "undeclared" => Reason::Tailnet,
+                _ => Reason::Unseen,
+            };
+            assert_eq!(called, Err(Some(reason)), "{change}");
+            assert_eq!(machine.dialed().len(), 1, "{change}");
+        }
+    }
+
+    #[test]
+    fn a_worker_cannot_say_who_calls() {
+        let headers = || {
+            HeaderMap::from_iter(
+                [
+                    "tailscale-user-login",
+                    "tailscale-app-capabilities",
+                    "cf-access-jwt-assertion",
+                    "cf-access-authenticated-user-email",
+                    "x-forwarded-for",
+                    "forwarded",
+                    "authorization",
+                    "x-custom",
+                ]
+                .map(|name| (HeaderName::from_static(name), HeaderValue::from_static("x"))),
+            )
+        };
+        let left = |tailnet| {
+            let mut headers = headers();
+            strip_identity_headers(&mut headers, tailnet);
+            let mut left: Vec<_> = headers.keys().map(|name| name.to_string()).collect();
+            left.sort();
+            left
+        };
+        assert_eq!(left(true), ["authorization", "x-custom"]);
+        assert!(
+            !left(false)
+                .iter()
+                .any(|name| name.starts_with("tailscale-"))
+        );
     }
 }

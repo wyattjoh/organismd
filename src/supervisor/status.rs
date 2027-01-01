@@ -28,6 +28,9 @@ pub struct Status {
     pub workerd_commit_settings: bool,
     /// Whether a Commit can name the git commit it was made from.
     pub workerd_commit_source: bool,
+    /// Whether a Commit can declare the tailnet destinations of its App,
+    /// which takes `tailscale.appMachines` and the Sandbox.
+    pub workerd_commit_outbound: bool,
     pub apps: Vec<AppStatus>,
     /// organismd's tailnet node, read from `tailscaled` at request time.
     pub tailscale: TailscaleView,
@@ -123,6 +126,7 @@ impl Supervisor {
             workerd_durable_object_moves: true,
             workerd_commit_settings: true,
             workerd_commit_source: true,
+            workerd_commit_outbound: self.app_machines && self.sandbox.is_some(),
             storage_credentials: self.storage.credentials().view(),
             state_reseal,
         }

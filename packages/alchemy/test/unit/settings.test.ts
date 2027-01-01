@@ -71,6 +71,15 @@ describe("appSettingsRefusal", () => {
     ).toBeUndefined();
   });
 
+  test("allows one value State gave back in another key order", () => {
+    expect(
+      appSettingsRefusal([
+        { id: "Greeter", options: { outbound: [{ ports: [5432], machine: "db" }] } },
+        { id: "Api", options: { outbound: [{ machine: "db", ports: [5432] }] } },
+      ]),
+    ).toBeUndefined();
+  });
+
   test("refuses two members giving a setting different values, naming both", () => {
     expect(
       appSettingsRefusal([

@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
+use crate::outbound::policy::Destination;
 use crate::supervisor::{CommitSecrets, CommitWorker};
 
 /// `_` never appears in an App name, so no Prefix collides with this one.
@@ -239,6 +240,10 @@ pub struct Deployed {
     /// the whole App.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_tags: Option<Vec<String>>,
+    /// The tailnet destinations the App may call, which its Outbound filter
+    /// checks (ADR 0035).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbound: Vec<Destination>,
 }
 
 impl Deployed {
