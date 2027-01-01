@@ -353,7 +353,7 @@ test("with one Worker picked, the types are said to be the whole App's", async (
 
 test("a sum that the hours leave unlike Errors says why", async () => {
   const errorTypes = [{ name: "TypeError", count: 1 }];
-  expect(text(await byType(ready("sample", { errorTypes })))).toContain("can differ a little");
+  expect(text(await byType(ready("sample", { errorTypes })))).toContain("can differ from Errors");
 });
 
 test("one type is all the errors", async () => {
@@ -366,6 +366,16 @@ test("no errors, no types and an older organismd each say so", async () => {
   const none = text(await byType(ready("jobs-2d9c")));
   expect(none).toContain("No errors in the last 24 hours.");
   expect(none).not.toContain("organismctl");
+  for (const range of ["7d", "30d"] as const) {
+    expect(text(await byType(over("jobs-2d9c", range)))).toContain("No errors in the last");
+  }
+  // One Worker's none says nothing of the App's, and its errors are the App's.
+  expect(text(await byType(ready("jobs-2d9c"), true))).toContain(
+    "organismd has no error types for the last 24 hours.",
+  );
+  expect(text(await byType(ready("sample", { errorTypes: [] }), true))).toContain(
+    "organismd has no types for these errors.",
+  );
   expect(text(await byType(ready("shop-1c2d")))).toContain(
     "This organismd doesn't keep error types.",
   );
