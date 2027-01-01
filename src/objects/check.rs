@@ -308,11 +308,11 @@ impl Checker {
     /// Checks any line but the first and the last.
     fn line(&mut self, line: &[u8]) -> Result<(), String> {
         let kind = match kind(line) {
-            Some(Kind::Header) => return Err("a second header".into()),
-            Some(Kind::Control) | None => return Err("a line of an unknown kind".into()),
+            Some(Kind::Header) => return Err(self.within("a second header")),
+            Some(Kind::Control) | None => return Err(self.within("a line of an unknown kind")),
             Some(kind) => kind,
         };
-        let text = str::from_utf8(line).map_err(|_| "it isn't UTF-8")?;
+        let text = str::from_utf8(line).map_err(|_| self.within("it isn't UTF-8"))?;
         if kind == Kind::Object {
             if let Some(open) = &self.open {
                 return Err(unended(&open.object.id));
