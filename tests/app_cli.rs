@@ -2686,6 +2686,14 @@ async fn each_end_of_an_import_is_told_apart() {
             ],
         ),
         (
+            "an error and then the objects",
+            Box::new(|| {
+                let done = json!({ "control": "done", "started": false });
+                vec![error("no disk"), imported(), send(control(done))]
+            }),
+            vec!["no disk\n", "all 40 Room objects were imported"],
+        ),
+        (
             "refusals",
             Box::new(move || {
                 vec![
@@ -2716,7 +2724,7 @@ async fn each_end_of_an_import_is_told_apart() {
             vec![
                 "writing: 12 of 40 objects, 1MiB",
                 "no disk; App shop stays stopped: an import ended after 12 of 40: no \u{fffd}disk",
-                "(`organismctl do --timeout-seconds 1 shop import Room rooms.ndjson --worker 'a b' \
+                "(`organismctl do --timeout-seconds 1 shop import Room rooms.ndjson --worker='a b' \
                  --replace`)",
                 "(`organismctl do --timeout-seconds 1 shop discard`)",
             ],
@@ -3304,6 +3312,11 @@ async fn a_discard_says_what_stays() {
         ),
         (Box::new(|| vec![progress("opening"), Step::Cut]), 1, CHECK),
         (Box::new(|| vec![Step::Hang]), 1, CHECK),
+        (
+            Box::new(|| vec![error("no disk"), Step::Cut]),
+            1,
+            "organismd reported: no disk; check",
+        ),
     ];
     for (steps, code, expected) in cases {
         for import in Import::both(|| streamed(steps())).await {

@@ -103,7 +103,7 @@ impl Args {
             quoted_path(&self.file),
         ];
         if let Some(worker) = &self.worker {
-            rest.extend(["--worker".into(), quoted(OsStr::new(worker))]);
+            rest.push(format!("--worker={}", quoted(OsStr::new(worker))));
         }
         if let Some(names) = &self.names {
             rest.extend(["--names".into(), quoted_path(names)]);
@@ -378,14 +378,24 @@ pub async fn discard(
     interrupted: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
     let app = target.app;
-    let unknown = format!("{}, and discard again if the App is held", check(app));
+    let mut reported = None;
     tokio::select! {
-        result = send_discard(&target, &unknown) => result,
-        () = interrupted => Err(anyhow!("interrupted; {unknown}")),
+        result = send_discard(&target, &mut reported) => result,
+        () = interrupted => Err(anyhow!("interrupted; {}", discarding(app, reported.as_deref()))),
     }
 }
 
-async fn send_discard(target: &Target<'_>, unknown: &str) -> anyhow::Result<()> {
+/// What is known of a discard that was cut, after which organismd had `reported` an error.
+fn discarding(app: &str, reported: Option<&str>) -> String {
+    let reported = reported.map(|error| format!("organismd reported: {error}; "));
+    format!(
+        "{}{}, and discard again if the App is held",
+        reported.unwrap_or_default(),
+        check(app)
+    )
+}
+
+async fn send_discard(target: &Target<'_>, error: &mut Option<String>) -> anyhow::Result<()> {
     let Target {
         connection, app, ..
     } = target;
@@ -394,22 +404,29 @@ async fn send_discard(target: &Target<'_>, unknown: &str) -> anyhow::Result<()> 
     let mut reply = match connection.stream(Method::POST, &path, None).await {
         Ok(reply) => reply,
         Err(error @ Failure::NotSent(_)) => return Err(error.into()),
-        Err(error) => bail!("{error}; {unknown}"),
+        Err(failure) => bail!("{failure}; {}", discarding(app, None)),
     };
     if !reply.status.is_success() {
         let body = error_body(&mut reply).await;
         return Err(answered(reply.status, &body));
     }
     let mut words = Words::new(reply);
-    let (mut error, mut discarded) = (None, None);
+    let mut discarded = None;
     let done = loop {
         match words.next().await {
             Ok(Word::Progress(_)) => {}
-            Ok(Word::Error { message }) => error = Some(message),
+            Ok(Word::Error { message }) => {
+                if let Some(earlier) = error.replace(message) {
+                    eprintln!("{}", printable(&earlier));
+                }
+            }
             Ok(Word::Discarded { emptied, whole }) => discarded = Some((emptied, whole)),
             Ok(Word::Done(done)) => break done,
-            Ok(_) => bail!("organismd answered for another command; {unknown}"),
-            Err((reason, _)) => bail!("{reason}; {unknown}"),
+            Ok(_) => bail!(
+                "organismd answered for another command; {}",
+                discarding(app, error.as_deref())
+            ),
+            Err((reason, _)) => bail!("{reason}; {}", discarding(app, error.as_deref())),
         }
     };
     if let Some(held) = &done.held {
