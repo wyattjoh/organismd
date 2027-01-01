@@ -3,10 +3,14 @@
 
 mod findings;
 mod history;
+mod stop;
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fmt::Display;
+use std::io::{self, Write as _};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
@@ -15,14 +19,16 @@ use clap::Args;
 use hyper::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use tempfile::TempDir;
 
 use super::super::apps::app_path;
 use super::super::connection::{Connection, Failure};
-use super::dump::{Dump, Param, Row, Stage, Statement, is_reserved, quote};
+use super::dump::{self, Dump, Param, Row, Stage, Statement, is_reserved, quote};
 use crate::layout::printable;
 use crate::token;
 use findings::{Known, Verdict, findings};
-use history::Tracking;
+use history::{Recorded, Tracking};
+use stop::{Signals, Stopped};
 
 /// The table that holds the id of the import that owns the database. Every
 /// temporary table's name starts with its name and `_`.
@@ -44,6 +50,11 @@ const LOST: &str = "whatever the App writes before the import ends is lost";
 /// How long a request waits for a Roll to end or an Instance to start, which is
 /// longer than organismd's default timeout for a Roll.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long a failed import tries to remove its temporary tables. An Instance
+/// that organismd restarts waits up to 24 seconds for the database.
+const DISCARD_TIMEOUT: Duration = Duration::from_secs(60);
+/// The same for one that an operator stopped.
+const STOPPED_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What an operator lets an import do.
 #[derive(Args)]
@@ -70,48 +81,63 @@ pub struct Options {
 
 /// Names and errors come from the dump, the App and D1, and may hold what a
 /// terminal acts on: so all that an import prints goes through one of these
-/// two, and its error through [`printable`] as well.
+/// two, and its error through [`printable`] as well. A Ctrl-C may also end what
+/// reads the output, which must not keep the import from its cleanup.
 fn say(line: impl Display) {
-    println!("{}", printable(&line.to_string()));
+    let _ = writeln!(io::stdout(), "{}", printable(&line.to_string()));
 }
 
 fn progress(line: impl Display) {
-    eprintln!("organismd: {}", printable(&line.to_string()));
+    let _ = writeln!(io::stderr(), "organismd: {}", printable(&line.to_string()));
 }
 
+/// Prints the error of an import that fails, and answers with the exit code.
 pub async fn run(
     connection: &Connection,
     app: &str,
     database: &str,
     path: &Path,
     options: &Options,
-) -> anyhow::Result<()> {
-    let imported = import(connection, app, database, path, options).await;
-    imported.map_err(|error| anyhow!(printable(&format!("{error:#}"))))
+) -> i32 {
+    let Err(error) = import(connection, app, database, path, options).await else {
+        return 0;
+    };
+    let message = printable(&format!("{error:#}"));
+    let _ = writeln!(io::stderr(), "error: {message}");
+    (error.downcast_ref::<Stopped>()).map_or(1, |stopped| stopped.code)
 }
 
-async fn import(
-    connection: &Connection,
-    app: &str,
-    database: &str,
+/// What an import needs to know before it writes anything.
+struct Prepared {
+    dump: Dump,
+    live: Live,
+    tracking: Tracking,
+    /// The names that the tracking table is to hold, unless it holds them.
+    names: Option<Param>,
+}
+
+/// Checks the dump and the App. Answers nothing if that was all to do.
+async fn prepare(
+    target: &Target<'_>,
+    dir: &Arc<TempDir>,
     path: &Path,
     options: &Options,
-) -> anyhow::Result<()> {
-    let target = Target {
-        connection,
-        app,
-        database,
-        query: super::route(app, database, "query"),
-    };
-    let tracking = target.tracking(&target.tracking_tables().await?).await?;
+) -> anyhow::Result<Option<Prepared>> {
+    let declared = target.tracking_tables().await?;
+    let tracking = target.tracking(&declared).await?;
     progress(format!("checking {}", path.display()));
-    let dump = Dump::open(path, &[&tracking.table])?;
-    let recorded = history::recorded(&dump, &tracking.table)?;
+    let (path, dir, table) = (path.to_owned(), Arc::clone(dir), tracking.table.clone());
+    let (dump, recorded) = aside(move || -> anyhow::Result<(Dump, Recorded)> {
+        let dump = Dump::open(&path, dir, &declared)?;
+        let recorded = history::recorded(&dump, &table)?;
+        Ok((dump, recorded))
+    })
+    .await??;
     let live = target.live(&tracking.table).await?;
     let rows = target.counts(&live.tables).await?;
     let rows: Option<Vec<_>> = rows.into_iter().collect();
     let known = Known {
-        app,
+        app: target.app,
         dump: &dump,
         live: &live,
         rows: &rows.context("D1 did not count the rows of every table")?,
@@ -124,7 +150,7 @@ async fn import(
         .map(|finding| finding.verdict(options))
         .collect();
     if options.check {
-        return report(&known, verdicts);
+        return report(&known, verdicts).map(|()| None);
     }
     let mut refusals = Vec::new();
     for verdict in verdicts {
@@ -138,14 +164,79 @@ async fn import(
     let names = (!names.is_empty() && *names != tracking.names)
         .then(|| serde_json::to_string(names).map(Param::Text))
         .transpose()?;
+    Ok(Some(Prepared {
+        dump,
+        live,
+        tracking,
+        names,
+    }))
+}
+
+/// Runs work that blocks on a thread of its own. Nothing waits for the thread
+/// once the import is stopped, as the runtime would for one of its own.
+async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> anyhow::Result<T> {
+    let (sender, done) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        // As much as the main thread usually has.
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let _ = sender.send(work());
+        })?;
+    done.await.context("checking the dump failed")
+}
+
+async fn import(
+    connection: &Connection,
+    app: &str,
+    database: &str,
+    path: &Path,
+    options: &Options,
+) -> anyhow::Result<()> {
+    let stopped = Cell::new(None);
+    let mut signals = Signals::new(&stopped)?;
+    let target = Target {
+        connection,
+        app,
+        database,
+        query: super::route(app, database, "query"),
+        stopped: &stopped,
+    };
+    let dir = dump::private_dir()?;
+    let prepared = tokio::select! {
+        biased;
+        () = signals.next() => {
+            // The thread that checks the dump may still hold it.
+            let _ = std::fs::remove_dir_all(dir.path());
+            return Err(target.ended(
+                "the import was stopped before it wrote anything; the live data is unchanged".into(),
+            ));
+        }
+        prepared = prepare(&target, &dir, path, options) => prepared?,
+    };
+    let Some(Prepared {
+        dump,
+        live,
+        tracking,
+        names,
+    }) = prepared
+    else {
+        return Ok(());
+    };
 
     progress(LOST);
 
     let run = token::hex(&token::random::<8>()?);
     let stage = dump.stage(&format!("{MARKER}_{run}_"))?;
-    if let Err(fault) = load(&target, &dump, &stage, &live, &run).await {
-        let discarded = discard(&target, &tracking.table, &run).await;
-        bail!("{fault}; {}", unchanged(discarded));
+    let loaded = tokio::select! {
+        biased;
+        () = signals.next() => {
+            progress("stopping, and removing what was loaded");
+            Err(Fault::Stopped)
+        }
+        loaded = load(&target, &dump, &stage, &live, &run) => loaded,
+    };
+    if let Err(fault) = loaded {
+        return Err(give_up(&target, &mut signals, &tracking.table, &run, fault).await);
     }
     progress("putting the imported tables in place");
     let swap = |links: &[Link]| {
@@ -153,24 +244,36 @@ async fn import(
         history.extend(names.iter().flat_map(|names| tracking.replace(names)));
         swap(&dump, &stage, &live, links, &run, history)
     };
-    if let Err(fault) = target.query_dropping(&live.links, swap).await {
-        let unclear =
-            "it is not clear whether the import took effect: check the data before importing again";
-        if let Fault::Unknown(_) = fault {
-            bail!("{fault}; {unclear}");
+    let placed = put_in_place(&target, &live.links, &run, swap);
+    let told = || {
+        progress("waiting to learn whether the import took effect; stop it again to exit at once")
+    };
+    let unclear =
+        "it is not clear whether the import took effect: check the data before importing again";
+    match signals.outlast(placed, told).await {
+        Some(Ok(())) => {}
+        Some(Err(Fault::Unknown(error))) => {
+            return Err(target.ended(format!("{error:#}; {unclear}")));
         }
-        let discarded = discard(&target, &tracking.table, &run).await;
-        // The swap removes the marker, so without it the swap may have taken
-        // effect after all, unless another import had it before.
-        match (&fault, &discarded) {
-            (Fault::TakenOver, _) | (_, Ok(())) => {}
-            (Fault::Refused(_), Err(left)) if !matches!(left, Fault::TakenOver) => {}
-            _ => bail!("{fault}; {unclear}"),
+        Some(Err(fault)) => {
+            return Err(give_up(&target, &mut signals, &tracking.table, &run, fault).await);
         }
-        bail!("{fault}; {}", unchanged(discarded));
+        None => {
+            return Err(target.ended(format!(
+                "the import was stopped without D1's answer; {unclear}. Its temporary tables may be left, which the next import removes"
+            )));
+        }
     }
 
-    let counted = target.compare(&dump).await;
+    let counted = tokio::select! {
+        biased;
+        () = signals.next() => {
+            return Err(target.ended(
+                "the import has taken effect, but was stopped before it compared the row counts".into(),
+            ));
+        }
+        counted = target.compare(&dump) => counted,
+    };
     counted.context("the import has taken effect, but checking it failed")?;
     say(format!(
         "imported {} rows into {} tables of {database}",
@@ -205,14 +308,103 @@ fn report(known: &Known<'_>, verdicts: Vec<Verdict>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What is left after an import that didn't take effect.
-fn unchanged(discarded: Result<(), Fault>) -> String {
+/// Sends the swap, and if its answer doesn't say so, asks D1 whether it took
+/// effect. [`Fault::Unknown`] is then all that leaves it open; after any other
+/// the live data is as it was.
+async fn put_in_place<'s>(
+    target: &Target<'_>,
+    links: &[Link],
+    run: &str,
+    swap: impl Fn(&[Link]) -> Vec<Statement<'s>>,
+) -> Result<(), Fault> {
+    let fault = match target.query_dropping(links, swap).await {
+        Ok(_) => return Ok(()),
+        Err(fault @ (Fault::Unknown(_) | Fault::Internal(_))) => fault,
+        Err(fault) => return Err(fault),
+    };
+    progress(format!("{fault}; asking D1 whether the import took effect"));
+    // Of this run, only the swap removes a marker that isn't abandoned yet. So
+    // without one the swap took effect, even if an earlier answer to this was
+    // lost, and once it is abandoned a swap still on its way fails. Only another
+    // import that began and ended meanwhile would look the same.
+    match repeat(BUSY_TIMEOUT, async || abandon(target, run).await).await {
+        Ok(()) => Err(Fault::Refused(anyhow!(
+            "{fault}; D1 says that the import did not take effect"
+        ))),
+        Err(Fault::Ended) => {
+            progress("D1 says that the import took effect");
+            Ok(())
+        }
+        Err(Fault::TakenOver) => Err(Fault::Unknown(anyhow!(
+            "{fault}; another import has begun since, so D1 can't tell"
+        ))),
+        Err(left) => Err(Fault::Unknown(anyhow!("{fault}; {left}"))),
+    }
+}
+
+/// Cleans up after an import that left the live data as it was, and answers
+/// with its error.
+async fn give_up(
+    target: &Target<'_>,
+    signals: &mut Signals<'_>,
+    tracking_table: &str,
+    run: &str,
+    fault: Fault,
+) -> anyhow::Error {
+    let within = match target.stopped.get() {
+        Some(_) => STOPPED_TIMEOUT,
+        None => DISCARD_TIMEOUT,
+    };
+    let left = match fault {
+        // Whatever there is belongs to the other import.
+        Fault::TakenOver | Fault::Ended => None,
+        _ => tokio::select! {
+            biased;
+            () = signals.next() => Some("stopped before D1 answered".into()),
+            discarded = discard(target, tracking_table, run, within) => match discarded {
+                Ok(()) | Err(Fault::TakenOver) => None,
+                // The claim may be on its way still, unless D1 refused it.
+                Err(Fault::Ended) => matches!(fault, Fault::Unknown(_) | Fault::Stopped)
+                    .then(|| "D1 has none yet".into()),
+                Err(left) => Some(left.to_string()),
+            },
+        },
+    };
     let unchanged = "this import left the live data unchanged";
-    match discarded {
-        Ok(()) | Err(Fault::TakenOver) => unchanged.into(),
-        Err(fault) => format!(
-            "{unchanged}, but its temporary tables may be left, which the next import removes: {fault}"
+    target.ended(match left {
+        None => format!("{fault}; {unchanged}"),
+        Some(left) => format!(
+            "{fault}; {unchanged}, but its temporary tables may be left, which the next import removes: {left}"
         ),
+    })
+}
+
+/// Makes a request that may be applied more than once until its answer is
+/// clear, or for as long as `within`.
+async fn repeat(
+    within: Duration,
+    request: impl AsyncFn() -> Result<(), Fault>,
+) -> Result<(), Fault> {
+    let started = Instant::now();
+    let mut last = None;
+    loop {
+        let left = within.saturating_sub(started.elapsed());
+        let fault = match tokio::time::timeout(left, request()).await {
+            Ok(Err(fault @ (Fault::Unsent(_) | Fault::Internal(_) | Fault::Unknown(_)))) => fault,
+            Ok(answer) => return answer,
+            Err(_) => {
+                let silent = || Fault::Unknown(anyhow!("D1 gave no answer in time"));
+                return Err(last.unwrap_or_else(silent));
+            }
+        };
+        if last.is_none() {
+            progress(format!(
+                "{fault}; asking again for up to {} seconds",
+                within.as_secs()
+            ));
+        }
+        last = Some(fault);
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -432,17 +624,51 @@ fn swap<'a>(
     batch
 }
 
-/// Removes the temporary tables of an import that failed, if it still owns the
-/// database.
-async fn discard(target: &Target<'_>, tracking_table: &str, run: &str) -> Result<(), Fault> {
-    let live = target.live(tracking_table).await?;
-    let batch = |links: &[Link]| {
-        let mut batch = vec![defer_foreign_keys(), owned(run)];
-        batch.extend(drop_tables(&live.temporary, links));
-        batch
+/// What the marker holds once [`abandon`] has given up `run`.
+fn abandoned(run: &str) -> String {
+    format!("{run} abandoned")
+}
+
+/// Gives up a run for good: whatever it sent that D1 has yet to apply fails.
+/// The marker stays, so this can be asked again, and [`Fault::Ended`] still
+/// tells that something else removed it.
+async fn abandon(target: &Target<'_>, run: &str) -> Result<(), Fault> {
+    let abandoned = abandoned(run);
+    let mark = format!(
+        "UPDATE {MARKER} SET run = {} WHERE run = {}",
+        text(&abandoned),
+        text(run)
+    );
+    let marked = target.query(&[sql(mark), owned(&abandoned)]).await;
+    marked.map(|_| ())
+}
+
+/// Removes the temporary tables of an import that didn't take effect, if it
+/// still owns the database.
+async fn discard(
+    target: &Target<'_>,
+    tracking_table: &str,
+    run: &str,
+    within: Duration,
+) -> Result<(), Fault> {
+    let started = Instant::now();
+    repeat(within, async || abandon(target, run).await).await?;
+    let abandoned = abandoned(run);
+    let drop = async || {
+        let live = target.live(tracking_table).await?;
+        let batch = |links: &[Link]| {
+            let mut batch = vec![defer_foreign_keys(), owned(&abandoned)];
+            batch.extend(drop_tables(&live.temporary, links));
+            batch
+        };
+        let dropped = target.query_dropping(&live.links, batch).await;
+        dropped.map(|_| ())
     };
-    let dropped = target.query_dropping(&live.links, batch).await;
-    dropped.map(|_| ())
+    match repeat(within.saturating_sub(started.elapsed()), drop).await {
+        // An earlier request did it, whose answer was lost.
+        Err(Fault::Ended) => Ok(()),
+        dropped => dropped,
+    }
 }
 
 /// A table, and a column of its that references another.
@@ -494,12 +720,18 @@ fn children_first(tables: Vec<String>, references: &[(String, String)]) -> Vec<S
 
 /// Why a query gave no results.
 enum Fault {
+    /// It reached no Instance, for a reason that may pass.
+    Unsent(anyhow::Error),
     /// None of it was applied.
     Refused(anyhow::Error),
     /// D1 itself failed and applied none of it, but may take a smaller one.
     Internal(String),
     /// None of it was applied, since another import owns the database.
     TakenOver,
+    /// None of it was applied, since no import owns the database.
+    Ended,
+    /// An operator stopped the import first.
+    Stopped,
     /// It may have been applied.
     Unknown(anyhow::Error),
 }
@@ -507,9 +739,13 @@ enum Fault {
 impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::Refused(error) | Self::Unknown(error) => write!(f, "{error:#}"),
+            Self::Unsent(error) | Self::Refused(error) | Self::Unknown(error) => {
+                write!(f, "{error:#}")
+            }
             Self::Internal(error) => f.write_str(error),
             Self::TakenOver => f.write_str(TAKEN_OVER),
+            Self::Ended => write!(f, "{TAKEN_OVER} and ended"),
+            Self::Stopped => f.write_str("the import was stopped"),
         }
     }
 }
@@ -571,23 +807,30 @@ fn fault(status: StatusCode, body: &[u8]) -> Fault {
 
     let error = super::super::answered(status, body);
     if is_busy(status, &String::from_utf8_lossy(body)) {
-        return Fault::Refused(error);
+        return Fault::Unsent(error);
     }
     if !status.is_client_error() || status == StatusCode::CONFLICT {
         return Fault::Unknown(error);
     }
+    // organismd always says why, so this is another's answer.
     let Ok(Refusal { error: message }) = serde_json::from_slice(body) else {
-        return Fault::Refused(error);
+        return Fault::Unknown(error);
     };
     let says = |text: &str| message.contains(text);
-    if says(TAKEN_OVER) || says(&format!("no such table: {MARKER}:")) {
+    let from_d1 = status == StatusCode::BAD_REQUEST && message.starts_with("D1 database ");
+    if says(TAKEN_OVER) {
         Fault::TakenOver
+    } else if says(&format!("no such table: {MARKER}:")) {
+        Fault::Ended
     } else if says(MIGRATED) {
         Fault::Refused(anyhow!(MIGRATED))
     } else if says("Network connection lost") || says("its SQL may have run") {
         Fault::Unknown(error)
     } else if says("internal error; reference") {
         Fault::Internal(message)
+    } else if from_d1 && !says("SQLITE_") {
+        // Only SQLite's own errors are known to roll the transaction back.
+        Fault::Unknown(anyhow!(message))
     } else {
         Fault::Refused(anyhow!(message))
     }
@@ -600,9 +843,19 @@ struct Target<'a> {
     database: &'a str,
     /// The path of its query route.
     query: String,
+    /// The exit code for the signal that stopped the import, if one has.
+    stopped: &'a Cell<Option<i32>>,
 }
 
 impl Target<'_> {
+    /// The error of an import that ended, which a signal may have caused.
+    fn ended(&self, message: String) -> anyhow::Error {
+        match self.stopped.get() {
+            Some(code) => Stopped { code, message }.into(),
+            None => anyhow!(message),
+        }
+    }
+
     /// Runs the statements as one transaction. Only a request that organismd
     /// passed on to no Instance is sent again.
     async fn query(&self, statements: &[Statement<'_>]) -> Result<Reply, Fault> {
@@ -616,12 +869,13 @@ impl Target<'_> {
         let body = serde_json::to_vec(statements).map_err(|error| Fault::Refused(error.into()))?;
         let body = Bytes::from(body);
         let started = Instant::now();
+        let stopped = self.stopped.get();
         let mut told = false;
         loop {
             let sent = Instant::now();
             let request = (self.connection).request(Method::POST, &self.query, Some(body.clone()));
             let (status, answer) = request.await.map_err(|failure| match failure {
-                Failure::NotSent(error) => Fault::Refused(error),
+                Failure::NotSent(error) => Fault::Unsent(error),
                 Failure::Unanswered(error) => Fault::Unknown(error),
             })?;
             if status.is_success() {
@@ -634,7 +888,8 @@ impl Target<'_> {
                 });
             }
             let busy = is_busy(status, &String::from_utf8_lossy(&answer));
-            if !busy || started.elapsed() >= BUSY_TIMEOUT {
+            let waited = self.stopped.get().is_some() || started.elapsed() >= BUSY_TIMEOUT;
+            if !busy || waited {
                 return Err(fault(status, &answer));
             }
             if !told {
@@ -646,6 +901,9 @@ impl Target<'_> {
                 told = true;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
+            if self.stopped.get() != stopped {
+                return Err(fault(status, &answer));
+            }
         }
     }
 
@@ -909,7 +1167,9 @@ mod tests {
         let error = at(bad, &d1("internal error; reference = abc"));
         assert!(matches!(error, Fault::Internal(_)));
         let error = at(bad, &d1("no such table: _organism_import: SQLITE_ERROR"));
-        assert!(matches!(error, Fault::TakenOver));
+        assert!(matches!(error, Fault::Ended));
+        let error = at(bad, &d1("something new"));
+        assert!(matches!(error, Fault::Unknown(_)));
         let error = at(bad, &d1("Network connection lost."));
         assert!(matches!(error, Fault::Unknown(_)));
         let error = at(

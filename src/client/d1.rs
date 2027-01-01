@@ -57,7 +57,16 @@ pub enum Command {
     /// Cloudflare database and export it again. If a deploy migrates the
     /// database during the import, the import fails and can be run again.
     ///
-    /// Progress goes to standard error. An import that fails can be run again.
+    /// Ctrl-C stops an import, which then removes its temporary tables and
+    /// exits with 130 (143 after SIGTERM), the live data unchanged. Once it is
+    /// putting the tables in place it waits for the outcome instead and reports
+    /// that. A second Ctrl-C exits at once.
+    ///
+    /// An import that fails, or that was killed, can be run again: the next one
+    /// removes what it left. Of two imports at once the one that began last
+    /// wins, and the other fails. Progress goes to standard error. If the
+    /// connection is lost while the tables are put in place, the import asks D1
+    /// whether that took effect, and exits with 0 only if it did.
     Import {
         /// The deployed D1 database identity.
         database: String,
@@ -103,7 +112,8 @@ fn route(app: &str, database: &str, operation: &str) -> String {
     format!("{}/d1/{database}/{operation}", app_path(app))
 }
 
-pub async fn run(connection: Connection, app: &str, command: Command) -> anyhow::Result<()> {
+/// Answers with the exit code.
+pub async fn run(connection: Connection, app: &str, command: Command) -> anyhow::Result<i32> {
     eprintln!("organismd: {connection}");
     let (database, method, operation, body, compact) = match command {
         Command::Import {
@@ -111,7 +121,7 @@ pub async fn run(connection: Connection, app: &str, command: Command) -> anyhow:
             dump,
             options,
         } => {
-            return import::run(&connection, app, &database, &dump, &options).await;
+            return Ok(import::run(&connection, app, &database, &dump, &options).await);
         }
         Command::Execute {
             database,
@@ -131,5 +141,6 @@ pub async fn run(connection: Connection, app: &str, command: Command) -> anyhow:
     let path = route(app, &database, operation);
     let body = body.map(|body| Bytes::from(body.to_string()));
     let body = super::success(connection.request(method, &path, body).await?)?;
-    print_json(&body, compact)
+    print_json(&body, compact)?;
+    Ok(0)
 }

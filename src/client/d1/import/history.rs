@@ -126,6 +126,12 @@ impl Tracking {
         })
     }
 
+    /// The tables that Workers declare beside the App's own.
+    pub fn elsewhere(&self) -> impl Iterator<Item = &String> {
+        let own = |name: &&String| name.eq_ignore_ascii_case(&self.table);
+        self.missing.iter().filter(move |name| !own(name))
+    }
+
     /// Fail their whole transaction if the history has changed.
     pub fn unchanged(&self) -> Vec<Statement<'_>> {
         let fail = format!("SELECT json_extract('{{}}', {}) WHERE", text(MIGRATED));

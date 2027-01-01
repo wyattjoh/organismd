@@ -17,8 +17,9 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt as _, BufReader, Lines};
 use tokio::net::UnixListener;
-use tokio::process::Command;
+use tokio::process::{ChildStderr, Command};
 use tokio::task::JoinHandle;
 
 const ORGANISMCTL: &str = env!("CARGO_BIN_EXE_organismctl");
@@ -31,6 +32,8 @@ struct Reply {
     status: StatusCode,
     body: Value,
     delay: Duration,
+    /// Whether the connection ends before the answer does.
+    lost: bool,
 }
 
 impl Reply {
@@ -39,6 +42,14 @@ impl Reply {
             status: StatusCode::from_u16(status).unwrap(),
             body,
             delay: Duration::ZERO,
+            lost: false,
+        }
+    }
+
+    fn lost() -> Self {
+        Self {
+            lost: true,
+            ..Self::new(200, Value::Null)
         }
     }
 }
@@ -72,6 +83,10 @@ async fn answer(State(api): State<Api>, request: Request) -> Response {
         .pop_front()
         .unwrap_or_else(|| Reply::new(500, json!({ "error": "unexpected request" })));
     tokio::time::sleep(reply.delay).await;
+    if reply.lost {
+        let cut = Err::<Vec<u8>, _>(std::io::Error::other("cut"));
+        return Body::from_stream(futures::stream::iter([cut])).into_response();
+    }
     if reply.status == StatusCode::NO_CONTENT {
         return (reply.status, Body::empty()).into_response();
     }
@@ -1007,7 +1022,10 @@ async fn d1_import_refuses_a_dump_too_large_for_the_ceiling_unless_forced() {
     let small = dump("small.sql", "('a few bytes')");
     let large = dump("large.sql", &["(zeroblob(5000000))"; 20].join(","));
     let import = async |path: &str, rows, ceiling_mb, flags: &[&str]| {
-        let server = Server::new(before_an_import(rows, ceiling_mb));
+        let mut replies = before_an_import(rows, ceiling_mb);
+        // The first write fails, and there is nothing to clean up after it.
+        replies.extend([d1_error("full: SQLITE_FULL"), d1_error(NO_MARKER)]);
+        let server = Server::new(replies);
         let args = [&["d1", "shop", "import", "db", path], flags].concat();
         let output = server.run(&args).await;
         let wrote = server.requests().iter().any(|(_, _, body)| {
@@ -1057,6 +1075,388 @@ async fn d1_import_refuses_a_dump_too_large_for_the_ceiling_unless_forced() {
     // The least that an App can have.
     let (code, report, ..) = import(&small, 0, 1, &["--check"]).await;
     assert_eq!(code, Some(0), "{report}");
+}
+
+/// What D1 refuses a batch with.
+fn d1_error(message: &str) -> Reply {
+    let message = format!("D1 database \"db\": {message}");
+    Reply::new(400, json!({ "error": message }))
+}
+
+fn ok() -> Reply {
+    Reply::new(200, json!([]))
+}
+
+fn slow(seconds: u64) -> Reply {
+    Reply {
+        delay: Duration::from_secs(seconds),
+        ..ok()
+    }
+}
+
+/// The rows that the App's table holds after the import of [`Import`].
+fn counted() -> Reply {
+    Reply::new(200, json!([{ "results": [{ "n": 1 }] }]))
+}
+
+/// What organismd answers while an import removes its tables: the schema twice,
+/// then the drop.
+fn cleanup() -> Vec<Reply> {
+    let none = json!({ "results": [] });
+    let schema = json!([none, none, none, none, none]);
+    vec![
+        Reply::new(200, json!([none])),
+        Reply::new(200, schema),
+        ok(),
+    ]
+}
+
+/// An import of one row against the scripted API, whose temporary directory it
+/// must leave empty.
+struct Import {
+    server: Server,
+    child: tokio::process::Child,
+    files: TempDir,
+}
+
+impl Import {
+    /// Answers what comes before the claim, and then `replies`: to the claim,
+    /// the temporary tables, the one batch, the swap and so on.
+    fn start(replies: Vec<Reply>) -> Self {
+        let sql = "CREATE TABLE files (body); INSERT INTO files VALUES ('the only row');";
+        Self::start_with(sql, replies)
+    }
+
+    fn start_with(sql: &str, replies: Vec<Reply>) -> Self {
+        let files = TempDir::new().unwrap();
+        let (dump, temporary) = (files.path().join("dump.sql"), files.path().join("tmp"));
+        std::fs::write(&dump, sql).unwrap();
+        std::fs::create_dir(&temporary).unwrap();
+        let mut all = before_an_import(0, 128);
+        all.extend(replies);
+        let server = Server::new(all);
+        let child = Command::new(ORGANISMCTL)
+            .args(["d1", "shop", "import", "db"])
+            .arg(dump)
+            .env("TMPDIR", temporary)
+            .env("ORGANISM_SOCKET", &server.socket)
+            .env_remove("ORGANISM_URL")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        Self {
+            server,
+            child,
+            files,
+        }
+    }
+
+    fn temporary_files(&self) -> usize {
+        let files = std::fs::read_dir(self.files.path().join("tmp")).unwrap();
+        files.count()
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        let pid = self.child.id().unwrap() as libc::pid_t;
+        // SAFETY: kill takes no pointers, and the child is not reaped yet.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+
+    /// How many requests hold this SQL.
+    fn sent(&self, sql: &str) -> usize {
+        holding(&self.server.requests(), sql)
+    }
+
+    async fn wait_until(&self, done: impl Fn(&Self) -> bool) {
+        let wait = async {
+            while !done(self) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(TEST_TIMEOUT, wait).await.unwrap();
+    }
+
+    /// Reads what it prints to standard error, up to a line with `part`.
+    async fn read_until(&mut self, part: &str) -> Lines<BufReader<ChildStderr>> {
+        let mut lines = BufReader::new(self.child.stderr.take().unwrap()).lines();
+        let read = async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.contains(part) {
+                    return;
+                }
+            }
+            panic!("it does not print {part:?}");
+        };
+        tokio::time::timeout(TEST_TIMEOUT, read).await.unwrap();
+        lines
+    }
+
+    /// The exit code, and what it printed to both streams.
+    async fn end(self) -> (Option<i32>, String, Vec<(String, String, Value)>) {
+        let output = tokio::time::timeout(TEST_TIMEOUT, self.child.wait_with_output());
+        let output = output.await.expect("the import did not end").unwrap();
+        let left = std::fs::read_dir(self.files.path().join("tmp")).unwrap();
+        assert_eq!(left.count(), 0, "temporary files are left");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let printed = format!("{stdout}{}", stderr(&output));
+        (output.status.code(), printed, self.server.requests())
+    }
+}
+
+/// How many of the requests hold this SQL.
+fn holding(requests: &[(String, String, Value)], sql: &str) -> usize {
+    let bodies = requests.iter().map(|(_, _, body)| body.to_string());
+    bodies.filter(|body| body.contains(sql)).count()
+}
+
+const ROW: &str = "the only row";
+const SWAP: &str = "RENAME TO";
+const UNCHANGED: &str = "live data unchanged";
+const UNCLEAR: &str = "not clear whether the import took effect";
+const NO_MARKER: &str = "no such table: _organism_import: SQLITE_ERROR";
+
+#[tokio::test]
+async fn d1_import_never_sends_a_batch_again_after_a_lost_reply() {
+    let mut replies = vec![ok(), ok(), Reply::lost(), ok()];
+    replies.extend(cleanup());
+    let (code, printed, requests) = Import::start(replies).end().await;
+    assert_eq!(code, Some(1), "{printed}");
+    assert!(printed.contains(UNCHANGED), "{printed}");
+    assert!(!printed.contains("temporary tables"), "{printed}");
+    assert_eq!(holding(&requests, ROW), 1);
+    assert_eq!(holding(&requests, SWAP), 0);
+
+    // It can't clean up either, and says so.
+    let refused = Reply::new(403, json!({ "error": "no longer allowed" }));
+    let replies = vec![ok(), ok(), Reply::lost(), refused];
+    let (code, printed, requests) = Import::start(replies).end().await;
+    assert_eq!(code, Some(1), "{printed}");
+    for part in [
+        UNCHANGED,
+        "temporary tables may be left",
+        "no longer allowed",
+    ] {
+        assert!(printed.contains(part), "{part}: {printed}");
+    }
+    assert_eq!(holding(&requests, ROW), 1);
+}
+
+#[tokio::test]
+async fn d1_import_finds_out_whether_a_swap_without_an_answer_took_effect() {
+    let busy = || {
+        let error = "App shop has no running workerd Instance";
+        Reply::new(503, json!({ "error": error }))
+    };
+    let forbidden = || Reply::new(403, json!({ "error": "no longer allowed" }));
+    let dropped = |mut replies: Vec<Reply>| {
+        // The run is abandoned once more before its tables go.
+        replies.push(ok());
+        replies.extend(cleanup());
+        replies
+    };
+    let (imported, unchanged, unclear) = (Some(0), Some(1), None);
+    let cases = [
+        (
+            "applied",
+            vec![Reply::lost(), d1_error(NO_MARKER), counted()],
+            imported,
+        ),
+        ("not applied", dropped(vec![Reply::lost(), ok()]), unchanged),
+        // The question's own answer is lost, and the Instance restarts.
+        (
+            "asked again",
+            dropped(vec![Reply::lost(), Reply::lost(), busy(), ok()]),
+            unchanged,
+        ),
+        (
+            "applied, asked again",
+            vec![
+                Reply::lost(),
+                Reply::lost(),
+                d1_error("Network connection lost."),
+                d1_error(NO_MARKER),
+                counted(),
+            ],
+            imported,
+        ),
+        (
+            "overtaken",
+            vec![
+                Reply::lost(),
+                d1_error("another import has taken over: SQLITE_ERROR"),
+            ],
+            unclear,
+        ),
+        (
+            "no answer at all",
+            vec![Reply::lost(), forbidden()],
+            unclear,
+        ),
+        (
+            "an unknown error",
+            vec![d1_error("something new"), forbidden()],
+            unclear,
+        ),
+        (
+            "an unknown error, rolled back",
+            dropped(vec![d1_error("internal error; reference = abc"), ok()]),
+            unchanged,
+        ),
+    ];
+    for (name, after, expected) in cases {
+        let mut replies = vec![ok(), ok(), ok()];
+        replies.extend(after);
+        let (code, printed, requests) = Import::start(replies).end().await;
+        assert_eq!(code, Some(expected.unwrap_or(1)), "{name}: {printed}");
+        let says = |text| printed.contains(text);
+        assert_eq!(
+            says("imported 1 rows"),
+            expected == imported,
+            "{name}: {printed}"
+        );
+        assert_eq!(says(UNCHANGED), expected == unchanged, "{name}: {printed}");
+        assert_eq!(says(UNCLEAR), expected == unclear, "{name}: {printed}");
+        assert_eq!(holding(&requests, SWAP), 1, "{name}");
+        assert_eq!(holding(&requests, ROW), 1, "{name}");
+    }
+
+    // SQLite's own refusal needs no question, whatever the cleanup meets.
+    let refused = d1_error("no such column: x: SQLITE_ERROR");
+    let replies = vec![ok(), ok(), ok(), refused, forbidden()];
+    let (code, printed, _) = Import::start(replies).end().await;
+    assert_eq!(code, Some(1), "{printed}");
+    for part in ["no such column", UNCHANGED, "temporary tables may be left"] {
+        assert!(printed.contains(part), "{part}: {printed}");
+    }
+}
+
+#[tokio::test]
+async fn d1_import_checks_its_ownership_and_the_history_as_it_swaps() {
+    let overtaken = d1_error("another import has taken over: SQLITE_ERROR");
+    let replies = vec![ok(), ok(), ok(), overtaken];
+    let (code, printed, requests) = Import::start(replies).end().await;
+    assert_eq!(code, Some(1), "{printed}");
+    for part in ["another import has taken over", UNCHANGED] {
+        assert!(printed.contains(part), "{part}: {printed}");
+    }
+    // Nothing follows, since the tables are the other import's.
+    let (_, _, swap) = requests.last().unwrap();
+    let swap: Vec<_> = (swap.as_array().unwrap().iter())
+        .map(|statement| statement["sql"].as_str().unwrap())
+        .collect();
+    let first = |part: &str| swap.iter().position(|sql| sql.contains(part)).unwrap();
+    let changes = first("DROP TABLE").min(first(SWAP));
+    assert!(first("another import has taken over") < changes, "{swap:?}");
+    assert!(first("changed the migration history") < changes, "{swap:?}");
+}
+
+#[tokio::test]
+async fn d1_import_stops_cleanly_when_nothing_reads_its_output() {
+    // A Ctrl-C ends the whole pipeline, and the reader goes first.
+    let mut replies = vec![ok(), ok(), slow(60), ok()];
+    replies.extend(cleanup());
+    let mut import = Import::start(replies);
+    import.wait_until(|import| import.sent(ROW) == 1).await;
+    drop((import.child.stdout.take(), import.child.stderr.take()));
+    import.signal(libc::SIGINT);
+    let (code, _, requests) = import.end().await;
+    assert_eq!(code, Some(130));
+    assert_eq!(holding(&requests, "abandoned"), 2, "marked, then dropped");
+
+    let mut import = Import::start(vec![ok(), ok(), ok(), slow(2), counted()]);
+    import.wait_until(|import| import.sent(SWAP) == 1).await;
+    drop((import.child.stdout.take(), import.child.stderr.take()));
+    import.signal(libc::SIGINT);
+    let (code, _, requests) = import.end().await;
+    assert_eq!(code, Some(0));
+    assert_eq!(holding(&requests, "count(*)"), 2, "it compares the rows");
+}
+
+#[tokio::test]
+async fn d1_import_does_not_send_a_refused_swap_again_once_stopped() {
+    let rolling = json!({ "error": "App shop has an exclusive operation in progress" });
+    let mut replies = vec![ok(), ok(), ok(), Reply::new(409, rolling), ok()];
+    replies.extend(cleanup());
+    let mut import = Import::start(replies);
+    let _printed = import.read_until("waiting up to").await;
+    import.signal(libc::SIGINT);
+    let (code, _, requests) = import.end().await;
+    assert_eq!(code, Some(130));
+    assert_eq!(holding(&requests, SWAP), 1);
+    assert_eq!(holding(&requests, "abandoned"), 2, "marked, then dropped");
+}
+
+#[tokio::test]
+async fn d1_import_stops_on_a_signal_unless_the_swap_is_on_its_way() {
+    // While SQLite checks the dump, which would take forever.
+    let endless =
+        "CREATE TABLE files AS WITH RECURSIVE n(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n)
+        SELECT max(n) AS body FROM n;";
+    for (signal, code) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
+        let import = Import::start_with(endless, vec![]);
+        import
+            .wait_until(|import| import.temporary_files() > 0)
+            .await;
+        import.signal(signal);
+        let (ended, printed, requests) = import.end().await;
+        assert_eq!(ended, Some(code), "{printed}");
+        assert!(printed.contains("live data is unchanged"), "{printed}");
+        assert_eq!(holding(&requests, "CREATE TABLE"), 0);
+    }
+
+    // While a batch waits for its answer.
+    let mut replies = vec![ok(), ok(), slow(60), ok()];
+    replies.extend(cleanup());
+    let import = Import::start(replies);
+    import.wait_until(|import| import.sent(ROW) == 1).await;
+    import.signal(libc::SIGINT);
+    let (code, printed, requests) = import.end().await;
+    assert_eq!(code, Some(130), "{printed}");
+    assert!(printed.contains(UNCHANGED), "{printed}");
+    assert!(!printed.contains("temporary tables"), "{printed}");
+    assert_eq!(holding(&requests, SWAP), 0);
+
+    // Twice, while it cleans up.
+    let import = Import::start(vec![ok(), ok(), slow(60), slow(60)]);
+    import.wait_until(|import| import.sent(ROW) == 1).await;
+    import.signal(libc::SIGINT);
+    import
+        .wait_until(|import| import.sent("abandoned") == 1)
+        .await;
+    import.signal(libc::SIGINT);
+    let (code, printed, _) = import.end().await;
+    assert_eq!(code, Some(130), "{printed}");
+    for part in [UNCHANGED, "temporary tables may be left"] {
+        assert!(printed.contains(part), "{part}: {printed}");
+    }
+
+    // While the swap waits for its answer: once, and the import goes on.
+    let import = Import::start(vec![ok(), ok(), ok(), slow(2), counted()]);
+    import.wait_until(|import| import.sent(SWAP) == 1).await;
+    import.signal(libc::SIGINT);
+    let (code, printed, _) = import.end().await;
+    assert_eq!(code, Some(0), "{printed}");
+    for part in ["waiting to learn", "imported 1 rows"] {
+        assert!(printed.contains(part), "{part}: {printed}");
+    }
+
+    // And twice, once the first has been noticed.
+    let mut import = Import::start(vec![ok(), ok(), ok(), slow(60)]);
+    import.wait_until(|import| import.sent(SWAP) == 1).await;
+    import.signal(libc::SIGINT);
+    let mut printed = import.read_until("waiting to learn").await;
+    import.signal(libc::SIGINT);
+    let error = tokio::time::timeout(TEST_TIMEOUT, printed.next_line()).await;
+    let error = error.unwrap().unwrap().unwrap();
+    for part in [UNCLEAR, "temporary tables may be left"] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert!(!error.contains("unchanged"), "{error}");
+    let (code, ..) = import.end().await;
+    assert_eq!(code, Some(130));
 }
 
 #[tokio::test]
