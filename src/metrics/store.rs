@@ -342,7 +342,8 @@ impl App {
 
     /// Folds `usage` into the Instance's minute `at`, unless it would take
     /// memory past `limit`, names past `max_names` or the hour past its
-    /// Instances; whether it was kept.
+    /// Instances; false when memory or names had no room for it. One past the
+    /// hour's Instances is not kept either way, which is no such lack.
     fn sample(
         &mut self,
         at: u64,
@@ -364,7 +365,7 @@ impl App {
         if new_instance {
             let kept = self.instances.range(hours(hour..hour + 1));
             if kept.count() >= INSTANCES_PER_HOUR {
-                return false;
+                return true;
             }
             cost += INSTANCE_HOUR_BYTES;
         }
@@ -655,7 +656,7 @@ impl Default for Metrics {
 }
 
 impl Metrics {
-    fn with_limit(limit: usize) -> Self {
+    pub(super) fn with_limit(limit: usize) -> Self {
         Self::with_limits(limit, MAX_NAMES)
     }
 
@@ -842,13 +843,21 @@ impl Metrics {
 
     /// Adds the stored minutes of `hour` to what was counted since, to be done
     /// once for each. An hour that doesn't fit under the limit keeps what is
-    /// stored.
-    pub fn load_hour(&self, now: u64, name: &str, created: u64, hour: u64, slices: &Slices) {
+    /// stored, and `false` says so.
+    pub fn load_hour(
+        &self,
+        now: u64,
+        name: &str,
+        created: u64,
+        hour: u64,
+        slices: &Slices,
+    ) -> bool {
+        let mut whole = true;
         let oldest = (now / 60_000).saturating_sub(RETAINED_MINUTES);
         let mut store = self.lock(now);
         for (&at, slice) in slices.range(oldest..) {
             let Some((app, bytes, limits)) = store.app(name, created) else {
-                return;
+                break;
             };
             let mut refused = false;
             for ((worker, version), counts) in &slice.cells {
@@ -875,8 +884,10 @@ impl Metrics {
             app.unfolded.insert(hour);
             if refused {
                 app.partial.insert(hour);
+                whole = false;
             }
         }
+        whole
     }
 
     /// A copy of what the incarnation `created` of App `name` counted from
