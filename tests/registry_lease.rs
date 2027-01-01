@@ -998,7 +998,7 @@ fn a_restarted_daemon_finishes_an_interrupted_delete() {
         "_organism/apps/shop.json",
         r#"{"app":{"name":"shop"},"generation":0,"port":1,"deleting":true}"#,
     );
-    bucket.put("shop/leftover", "data");
+    bucket.put_exact("shop/left%2Fover", "data");
 
     let second = harness.daemon(&bucket);
     wait_until("the interrupted delete to finish", INSTANCE_TIMEOUT, || {
