@@ -51,7 +51,10 @@ fn new(sequence: u32, lane: u32, name: &str) -> Vec<u8> {
 
 /// Whether the lanes that session 1's `files` leave have a facet's.
 fn facets(files: &[(File, Vec<u8>)]) -> anyhow::Result<bool> {
-    let mut lanes = Lanes::new(1);
+    facets_of(Lanes::new(1), files)
+}
+
+fn facets_of(mut lanes: Lanes, files: &[(File, Vec<u8>)]) -> anyhow::Result<bool> {
     for (file, body) in files {
         lanes.apply(*file, &body[..])?;
     }
@@ -248,6 +251,35 @@ fn a_log_that_cannot_be_read_is_an_error() {
         assert!(error.contains(reason), "{what}: {error}");
         assert!(!error.contains("private"), "{what}: {error}");
     }
+}
+
+#[test]
+fn all_files_of_an_object_unpack_within_one_limit() {
+    let page = page(1);
+    let write = |at| frame(1, at, 0, Change::Pages(at, 1, vec![(1, &page)]));
+    let first = [new(0, 0, "db"), write(1)];
+    // Frames that were applied before are passed over, however many.
+    let mut second = vec![write(1); 500];
+    second.push(write(2));
+    let size: usize = first.iter().chain(&second).map(Vec::len).sum();
+    let files = [batch(2, &first), batch(3, &second)];
+    let within = |limit: usize| facets_of(Lanes::within(1, limit as u64), &files);
+    assert!(!within(size).unwrap());
+    for limit in [size - 1, size / 2, 0] {
+        let error = format!("{:#}", within(limit).unwrap_err());
+        assert!(error.contains("unpacks to too much"), "{error}");
+    }
+}
+
+#[test]
+fn an_object_has_only_so_many_lanes() {
+    let lanes = |count: u32| {
+        let frames: Vec<_> = (0..count).map(|at| new(at, at, "a/db")).collect();
+        facets(&[batch(count, &frames)])
+    };
+    assert!(lanes(1 << 16).unwrap());
+    let error = format!("{:#}", lanes((1 << 16) + 1).unwrap_err());
+    assert!(error.contains("too many lanes"), "{error}");
 }
 
 const OBJECT: &str = "shop/v1/do/ns1/a";
