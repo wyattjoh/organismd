@@ -692,22 +692,71 @@ fn a_line_has_at_most_its_limit() {
 }
 
 #[test]
-fn a_table_is_large_from_its_limit_on() {
-    let file = sealed(&lines());
-    let bytes = |line: usize, rows: Value| {
-        assert!(lines()[line].contains(&rows.to_string()));
-        rows.to_string().len() as u64
+fn the_largest_tables_get_their_indexes_first() {
+    let tables = ["t", "u", "v", "w"];
+    let sizes = [2, 9, 3, 9];
+    let mut lines = vec![object("a", tables.iter().map(|name| table(name)).collect())];
+    for (name, count) in tables.iter().zip(sizes) {
+        // In pages of one row each.
+        lines.extend((1..=count).map(|rowid| rows(name, json!([row(rowid)]))));
+    }
+    lines.push(ended("a", 23, 0, None));
+    let file = sealed(&lines);
+    let one = json!([row(1)]).to_string().len() as u64;
+    for (late, large) in [
+        (23, &[][..]),
+        (22, &["u"]),
+        (14, &["u"]),
+        (13, &["u", "w"]),
+        (5, &["u", "w"]),
+        (4, &["u", "w", "v"]),
+        (0, &["u", "w", "v", "t"]),
+    ] {
+        let checked = check_with(&*file, late * one).unwrap();
+        let object = &checked.objects[0];
+        let found: Vec<_> = object.large.iter().map(|name| &**name).collect();
+        assert_eq!(found, large, "{late}");
+        assert_eq!((object.text, checked.largest), (23 * one, one - 2));
+    }
+}
+
+#[test]
+fn the_largest_element_is_known() {
+    let value = json!({"v": 1, "root": "x".repeat(1000), "nodes": []});
+    let entries = json!([["a", value]]).to_string();
+    let mut lines = lines();
+    lines[9] = page(&kinded("kv", json!({})), "entries", &entries);
+    let checked = check(&*sealed(&lines)).unwrap();
+    assert_eq!(checked.largest, entries.len() as u64 - 2);
+}
+
+#[test]
+fn a_table_whose_rows_no_statement_can_write_is_refused() {
+    // Each name has two quotes, which are doubled, and stands in two of its own.
+    let of = |length: usize| {
+        let names: Vec<_> = (0..10)
+            .map(|i| {
+                let more = usize::from(i < length % 10);
+                format!("{i}\"\"{}", "x".repeat(length / 10 + more))
+            })
+            .collect();
+        let page = of_columns(
+            "t",
+            json!(names),
+            &json!([vec![Value::Null; 10]]).to_string(),
+        );
+        [
+            object("a", json!([table("t")])),
+            page,
+            ended("a", 1, 0, None),
+        ]
     };
-    let of_t = bytes(1, json!([row(1), row(2)])) + bytes(2, json!([row(3)]));
-    let large = |limit| {
-        let checked = check_with(&*file, limit).unwrap();
-        checked.objects.into_iter().map(|object| object.large)
-    };
-    let none: Box<[Box<str>]> = Box::default();
-    assert!(large(of_t).eq([["t".into()].into(), none.clone()]));
-    assert!(large(of_t + 1).eq([none.clone(), none]));
-    let all: Box<[Box<str>]> = ["t".into(), "u".into()].into();
-    assert!(large(1).eq([all, ["t".into()].into()]));
+    let rest = "INSERT INTO \"t\"() VALUES ()".len() + 10 * (7 + 21);
+    check(&*sealed(&of(MAX_SQL - rest))).unwrap();
+    refused(
+        &of(MAX_SQL - rest + 1),
+        "table \"t\": its columns' names are too long",
+    );
 }
 
 #[test]

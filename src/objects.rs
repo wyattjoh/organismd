@@ -21,7 +21,11 @@
 
 pub mod check;
 pub mod ids;
+#[cfg(test)]
+pub mod made;
+pub mod memory;
 pub mod parts;
+pub mod steps;
 
 use std::fmt;
 

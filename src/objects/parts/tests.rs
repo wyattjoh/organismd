@@ -28,6 +28,7 @@ fn read(object: &Object, file: &[u8]) -> Read {
         assert_eq!(sha256_hex(text.as_bytes()), list.sha256);
         let elements: Vec<&RawValue> = serde_json::from_str(&text).unwrap();
         assert_eq!(elements.len(), list.count);
+        assert_eq!(elements.last().unwrap().get(), list.last);
         assert!(list.count == 1 || text.len() <= MAX_BYTES, "{}", text.len());
         (list.elements.to_owned(), list.count)
     };
@@ -134,13 +135,13 @@ fn listed(list: &Value) -> String {
 fn a_page_is_cut_between_elements() {
     // Seven bytes each time.
     let text = |bytes: usize| json!([["text", "é],[\"".repeat(bytes / 7)]]);
-    let mib = 1 << 20;
+    let eighth = MAX_BYTES / 8;
     // A row over the limit goes alone, wherever it stands.
     let sizes = [3, 3, 3, 9, 1, 9, 9, 1, 1];
-    let rows: Value = sizes.iter().map(|size| text(size * mib)).collect();
+    let rows: Value = sizes.iter().map(|size| text(size * eighth)).collect();
     let entries: Value = ["a", "b", "c"]
         .iter()
-        .map(|key| json!([key, {"v": 1, "root": "x".repeat(5 * mib), "nodes": []}]))
+        .map(|key| json!([key, {"v": 1, "root": "x".repeat(5 * eighth), "nodes": []}]))
         .collect();
     let file = file(&rows, &entries);
     let checked = check(&*file).unwrap();
