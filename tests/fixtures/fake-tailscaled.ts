@@ -32,6 +32,15 @@
 // `dns-query` gives a name) and `listeners`, the loopback port a `dial` to
 // `<address> <port>` reaches. Any other `dial` is answered with `Dial-Self`, and
 // each is logged.
+// maps each device's name to its id, and a node that joins under a name
+// another holds gets it with a `-1` suffix, as the real one does. A node that
+// lost its state is another device. Logging out removes a device that joined
+// with an ephemeral key (one ending in `-ephemeral`) at once, and no other.
+// While `--statedir` holds `fake-logout-outage`, a logout fails with 500, and
+// so does each later one of that process, as the real daemon's do.
+// While a file named as FAKE_TAILNET_DEVICES plus `-login-delay` exists, a
+// login holds its name at once but reads `NeedsLogin` for that many
+// milliseconds more, as while the real one waits for the tailnet's answer.
 // Every logged event names its `statedir`, which tells the nodes apart.
 // It also stands in for Serve: a plain HTTP listener on a loopback port,
 // written to `--statedir`'s `fake-proxy.json` (`{"port": ...}`), proxies a
@@ -57,6 +66,14 @@ type Node = {
   tags: string[];
   authKey: string;
   name: string;
+  /**
+   * Stands for its node key: a login without it is another device.
+   */
+  id: string;
+  /**
+   * A logout failed, which leaves it off the tailnet with its key.
+   */
+  loggedOut?: boolean;
 };
 
 /**
@@ -96,6 +113,7 @@ const log = (event: Record<string, unknown>): void => {
 };
 
 const devicesFile = process.env.FAKE_TAILNET_DEVICES ?? "";
+const loginDelayFile = `${devicesFile}-login-delay`;
 const devices = (): Record<string, string> =>
   existsSync(devicesFile)
     ? (JSON.parse(readFileSync(devicesFile, "utf8")) as Record<string, string>)
@@ -128,19 +146,25 @@ const dnsAnswer = (name: string, addresses: string[]): string => {
 /**
  * The name the tailnet gives a node that asks for `hostname`.
  */
-const register = (hostname: string): string => {
+const register = (hostname: string, id: string): string => {
   const held = devices();
   let name = hostname;
-  for (let n = 1; held[name] !== undefined && held[name] !== flag("statedir"); n += 1) {
+  for (let n = 1; held[name] !== undefined && held[name] !== id; n += 1) {
     name = `${hostname}-${n}`;
   }
-  writeFileSync(devicesFile, JSON.stringify({ ...held, [name]: flag("statedir") }));
+  writeFileSync(devicesFile, JSON.stringify({ ...held, [name]: id }));
   return name;
 };
 
 let node: Node | undefined = existsSync(stateFile)
   ? (JSON.parse(readFileSync(stateFile, "utf8")) as Node)
   : undefined;
+/**
+ * Whether this process dropped its key from memory, as the real one does
+ * when a logout fails: it can log out again only once it restarts.
+ */
+let keyDropped = false;
+const loggedIn = (): Node | undefined => (node?.loggedOut ? undefined : node);
 let pending: { authKey: string; hostname: string; tags: string[] } | undefined;
 
 /**
@@ -213,7 +237,7 @@ const now = (): number => performance.timeOrigin + performance.now();
 
 log({ event: "spawn", args, home: process.env.HOME, env: Object.keys(process.env) });
 
-const status = (): Record<string, unknown> => ({
+const status = (node = loggedIn()): Record<string, unknown> => ({
   BackendState: node === undefined ? "NeedsLogin" : "Running",
   MagicDNSSuffix: node === undefined ? "" : SUFFIX,
   Self:
@@ -322,22 +346,47 @@ Bun.serve({
     if (request.method === "POST" && path === "/localapi/v0/login-interactive") {
       if (pending?.authKey.startsWith("tskey-auth-")) {
         const id = node?.id ?? crypto.randomUUID();
-        node = { ...pending, id, name: register(pending.hostname) };
-        writeFileSync(stateFile, JSON.stringify(node));
+        const joined = { ...pending, id, name: register(pending.hostname, id) };
+        const finish = (): void => {
+          node = joined;
+          writeFileSync(stateFile, JSON.stringify(node));
+        };
+        if (existsSync(loginDelayFile)) {
+          setTimeout(finish, Number(readFileSync(loginDelayFile, "utf8")));
+        } else {
+          finish();
+        }
       }
       log({ event: "login-interactive", id: node?.id, tags: node?.tags });
       return new Response(null, { status: 204 });
     }
     if (request.method === "POST" && path === "/localapi/v0/logout") {
-      log({ event: "logout" });
-      const { [node?.name ?? ""]: _, ...rest } = devices();
-      writeFileSync(devicesFile, JSON.stringify(rest));
+      log({ event: "logout", name: node?.name, tags: node?.tags, at: now() });
+      if (node === undefined) {
+        return new Response(null, { status: 204 });
+      }
+      if (keyDropped) {
+        return new Response("no nodekey to log out", { status: 500 });
+      }
+      if (existsSync(join(flag("statedir"), "fake-logout-outage"))) {
+        keyDropped = true;
+        node.loggedOut = true;
+        writeFileSync(stateFile, JSON.stringify(node));
+        return new Response("fake logout outage", { status: 500 });
+      }
+      if (node.authKey.endsWith("-ephemeral")) {
+        const { [node.name]: _, ...rest } = devices();
+        writeFileSync(devicesFile, JSON.stringify(rest));
+      }
       node = undefined;
       rmSync(stateFile, { force: true });
+      // Its serve config and prefs go with its profile.
+      serving = { config: {}, advertise: [] };
+      saveServing();
       return new Response(null, { status: 204 });
     }
     if (request.method === "GET" && path === "/localapi/v0/serve-config") {
-      if (node === undefined) {
+      if (loggedIn() === undefined) {
         // As the real one, which has no serve config without a login.
         return Response.json(null, { headers: { Etag: etag() } });
       }
@@ -346,7 +395,7 @@ Bun.serve({
       return Response.json(full, { headers: { Etag: etag() } });
     }
     if (request.method === "POST" && path === "/localapi/v0/serve-config") {
-      if (node === undefined) {
+      if (loggedIn() === undefined) {
         return new Response("netMap is nil", { status: 500 });
       }
       if (request.headers.get("if-match") !== etag()) {
@@ -382,7 +431,7 @@ Bun.serve({
     }
     if (request.method === "GET" && path === "/localapi/v0/prefs") {
       return Response.json({
-        WantRunning: node !== undefined,
+        WantRunning: loggedIn() !== undefined,
         AdvertiseServices: serving.advertise,
         ShieldsUp: serving.shieldsUp ?? false,
       });

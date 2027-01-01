@@ -205,7 +205,7 @@ impl Supervisor {
         let wanted = commit.primary_address().unwrap_or(name);
         if let Some(machine) = recorded.filter(|machine| machine.name != wanted) {
             return Err(Error::Conflict(format!(
-                "App {name}'s machine on the tailnet is named {}, and this Commit would name it {wanted}, which organismd can't do yet; keep defaultScript and whether that Worker has a service as they are, or delete the App, remove its machine from the tailnet and deploy it again",
+                "App {name}'s machine on the tailnet is named {}, and this Commit would name it {wanted}, which organismd can't do yet; keep defaultScript and whether that Worker has a service as they are, or delete the App and deploy it again",
                 machine.name
             )));
         }
