@@ -321,6 +321,7 @@ impl AppCredentials {
                         &token,
                     )?,
                     config.clone(),
+                    own.clone(),
                 ))
             }
             (mode, None) => unreachable!("Config::validate refuses {mode:?} without a backend"),
@@ -570,16 +571,34 @@ impl AppCredentials {
         Ok(Bucket::new(&config, &self.own)?.fenced(own.fence().clone()))
     }
 
+    /// Deletes App `app`'s Prefix. A bucket of its own that is gone took the
+    /// Prefix with it; organismd's own, missing, is an error.
+    pub async fn delete_prefix(&self, app: &str, own: &Bucket) -> anyhow::Result<()> {
+        let bucket = self.prefix_bucket(app, own)?;
+        if self.bucket(app).is_some() && bucket.missing().await? {
+            return Ok(());
+        }
+        bucket.delete_prefix(app).await.map(drop)
+    }
+
     /// Empties and removes App `app`'s own bucket, once its Prefix is
-    /// deleted; Ok when it has none.
+    /// deleted; Ok when it has none, or when it is gone already.
     pub async fn remove_bucket(&self, app: &str, own: &Bucket) -> anyhow::Result<()> {
         let Some(bucket) = self.bucket(app) else {
             return Ok(());
         };
         // The App's credentials reach the whole bucket, so it may hold more
         // than the Prefix.
-        (self.prefix_bucket(app, own)?.delete_all().await)
-            .with_context(|| format!("empty App {app}'s bucket {bucket}"))?;
+        let emptied = async {
+            let app_bucket = self.prefix_bucket(app, own)?;
+            if !app_bucket.missing().await? {
+                app_bucket.delete_all().await?;
+            }
+            anyhow::Ok(())
+        };
+        (emptied.await).with_context(|| format!("empty App {app}'s bucket {bucket}"))?;
+        // Cloudflare refuses to delete one that the store only failed to see
+        // and that still holds objects.
         self.backend.remove_bucket(app).await
     }
 

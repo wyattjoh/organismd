@@ -5,7 +5,9 @@
 //! access key id is the token's id, and the secret is the SHA-256 of its
 //! value (developers.cloudflare.com/r2/api/tokens/).
 
-use std::time::Duration;
+use std::collections::HashSet;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -14,6 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::{CredentialBackend, Retry, issued_name, probe_inside, probe_outside};
+use crate::bucket::Bucket;
 use crate::config::{Config, Credentials};
 use crate::token;
 
@@ -27,6 +30,20 @@ const PROBE: Retry = Retry {
     interval: Duration::from_secs(1),
 };
 
+/// R2's S3 endpoint can take longer to see a new bucket, or to forget one
+/// just deleted.
+const SETTLE: Retry = Retry {
+    attempts: 30,
+    interval: Duration::from_secs(1),
+};
+
+/// The longest a new bucket is waited for however slow each answer is, since
+/// every other App's credentials wait too.
+const SETTLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// How many times in a row a bucket Cloudflare says exists must be seen.
+const SIGHTINGS: u32 = 3;
+
 /// `bucketPerApp` on R2: a bucket per App, holding the App's Prefix, and
 /// Cloudflare API tokens allowed only that bucket's objects, all named by
 /// [`issued_name`]. R2 tokens can't be confined to a prefix, so this is how
@@ -35,11 +52,57 @@ const PROBE: Retry = Retry {
 pub struct Buckets {
     api: Api,
     config: Config,
+    /// organismd's own credentials, which reach every App's bucket.
+    own: Credentials,
+    settle: Retry,
+    /// The Apps issued a key that no probe has tried yet, whose bucket may
+    /// be made again. Any other App's missing bucket is lost data.
+    unproved: Mutex<HashSet<String>>,
 }
 
 impl Buckets {
-    pub fn new(api: Api, config: Config) -> Self {
-        Self { api, config }
+    pub fn new(api: Api, config: Config, own: Credentials) -> Self {
+        Self {
+            api,
+            config,
+            own,
+            settle: SETTLE,
+            unproved: Mutex::default(),
+        }
+    }
+
+    /// Creates App `app`'s bucket and returns once R2's S3 endpoint sees it.
+    /// Just after a delete, Cloudflare can answer that the old bucket still
+    /// exists and create nothing, so a missing one is created again, and one
+    /// said to exist must be seen [`SIGHTINGS`] times in a row.
+    async fn make_bucket(&self, app: &str) -> anyhow::Result<()> {
+        let name = issued_name(&self.config, app);
+        let bucket = Bucket::new(&self.app_config(app), &self.own)?;
+        let mut created = self.api.create_bucket(&name).await?;
+        let mut seen = 0;
+        let mut last = anyhow::anyhow!("it was not seen often enough");
+        let started = Instant::now();
+        for attempt in 0..self.settle.attempts {
+            if attempt > 0 {
+                tokio::time::sleep(self.settle.interval).await;
+            }
+            if bucket.missing().await? {
+                (seen, last) = (0, anyhow::anyhow!("NoSuchBucket"));
+                match self.api.create_bucket(&name).await {
+                    Ok(made) => created |= made,
+                    Err(error) => last = error.context("NoSuchBucket"),
+                }
+            } else {
+                seen += 1;
+            }
+            if seen >= if created { 1 } else { SIGHTINGS } {
+                return Ok(());
+            }
+            if started.elapsed() > SETTLE_LIMIT {
+                break;
+            }
+        }
+        Err(last.context(format!("R2 bucket {name} was created but can't be reached")))
     }
 
     /// organismd's config, but naming App `app`'s bucket.
@@ -55,16 +118,28 @@ impl Buckets {
 impl CredentialBackend for Buckets {
     async fn issue(&self, app: &str) -> anyhow::Result<Credentials> {
         let name = issued_name(&self.config, app);
-        self.api.create_bucket(&name).await?;
+        self.make_bucket(app).await?;
         self.revoke(app).await?;
-        self.api.create_token(&name, &name).await
+        let credentials = self.api.create_token(&name, &name).await?;
+        self.unproved.lock().unwrap().insert(app.to_string());
+        Ok(credentials)
     }
 
     /// Inside the App's bucket the credentials must reach its Prefix; in
-    /// organismd's bucket they must reach nothing.
+    /// organismd's bucket they must reach nothing. The bucket of an App just
+    /// issued them can still turn out to be the deleted one; it is then made
+    /// again, once.
     async fn probe(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
         let own = crate::bucket::store(&self.app_config(app), credentials)?;
-        PROBE.probe(|| probe_inside(&own, app)).await?;
+        let unproved = self.unproved.lock().unwrap().remove(app);
+        let probed = PROBE.probe(|| probe_inside(&own, app)).await;
+        match probed {
+            Err(error) if unproved && format!("{error:#}").contains("NoSuchBucket") => {
+                self.make_bucket(app).await?;
+                PROBE.probe(|| probe_inside(&own, app)).await?;
+            }
+            probed => probed?,
+        }
         let organism = crate::bucket::store(&self.config, credentials)?;
         probe_outside(&organism, app).await
     }
@@ -146,15 +221,15 @@ impl Api {
         })
     }
 
-    /// Creates the bucket `name` in the default jurisdiction; one this
-    /// account already owns counts as created.
-    pub async fn create_bucket(&self, name: &str) -> anyhow::Result<()> {
+    /// Creates the bucket `name` in the default jurisdiction; false when
+    /// Cloudflare says this account already owns one.
+    pub async fn create_bucket(&self, name: &str) -> anyhow::Result<bool> {
         let created = self
             .call(Method::POST, "r2/buckets", Some(json!({ "name": name })))
             .await;
         match created {
-            Err(error) if status(&error) == Some(StatusCode::CONFLICT) => Ok(()),
-            created => created.map(drop),
+            Err(error) if status(&error) == Some(StatusCode::CONFLICT) => Ok(false),
+            created => created.map(|_| true),
         }
         .with_context(|| format!("create R2 bucket {name}"))
     }
@@ -409,12 +484,9 @@ pub(super) mod tests {
             failed(409, 10004, "The bucket you tried to create already exists, and you own it."),
         ])
         .await;
-        api.create_bucket("organism-0123456789abcdef")
-            .await
-            .unwrap();
-        api.create_bucket("organism-0123456789abcdef")
-            .await
-            .unwrap();
+        let name = "organism-0123456789abcdef";
+        assert!(api.create_bucket(name).await.unwrap());
+        assert!(!api.create_bucket(name).await.unwrap());
         let received = received.lock().unwrap();
         assert_eq!(
             received[0].request,
@@ -491,16 +563,102 @@ pub(super) mod tests {
         );
     }
 
-    fn r2_config() -> Config {
-        Config::parse(
-            r#"{
+    fn r2_config(endpoint: &str) -> Config {
+        Config::parse(&format!(
+            r#"{{
                 "bucket": "organism",
-                "endpoint": "https://acct.r2.cloudflarestorage.com",
+                "endpoint": "{endpoint}",
                 "region": "auto",
-                "budget": { "memoryMb": 4096 },
-            }"#,
-        )
+                "budget": {{ "memoryMb": 4096 }},
+            }}"#,
+        ))
         .unwrap()
+    }
+
+    fn own() -> Credentials {
+        Credentials {
+            access_key_id: "own".into(),
+            secret_access_key: "own-secret".into(),
+            session_token: None,
+        }
+    }
+
+    /// The endpoint of an S3 store whose listings find the bucket or not as
+    /// `seen` says, in order, the last answer repeated.
+    async fn s3(seen: &[bool]) -> String {
+        let answers = Arc::new(Mutex::new(seen.to_vec()));
+        let router = axum::Router::new().fallback(move || async move {
+            let mut answers = answers.lock().unwrap();
+            let seen = match answers.len() {
+                1 => answers[0],
+                _ => answers.remove(0),
+            };
+            if seen {
+                (
+                    axum::http::StatusCode::OK,
+                    "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>",
+                )
+            } else {
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    "<Error><Code>NoSuchBucket</Code><Message>none</Message></Error>",
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, router).into_future());
+        format!("http://{address}")
+    }
+
+    /// What making a bucket ends in, and how many creates it took, when
+    /// Cloudflare answers `creates` and the S3 endpoint sees `seen`.
+    async fn made(creates: Vec<(u16, Value)>, seen: &[bool]) -> (anyhow::Result<()>, usize) {
+        let (api, received) = cloudflare(creates).await;
+        let mut backend = Buckets::new(api, r2_config(&s3(seen).await), own());
+        backend.settle = Retry {
+            attempts: 5,
+            interval: Duration::from_millis(1),
+        };
+        let made = backend.make_bucket("shop").await;
+        let creates = received.lock().unwrap().len();
+        (made, creates)
+    }
+
+    #[tokio::test]
+    async fn a_bucket_is_made_once_the_store_sees_it() {
+        let exists = || failed(409, 10004, "The bucket already exists, and you own it.");
+        let created = || ok(json!({}));
+
+        // A new bucket, seen late.
+        let (made_late, creates) =
+            made(vec![created(), exists(), exists()], &[false, false, true]).await;
+        made_late.unwrap();
+        assert_eq!(creates, 3);
+
+        // A deleted one that Cloudflare, and then the store, still knew.
+        let (recreated, creates) = made(vec![exists(), created()], &[true, false, true]).await;
+        recreated.unwrap();
+        assert_eq!(creates, 2);
+
+        // One that really is there.
+        let (kept, creates) = made(vec![exists()], &[true]).await;
+        kept.unwrap();
+        assert_eq!(creates, 1);
+
+        // A failed create doesn't end the wait.
+        let (retried, creates) = made(
+            vec![exists(), failed(500, 1, "try again"), created()],
+            &[false, false, true],
+        )
+        .await;
+        retried.unwrap();
+        assert_eq!(creates, 3);
+
+        // One that never appears is an error that says so.
+        let (missing, _) = made((0..6).map(|_| exists()).collect(), &[false]).await;
+        let error = format!("{:#}", missing.unwrap_err());
+        assert!(error.contains("NoSuchBucket"), "{error}");
     }
 
     /// A token list answer holding the token `id` named `name`, and
@@ -514,7 +672,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn bucket_per_app_issues_a_bucket_and_a_token_reaching_only_it() {
-        let config = r2_config();
+        let config = r2_config(&s3(&[true]).await);
         let name = issued_name(&config, "shop");
         let (api, received) = cloudflare(vec![
             // issue: the bucket, the earlier token gone, a new one.
@@ -533,7 +691,7 @@ pub(super) mod tests {
             ok(json!({})),
         ])
         .await;
-        let backend = Buckets::new(api, config);
+        let backend = Buckets::new(api, config, own());
 
         assert_eq!(backend.bucket("shop").as_deref(), Some(name.as_str()));
         assert_ne!(backend.bucket("shop"), backend.bucket("shop-2"));
@@ -567,7 +725,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn bucket_per_app_rotates_onto_a_second_token_and_revokes_only_the_old() {
-        let config = r2_config();
+        let config = r2_config("https://acct.r2.cloudflarestorage.com");
         let name = issued_name(&config, "shop");
         let (api, received) = cloudflare(vec![
             // rotate: a second token of the App's name, the first kept.
@@ -579,7 +737,7 @@ pub(super) mod tests {
             listed("second", &name),
         ])
         .await;
-        let backend = Buckets::new(api, config);
+        let backend = Buckets::new(api, config, own());
         assert!(backend.rotates());
         let first = Credentials {
             access_key_id: "first".into(),

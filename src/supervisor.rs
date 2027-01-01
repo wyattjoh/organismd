@@ -1377,9 +1377,7 @@ impl Supervisor {
             // it with its own credentials, so a retry can still finish.
             let revoked = credentials.revoke_for_delete(name, tombstone.created);
             lease::guard(self.registry.fence(), revoked).await?;
-            (credentials.prefix_bucket(name, &self.bucket)?)
-                .delete_prefix(name)
-                .await
+            (credentials.delete_prefix(name, &self.bucket).await)
                 .with_context(|| format!("delete Prefix {name}"))?;
             let removed = credentials.remove_bucket(name, &self.bucket);
             lease::guard(self.registry.fence(), removed).await?;
