@@ -1229,13 +1229,15 @@ export const WorkerLive = () =>
           const remaining = recorded.filter(
             (worker) => appOf(worker.fqn) === app && !deleting.has(worker.fqn),
           );
-          // When the whole App is going, a member that records no App yet is
-          // named only by the row this delete drops, so were the App's delete
-          // refused at that member, nothing would name the App again. Refuse
-          // it here instead. A member the stack keeps records it itself.
+          // When the whole App is going, only its last member's delete asks
+          // organismd, which refuses it for a protected App. The rows dropped
+          // before that would be lost: a Worker created again gets another
+          // script name, and so other Durable Objects, and a member that
+          // records no App yet would leave nothing naming it. Refuse the
+          // first delete instead.
           const { resources } = yield* Stack;
           if (
-            remaining.some((worker) => worker.app === undefined) &&
+            remaining.length > 0 &&
             remaining.every((worker) => resources[worker.fqn] === undefined)
           ) {
             const view = yield* client.getApp(app);
