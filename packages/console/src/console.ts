@@ -113,12 +113,12 @@ const sortApps = (apps: readonly AppStatus[], sort: AppSort | null): readonly Ap
   });
 };
 
-/**
- * An `OOM` Tag for an Instance the kernel killed over its Ceiling.
- */
 const ProtectedTag = <M>(h: Html.H<M>, app: AppStatus) =>
   app.protect === true && Tag(h, "neutral").children("Protected");
 
+/**
+ * An `OOM` Tag for an Instance the kernel killed over its Ceiling.
+ */
 const OomTag = <M>(h: Html.H<M>, killed: boolean) => killed && Tag(h, "red").children("OOM");
 
 /**

@@ -82,13 +82,13 @@ If a stack manages the app, a later deploy puts back the `--record-requests` val
 
 > Deleting an app permanently removes all its data: databases, KV, R2 objects, Durable Objects and queues. There is no undo. If the command fails or times out, deletion may already have begun, so check `app show` first.
 
+`update` and `delete` do not change your Alchemy state. If a stack manages the app, change or destroy the stack instead.
+
 ### Protect an app
 
 A protected app can't be deleted: `app delete`, the API and `alchemy destroy` are refused until you turn protection off with `organismctl app update shop --protect off`. In a stack, set `organism: { protect: true }`. This guards against accidents, not against anyone who may deploy the app.
 
 An older organismd neither runs nor lists a protected app, so turn protection off before a downgrade.
-
-`update` and `delete` do not change your Alchemy state. If a stack manages the app, change or destroy the stack instead.
 
 ## tailnet
 

@@ -565,6 +565,52 @@ export default Alchemy.Stack(
 });
 
 test(
+  "a destroy refused after a first deploy still names the App once protection is off",
+  async () => {
+    const shop = stack({
+      "alchemy.run.ts": `
+import * as Alchemy from "alchemy";
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as Effect from "effect/Effect";
+import * as Organism from ${JSON.stringify(ORGANISM)};
+
+export default Alchemy.Stack(
+  "OrganismTest",
+  { providers: Organism.providers(), state: Organism.state() },
+  Effect.gen(function* () {
+    const greeter = yield* Cloudflare.Worker("Greeter", {
+      main: "./greeter.js",
+      compatibility: { date: "2026-09-01" },
+      organism: { protect: true },
+    });
+    yield* Cloudflare.Worker("Api", {
+      main: "./api.js",
+      compatibility: { date: "2026-09-01" },
+      env: { GREETER: greeter },
+    });
+  }),
+);
+`,
+      "api.js": API,
+      "greeter.js": greeterSource("hello"),
+    });
+    try {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const name = (await attributes(shop.stage, "Api")).workerName;
+      const refused = await shop.destroy();
+      expect(refused.exitCode).not.toBe(0);
+      expect(refused.output).toContain(`organismctl app update ${name} --protect off`);
+      expect((await api("PATCH", `/apps/${name}`, { protect: false })).status).toBe(200);
+      expectSuccess("alchemy destroy", await shop.destroy());
+      expect((await api("GET", `/apps/${name}`)).status).toBe(404);
+    } finally {
+      await shop.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
+
+test(
   "a failed first deploy of a protected App leaves no App behind",
   async () => {
     const shop = stack({

@@ -475,6 +475,7 @@ fn status_advertises_workerd_commit_before_any_app_exists() {
     assert_eq!(full["workerdDurableObjectMoves"], true);
     assert_eq!(full["workerdCommitSettings"], true);
     assert_eq!(full["workerdRecordRequests"], true);
+    assert_eq!(full["workerdProtect"], true);
     assert_eq!(full["workerdCommitSource"], true);
 
     let (code, scoped) = daemon.remote_request("GET", "/status", Some(&token), None);
@@ -485,6 +486,7 @@ fn status_advertises_workerd_commit_before_any_app_exists() {
     assert_eq!(scoped["workerdDurableObjectMoves"], true);
     assert_eq!(scoped["workerdCommitSettings"], true);
     assert_eq!(scoped["workerdRecordRequests"], true);
+    assert_eq!(scoped["workerdProtect"], true);
     assert_eq!(scoped["workerdCommitSource"], true);
     assert!(scoped.get("stateReseal").is_none());
 }
