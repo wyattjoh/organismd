@@ -15,8 +15,9 @@
 //! - `objectEnd`: what the object held, and its alarm ([`ObjectEnd`]).
 //! - `end`: what the file holds, and the digest of every byte before this line ([`End`]).
 //!
-//! The digests catch damage, not tampering, so an import takes a file only after [`check`]. While a file is sent, lines that start with
-//! `{"control":` may stand between its own. They are no part of it.
+//! The digests catch damage, not tampering, so an import takes a file only after [`check`]. While
+//! a file is sent, lines that start with `{"control":` may stand between its own. They are no part
+//! of it.
 
 pub mod check;
 pub mod ids;

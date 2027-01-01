@@ -315,8 +315,14 @@ fn an_unknown_kind_format_or_field_is_refused() {
     ] {
         let mut lines = lines();
         lines.insert(3, line.into());
-        refused(&lines, "line 5: a line of an unknown kind");
+        let reason = format!("line 5: object {}: a line of an unknown kind", id("a"));
+        refused(&lines, &reason);
     }
+    let text = String::from_utf8(sealed(&lines())).unwrap();
+    let mut file = text.clone().into_bytes();
+    file[text.find('é').unwrap()] = 0xff;
+    let reason = format!("line 3: object {}: it isn't UTF-8", id("a"));
+    assert_eq!(refusal(&file), reason);
     let mut twice = lines();
     twice.insert(0, serde_json::to_string(&header(2)).unwrap());
     refused(&twice, "a second header");
