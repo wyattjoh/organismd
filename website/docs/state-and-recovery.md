@@ -73,4 +73,4 @@ Organism does not replicate the bucket. If the bucket is lost, the data is lost,
 
 ## Backups
 
-Organism has no backup or export command. [Backups and upgrades](/docs/maintenance) explains what to copy.
+Organism has no backup command. [Backups and upgrades](/docs/maintenance) explains what to copy.

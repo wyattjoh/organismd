@@ -32,7 +32,7 @@ You also need to look after a Linux host, a bucket and their backups.
 
 ## Data
 
-- **There is no backup or export command.** You [copy the app's part of the bucket](/docs/maintenance#what-to-back-up). Turn on versioning or replication at your storage provider if you need protection from mistakes.
+- **There is no backup command.** You [copy the app's part of the bucket](/docs/maintenance#what-to-back-up). Turn on versioning or replication at your storage provider if you need protection from mistakes.
 - **Deleting an app deletes its data.** Removing the app's last worker from your stack, or running `alchemy destroy`, does this too. There is no setting to keep the data.
 <!-- agents -->
 - **Renaming a store creates an empty one.** The old data remains in the bucket, but Organism has no command to move it.

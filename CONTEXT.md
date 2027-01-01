@@ -36,6 +36,14 @@ _Avoid_: Fleet, pool
 One running workerd process of an App's Cluster, started from the App's App Config.
 _Avoid_: Node, cell, worker, replica, process
 
+**Copier Instance**:
+The stock workerd process that takes a stopped App's place while one class's Durable Objects are copied. It runs on the App's Prefix, Slot and Ceiling from a Config of its own, which holds none of the App's code (ADR 0038). "Copier" for short.
+_Avoid_: exporter, helper, sidecar, maintenance Instance
+
+**Copy mark**:
+What an App's Registry record says while the App is stopped for a copy of a class's Durable Objects. An organismd that finds one starts the App only once no Copier Instance can still run (ADR 0038).
+_Avoid_: export flag, copy lock, maintenance mode
+
 **Prefix**:
 The bucket key prefix holding all of one App's state; its name is the App's name.
 _Avoid_: namespace, folder, path

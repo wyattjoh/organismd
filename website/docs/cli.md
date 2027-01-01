@@ -1,13 +1,13 @@
 # CLI
 
-`organismctl` inspects and maintains a running Organism. Run it on the host, as a user who can open the daemon's Unix socket, which takes no token. Only the `d1` commands also work [over the network](#from-another-machine). To create and deploy apps, use [Alchemy](/docs/deploys).
+`organismctl` inspects and maintains a running Organism. Run it on the host, as a user who can open the daemon's Unix socket, which takes no token. The `d1` and `do` commands also work [over the network](#from-another-machine). To create and deploy apps, use [Alchemy](/docs/deploys).
 
 ## Common options
 
 | Option | Applies to | Default |
 | --- | --- | --- |
-| `--socket <path>` | every command but `daemon` and `layout` | `ORGANISM_SOCKET`, else the [default socket](/docs/configuration). `d1` also reads [`ORGANISM_URL`](#from-another-machine) |
-| `--timeout-seconds <n>` | `app`, `token`, `d1`, `kv`, `r2` | `60`, or `600` for [`d1 … import`](#d1) |
+| `--socket <path>` | every command but `daemon` and `layout` | `ORGANISM_SOCKET`, else the [default socket](/docs/configuration). `d1` and `do` also read [`ORGANISM_URL`](#from-another-machine) |
+| `--timeout-seconds <n>` | `app`, `token`, `d1`, `do`, `kv`, `r2` | `60`, or `600` for [`d1 … import`](#d1) |
 | `--help`, `--version` | `organismctl` (`--help` on every command) | |
 
 Commands exit with `0` on success, `1` on failure and `2` on incorrect arguments. Errors go to standard error.
@@ -151,7 +151,7 @@ Organism itself ends any request to a database after `rollTimeoutSeconds`, 120 b
 
 #### From another machine
 
-Point the `d1` commands at the [API address](/docs/api-tokens#the-api-address) with an admin token, or a deploy token allowed `operator`:
+Point the `d1` and [`do`](#do) commands at the [API address](/docs/api-tokens#the-api-address) with an admin token, or a deploy token allowed `operator`:
 
 ```sh
 export ORGANISM_URL=https://organism-api.your-tailnet.ts.net
@@ -200,3 +200,38 @@ echo '{"keys":["a.jpg","b.jpg"]}' | organismctl r2 shop multi-delete photos
 <!-- agents -->
 `list` also takes `--limit`, `--cursor` and `--start-after`. `multi-delete` accepts up to 1,000 keys.
 <!-- /agents -->
+
+## do
+
+```sh
+organismctl do shop export Room --out rooms.ndjson
+```
+
+Exports every [Durable Object](/docs/durable-objects) of a class to a new file, with its tables, key-value data and alarm.
+
+> **The app is down for the whole export**, and starts again when it ends. The file is sent as it is read, so a slow connection makes the outage longer. For a large class, run the command on the host.
+
+The command says so, but does not ask first. If several workers have a class of that name, add `--worker <script>`.
+
+**The file holds the app's data unencrypted.** Only your user can read it. It must not exist before.
+
+If the export fails or you interrupt it, there is no file and the app starts again. Deploys and other changes to the app are refused with a `409` meanwhile.
+
+It works [from another machine](#from-another-machine) too. `--timeout-seconds` limits how long the daemon may send nothing, not the whole export.
+
+<!-- agents -->
+The command exits with `0` once the file is complete and the app runs. If the file is complete but the app does not start, it keeps the file, says so and exits with `1`. The file is JSON lines, and its last line has the number of objects and a SHA-256 digest, which the command has checked. An object is named by its ID.
+<!-- /agents -->
+
+### What cannot be exported
+
+An export never leaves data out. If it meets something it cannot copy, it stops, names the object and the table or key, and the app starts again:
+
+- Contentless FTS5 tables, and other virtual tables that cannot be read back. Other FTS5 tables and R-trees work.
+- Key-value data that holds a `Request`, `Response`, `Blob` or a stub.
+
+### If the daemon stops meanwhile
+
+The export ends without a file. The app starts with the next daemon, which after a crash first waits until nothing of the export can still be running.
+
+An earlier release does not start or list an app whose export was cut short by a crash. Start a release with this command first.

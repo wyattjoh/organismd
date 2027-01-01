@@ -85,7 +85,7 @@ A crash or a memory limit in one app does not stop another. The apps still share
 ## Not provided
 
 - High availability, a warm standby or automatic failover between hosts.
-- Backups, point-in-time restore or an export command.
+- Backups, point-in-time restore or an export of a whole app. Only [Durable Objects](/docs/cli#do) can be exported.
 <!-- agents -->
 - Recovery of a deleted app.
 - A health check of your own code, or an automatic rollback when it returns errors.
