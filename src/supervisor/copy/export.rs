@@ -57,17 +57,18 @@ impl Work for Export {
     const NAME: &str = "export";
 
     async fn run(&mut self, copy: &mut Copy, class: &Class) -> Result<(), Ended> {
-        let mut ids = copy.open(class).await?;
+        let listed = copy.open(class).await?;
+        let ids: Vec<_> = listed.keys().cloned().collect();
 
         copy.progress.objects = ids.len() as u64;
         copy.enter(Phase::Inspecting);
         refuse_facets(copy, class, &ids).await?;
         let mut kept = Vec::with_capacity(ids.len());
-        for id in ids.drain(..) {
+        for (id, bytes) in listed {
             copy.refresh(class).await?;
-            copy.make_room(class, 0).await?;
+            copy.make_room(class, bytes).await?;
             if !inspect(copy, &id).await?.empty {
-                kept.push(id);
+                kept.push((id, bytes));
             }
             copy.progress.objects_done += 1;
             copy.show();
@@ -89,8 +90,9 @@ impl Work for Export {
         let header = objects::line(&header).map_err(anyhow::Error::from)?;
         self.tally.bytes(&header);
         copy.send(header.into()).await?;
-        for id in &kept {
+        for (id, bytes) in &kept {
             copy.refresh(class).await?;
+            copy.make_room(class, *bytes).await?;
             self.object(copy, id).await?;
             copy.progress.objects_done += 1;
             copy.show();

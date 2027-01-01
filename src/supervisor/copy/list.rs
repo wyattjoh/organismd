@@ -1,6 +1,6 @@
 //! Which Durable Objects of a class the bucket holds.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -57,17 +57,18 @@ impl Supervisor {
     }
 }
 
-/// The IDs of the objects that App `app`'s Prefix in `bucket` names, in order.
+/// The IDs of the objects that App `app`'s Prefix in `bucket` names, in order,
+/// each with the bytes that its files take there, which are compressed.
 /// One may hold nothing: workerd leaves files of a deleted object. Complete
 /// only once no Instance of the App runs.
 pub(super) async fn objects(
     bucket: &Bucket,
     app: &str,
     unique_key: &str,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<BTreeMap<String, u64>> {
     let root = namespace_root(app, unique_key);
     let mut listed = bucket.store().list(Some(&Path::parse(&root)?));
-    let mut ids = BTreeSet::new();
+    let mut ids = BTreeMap::new();
     while let Some(object) = (listed.try_next().await).with_context(|| format!("list {root}"))? {
         let key = object.location.as_ref();
         let id = (key.strip_prefix(&root)).and_then(|key| Some(key.split_once('/')?.0));
@@ -76,11 +77,14 @@ pub(super) async fn objects(
             token::is_sha256_hex(id),
             "{key:?} belongs to no Durable Object"
         );
-        if !ids.contains(id) {
-            ids.insert(id.to_owned());
+        match ids.get_mut(id) {
+            Some(bytes) => *bytes += object.size,
+            None => {
+                ids.insert(id.to_owned(), object.size);
+            }
         }
     }
-    Ok(ids.into_iter().collect())
+    Ok(ids)
 }
 
 #[cfg(test)]

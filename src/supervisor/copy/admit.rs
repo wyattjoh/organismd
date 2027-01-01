@@ -195,7 +195,7 @@ impl Supervisor {
     pub(crate) async fn may_hold_data(&self, to: &Destination) -> anyhow::Result<HashSet<Id>> {
         let bucket = (self.storage.credentials()).prefix_bucket(&to.name, &self.bucket)?;
         let listed = list::objects(&bucket, &to.name, to.unique_key()).await?;
-        (listed.iter())
+        (listed.keys())
             .map(|id| Id::parse(id).with_context(|| format!("{id:?} is no Durable Object ID")))
             .collect()
     }

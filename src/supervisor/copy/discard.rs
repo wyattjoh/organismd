@@ -45,12 +45,13 @@ impl Work for Discard {
         copy.progress.objects = ids.len() as u64;
         copy.enter(Phase::Inspecting);
         let (mut marked, mut whole) = (Vec::new(), 0u64);
-        for id in ids {
+        for (id, bytes) in ids {
             copy.refresh(class).await?;
+            copy.make_room(class, bytes).await?;
             let inspected = inspect(copy, &id).await?;
             // Another ID is no import's: the App keeps something there itself.
             if inspected.import.as_ref() == Some(&copy.id) {
-                marked.push(id);
+                marked.push((id, bytes));
             } else if !inspected.empty {
                 whole += 1;
             }
@@ -59,8 +60,9 @@ impl Work for Discard {
         }
 
         copy.begin_emptying(marked.len() as u64)?;
-        for id in &marked {
+        for (id, bytes) in &marked {
             copy.refresh(class).await?;
+            copy.make_room(class, *bytes).await?;
             clear(copy, id).await?;
             copy.progress.objects_done += 1;
             copy.show();
