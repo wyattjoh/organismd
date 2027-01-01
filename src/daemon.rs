@@ -468,20 +468,35 @@ async fn serve(
     if fence.is_cancelled() {
         supervisor.kill().await;
     }
-    if let Some(tailscaled) = &tailscaled {
-        if fence.is_cancelled() {
-            tailscaled.kill().await;
-        } else {
-            tailscaled.stop().await;
+    // Beside the rest of the stop, so the lease waits no longer for it than
+    // its own budget. A lost lease writes nothing.
+    let save = async {
+        if !fence.is_cancelled() {
+            tokio::select! {
+                () = supervisor.save_metrics() => {}
+                () = fence.cancelled() => {}
+            }
         }
-    }
-    if let Some(public) = &public {
-        if fence.is_cancelled() {
-            public.kill().await;
-        } else {
-            public.stop().await;
+    };
+    let tailscale = async {
+        if let Some(tailscaled) = &tailscaled {
+            if fence.is_cancelled() {
+                tailscaled.kill().await;
+            } else {
+                tailscaled.stop().await;
+            }
         }
-    }
+    };
+    let publics = async {
+        if let Some(public) = &public {
+            if fence.is_cancelled() {
+                public.kill().await;
+            } else {
+                public.stop().await;
+            }
+        }
+    };
+    tokio::join!(save, tailscale, publics);
     stop_watcher.abort();
     killer.abort();
     let _ = std::fs::remove_file(&config.api.socket);

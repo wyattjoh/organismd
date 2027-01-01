@@ -16,9 +16,9 @@ organismd knows whether an App runs and how much memory it takes, not how many r
 - **Bounds.** An Instance is untrusted. Batches are capped in size, connections and number waiting, and decodes in number. At most 8 Versions of an App are counted apart in an hour, the rest as `other`. All Apps together have 64 MiB of metrics memory, by an estimate of about 100 bytes a cell and 6 a histogram bucket, so about 160 to 340 bytes a cell; past it no cell is made or grown, and what would have been counted is counted as dropped. Only a minute holding drops is still made, at most 1,440 for each App. Minutes older than 24 hours go.
 - **Small cells.** A minute's cell names its Worker and Version by ids into a table each App keeps them once in, freed as the minutes naming them go; an App has at most 65,536 names at once, and a cell needing one more is refused and counted as dropped. Counters are 32 bits and stop at their largest.
 - **Reads are bounded too.** A read copies at most an hour of minutes under one hold of the lock, and answers nothing for an incarnation deleted meanwhile. Two reads are answered at once, one for each caller (an API token, or the Unix socket's callers together), and made off the async threads; a read waits 10 s for its place, then is refused with 503 and `Retry-After`. A place is held until its body is sent or dropped, and a body has 30 s: past that it is dropped and the answer ends short of its `Content-Length`.
-- **Figures belong to an incarnation.** Deleting an App removes them, and an App created again under its name starts from nothing.
+- **Figures belong to an incarnation.** Deleting an App removes them, in memory and in the bucket, and an App created again under its name starts from nothing.
 - **CPU and memory per Instance.** The sampler that already reads each Instance's cgroup CPU time every 5 s reads its memory in the same step, and the two are kept by the minute as a sum, a number of samples and a maximum, so hours merge exactly. An Instance is named by its generation, and a restart under it goes on in the same series unless its Version or Ceiling changed; the two Instances of a Roll are never added together. At most 16 Instances of an App are kept in an hour, a further one not at all, within the same 64 MiB (about 40 bytes a minute of one Instance). It doesn't depend on request recording. Without a cgroup there is no entry, rather than zeros.
-- **In memory for now.** `GET /apps/{name}/metrics` serves the last 24 hours, and a restart of organismd loses them.
+- **Kept in the bucket.** `GET /apps/{name}/metrics` serves 24 hours of minutes from memory, and 7 or 30 days of hours from the bucket (see [Storage](#storage)).
 
 ## The off switch
 
@@ -26,13 +26,14 @@ The App setting `recordRequests` (default true) is taken by a create, a PATCH, a
 
 ## Storage
 
-A later change adds it.
-
-- Outside the App's Prefix, which the App's own credentials can write, through the fenced Bucket.
-- **Two rings of fixed keys for each App**: 25 hourly objects of minute cells (hour modulo 25) and 31 daily objects of hourly cells (day modulo 31), so an App never holds more than 56.
-- Each object states its own hour or day, its format version, the histogram scale and the App's incarnation, and a reader ignores one that doesn't match.
-- Changed objects are saved every 5 minutes, different Apps' spread over that time, and on a clean stop. The last 24 hours are loaded at start; longer ranges are read from the bucket when asked for.
-- Overwriting is the cleanup, and deleting the App deletes both rings. No bucket lifecycle rules, which not every store enforces.
+- **Outside the App's Prefix**, which the App's own credentials can write: `_organism/metrics/<app>/`, written through the fenced Bucket, so nothing is written after the lease is lost.
+- **Two rings of fixed keys for each App**: 25 hourly objects of minute cells (`hour-00` to `hour-24`, the hour since the Unix epoch modulo 25) and 31 daily objects of hourly cells (`day-00` to `day-30`), so an App never holds more than 56. Overwriting is the cleanup. No bucket lifecycle rules, which not every store enforces.
+- **An object** is four magic bytes, a format byte and zlib-compressed JSON that names its own hour or day, the histogram scale and the App's incarnation, and each Worker and Version once. A minute or hour holds its cells, its drops and each Instance's CPU and memory as sums, numbers of samples and maxima. A reader ignores one that doesn't match or doesn't decode, and it is overwritten only when its slot's turn comes. One of a newer format is never overwritten: organismd stops saving that App and logs it once. At most 4 MiB is read, inflating to at most 16 MiB and 65,536 cells and Instance entries.
+- **One writer for all Apps.** What changed is saved about every 5 minutes, different Apps at different times in that interval, at most 4 at once. An hour is copied under the metrics lock and encoded and written outside it. Nothing is copied before it is about to be written, so a slow or failing bucket queues nothing: the hour stays marked, is retried with backoff and is written as it then is. A clean stop saves what changed within 5 s for all Apps.
+- **Days are built from complete hours.** Five minutes after an hour ends, its minutes are added up and written into its day, replacing what the day held of that hour, so doing it again changes nothing. A day object is read before it is written.
+- **Loading before writing.** At start the 25 hourly slots are loaded into memory in the background, newest first, while Apps serve and count. An hour is written whole, so no App's hours are written until they are loaded, and each is merged once: a restart neither loses nor doubles what was saved. Complete hours found there are rolled into their days, so an hour that the last run stored but did not roll up is not lost, however long organismd was down. An hour that memory holds only in part (older than 24 hours, or refused by the memory limit) is not written again.
+- **Longer ranges** are read from the daily objects when asked, at most 31, under the same two places as other reads. For the last 24 hours, whichever of the stored day and memory counted more of an hour is answered.
+- **Deleting the App** deletes its Prefix under `_organism/metrics/` in the same retried cleanup as its deploy history, after any write of it under way; a later App of the name ignores any object of an earlier incarnation.
 
 ## Cost
 
@@ -47,6 +48,21 @@ Measured with recording on at a batch delay of 1 s, on Linux in the sandbox with
 | Memory after 20 s of steady load | 9 to 32 MiB |
 
 **Counts are exact only below saturation.** workerd's export queue has a fixed size, and it drops spans when the queue is full. Flat out, as few as 12% of the spans of requests with large URLs or many binding calls arrived. organismd can't count what never arrived; it can only say that workerd reported dropping.
+
+### Storage
+
+Measured for a model Organism of 30 Apps of 2 Workers, every minute busy in 10 histogram buckets and one Version:
+
+| Measure | Amount |
+| --- | --- |
+| An hourly object (120 cells) | 4.9 KB, 17 KB inflated |
+| A daily object (48 cells) | about 2.8 KB |
+| 24 hours, every App | about 3.7 MB |
+| 30 days, every App | about 2.6 MB |
+| Writes a month | about 302,000: 13 hourly and 1 daily for each App and hour |
+| Reads a month, besides those the API asks for | about 22,000, one day for each App and hour |
+
+Widely varied durations and several Versions make objects larger.
 
 ## Considered Options
 

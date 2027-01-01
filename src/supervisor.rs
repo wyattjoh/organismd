@@ -29,6 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 
 use crate::metrics::Metrics;
+use crate::metrics::saver::{self, Saver};
 use crate::storage::StorageAccess;
 use object_store::UpdateVersion;
 use serde::Serialize;
@@ -112,8 +113,10 @@ pub struct Supervisor {
     /// The identity for native Commit bindings, also used by State and storage.
     sealer: Option<Sealer>,
     apps: Mutex<BTreeMap<String, Entry>>,
-    /// Every App's request metrics, in memory alone.
+    /// Every App's request metrics of the last day.
     metrics: Metrics,
+    /// Stores them in the bucket and reads longer ranges back.
+    saver: Saver,
     events: watch::Sender<Option<Arc<str>>>,
     events_started: AtomicBool,
     changed: Arc<tokio::sync::Notify>,
@@ -409,7 +412,9 @@ impl Supervisor {
         sealer: Option<Sealer>,
     ) -> Self {
         let metrics = Metrics::default();
+        let saver = Saver::new(bucket.clone(), metrics.clone(), save_interval());
         Self {
+            saver,
             storage,
             bucket,
             bucket_name,
@@ -687,6 +692,14 @@ impl Supervisor {
             self.created.fetch_max(newest + 1, Ordering::SeqCst);
         }
         records.retain(|record| !record.deleted);
+        // Before any Instance starts, and so before anything is counted that
+        // could be saved over what is stored.
+        for record in records.iter().filter(|record| !record.deleting) {
+            self.saver.register(&record.app.name, record.created);
+        }
+        let saver = self.saver.clone();
+        let stopping = self.cleanup_stop.clone();
+        tokio::spawn(saver.run(stopping, self.registry.fence().clone()));
         // Every live App is tracked before any Instance starts, so each Instance's
         // share of the host counts every App.
         let mut unconverted = Vec::new();
@@ -1286,6 +1299,8 @@ impl Supervisor {
             secrets::delete_app_sets(&self.bucket, name).await?;
             self.delete_deploys(name).await?;
             self.metrics.remove(name, tombstone.created);
+            (self.saver.delete(name, tombstone.created).await)
+                .with_context(|| format!("delete App {name}'s metrics"))?;
             // The App is no longer live, so the tailnet node has stopped
             // taking its service up; only the lease holder changes it.
             if let Some(tailscale) = &self.tailscale {
@@ -1327,6 +1342,12 @@ impl Supervisor {
     fn live_entry<T>(&self, name: &str, read: impl FnOnce(&mut Entry) -> T) -> Result<T, Error> {
         let mut apps = self.apps.lock().unwrap();
         Ok(read(live_in_mut(&mut apps, name)?))
+    }
+
+    /// Saves what was counted and not yet stored, once the Instances have
+    /// stopped, within [`saver::STOP_BUDGET`].
+    pub async fn save_metrics(&self) {
+        self.saver.save_all(saver::STOP_BUDGET).await;
     }
 
     /// Waits for every Instance task to drain. Apps and their Prefixes are kept.
@@ -2012,6 +2033,14 @@ fn reopen_tree(dir: &std::path::Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// How often metrics are saved: [`saver::INTERVAL`], or what
+/// `ORGANISM_TEST_METRICS_SAVE_MS` says, for tests that can't wait that long.
+fn save_interval() -> Duration {
+    let test = std::env::var("ORGANISM_TEST_METRICS_SAVE_MS").ok();
+    let test = test.and_then(|millis| millis.parse().ok());
+    test.map_or(saver::INTERVAL, Duration::from_millis)
 }
 
 #[cfg(test)]

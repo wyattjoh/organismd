@@ -34,6 +34,7 @@ fn an_app_nothing_was_counted_for_answers_an_empty_range() {
                 "stepSeconds": 60,
                 "start": end - 86_400_000,
                 "end": end,
+                "since": null,
                 "recording": true,
                 "histogram": {"scale": 3, "unit": "us"},
                 "dropped": {"batches": 0, "exporter": false},
@@ -44,11 +45,20 @@ fn an_app_nothing_was_counted_for_answers_an_empty_range() {
         );
     }
 
+    for (range, hours) in [("7d", 7 * 24), ("30d", 30 * 24)] {
+        let path = format!("/apps/shop/metrics?range={range}");
+        let (status, body) = daemon.request("GET", &path, None);
+        assert_eq!(status, 200, "{path}: {body}");
+        let end = body["end"].as_u64().expect("an end");
+        assert_eq!(body["start"], end - hours * 3_600_000, "{body}");
+        assert_eq!(body["stepSeconds"], 3600, "{body}");
+        assert_eq!(body["series"], json!([]), "{body}");
+    }
+
     for (path, expected) in [
         ("/apps/shop/metrics?worker=nothing", 404),
         ("/apps/nothing/metrics", 404),
-        ("/apps/shop/metrics?range=7d", 400),
-        ("/apps/shop/metrics?range=30d", 400),
+        ("/apps/shop/metrics?range=1h", 400),
         ("/apps/shop/metrics?range=", 400),
         ("/apps/shop/metrics?since=1", 400),
         ("/apps/shop/metrics?range=24h&range=24h", 400),
@@ -123,12 +133,12 @@ fn an_app_can_turn_recording_off_and_on() {
     std::thread::sleep(Duration::from_secs(2));
     let body = metrics(&daemon);
     assert_eq!(body["recording"], false, "{body}");
-    assert_eq!(counted(&body), 0, "{body}");
+    assert_eq!(counted(&body), 1, "what was stored before: {body}");
 
     record_requests(&daemon, true);
     assert_eq!(metrics(&daemon)["recording"], true);
     assert_eq!(daemon.app_get("shop", "/").0, 200);
-    wait_counted(&daemon, 1);
+    wait_counted(&daemon, 2);
 }
 
 /// Without a cgroup nothing is sampled: no entry, rather than zeros.

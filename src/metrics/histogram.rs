@@ -34,6 +34,18 @@ fn index(value: u64) -> Option<i16> {
 }
 
 impl Histogram {
+    /// The histogram of a zero count and (index, count) buckets, as stored.
+    pub fn from_parts(zero: u32, buckets: impl IntoIterator<Item = (i16, u32)>) -> Self {
+        let mut histogram = Self {
+            zero,
+            buckets: Box::default(),
+        };
+        for (index, count) in buckets {
+            histogram.add(index, count);
+        }
+        histogram
+    }
+
     pub fn record(&mut self, value: u64) {
         match index(value) {
             None => self.zero = self.zero.saturating_add(1),
@@ -65,6 +77,16 @@ impl Histogram {
         })
     }
 
+    /// How many buckets merging `other` would add.
+    pub fn missing(&self, other: &Self) -> usize {
+        let new = other.buckets().filter(|(index, _)| {
+            self.buckets
+                .binary_search_by_key(index, |bucket| bucket.index)
+                .is_err()
+        });
+        new.count()
+    }
+
     pub fn len(&self) -> usize {
         self.buckets.len()
     }
@@ -90,6 +112,7 @@ impl Histogram {
     /// The value at the `percentile`th percentile, within 4.5% of the true
     /// one: the middle, geometrically, of the bucket holding it. `None` when
     /// nothing was recorded.
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests read percentiles"))]
     pub fn percentile(&self, percentile: f64) -> Option<f64> {
         let zero = u64::from(self.zero);
         let count = zero
