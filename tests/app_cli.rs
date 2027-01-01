@@ -793,3 +793,65 @@ async fn shows_an_app_as_json() {
         [("GET".into(), "/apps/shop".into(), Value::Null)]
     );
 }
+
+#[tokio::test]
+async fn errors_are_listed_without_what_a_terminal_would_act_on() {
+    let answer = json!({
+        "app": "shop",
+        "errors": {
+            "types": [{ "type": "TypeError", "count": 12 }, { "type": "HTTP 5xx", "count": 3 }],
+            "messages": [
+                { "type": "TypeError", "message": "bad \u{1b}[2J \u{9b}0m \u{202e}end", "count": 12 }
+            ]
+        }
+    });
+    let none = json!({ "app": "shop", "errors": { "types": [], "messages": [] } });
+    let server = Server::new(vec![
+        Reply::new(200, answer.clone()),
+        Reply::new(200, answer),
+        Reply::new(200, none),
+    ]);
+
+    let table = server.run(&["app", "errors", "shop"]).await;
+    assert!(table.status.success(), "{table:?}");
+    let table = String::from_utf8(table.stdout).unwrap();
+    assert_eq!(
+        table,
+        "COUNT  TYPE\n12     TypeError\n3      HTTP 5xx\n\n\
+         COUNT  TYPE       MESSAGE\n12     TypeError  bad \u{fffd}[2J \u{fffd}0m \u{fffd}end\n"
+    );
+
+    let json = server
+        .run(&["app", "errors", "shop", "--range", "30d", "--json"])
+        .await;
+    assert!(json.status.success(), "{json:?}");
+    let text = String::from_utf8(json.stdout).unwrap();
+    assert!(
+        !text
+            .trim_end()
+            .contains(|c: char| c.is_control() || c == '\u{202e}'),
+        "{text:?}"
+    );
+    let json: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["range"], "30d");
+    assert_eq!(json["errors"]["types"][0]["count"], 12);
+
+    let empty = server
+        .run(&["app", "errors", "shop", "--range", "7d"])
+        .await;
+    assert_eq!(empty.stdout, b"No errors in the last 7d.\n", "{empty:?}");
+
+    let paths: Vec<_> = server
+        .requests()
+        .into_iter()
+        .map(|(_, path, _)| path)
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/apps/shop/metrics?range=24h",
+            "/apps/shop/metrics?range=30d",
+            "/apps/shop/metrics?range=7d"
+        ]
+    );
+}

@@ -1113,3 +1113,61 @@ fn a_deploy_token_reads_only_its_scopes_digest_key() {
     assert_eq!(status, 403, "{body}");
     assert!(body.get("key").is_none());
 }
+
+#[test]
+fn only_an_admin_reads_error_messages() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = daemon(&harness, &bucket, ADMIN);
+    let shop = daemon
+        .mint(deploy("shop-ci", "Shop", &["prod"], &["create"]))
+        .value;
+    let observer = daemon
+        .mint(json!({ "name": "console", "role": "observer" }))
+        .value;
+    let admin = daemon.mint(json!({ "name": "ops", "role": "admin" })).value;
+    let lease = Lease::take(&daemon, &shop, "Shop", "prod");
+    let (status, body) = lease.send(
+        &daemon,
+        &shop,
+        "POST",
+        "/apps",
+        Some(json!({ "name": "shop" })),
+    );
+    assert_eq!(status, 201, "{body}");
+    let mut throwing = greeter("unused");
+    throwing["module"]["content"] =
+        json!(r#"export default { fetch() { throw new TypeError("no user 'bob' in row 42"); } };"#);
+    daemon.commit_artifact("shop", throwing);
+    harness::wait_until(
+        "the failure to be counted",
+        std::time::Duration::from_secs(30),
+        || {
+            daemon.app_get("shop", "/");
+            let (_, body) = daemon.request("GET", "/apps/shop/metrics", None);
+            (body["errors"]["types"][0]["type"] == "TypeError").then_some(())
+        },
+    );
+
+    let message = json!("no user <text> in row <number>");
+    for query in ["", "?range=24h", "?range=7d", "?range=30d", "?worker=shop"] {
+        let path = format!("/apps/shop/metrics{query}");
+        let admins = [
+            daemon.request("GET", &path, None),
+            daemon.remote_request("GET", &path, Some(ADMIN), None),
+            daemon.remote_request("GET", &path, Some(&admin), None),
+        ];
+        for (status, body) in admins {
+            assert_eq!(status, 200, "{path}: {body}");
+            assert_eq!(body["errors"]["types"][0]["type"], "TypeError", "{body}");
+            assert_eq!(body["errors"]["messages"][0]["message"], message, "{body}");
+        }
+        for token in [&observer, &shop] {
+            let (status, body) = daemon.remote_request("GET", &path, Some(token), None);
+            assert_eq!(status, 200, "{path}: {body}");
+            assert_eq!(body["errors"]["types"][0]["type"], "TypeError", "{body}");
+            assert!(body["errors"].get("messages").is_none(), "{path}: {body}");
+            assert!(!body.to_string().contains("no user"), "{path}: {body}");
+        }
+    }
+}

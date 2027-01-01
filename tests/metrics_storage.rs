@@ -4,7 +4,7 @@
 
 mod harness;
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -254,4 +254,69 @@ fn a_store_that_hangs_on_metrics_delays_no_count_deploy_or_stop() {
     );
     assert_eq!(objects(&bucket), Vec::<String>::new());
     proxy.release_held();
+}
+
+#[test]
+fn what_looks_secret_in_a_failed_request_is_not_in_the_bucket() {
+    const SECRETS: [&str; 7] = [
+        "sk_live_51HxQ2eLkdIwHu7",
+        "bob.smith@example.com",
+        "https://internal.example.com/reset?code=abc",
+        "correct horse battery staple",
+        "4111111111111111",
+        "zzSecretTypeName",
+        // The stack: the function that threw.
+        "zzStackFrame",
+    ];
+    /// A bare word, which cleaning is documented to miss.
+    const MISSED: &str = "swordfish";
+
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, saving_often());
+    daemon.create_app("shop");
+    let mut throwing = greeter("unused");
+    throwing["module"]["content"] = json!(
+        r#"
+        function zzStackFrame(said) { throw new Error(said); }
+        export default { async fetch(request) {
+            const url = new URL(request.url);
+            if (url.pathname === "/dom") throw new DOMException("x", "zzSecretTypeName");
+            zzStackFrame(url.searchParams.get("said"));
+        } };
+    "#
+    );
+    daemon.commit_artifact("shop", throwing);
+    // The token, the email, the URL, the quoted password and the number.
+    let said = "token%20sk_live_51HxQ2eLkdIwHu7%20for%20bob.smith@example.com%20\
+                at%20https://internal.example.com/reset%3Fcode%3Dabc%20\
+                password%20%22correct%20horse%20battery%20staple%22%20\
+                card%204111111111111111%20word%20swordfish";
+    assert_eq!(daemon.app_get("shop", &format!("/?said={said}")).0, 500);
+    assert_eq!(daemon.app_get("shop", "/dom").0, 500);
+
+    let stored = wait_until("the errors to be stored", WITHIN, || {
+        let stored: String = objects(&bucket)
+            .into_iter()
+            .map(|key| {
+                let bytes = bucket.get_bytes(&key).expect("an object");
+                let mut json = String::new();
+                flate2::read::ZlibDecoder::new(&bytes[5..])
+                    .read_to_string(&mut json)
+                    .expect("a metrics object");
+                json
+            })
+            .collect();
+        (stored.contains(MISSED) && stored.contains(r#""other_types":1"#)).then_some(stored)
+    });
+    let cleaned = "token <id> for <email> at <url> password <text> card <number> word swordfish";
+    assert!(stored.contains(cleaned), "{stored}");
+    for secret in SECRETS {
+        assert!(!stored.contains(secret), "{secret}: {stored}");
+    }
+    // Nor are they anywhere else organismd writes about the App's metrics.
+    let (_, body) = daemon.request("GET", "/apps/shop/metrics?range=7d", None);
+    for secret in SECRETS {
+        assert!(!body.to_string().contains(secret), "{secret}: {body}");
+    }
 }
