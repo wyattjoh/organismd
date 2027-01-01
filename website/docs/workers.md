@@ -66,6 +66,16 @@ The [memory limit](/docs/resources) covers the whole app, and an app that exceed
 
 There is no CPU limit, so a busy loop in one worker blocks every worker in the app, until the daemon [restarts it](/docs/resources#cpu).<!-- agents --> A request that declares a body over 1 GiB receives status 413. A body that does not declare its length is cut off at that size, and [forwarding one needs care](/docs/resources#request-size). The operator can lower the limit with `limits.maxRequestBodyBytes`.<!-- /agents -->
 
+## Compression
+
+Organism compresses text replies such as HTML, JSON, JavaScript, CSS and SVG with Brotli or gzip, as the client asks. Streamed replies still arrive as your worker writes them. There is nothing to configure.
+
+A compressed reply can leak a secret through its length if it also repeats text an attacker chose ([BREACH](https://www.breachattack.com/)). Send such a reply with `Cache-Control: no-transform`, which leaves it as it is.
+
+<!-- agents -->
+Replies under 1 KB that declare their length, partial (206) replies, `text/event-stream`, replies that already have a `Content-Encoding`, and types that are not text, JSON, XML, JavaScript or WebAssembly are sent as they are. A compressed reply has no `Content-Length`, and its strong `ETag` becomes weak, so `If-Match` with it fails: compare `If-None-Match` weakly. A string or `Response.json()` reply declares no length unless you set `Content-Length`, so small ones are compressed too. zstd is not offered. Each reply in flight uses some of the app's memory limit, up to a few MB for a long stream.
+<!-- /agents -->
+
 ## Compatibility dates and Node.js
 
 The compatibility date and flags go to workerd unchanged. Without a date, you get Alchemy's default. The date cannot be in the future or later than the bundled workerd supports, so a very recent date can require an Organism upgrade.

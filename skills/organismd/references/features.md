@@ -44,6 +44,21 @@ Gated Instances require Landlock and a loopback origin. Landlock confines Instan
 
 Worker-owned WebSocket upgrades pass through the generated router, so gated and multi-Worker Apps need no Durable Object workaround (ADR 0022).
 
+## Reply compression
+
+The App's router compresses replies, assets included; there is no setting (ADR 0037).
+
+- Types, by `Content-Type` without parameters and case: `text/*` except `text/event-stream`, `application/json`, `application/javascript`, `application/xml`, `application/wasm`, and any type ending `+json` or `+xml`.
+- Never compressed: a reply to `HEAD`, a WebSocket upgrade, a reply workerd reports as bodyless (204, 205, 304), status 206, a type not listed above, a reply that already has a `Content-Encoding` (`identity` too), and one whose `Cache-Control` has `no-transform`.
+- A declared `Content-Length` under 1024 bytes is sent plain, without `Vary`. A reply with no declared length is compressed whatever its size, an empty one included (`new Response(null)` with status 200 or 302 is one). A string or `Response.json()` body declares none unless the Worker sets `Content-Length`, so small ones are compressed too.
+- Every other reply of a listed type gets `Vary: Accept-Encoding`, added unless `Vary` already has it or `*`, even when it is then sent plain.
+- `Accept-Encoding`: `br` or `gzip`, whichever has the higher `q`; `br` wins a tie. `*` covers a coding not listed. An entry with an unreadable `q` accepts nothing. The reply is plain if the best `q` is 0 or below a listed `identity`'s, or there is no header. zstd is not offered.
+- An encoded reply has no `Content-Length`, and a strong `ETag` becomes weak (`W/"…"`). So `If-Match` with it fails, and a Worker must compare `If-None-Match` weakly.
+- Output is flushed after every read of the Worker's body, so streamed chunks arrive as written. Many tiny chunks compress poorly; join them where latency allows.
+- A client that leaves a quiet stream is not noticed until the Worker writes again.
+- Each reply in flight holds an encoder within the App's memory Ceiling: up to a few MB for a long Brotli stream.
+- A reply that mixes a secret with text an attacker controls is open to BREACH; send it with `Cache-Control: no-transform`.
+
 ## Service bindings and Apps
 
 Workers joined by service bindings, in either direction and transitively, deploy as one App: `Cloudflare.Workers.bindWorker(Greeter)`, `Cloudflare.Workers.Fetch`, or a Worker in an async Worker's `env` (`GREETER: greeter`, or `Cloudflare.WorkerEntrypoint(greeter, "Named")` for a named `WorkerEntrypoint`). Fetch and RPC work as on Cloudflare; only plain data crosses an RPC call (no stubs, functions, `RpcTarget` or streams), and entrypoint `props` are refused. The Workers of one App share its Instance, Prefix and data bindings: a KV, D1, R2 or Queue bound from two of them is one dataset. Commit bindings belong to a specific Worker script.
