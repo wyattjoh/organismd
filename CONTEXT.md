@@ -33,7 +33,7 @@ workerd's cluster mode as an App uses it: the Instances sharing one Prefix. Each
 _Avoid_: Fleet, pool
 
 **Instance**:
-One running stock workerd process of an App's Cluster, started from the App's App Config.
+One running workerd process of an App's Cluster, started from the App's App Config.
 _Avoid_: Node, cell, worker, replica, process
 
 **Prefix**:
