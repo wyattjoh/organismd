@@ -10,6 +10,7 @@ import { VersionFact } from "./bindings-strip.ts";
 import { ConfigState, configState, Feed, Live } from "./data.ts";
 import {
   bytes,
+  measured,
   ceilingBytes,
   cpu,
   duration,
@@ -59,7 +60,7 @@ const SORT_ICON = {
 } satisfies Record<AppSort, IconId>;
 
 const appColumns =
-  "grid grid-cols-[minmax(180px,1.2fr)_minmax(120px,0.8fr)_minmax(120px,0.8fr)_minmax(140px,1fr)_minmax(200px,1fr)_minmax(100px,0.6fr)_minmax(100px,0.6fr)]";
+  "grid grid-cols-[minmax(180px,1.2fr)_minmax(120px,0.8fr)_minmax(120px,0.8fr)_minmax(140px,1fr)_minmax(200px,1fr)_minmax(100px,0.6fr)_minmax(100px,0.6fr)_minmax(100px,0.6fr)]";
 
 /**
  * An App's memory use: its fullest Instance's cgroup memory as a fraction of
@@ -159,6 +160,7 @@ export const AppsTable = <M>(
               ),
             heading().children("Limit"),
             heading().children("CPU"),
+            heading().children("Storage"),
           ),
         sortApps(apps, sort).map((app) => {
           const health = HEALTH[appHealth(app)];
@@ -191,6 +193,10 @@ export const AppsTable = <M>(
               cell()
                 .class("tabular-nums")
                 .children(cpu(cpuUse([app]))),
+              cell()
+                .attr("title", measured(app.storageUse?.measuredAt))
+                .class("tabular-nums")
+                .children(bytes(app.storageUse?.bytes)),
             );
         }),
       ),

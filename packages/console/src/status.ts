@@ -150,6 +150,13 @@ export const AppStatus = Schema.Struct({
   memoryMb: Schema.optionalKey(Schema.Number),
   /** Whether the App's requests are recorded; absent from an older organismd. */
   recordRequests: Schema.optionalKey(Schema.Boolean),
+  /**
+   * What the App stored when last measured, `measuredAt` in Unix milliseconds;
+   * absent until measured, and from an older organismd.
+   */
+  storageUse: Schema.optionalKey(
+    Schema.Struct({ bytes: Schema.Number, measuredAt: Schema.Number }),
+  ),
   deleting: Schema.Boolean,
   cleanupError: Schema.NullOr(Schema.String),
   nextCleanupRetry: Schema.NullOr(Schema.Number),

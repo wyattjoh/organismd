@@ -91,6 +91,9 @@ struct App {
     record_requests: Option<bool>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    /// Absent until measured, and from an organismd that measures nothing.
+    #[serde(default)]
+    storage_use: Option<StorageUse>,
     #[serde(default)]
     workers: Vec<Worker>,
     artifact: Option<String>,
@@ -425,7 +428,7 @@ fn render(status: &Status) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     }
-    let mut apps = vec![["APP", "VERSION", "CONVERGED"].map(String::from)];
+    let mut apps = vec![["APP", "VERSION", "STORAGE", "CONVERGED"].map(String::from)];
     for app in &status.apps {
         let name = if app.deleting {
             format!("{} (deleting)", app.name)
@@ -438,6 +441,7 @@ fn render(status: &Status) -> String {
                 || "-".to_string(),
                 |version| version.chars().take(SHORT_VERSION).collect(),
             ),
+            stored(app.storage_use.as_ref()),
             if app.converged { "yes" } else { "no" }.to_string(),
         ]);
     }
@@ -805,6 +809,28 @@ fn retry_in(remaining: u64) -> String {
 /// When a deleting App's cleanup is retried, if it is.
 fn cleanup_retry(remaining: Option<u64>) -> String {
     remaining.map_or_else(|| "no retry scheduled".to_string(), retry_in)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageUse {
+    bytes: u64,
+    measured_at: u64,
+}
+
+/// What an App stores and how long ago that was measured.
+fn stored(usage: Option<&StorageUse>) -> String {
+    usage.map_or_else(
+        || "unknown".to_string(),
+        |usage| {
+            let age = crate::lease::now_ms().saturating_sub(usage.measured_at) / 1000;
+            format!(
+                "{} (measured {} ago)",
+                mebibytes(usage.bytes),
+                duration(age)
+            )
+        },
+    )
 }
 
 fn mebibytes(bytes: u64) -> String {

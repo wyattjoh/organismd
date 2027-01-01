@@ -21,6 +21,7 @@ pub(crate) mod outbound;
 mod resources;
 mod status;
 mod tailnet_policy;
+mod usage;
 mod workerd_instance;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -58,6 +59,7 @@ use crate::tailscale::{
 };
 use crate::workerd::cgroup::CgroupStats;
 use backoff::Backoff;
+use usage::StorageUse;
 use workerd_instance::WorkerdInstance;
 
 /// How often organismd tries to rewrite an App's Registry record after a
@@ -269,6 +271,8 @@ struct Entry {
     /// Invalidates a sleeping retry when a manual DELETE or later failure
     /// takes ownership of this App's cleanup.
     cleanup_generation: u64,
+    /// What the App stored when last measured; see [`usage`].
+    storage_use: Option<StorageUse>,
 }
 
 #[derive(Serialize)]
@@ -288,6 +292,9 @@ pub struct AppView {
     pub memory_mb: Option<u64>,
     pub record_requests: bool,
     pub env: BTreeMap<String, String>,
+    /// What the App stored when last measured; absent until it has been.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_use: Option<StorageUse>,
     pub deleting: bool,
     /// Latest cleanup failure for this incarnation, not durable authority.
     pub cleanup_error: Option<String>,
@@ -790,6 +797,7 @@ impl Supervisor {
         let saver = self.saver.clone();
         let stopping = self.cleanup_stop.clone();
         tokio::spawn(saver.run(stopping, self.registry.fence().clone()));
+        self.spawn_storage_use();
         self.filters.sweep();
         // Every live App is tracked before any Instance starts, so each Instance's
         // share of the host counts every App.
@@ -2114,6 +2122,7 @@ impl Entry {
             cleanup_log_reason: None,
             next_cleanup_retry: None,
             cleanup_generation: 0,
+            storage_use: None,
         }
     }
 
@@ -2255,6 +2264,7 @@ impl Entry {
             memory_mb: self.app.memory_mb,
             record_requests: self.app.record_requests,
             env: self.app.env.clone(),
+            storage_use: self.storage_use,
             deleting: self.deletion != Deletion::Live,
             cleanup_error: self.cleanup_error.clone(),
             next_cleanup_retry,

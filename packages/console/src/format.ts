@@ -8,6 +8,13 @@ export const bytes = (value: number | null | undefined): string => {
 };
 
 /**
+ * Says when a figure was measured, from Unix milliseconds, or `undefined`
+ * without one.
+ */
+export const measured = (at: number | undefined): string | undefined =>
+  at === undefined ? undefined : `Measured ${new Date(at).toISOString()}`;
+
+/**
  * Formats a fraction as a whole percent, such as `75%`, or `—` without one.
  */
 export const percent = (ratio: number | null | undefined): string =>

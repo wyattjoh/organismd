@@ -1,5 +1,8 @@
 //! organismd's own view of the Organism's bucket.
 
+use std::time::Duration;
+
+use anyhow::Context as _;
 use futures::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
 use object_store::path::Path;
@@ -200,6 +203,22 @@ impl Bucket {
                 Ok(true)
             }
             Some(Err(error)) => Err(error.into()),
+        }
+    }
+
+    /// The bytes of the objects under `prefix/`, summed as they are listed,
+    /// so no more than a page of keys is held. A page that takes longer than
+    /// `wait` fails the whole.
+    pub async fn bytes_under(&self, prefix: &str, wait: Duration) -> anyhow::Result<u64> {
+        let mut listed = self.store.list(Some(&Path::from(prefix)));
+        let mut bytes = 0;
+        loop {
+            let next = tokio::time::timeout(wait, listed.next()).await;
+            let next = next.with_context(|| format!("listing Prefix {prefix} stalled"))?;
+            let Some(object) = next.transpose()? else {
+                return Ok(bytes);
+            };
+            bytes += object.size;
         }
     }
 
