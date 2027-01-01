@@ -93,13 +93,15 @@ impl Supervisor {
             .await
     }
 
-    /// The App's own slot, for the Instance that copies its objects.
+    /// A slot for the Instance that copies the App's objects, as for any start
+    /// of the App: its own, or one in another block when that can't be used. The
+    /// App's Instance is gone, so none shares the block.
     pub(in crate::supervisor) async fn reserve_copier_slot(
         &self,
         record: &Record,
         addresses: &[&str],
     ) -> Result<ReservedSlot<'_>, Error> {
-        self.reserve_slot(record, true, addresses, crate::supervisor::present_in)
+        self.reserve_slot(record, false, addresses, crate::supervisor::present_in)
             .await
     }
 
