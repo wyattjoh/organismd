@@ -119,6 +119,8 @@ impl Work for Import {
             copy.enter(Phase::Inspecting);
             for (target, id) in &listed {
                 copy.refresh(class).await?;
+                // The file's size says nothing of what these hold.
+                copy.make_room(class, 0).await?;
                 if !is_empty(copy, id).await? {
                     let message = "it holds data, which only an import with --replace overwrites";
                     refused

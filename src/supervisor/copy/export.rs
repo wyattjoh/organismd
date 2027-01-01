@@ -65,6 +65,7 @@ impl Work for Export {
         let mut kept = Vec::with_capacity(ids.len());
         for id in ids.drain(..) {
             copy.refresh(class).await?;
+            copy.make_room(class, 0).await?;
             if !inspect(copy, &id).await?.empty {
                 kept.push(id);
             }
