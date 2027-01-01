@@ -143,6 +143,14 @@ fn phase(name: &str, interval: Duration) -> Duration {
     Duration::from_millis(hash % millis)
 }
 
+/// Keeps the newest hours still to be rolled up, so that a bucket that fails
+/// for days does not make them pile up.
+fn bound(folds: &mut Slices) {
+    while folds.len() > HOUR_SLOTS as usize {
+        folds.pop_first();
+    }
+}
+
 /// Runs `work` off the async threads, as a large object takes a while to
 /// encode or decode.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
@@ -345,6 +353,16 @@ impl<O: Objects> Saver<O> {
             let path = ring::hour_path(name, hour);
             if let Some(bytes) = self.get(&path).await? {
                 match blocking(move || ring::decode(Unit::Hour, &bytes)).await {
+                    // The clock was set back. The slot stays unread, so that
+                    // what it holds is not written over, and is loaded once
+                    // its hour comes. One more than a ring ahead is nonsense.
+                    Ok(stored)
+                        if stored.created == created
+                            && stored.at > current + 1
+                            && stored.at <= current + HOUR_SLOTS =>
+                    {
+                        continue;
+                    }
                     Ok(stored)
                         if stored.created == created
                             && stored.at % HOUR_SLOTS == hour % HOUR_SLOTS
@@ -382,6 +400,9 @@ impl<O: Objects> Saver<O> {
             if app.gone.load(Ordering::SeqCst) {
                 return Ok(());
             }
+            if state.unread & (1 << (hour % HOUR_SLOTS)) != 0 {
+                continue;
+            }
             let Some((slices, changed)) = metrics.take_hour(now, name, created, hour) else {
                 continue;
             };
@@ -396,6 +417,7 @@ impl<O: Objects> Saver<O> {
             }
             if let Some(rolled) = rolled {
                 state.folds.insert(hour, rolled);
+                bound(&mut state.folds);
             }
         }
         Ok(())
@@ -413,10 +435,6 @@ impl<O: Objects> Saver<O> {
     ) -> Result<(), Halt> {
         let today = now / HOUR_MS / 24;
         state.folds.retain(|hour, _| hour / 24 + DAY_SLOTS > today);
-        // A bucket that fails for days must not make this grow.
-        while state.folds.len() > HOUR_SLOTS as usize {
-            state.folds.pop_first();
-        }
         while let Some((&first, _)) = state.folds.first_key_value() {
             if app.gone.load(Ordering::SeqCst) {
                 return Ok(());
@@ -452,8 +470,20 @@ impl<O: Objects> Saver<O> {
     /// Writes what changed of every App, for a clean stop, within `budget`.
     /// Days are left to the next start, which rolls the stored hours into them.
     pub async fn save_all(&self, budget: Duration) {
-        let now = now_ms();
-        let saves = futures::stream::iter(self.0.metrics.changed(now))
+        self.save_all_at(now_ms(), budget).await;
+    }
+
+    async fn save_all_at(&self, now: u64, budget: Duration) {
+        let mut apps: BTreeSet<Key> = self.0.metrics.changed(now).into_iter().collect();
+        // A save under way has already taken what it writes, which the process
+        // must not end before; what it fails to write is written here.
+        {
+            let under_way = self.0.apps.lock().unwrap();
+            let busy =
+                (under_way.saves.iter()).filter(|(_, app)| app.due.lock().unwrap().is_none());
+            apps.extend(busy.map(|(key, _)| key.clone()));
+        }
+        let saves = futures::stream::iter(apps)
             .map(|(name, created)| async move { self.save(&name, created, now, false).await })
             .buffer_unordered(AT_ONCE)
             .collect::<Vec<_>>();
@@ -739,9 +769,7 @@ mod tests {
         let memory = Memory::default();
         let first = Run::new(&memory);
         first.count(NOW, 3);
-        first.saver.save_all(STOP_BUDGET).await;
-        // save_all goes by the real clock, far past this hour.
-        assert!(first.save(NOW).await);
+        first.saver.save_all_at(NOW, STOP_BUDGET).await;
         assert_eq!(memory.keys("/day-"), Vec::<String>::new());
 
         let later = NOW + 40 * HOUR_MS;
@@ -823,7 +851,7 @@ mod tests {
         let second = Run::restarted(&memory);
         second.count(NOW, 1);
         memory.failing.store(true, Ordering::SeqCst);
-        second.saver.save_all(Duration::from_secs(1)).await;
+        second.saver.save_all_at(NOW, Duration::from_secs(1)).await;
         assert_eq!(*memory.objects.lock().unwrap(), stored);
     }
 
@@ -842,7 +870,7 @@ mod tests {
         assert_eq!(run.counted(NOW, 0), 2);
         assert!(save.await.unwrap().is_err());
         let began = Instant::now();
-        run.saver.save_all(Duration::from_millis(100)).await;
+        run.saver.save_all_at(NOW, Duration::from_millis(100)).await;
         assert!(began.elapsed() < timeout, "{:?}", began.elapsed());
     }
 
@@ -871,6 +899,63 @@ mod tests {
         assert_eq!(memory.keys("shop"), Vec::<String>::new());
         run.count(NOW + HOUR_MS, 1);
         assert!(run.save(NOW + 2 * HOUR_MS).await);
+        assert_eq!(memory.keys("shop"), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_clean_stop_waits_for_a_save_under_way() {
+        let memory = Memory::default();
+        let run = Run::new(&memory);
+        // At the real time, which the schedule goes by.
+        let now = now_ms();
+        run.count(now, 1);
+        let held = memory.gate.clone().lock_owned().await;
+        run.saver.app("shop", 1, || (0, Instant::now()));
+        run.saver.start_due(now);
+        // The save has taken what it writes once the metrics list nothing.
+        while !run.metrics.changed(now).is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let saver = run.saver.clone();
+        let stop = tokio::spawn(async move { saver.save_all_at(now, STOP_BUDGET).await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!stop.is_finished(), "a stop passed a write under way");
+        drop(held);
+        stop.await.unwrap();
+        assert_eq!(memory.keys("/hour-").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_clock_set_back_writes_over_nothing_newer() {
+        let memory = Memory::default();
+        let first = Run::new(&memory);
+        first.count(NOW, 3);
+        assert!(first.save(NOW).await);
+
+        let second = Run::restarted(&memory);
+        let earlier = NOW - 3 * HOUR_MS;
+        second.count(earlier, 1);
+        assert!(second.save(earlier).await);
+        // The clock is right again.
+        second.count(NOW, 2);
+        assert!(second.save(NOW).await);
+        let next = Run::restarted(&memory);
+        assert!(next.save(NOW).await);
+        assert_eq!(next.counted(NOW, 0), 6);
+    }
+
+    #[tokio::test]
+    async fn a_failed_delete_can_be_tried_again() {
+        let memory = Memory::default();
+        let run = Run::new(&memory);
+        run.count(NOW, 1);
+        assert!(run.save(NOW).await);
+        memory.failing.store(true, Ordering::SeqCst);
+        assert!(run.saver.delete("shop", 1).await.is_err());
+        memory.failing.store(false, Ordering::SeqCst);
+        run.saver.delete("shop", 1).await.unwrap();
         assert_eq!(memory.keys("shop"), Vec::<String>::new());
     }
 

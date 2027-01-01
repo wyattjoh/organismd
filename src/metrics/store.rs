@@ -336,7 +336,8 @@ impl App {
     }
 
     fn is_empty(&self) -> bool {
-        self.minutes.is_empty() && self.instances.is_empty()
+        // An hour loaded in part must go on being known as one.
+        self.minutes.is_empty() && self.instances.is_empty() && self.partial.is_empty()
     }
 
     /// Folds `usage` into the Instance's minute `at`, unless it would take

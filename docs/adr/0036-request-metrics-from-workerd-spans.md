@@ -28,8 +28,10 @@ The App setting `recordRequests` (default true) is taken by a create, a PATCH, a
 
 - **Outside the App's Prefix**, which the App's own credentials can write: `_organism/metrics/<app>/`, written through the fenced Bucket, so nothing is written after the lease is lost.
 - **Two rings of fixed keys for each App**: 25 hourly objects of minute cells (`hour-00` to `hour-24`, the hour since the Unix epoch modulo 25) and 31 daily objects of hourly cells (`day-00` to `day-30`), so an App never holds more than 56. Overwriting is the cleanup. No bucket lifecycle rules, which not every store enforces.
+- **Later fields.** The object and each minute or hour in it have named fields, so a field added later takes a default where an older object lacks it and is ignored by an older organismd, which leaves it out when it writes that period again. The format byte is raised only for a change an older organismd must not write over. A cell and an Instance entry are positional and don't grow.
+- **A clock set back.** An hourly object up to a ring ahead of the clock is neither read nor written over; it is loaded when its hour comes.
 - **An object** is four magic bytes, a format byte and zlib-compressed JSON that names its own hour or day, the histogram scale and the App's incarnation, and each Worker and Version once. A minute or hour holds its cells, its drops and each Instance's CPU and memory as sums, numbers of samples and maxima. A reader ignores one that doesn't match or doesn't decode, and it is overwritten only when its slot's turn comes. One of a newer format is never overwritten: organismd stops saving that App and logs it once. At most 4 MiB is read, inflating to at most 16 MiB and 65,536 cells and Instance entries.
-- **One writer for all Apps.** What changed is saved about every 5 minutes, different Apps at different times in that interval, at most 4 at once. An hour is copied under the metrics lock and encoded and written outside it. Nothing is copied before it is about to be written, so a slow or failing bucket queues nothing: the hour stays marked, is retried with backoff and is written as it then is. A clean stop saves what changed within 5 s for all Apps.
+- **One writer for all Apps.** What changed is saved about every 5 minutes, different Apps at different times in that interval, at most 4 at once. An hour is copied under the metrics lock and encoded and written outside it. Nothing is copied before it is about to be written, so a slow or failing bucket queues nothing: the hour stays marked, is retried with backoff and is written as it then is. A clean stop waits for the writes under way and saves what changed, within 5 s for all Apps.
 - **Days are built from complete hours.** Five minutes after an hour ends, its minutes are added up and written into its day, replacing what the day held of that hour, so doing it again changes nothing. A day object is read before it is written.
 - **Loading before writing.** At start the 25 hourly slots are loaded into memory in the background, newest first, while Apps serve and count. An hour is written whole, so no App's hours are written until they are loaded, and each is merged once: a restart neither loses nor doubles what was saved. Complete hours found there are rolled into their days, so an hour that the last run stored but did not roll up is not lost, however long organismd was down. An hour that memory holds only in part (older than 24 hours, or refused by the memory limit) is not written again.
 - **Longer ranges** are read from the daily objects when asked, at most 31, under the same two places as other reads. For the last 24 hours, whichever of the stored day and memory counted more of an hour is answered.
@@ -51,18 +53,18 @@ Measured with recording on at a batch delay of 1 s, on Linux in the sandbox with
 
 ### Storage
 
-Measured for a model Organism of 30 Apps of 2 Workers, every minute busy in 10 histogram buckets and one Version:
+Measured for a model Organism of 30 Apps of 2 Workers, one Version, every minute busy in 10 histogram buckets with varying counts and each App's Instance sampled:
 
-| Measure | Amount |
-| --- | --- |
-| An hourly object (120 cells) | 4.9 KB, 17 KB inflated |
-| A daily object (48 cells) | about 2.8 KB |
-| 24 hours, every App | about 3.7 MB |
-| 30 days, every App | about 2.6 MB |
-| Writes a month | about 302,000: 13 hourly and 1 daily for each App and hour |
-| Reads a month, besides those the API asks for | about 22,000, one day for each App and hour |
+| Measure | Amount | Without CPU and memory |
+| --- | --- | --- |
+| An hourly object (120 cells, 60 Instance minutes) | 4.9 KB, 22 KB inflated | 3.6 KB |
+| A daily object (48 cells, 24 Instance hours) | 2.8 KB | 2.2 KB |
+| 24 hours of hourly objects, every App | about 3.5 MB | 2.6 MB |
+| 30 daily objects, every App | about 2.5 MB | 2.0 MB |
+| Writes a month | about 302,000: 13 hourly and 1 daily for each App and hour | the same for busy Apps |
+| Reads a month, besides those the API asks for | about 22,000, one day for each App and hour | the same |
 
-Widely varied durations and several Versions make objects larger.
+Under cgroup limits a running App is sampled whether or not it serves anything, so an idle one writes as often as a busy one. Widely varied durations and several Versions make objects larger.
 
 ## Considered Options
 
