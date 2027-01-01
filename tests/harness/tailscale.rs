@@ -320,6 +320,16 @@ impl FakeTailscaled {
         std::fs::write(&path, devices.to_string()).unwrap();
     }
 
+    /// What every machine sees of the tailnet beside itself from now on; see
+    /// `fake-tailscaled.ts`.
+    pub fn set_tailnet(&self, tailnet: &Value) {
+        let path = self.dir.path().join("tailnet.json");
+        // Whole, since a machine may be reading it.
+        let next = path.with_extension("next");
+        std::fs::write(&next, tailnet.to_string()).unwrap();
+        std::fs::rename(next, path).unwrap();
+    }
+
     /// Every spawn and LocalAPI call so far, oldest first.
     pub fn events(&self) -> Vec<Value> {
         std::fs::read_to_string(self.dir.path().join("log.jsonl"))

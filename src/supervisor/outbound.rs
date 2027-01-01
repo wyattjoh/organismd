@@ -4,7 +4,7 @@
 //! An App's Instances share one [`Filter`], so a Roll keeps it. It ends with
 //! the last Instance that holds it, or at once on a fence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -18,13 +18,14 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::{Backoff, Error, Supervisor};
+use super::{Backoff, Entry, Error, Supervisor};
 use crate::outbound::READY;
-use crate::outbound::policy::{Policy, Reason};
+use crate::outbound::policy::{Destination, HostedMachine, Policy, Reason};
 use crate::sandbox::{self, Sandbox};
 use crate::{process, tailscale, token};
 
-/// How long a filter that starts has to listen.
+/// How long a filter has to listen once it starts, and to take up each later
+/// policy.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// What each filter's own directory in the socket directory is named with. The
 /// socket's path stays shorter than `tailscaled`'s, whose length is checked.
@@ -59,7 +60,7 @@ impl Filters {
                 api_port: settings.api_port,
                 pingap_port: settings.pingap_port,
                 store_port: settings.s3_port,
-                magic_dns_suffix: None,
+                ..Policy::default()
             },
             api_apps: settings.api_apps.clone(),
             tasks: watch::Sender::new(()),
@@ -109,9 +110,20 @@ pub struct OutboundView {
     pub refused: BTreeMap<Reason, u64>,
 }
 
+/// The destinations an App declares, and the how manieth they are for its
+/// filter.
+#[derive(Clone, Default)]
+struct Declared {
+    revision: u64,
+    destinations: Vec<Destination>,
+}
+
 /// One App's running filter. Dropping it kills the process.
 pub(super) struct Filter {
     dir: PathBuf,
+    declared: watch::Sender<Declared>,
+    /// The revision the filter goes by.
+    taken_up: watch::Receiver<u64>,
     view: Arc<Mutex<OutboundView>>,
     stop: CancellationToken,
     /// Cancelled once the process is gone.
@@ -132,6 +144,28 @@ impl Filter {
         self.view.lock().unwrap().clone()
     }
 
+    /// Has it permit `destinations` and no others, and waits until no call
+    /// goes by the ones before: the process took them up, is gone, or was
+    /// killed for not answering.
+    async fn declare(&self, destinations: Vec<Destination>) {
+        let changed = self.declared.send_if_modified(|declared| {
+            let changed = declared.destinations != destinations;
+            if changed {
+                declared.revision += 1;
+                declared.destinations = destinations;
+            }
+            changed
+        });
+        if !changed {
+            return;
+        }
+        let revision = self.declared.borrow().revision;
+        let mut taken_up = self.taken_up.clone();
+        let taken_up = taken_up.wait_for(|taken_up| *taken_up >= revision);
+        // Longer than the process has: one that is down goes by nothing.
+        let _ = tokio::time::timeout(2 * START_TIMEOUT, taken_up).await;
+    }
+
     /// Kills it, once its App's last Instance has drained.
     pub(super) async fn stop(&self) {
         self.stop.cancel();
@@ -146,15 +180,38 @@ impl Drop for Filter {
 }
 
 impl Supervisor {
+    /// The destinations the App's filter permits: those of its last Commit,
+    /// none without the Sandbox, which would let a Worker go round the
+    /// filter, a machine to call them from, or App machines turned on.
+    fn declared_by(&self, entry: &Entry) -> Vec<Destination> {
+        if self.sandbox.is_none() || !self.app_machines || entry.machine.is_none() {
+            return Vec::new();
+        }
+        (entry.deployed.as_ref()).map_or_else(Vec::new, |deployed| deployed.outbound.clone())
+    }
+
+    /// Has App `app`'s running filter go by its last Commit.
+    pub(super) async fn declare_outbound(&self, app: &str) {
+        let declared = self.live_entry(app, |entry| {
+            Some((entry.filter.upgrade()?, self.declared_by(entry)))
+        });
+        // One being deleted stops its filter.
+        if let Ok(Some((filter, destinations))) = declared {
+            filter.declare(destinations).await;
+        }
+    }
+
     /// App `app`'s filter: the one its Instances use, or a new one that
     /// listens. The caller holds the App's Roll lock.
     pub(super) async fn outbound_filter(&self, app: &str) -> Result<Arc<Filter>, Error> {
-        let running = self.live_entry(app, |entry| entry.filter.upgrade())?;
+        let (running, destinations) = self.live_entry(app, |entry| {
+            (entry.filter.upgrade(), self.declared_by(entry))
+        })?;
         if let Some(filter) = running.filter(|filter| !filter.stop.is_cancelled()) {
             return Ok(filter);
         }
         let filter = self
-            .start_filter(app)
+            .start_filter(app, destinations)
             .await
             .with_context(|| format!("start App {app}'s outbound filter"))
             .map_err(Error::Internal)?;
@@ -162,7 +219,11 @@ impl Supervisor {
         Ok(filter)
     }
 
-    async fn start_filter(&self, app: &str) -> anyhow::Result<Arc<Filter>> {
+    async fn start_filter(
+        &self,
+        app: &str,
+        destinations: Vec<Destination>,
+    ) -> anyhow::Result<Arc<Filter>> {
         let filters = &self.filters;
         // Before anything starts, so `Filters::stop` waits for it.
         let running = filters.tasks.subscribe();
@@ -171,8 +232,19 @@ impl Supervisor {
         let dir = filters.root.canonicalize()?.join(name);
         (std::fs::DirBuilder::new().mode(0o700).create(&dir))
             .with_context(|| format!("create {}", dir.display()))?;
+        // Made before the machine starts, so the filter can be granted it.
+        let machine_socket = match &self.tailscale {
+            Some(tailscale) => Some(tailscale.machine_socket(app)?),
+            None => None,
+        };
+        let (taken_up, taken) = watch::channel(0);
         let filter = Arc::new(Filter {
             dir: dir.clone(),
+            declared: watch::Sender::new(Declared {
+                revision: 0,
+                destinations,
+            }),
+            taken_up: taken,
             view: Arc::new(Mutex::new(OutboundView {
                 running: false,
                 pid: None,
@@ -190,12 +262,24 @@ impl Supervisor {
             dir,
             policy: Policy {
                 api_port: filters.policy.api_port.filter(|_| !granted),
+                api_service: (self.tailscale.as_ref())
+                    .and_then(|tailscale| tailscale.api_service())
+                    .filter(|_| !granted)
+                    .map(str::to_string),
+                machine_socket,
                 ..filters.policy.clone()
             },
             suffix: match &self.tailscale {
                 Some(tailscale) => tailscale.suffix(),
                 None => watch::channel(None).1,
             },
+            hosted: match &self.tailscale {
+                Some(tailscale) => tailscale.hosted(),
+                None => watch::channel(BTreeMap::new()).1,
+            },
+            declared: filter.declared.subscribe(),
+            taken_up,
+            sent: VecDeque::new(),
             sandbox: self.sandbox.clone(),
             view: filter.view.clone(),
             stop: filter.stop.clone(),
@@ -228,6 +312,12 @@ struct Task {
     policy: Policy,
     /// The MagicDNS suffix, as the Tailnet node learns it.
     suffix: watch::Receiver<Option<String>>,
+    /// The machines organismd runs, by App.
+    hosted: watch::Receiver<BTreeMap<Option<String>, HostedMachine>>,
+    declared: watch::Receiver<Declared>,
+    taken_up: watch::Sender<u64>,
+    /// The revision of each policy the process hasn't taken up yet.
+    sent: VecDeque<u64>,
     sandbox: Option<Sandbox>,
     view: Arc<Mutex<OutboundView>>,
     stop: CancellationToken,
@@ -290,10 +380,10 @@ impl Task {
         let mut child = self.spawn().await?;
         let mut stdin = child.stdin.take().expect("piped");
         let mut stdout = child.stdout.take().expect("piped");
-        self.suffix.mark_unchanged();
+        self.sent.clear();
         self.send_policy(&mut stdin).await?;
         let mut reports = [0; 1024];
-        let (mut reporting, mut suffix_known, mut listens) = (true, true, false);
+        let mut reporting = true;
         let late = tokio::time::sleep(START_TIMEOUT);
         tokio::pin!(late);
         loop {
@@ -305,18 +395,15 @@ impl Task {
                 read = stdout.read(&mut reports), if reporting => {
                     let read = read.unwrap_or(0);
                     reporting = read != 0;
-                    listens |= reports[..read].contains(&READY);
                     self.take_reports(&reports[..read], child.id(), ready);
                 }
-                () = &mut late, if !listens => {
-                    bail!("the outbound filter didn't listen within {}s", START_TIMEOUT.as_secs())
+                // Left running, it would go by the policy before.
+                () = &mut late, if !self.sent.is_empty() => {
+                    bail!("the outbound filter didn't take up its policy within {}s", START_TIMEOUT.as_secs())
                 }
-                changed = self.suffix.changed(), if suffix_known => {
-                    suffix_known = changed.is_ok();
-                    if suffix_known {
-                        self.send_policy(&mut stdin).await?;
-                    }
-                }
+                () = changed(&mut self.suffix) => self.update(&mut stdin, late.as_mut()).await?,
+                () = changed(&mut self.hosted) => self.update(&mut stdin, late.as_mut()).await?,
+                () = changed(&mut self.declared) => self.update(&mut stdin, late.as_mut()).await?,
             }
         }
     }
@@ -330,9 +417,14 @@ impl Task {
         }
         let ruleset = match &self.sandbox {
             Some(sandbox) => Some(
-                (sandbox.prepare_filter(&self.program, &self.dir, &self.app))
-                    .await
-                    .context("confine the outbound filter")?,
+                (sandbox.prepare_filter(
+                    &self.program,
+                    &self.dir,
+                    (self.policy.machine_socket.as_deref()).and_then(Path::parent),
+                    &self.app,
+                ))
+                .await
+                .context("confine the outbound filter")?,
             ),
             None => None,
         };
@@ -354,24 +446,51 @@ impl Task {
         command.spawn().context("start the outbound filter")
     }
 
+    /// Sends a changed policy, which the process must take up in time unless
+    /// it is late with another.
+    async fn update(
+        &mut self,
+        stdin: &mut ChildStdin,
+        late: std::pin::Pin<&mut tokio::time::Sleep>,
+    ) -> anyhow::Result<()> {
+        if self.sent.is_empty() {
+            late.reset(tokio::time::Instant::now() + START_TIMEOUT);
+        }
+        self.send_policy(stdin).await
+    }
+
     async fn send_policy(&mut self, stdin: &mut ChildStdin) -> anyhow::Result<()> {
         self.policy
             .magic_dns_suffix
             .clone_from(&self.suffix.borrow_and_update());
+        self.policy.hosted = self.hosted.borrow_and_update().values().cloned().collect();
+        let declared = self.declared.borrow_and_update().clone();
+        self.policy.destinations = declared.destinations;
+        self.sent.push_back(declared.revision);
         let mut line = serde_json::to_vec(&self.policy)?;
         line.push(b'\n');
-        // A process that is gone is seen by its exit.
-        let _ = stdin.write_all(&line).await;
+        // A process that is gone is seen by its exit, and one that reads
+        // nothing must not hold up a stop.
+        let sent = tokio::select! {
+            sent = tokio::time::timeout(START_TIMEOUT, stdin.write_all(&line)) => sent,
+            () = self.stopped() => return Ok(()),
+        };
+        if sent.is_err() {
+            bail!("the outbound filter doesn't read its policy");
+        }
         Ok(())
     }
 
     /// Takes up what the filter reported. It reads what the internet sends,
     /// so nothing it says is trusted beyond a known byte.
-    fn take_reports(&self, reports: &[u8], pid: Option<u32>, ready: &mut Ready) {
+    fn take_reports(&mut self, reports: &[u8], pid: Option<u32>, ready: &mut Ready) {
         let mut view = self.view.lock().unwrap();
         let mut notable = false;
         for &report in reports {
             if report == READY {
+                if let Some(revision) = self.sent.pop_front() {
+                    self.taken_up.send_replace(revision);
+                }
                 view.running = true;
                 view.pid = pid;
                 view.error = None;
@@ -397,6 +516,13 @@ impl Task {
         if notable {
             self.changed.notify_one();
         }
+    }
+}
+
+/// Waits for a change, for good once nobody is left to make one.
+async fn changed<T>(receiver: &mut watch::Receiver<T>) {
+    if receiver.changed().await.is_err() {
+        std::future::pending().await
     }
 }
 

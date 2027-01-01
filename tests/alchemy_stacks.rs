@@ -41,6 +41,10 @@ const ONE_BLOCK_STACK_TESTS: &[&str] = &["test/stack/roll.test.ts"];
 /// `tailscale.appMachines` on.
 const MACHINE_STACK_TESTS: &[&str] = &["test/stack/machines.test.ts"];
 
+/// Those of them that take the Landlock sandbox, which holds an App to the
+/// tailnet destinations it declares.
+const OUTBOUND_STACK_TESTS: &[&str] = &["test/stack/outbound.test.ts"];
+
 /// The kind of Organism a pass runs its files against.
 #[derive(Clone, Copy, PartialEq)]
 enum Organism {
@@ -82,7 +86,10 @@ fn alchemy_stacks_deploy_through_organismd() {
     };
     let plain = named(PLAIN_STACK_TESTS);
     let one_block = named(ONE_BLOCK_STACK_TESTS);
-    let machines = named(MACHINE_STACK_TESTS);
+    let mut machines = named(MACHINE_STACK_TESTS);
+    if harness::sandbox_mode() == "landlock" {
+        machines.extend(named(OUTBOUND_STACK_TESTS));
+    }
 
     let harness = Harness::start();
     run_stack_tests(&harness, &package, &tests, Organism::Tailnet);

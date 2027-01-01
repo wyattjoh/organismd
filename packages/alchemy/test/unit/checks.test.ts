@@ -1015,7 +1015,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
 
     test("refuses an `organism` key it doesn't know or tags it can't apply", async () => {
       expect(await sweep([worker({ organism: { memoryMB: 512 } })])).toContain(
-        "Worker Api: `organism.memoryMB` is not a setting; use memoryMb, nodeEnv, recordRequests or tailscale",
+        "Worker Api: `organism.memoryMB` is not a setting; use memoryMb, nodeEnv, outbound, recordRequests or tailscale",
       );
       expect(await sweep([worker({ organism: { tailscale: { tags: ["web"] } } })])).toContain(
         'Worker Api: `organism.tailscale.tags`: "web" is not a tag; use the form tag:name',
@@ -1083,10 +1083,45 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       expect(await sweep([tagged(["tag:shop"])])).toBeUndefined();
     });
 
+    test("refuses tailnet destinations that are malformed or that two Workers of an App disagree on", async () => {
+      const db = { machine: "db", ports: [5432] };
+      expect(await sweep([worker({ organism: { outbound: [{ machine: "db" }] } })])).toContain(
+        "Worker Api: `organism.outbound[0]`: a `machine` needs at least one TCP port",
+      );
+      expect(
+        await sweep(
+          [
+            worker({ organism: { outbound: [db] } }),
+            helperOf({ organism: { outbound: [{ worker: "reports" }] } }),
+          ],
+          { Api: [bindsTo(helper)] },
+        ),
+      ).toContain("organism.outbound");
+      expect(
+        await sweep(
+          [worker({ organism: { outbound: [db] } }), helperOf({ organism: { outbound: [db] } })],
+          { Api: [bindsTo(helper)] },
+        ),
+      ).toBeUndefined();
+      // A name waiting on another resource is checked once it is known.
+      expect(
+        await sweep(
+          [
+            worker({ organism: { outbound: [{ worker: pending }] } }),
+            helperOf({ organism: { outbound: [{ worker: "reports" }] } }),
+          ],
+          { Api: [bindsTo(helper)] },
+        ),
+      ).toBeUndefined();
+      expect(
+        await sweep([worker({ organism: { outbound: [{ worker: pending }] } })]),
+      ).toBeUndefined();
+    });
+
     test("refuses the removed `organism.placementWeight` setting even when undefined", async () => {
       for (const placementWeight of [2, undefined]) {
         expect(await sweep([worker({ organism: { placementWeight } })])).toContain(
-          "Worker Api: `organism.placementWeight` is not a setting; use memoryMb, nodeEnv, recordRequests or tailscale",
+          "Worker Api: `organism.placementWeight` is not a setting; use memoryMb, nodeEnv, outbound, recordRequests or tailscale",
         );
       }
     });

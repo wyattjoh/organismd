@@ -109,6 +109,7 @@ impl Supervisor {
             // An App already Committed keeps its Services.
             let first = fallback.deployed.is_none() && fallback.version.is_none();
             next.machine = self.commit_machine(name, fallback.machine.as_ref(), first, &commit)?;
+            self.require_outbound(name, &commit, next.machine.as_ref())?;
         }
         if fallback.deployed.is_some() {
             next.generation = fallback.generation.checked_add(1).ok_or_else(|| {
@@ -327,6 +328,8 @@ impl Supervisor {
             drop(settings_guard);
             self.changed.notify_one();
             self.publish_services();
+            // Both Instances call through it.
+            self.declare_outbound(name).await;
             if let Some(old) = &old {
                 if installed && old.running() {
                     self.await_workerd_ingress(name, old).await;

@@ -55,6 +55,7 @@ import {
   workerNamedBy,
 } from "./graph.ts";
 import { isScriptName } from "./name.ts";
+import { outboundPropsRefusal } from "./outbound.ts";
 import {
   appSettingsRefusal,
   type Declaring,
@@ -935,6 +936,14 @@ const d1MigrationsSweep = Effect.fn(function* (stack: Declared) {
 });
 
 /**
+ * Whether `value` is, or holds at any depth, one still waiting on another
+ * resource.
+ */
+const waits = (value: unknown): boolean =>
+  value === UNRESOLVED ||
+  (typeof value === "object" && value !== null && Object.values(value).some(waits));
+
+/**
  * Why the Workers of a component can't share their App's settings: two of
  * them giving one App-wide `organism` setting different values, naming
  * both, or the App's tags differing from those of its primary Worker, the
@@ -958,10 +967,9 @@ const appSettingsSweep = Effect.fn(function* (
       component.workers.find((fqn) =>
         recorded.some((worker) => worker.fqn === fqn && worker.primary),
       ) ?? component.primary;
-    const unknown = (value: unknown) => value === UNRESOLVED;
     const refusal =
-      appSettingsRefusal(members, unknown) ??
-      primaryTagsRefusal(members, members[component.workers.indexOf(primary ?? "")]?.id, unknown);
+      appSettingsRefusal(members, waits) ??
+      primaryTagsRefusal(members, members[component.workers.indexOf(primary ?? "")]?.id, waits);
     if (refusal !== undefined) {
       return `${componentLabel(component)}: ${refusal}`;
     }
@@ -988,7 +996,10 @@ const organismOptionsRefusal = (props: Cloudflare.WorkerProps): string | undefin
   if (unknown !== undefined) {
     return `\`organism.${unknown}\` is not a setting; use ${OPTION_KEYS.slice(0, -1).join(", ")} or ${OPTION_KEYS.at(-1)}`;
   }
-  return tagsPropsRefusal(options as OrganismWorkerOptions, props);
+  return (
+    outboundPropsRefusal((options as { outbound?: unknown }).outbound) ??
+    tagsPropsRefusal(options as OrganismWorkerOptions, props)
+  );
 };
 
 /**

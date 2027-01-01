@@ -265,19 +265,27 @@ impl Sandbox {
     /// The whole ruleset of App `app`'s Outbound filter, which runs `program`
     /// and makes its socket in `socket_dir` (resolved): the ports an Instance
     /// without a filter may connect to and none to bind, what name resolution
-    /// and TLS read, and no other socket, workerd or `sandbox.readPaths`.
+    /// and TLS read, the socket of the App's own machine, which is all
+    /// `machine_dir` (resolved) holds, and no other socket, workerd or
+    /// `sandbox.readPaths`.
     pub async fn prepare_filter(
         &self,
         program: &Path,
         socket_dir: &Path,
+        machine_dir: Option<&Path>,
         app: &str,
     ) -> anyhow::Result<Ruleset> {
         let plan = self.0.clone();
         let paths = filter_path_plan(program, |key| std::env::var_os(key));
         let (socket_dir, app) = (socket_dir.to_path_buf(), app.to_string());
+        let machine_dir = machine_dir.map(Path::to_path_buf);
         tokio::task::spawn_blocking(move || {
             let base = Plan::build(&plan, &plan.connect, &paths)?;
             allow(&base.ruleset, &Grant::new(socket_dir, ACCESS_FS_MAKE_SOCK))?;
+            // On the directory, as `allow_filter`'s is.
+            if let Some(dir) = machine_dir {
+                allow(&base.ruleset, &Grant::new(dir, ACCESS_FS_RESOLVE_UNIX))?;
+            }
             base.allow_api_port(&app)?;
             Ok(base.ruleset)
         })
@@ -895,11 +903,13 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (data, own, other) = (root.join("data"), root.join("own"), root.join("other"));
-        for path in [&data, &own, &other] {
+        let machine = root.join("machine");
+        for path in [&data, &own, &other, &machine] {
             std::fs::create_dir(path).unwrap();
         }
         std::fs::write(data.join("secret"), "key").unwrap();
-        let _listener = std::os::unix::net::UnixListener::bind(other.join("s")).unwrap();
+        let _listeners =
+            [&other, &machine].map(|dir| std::os::unix::net::UnixListener::bind(dir.join("s")));
         let denied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -923,7 +933,7 @@ mod tests {
         .unwrap();
         let script = r#"
 use Socket;
-my ($data, $own, $other, $denied, $api, $open) = @ARGV;
+my ($data, $own, $other, $machine, $denied, $api, $open) = @ARGV;
 sub report { print "$_[0]: ", $_[1] ? "ok" : "refused", "\n"; }
 sub tcp {
     socket(my $socket, PF_INET, SOCK_STREAM, 0) or die;
@@ -935,16 +945,19 @@ report("listen", bind(unix(), sockaddr_un("$own/s")));
 report("write", open(my $file, ">", "$own/file"));
 report("listen elsewhere", bind(unix(), sockaddr_un("$other/t")));
 report("another's socket", connect(unix(), sockaddr_un("$other/s")));
+report("its machine's socket", connect(unix(), sockaddr_un("$machine/s")));
 report("an Instance", tcp($denied));
 report("the API", tcp($api));
 report("the outside", tcp($open));
 "#;
         for (app, reaches_api) in [("shop", "refused"), ("admin", "ok")] {
-            let ruleset = sandbox.prepare_filter(&workerd, &own, app).await.unwrap();
+            let ruleset = (sandbox.prepare_filter(&workerd, &own, Some(&machine), app))
+                .await
+                .unwrap();
             let mut command = tokio::process::Command::new("perl");
             command
                 .args(["-e", script])
-                .args([&data, &own, &other])
+                .args([&data, &own, &other, &machine])
                 .args([&denied, &api, &open].map(|listener| port(listener).to_string()))
                 .current_dir("/");
             // SAFETY: the closure makes only syscalls and allocates nothing.
@@ -958,6 +971,7 @@ listen: ok
 write: refused
 listen elsewhere: refused
 another's socket: refused
+its machine's socket: ok
 an Instance: refused
 the API: {reaches_api}
 the outside: ok

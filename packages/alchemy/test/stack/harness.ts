@@ -74,8 +74,8 @@ export const tailscaleEnabled = process.env.ORGANISM_TEST_TAILSCALE !== "off";
 export const oneBlock = process.env.ORGANISM_TEST_ONE_BLOCK;
 
 /**
- * Whether the Organism gives each new App a machine of its own on the
- * tailnet, as in the runner's fourth pass (`ORGANISM_TEST_APP_MACHINES`).
+ * Whether the Organism under test gives each App a machine of its own, which
+ * the runner's fourth pass does (`ORGANISM_TEST_APP_MACHINES`).
  */
 export const appMachines = process.env.ORGANISM_TEST_APP_MACHINES === "on";
 
