@@ -29,7 +29,7 @@ This last check proves binary/hardening compatibility and lease-bound process li
 
 - The host builds the binaries in the devenv shell. The machine mounts the host's Nix store and the checkout read-only, the checkout at its own path since the binaries hold absolute paths into it.
 - `sandbox-vm.sh` passes the machine `PATH`, the variables `ORGANISM_TEST_*` and `ORGANISM_REQUIRE_*` and what it sets itself, never the whole environment.
-- `sandbox-vm-guest.sh` runs in the machine as an unprivileged user, in a delegated cgroup, and starts the SeaweedFS that `devenv.nix` configures. It runs every binary even after one failed.
+- `sandbox-vm-guest.sh` runs in the machine as an unprivileged user, in a delegated cgroup, and starts the SeaweedFS that `devenv.nix` configures. It runs every binary even after one failed, and the tests in each one at a time, but for `tailscale`, whose tests mostly wait and run four at a time.
 - The result comes back through a virtio port. A machine that crashes, hangs past `ORGANISM_VM_TIMEOUT` (60m) or powers off early leaves none, and the script fails.
 
 SeaweedFS is deliberately test-only infrastructure; the service module never provisions it. Other host storage planes, UID firewall fences and real managed-network policy remain downstream acceptance gates.

@@ -28,8 +28,12 @@ for binary in "${binaries[@]}"; do
   name=$(basename "$binary")
   name=${name%-*}
   started=$SECONDS
+  # One at a time, but for a suite that mostly waits: alone it takes longer
+  # than the rest together.
+  threads=$RUST_TEST_THREADS
+  if [[ "$name" == tailscale ]]; then threads=4; fi
   echo "::group::$name"
-  "$binary" || failed+=("$name")
+  RUST_TEST_THREADS=$threads "$binary" || failed+=("$name")
   echo "::endgroup::"
   echo "$name took $((SECONDS - started))s"
 done
