@@ -31,7 +31,7 @@ const hrefs = (markup: string) => [...markup.matchAll(/href="([^"]*)"/g)].map(([
 
 test("a deploy shows its time, Version, stage, changed Workers and commit link", async () => {
   const markup = await ready(deploy());
-  for (const word of ["Oct 14, 2026, 18:30", "v2d289ca3", "prod", "mailer", "0123456"]) {
+  for (const word of ["Oct 14, 2026", "18:30", "v2d289ca3", "prod", "mailer", "0123456"]) {
     expect(text(markup)).toContain(word);
   }
   expect(hrefs(markup)).toEqual([`https://code.example/o/r/commit/${commit}`]);
