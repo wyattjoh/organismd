@@ -775,8 +775,14 @@ impl Tailscaled {
         let tags = (wanted.tags).unwrap_or_else(|| self.config.app_tags.clone());
         if let Some(machine) = machines.running.get(app) {
             if machine.fits(&wanted.name) {
+                let started = machine.started();
                 machine.set_tags(tags);
                 machine.set_target(wanted.target);
+                // What was to start it may have ended while its App was being
+                // deleted, which then failed.
+                if !started && !wanted.draining {
+                    self.restore(machines, app);
+                }
             } else if !wanted.draining {
                 self.rename(machines, app);
             }
@@ -787,8 +793,9 @@ impl Tailscaled {
             if matches!(state_dir.try_exists(), Ok(false)) {
                 return;
             }
-        } else if let Err(error) = remove_foreign_state(&state_dir, wanted.created) {
-            eprintln!("organismd: App {app}: its machine doesn't start: {error:#}");
+        } else if remove_foreign_state(&state_dir, wanted.created).is_err() {
+            // The restore tries it again, with backoff, and reports it.
+            self.restore(machines, app);
             return;
         }
         // After a restart during a rename, the state is still the old name's.
@@ -934,7 +941,16 @@ impl Tailscaled {
         let cause = format!("{error:#}");
         let delay = match self.machine(app) {
             Some(machine) => machine.node.retry(backoff, repeats, what, &cause),
-            None => RECHECK_INTERVAL,
+            None => {
+                let delay = backoff.delay(Duration::ZERO);
+                if repeats.report(&cause) {
+                    eprintln!(
+                        "organismd: App {app}: {what}: {cause}; retrying in {}s",
+                        delay.as_secs_f64()
+                    );
+                }
+                delay
+            }
         };
         if let Some(readying) = self.machines.lock().unwrap().readying.get_mut(app) {
             readying.error = Some(cause);
@@ -1062,10 +1078,7 @@ impl Tailscaled {
             Join {
                 hostname: name,
                 tags: Mutex::new(tags),
-                refused: (self.config.tags.iter())
-                    .chain(self.config.api_service_tags.iter().flatten())
-                    .cloned()
-                    .collect(),
+                refuses_own: Some(self.config.clone()),
                 ephemeral: true,
                 port: 0,
                 portable: (self.copies.get()).is_some_and(Copies::made),

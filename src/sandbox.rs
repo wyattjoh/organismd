@@ -943,6 +943,8 @@ report("its machine's socket", connect(unix(), sockaddr_un("$machine/s")));
 report("an Instance", tcp($denied));
 report("the API", tcp($api));
 report("the outside", tcp($open));
+socket(my $udp, PF_INET, SOCK_DGRAM, 0) or die;
+report("an address of this host", bind($udp, sockaddr_in(0, INADDR_LOOPBACK)));
 "#;
         for (app, reaches_api) in [("shop", "refused"), ("admin", "ok")] {
             let ruleset = (sandbox.prepare_filter(&workerd, &own, Some(&machine), app))
@@ -969,6 +971,7 @@ its machine's socket: ok
 an Instance: refused
 the API: {reaches_api}
 the outside: ok
+an address of this host: ok
 "
                 ),
                 "{output:?}"

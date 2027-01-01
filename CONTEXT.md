@@ -73,7 +73,7 @@ The private Unix socket each Instance holds for organismd's D1, KV and R2 operat
 _Avoid_: operator port, control plane, admin socket
 
 **Sandbox**:
-The Landlock domain each Instance runs in, which confines it to its own data directory, its own credentials file, its App's Port block and what every Instance needs.
+The Landlock domain each Instance runs in, which confines it to its own data directory, its own credentials file, its App's Port block and what every Instance needs. Each Outbound filter runs in one of its own, confined to its socket, the App machine's and outgoing connections.
 _Avoid_: jail, container, isolation (for this specifically)
 
 ### Code and deployments
@@ -200,7 +200,7 @@ The Tailscale OAuth client secret organismd reads from its environment and uses 
 _Avoid_: API key, Tailscale token
 
 **Auth key**:
-A single-use, pre-authorized key carrying the node's tags, minted from the Client secret when the Tailnet node has no state, and consumed by that one join.
+A single-use, pre-authorized key minted from the Client secret and consumed by one join: the Tailnet node's, when it has no state, with the node's tags, or an App machine's, each time it logs in, as an ephemeral device with its App's tags.
 _Avoid_: join token, login key
 
 **Tailscale Service**:
@@ -208,7 +208,7 @@ The Tailscale Service of one Worker Service, `svc:<script>`. organismd defines e
 _Avoid_: Service (bare), VIP service, tailnet App, endpoint
 
 **Worker Service**:
-A Worker's own name on the network, its script name, as each Cloudflare Worker has its own URL: every Worker has one unless its `workersDev` is off. It is a Tailscale Service of its own on an Organism with Tailscale, and on any Organism a Host the App's Router sends to that Worker. Unique across the Organism's App names and Worker Services.
+A Worker's own name on the network, its script name, as each Cloudflare Worker has its own URL: every Worker has one unless its `workersDev` is off. On an Organism with Tailscale it is a Tailscale Service of its own, or the App machine for the Primary Worker of an App that has one, and on any Organism a Host the App's Router sends to that Worker. Unique across the Organism's App names and Worker Services.
 _Avoid_: Worker route, subdomain, alias
 
 **Service name**:
