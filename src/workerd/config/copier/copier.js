@@ -253,8 +253,10 @@ export class Copier {
       } catch (error) {
         throw new Refused(`key ${shown(key)}: ${reason(error)}`);
       }
-      entries.push(`[${JSON.stringify(key)},${text}]`);
-      bytes += text.length;
+      const entry = `[${JSON.stringify(key)},${text}]`;
+      entries.push(entry);
+      // workerd limits a key only together with its value.
+      bytes += entry.length;
       return entries.length < limit && bytes < most;
     };
     let more = true;
@@ -402,7 +404,15 @@ function readSchema(sql) {
     }
   }
   const sequence = kinds.has("sqlite_sequence")
-    ? [...sql.exec("SELECT name, CAST(seq AS TEXT) FROM sqlite_sequence ORDER BY rowid").raw()]
+    ? [
+        ...sql
+          .exec("SELECT name, CAST(seq AS TEXT), typeof(seq) FROM sqlite_sequence ORDER BY rowid")
+          .raw(),
+      ].map(([name, last, type]) => {
+        // An App can write what it likes there.
+        if (type === "integer" && name !== null) return [name, last];
+        throw new Refused(`table ${shown(String(name))}: its AUTOINCREMENT counter is no integer`);
+      })
     : [];
   return { entries, tables, sequence };
 }

@@ -235,6 +235,14 @@ export class Room extends Alarmed {
     this.exec("CREATE INDEX big_a ON BIG(a)");
     this.exec("CREATE INDEX small_a ON small(a)");
   }
+  // Long keys with next to no values, which only the synchronous API is sure to take.
+  async keyed() {
+    for (let i = 0; i < 1000; i++) this.ctx.storage.kv.put("k".repeat(14_000) + i, i);
+  }
+  async uncounted() {
+    this.exec("CREATE TABLE counted(id INTEGER PRIMARY KEY AUTOINCREMENT)");
+    this.exec("INSERT INTO sqlite_sequence(name, seq) VALUES ('counted', NULL)");
+  }
   async reserved() {
     await this.ctx.storage.put("__organismd_import", 1);
   }

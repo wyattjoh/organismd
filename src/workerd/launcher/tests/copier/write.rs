@@ -168,7 +168,7 @@ async fn the_copier_writes_what_it_read_into_another_prefix() {
     let mut rig = Rig::new();
     let app = rig.start(|cluster| app_config(cluster).0).await;
     let names = [
-        "values", "tables", "entries", "large", "many", "related", "indexed",
+        "values", "tables", "entries", "large", "many", "related", "indexed", "keyed",
     ];
     let mut ids = BTreeMap::new();
     for name in names {
@@ -189,6 +189,8 @@ async fn the_copier_writes_what_it_read_into_another_prefix() {
     for name in names {
         read.insert(name, rig.lines(&ids[name]).await);
     }
+    // 14 MB of keys: they fill a page as their values do.
+    assert_eq!(read["keyed"].pages.len(), 2);
     assert!(copier.stop().await.unwrap().success());
     let copier = rig.writer(("Plain", false), "2021-11-10").await;
     let read_plain = rig.lines(&plain).await;

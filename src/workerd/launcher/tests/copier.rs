@@ -353,6 +353,7 @@ async fn the_copier_reads_a_class_and_leaves_it_as_it_was() {
         ("ROOM", "request", "request"),
         ("ROOM", "unreadable", "unreadable"),
         ("ROOM", "reserved", "reserved"),
+        ("ROOM", "uncounted", "uncounted"),
         ("ROOM", "deleted", "deleted"),
         ("ROOM", "cleared", "cleared"),
         ("ROOM", "read", "alarms"),
@@ -499,6 +500,10 @@ async fn check_refusals(rig: &Rig, ids: &BTreeMap<&str, String>) {
         (
             "reserved",
             r#"key "__organismd_import": organismd keeps this key for its imports"#,
+        ),
+        (
+            "uncounted",
+            r#"table "counted": its AUTOINCREMENT counter is no integer"#,
         ),
         (
             "hidden",
