@@ -116,6 +116,9 @@ const sortApps = (apps: readonly AppStatus[], sort: AppSort | null): readonly Ap
 /**
  * An `OOM` Tag for an Instance the kernel killed over its Ceiling.
  */
+const ProtectedTag = <M>(h: Html.H<M>, app: AppStatus) =>
+  app.protect === true && Tag(h, "neutral").children("Protected");
+
 const OomTag = <M>(h: Html.H<M>, killed: boolean) => killed && Tag(h, "red").children("OOM");
 
 /**
@@ -172,7 +175,7 @@ export const AppsTable = <M>(
               "h-14 w-full -outline-offset-2 border-t border-hair text-left text-[14px] transition-colors hover:bg-raised",
             )
             .children(
-              cell().class("font-medium").children(app.name),
+              cell().class("gap-2 font-medium").children(app.name, ProtectedTag(h, app)),
               cell().children(Tag(h, health.tone).children(health.label)),
               cell()
                 .attr("title", app.version ?? undefined)
@@ -536,6 +539,7 @@ const TopBar = <M>(
                   .class("text-[13px] text-muted")
                   .children("Organism ID ", h.span.class("text-ink").children(status.id)),
           ),
+        app && h.span.class("hidden sm:flex").children(ProtectedTag(h, app)),
         // Narrow screens keep the room for the breadcrumb.
         health &&
           h.span.class("hidden sm:flex").children(Tag(h, health.tone).children(health.label)),

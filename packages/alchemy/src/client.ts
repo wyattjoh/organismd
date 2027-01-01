@@ -53,6 +53,8 @@ export type AppView = {
   env?: Record<string, string> | undefined;
   /** Absent from a daemon without the setting, which records nothing. */
   recordRequests?: boolean | undefined;
+  /** Whether deleting the App is refused; absent when it isn't. */
+  protect?: boolean | undefined;
   /**
    * The Workers of the App's last Commit, in deploy order; empty before
    * any Commit or once a Version was adopted.
@@ -105,6 +107,8 @@ export type Status = {
   workerdCommitSettings?: boolean | undefined;
   /** Whether an App takes the `recordRequests` setting. */
   workerdRecordRequests?: boolean | undefined;
+  /** Whether an App takes the `protect` setting. */
+  workerdProtect?: boolean | undefined;
   /** Whether a Commit can name the git commit it was made from. */
   workerdCommitSource?: boolean | undefined;
   /**

@@ -90,6 +90,8 @@ struct App {
     /// Absent from an organismd without the setting.
     record_requests: Option<bool>,
     #[serde(default)]
+    protect: bool,
+    #[serde(default)]
     env: BTreeMap<String, String>,
     /// Absent until measured, and from an organismd that measures nothing.
     #[serde(default)]
@@ -432,6 +434,8 @@ fn render(status: &Status) -> String {
     for app in &status.apps {
         let name = if app.deleting {
             format!("{} (deleting)", app.name)
+        } else if app.protect {
+            format!("{} (protected)", app.name)
         } else {
             app.name.clone()
         };

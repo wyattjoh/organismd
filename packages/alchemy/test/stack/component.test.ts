@@ -19,6 +19,7 @@ import {
   stack,
   tailscaleEnabled,
   tailscaleService,
+  stackSource,
 } from "./harness.ts";
 
 // The daemon's default service tags.
@@ -542,4 +543,42 @@ export default Alchemy.Stack(
     },
     DEPLOY_TIMEOUT,
   );
+
+  test(
+    "protects the App from a destroy until the setting goes",
+    async () => {
+      shop.write("alchemy.run.ts", source("organism: { protect: true },"));
+      expectSuccess("alchemy deploy", await shop.deploy());
+      expect((await api("GET", `/apps/${name}`)).body.protect).toBe(true);
+      const destroy = await shop.destroy();
+      expect(destroy.exitCode).not.toBe(0);
+      expect(destroy.output).toContain(`organismctl app update ${name} --protect off`);
+      expect((await api("GET", `/apps/${name}`)).body.deleting).toBe(false);
+      shop.write("alchemy.run.ts", source(""));
+      expectSuccess("alchemy deploy", await shop.deploy());
+      expect((await api("GET", `/apps/${name}`)).body.protect).toBeUndefined();
+      expectSuccess("alchemy destroy", await shop.destroy());
+      expect((await api("GET", `/apps/${name}`)).status).toBe(404);
+    },
+    DEPLOY_TIMEOUT,
+  );
 });
+
+test(
+  "a failed first deploy of a protected App leaves no App behind",
+  async () => {
+    const shop = stack({
+      "alchemy.run.ts": stackSource({ workerProps: "organism: { protect: true }," }),
+      "worker.ts": `throw new Error("broken on purpose");\nexport default {};\n`,
+    });
+    const apps = async () => (await api("GET", "/status")).body.apps.map((app: any) => app.name);
+    try {
+      const before = await apps();
+      expect((await shop.deploy()).exitCode).not.toBe(0);
+      expect(await apps()).toEqual(before);
+    } finally {
+      await shop.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);

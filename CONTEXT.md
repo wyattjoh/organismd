@@ -145,7 +145,7 @@ organismd's own configuration file (such as `api`, `budget`, `portRange`, `secre
 _Avoid_: settings, App config
 
 **App settings**:
-What an App carries in its Registry record, not in the Worker code: `memoryMb`, `recordRequests`, `env` and `owner`, set at creation, by `PATCH` or by a Commit's `settings`. A change to what an Instance runs under Rolls it.
+What an App carries in its Registry record, not in the Worker code: `memoryMb`, `recordRequests`, `protect`, `env` and `owner`, set at creation, by `PATCH` or (but `protect`) by a Commit's `settings`. A change to what an Instance runs under Rolls it.
 _Avoid_: daemon config, App Config
 
 **Sealed value**:

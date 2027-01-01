@@ -158,3 +158,102 @@ fn incomplete_cli_deletion_reports_pending_cleanup_and_recovers_in_the_daemon() 
     });
     assert!(bucket.keys("shop").is_empty());
 }
+
+#[test]
+fn a_protected_app_is_not_deleted_until_protection_is_turned_off() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let artifact = daemon.stage(greeter("hello"));
+    daemon.commit("shop", &artifact);
+    bucket.put("shop/operator-data.txt", "App data");
+    let record = "_organism/apps/shop.json";
+    let unprotected = bucket.get(record).unwrap();
+
+    let updated = app_json(
+        &daemon,
+        &["app", "update", "shop", "--protect", "on", "--json"],
+    );
+    assert_eq!(updated["protect"], true, "{updated}");
+    let shown = daemon.organismctl(&["app", "show", "shop"]);
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(
+        shown
+            .lines()
+            .any(|line| line.starts_with("PROTECT") && line.ends_with("on")),
+        "{shown}"
+    );
+    let status = daemon.organismctl(&["status"]);
+    let status = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(status.contains("shop (protected)"), "{status}");
+    assert_eq!(
+        daemon.request("GET", "/status", None).1["apps"][0]["protect"],
+        true
+    );
+
+    let protected = bucket.get(record).unwrap();
+    let command = "organismctl app update shop --protect off";
+    let (code, answer) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(code, 409, "{answer}");
+    assert!(
+        answer["error"].as_str().unwrap().contains(command),
+        "{answer}"
+    );
+    let refused = daemon.organismctl(&["app", "delete", "shop", "--yes"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains(command),
+        "{refused:?}"
+    );
+    assert_eq!(bucket.get(record).unwrap(), protected);
+    assert_eq!(
+        bucket.get("shop/operator-data.txt").as_deref(),
+        Some("App data")
+    );
+    assert_eq!(
+        daemon.request("GET", "/apps/shop", None).1["deleting"],
+        false
+    );
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
+
+    let updated = app_json(
+        &daemon,
+        &["app", "update", "shop", "--protect", "off", "--json"],
+    );
+    assert_eq!(updated.get("protect"), None, "{updated}");
+    // Off is absent, so the record is as it was before.
+    // Only the nonce, new with every write, differs.
+    let without_nonce = |record: &str| {
+        let mut record: Value = serde_json::from_str(record).unwrap();
+        record.as_object_mut().unwrap().remove("nonce");
+        record
+    };
+    assert_eq!(
+        without_nonce(&bucket.get(record).unwrap()),
+        without_nonce(&unprotected)
+    );
+
+    // A delete already begun goes on after a restart, whatever the record says.
+    assert!(daemon.stop().success());
+    let mut begun: Value = serde_json::from_str(&unprotected).unwrap();
+    begun["app"]["protect"] = json!(true);
+    begun["deleting"] = json!(true);
+    bucket.put(record, &begun.to_string());
+    let daemon = harness.daemon(&bucket);
+    wait_until("the begun delete", Duration::from_secs(60), || {
+        (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(())
+    });
+    assert!(bucket.keys("shop").is_empty());
+
+    let created = daemon.create_app_with(json!({ "name": "vault", "protect": true }));
+    assert_eq!(created["protect"], true, "{created}");
+    assert_eq!(daemon.request("DELETE", "/apps/vault", None).0, 409);
+    let updated = app_json(
+        &daemon,
+        &["app", "update", "vault", "--protect", "off", "--json"],
+    );
+    assert_eq!(updated.get("protect"), None, "{updated}");
+    let (code, answer) = daemon.request("DELETE", "/apps/vault", None);
+    assert_eq!(code, 204, "{answer}");
+}

@@ -295,18 +295,40 @@ const settingsOf = Effect.fn(function* (members: readonly Member[], primary: Mem
 });
 
 /**
- * Refuses to turn recording off on an organismd that doesn't take the setting.
- * Only then is it sent to one: otherwise it is sent to turn back on what a
- * daemon reports off.
+ * The settings only a newer organismd takes, each with the `GET /status`
+ * field that says it does. Each is sent to one that doesn't only when set, so
+ * only then is it refused.
  */
-export const refuseRecordRequests = Effect.fn(function* (
+const NEWER_SETTINGS = [
+  {
+    setting: "organism.recordRequests: false",
+    used: turnsRecordingOff,
+    capability: "workerdRecordRequests",
+  },
+  {
+    setting: "organism.protect: true",
+    used: ({ protect }: AppSettings) => protect === true,
+    capability: "workerdProtect",
+  },
+] as const;
+
+/**
+ * Refuses a setting the organismd is too old to know.
+ */
+export const refuseNewerSettings = Effect.fn(function* (
   client: Client.Client,
   app: string,
   settings: AppSettings,
 ) {
-  if (turnsRecordingOff(settings) && (yield* client.status()).workerdRecordRequests !== true) {
+  const used = NEWER_SETTINGS.filter((newer) => newer.used(settings));
+  if (used.length === 0) {
+    return;
+  }
+  const status = yield* client.status();
+  const unknown = used.find(({ capability }) => status[capability] !== true);
+  if (unknown !== undefined) {
     return yield* new UnsupportedWorkerError({
-      message: `Organism: App ${app} sets \`organism.recordRequests: false\`, which this organismd is too old for; upgrade it, or remove the setting`,
+      message: `Organism: App ${app} sets \`${unknown.setting}\`, which this organismd is too old for; upgrade it, or remove the setting`,
     });
   }
 });
@@ -812,7 +834,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   // The primary Worker owns the App it names; it Commits on a first deploy.
   const owner = rootOf(primary.fqn) ?? committing[0]!;
   const settings = yield* settingsOf(members, primary);
-  yield* refuseRecordRequests(client, app, settings);
+  yield* refuseNewerSettings(client, app, settings);
   const appTags = appTagsOf(members);
   const committer = {
     id: memberOf(owner.fqn)!.id,
@@ -880,6 +902,14 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     created ? client.deleteApp(app).pipe(Effect.ignore) : Effect.void,
     commitSource,
   );
+  // A member still waiting on an Artifact not yet staged Committed nothing.
+  const pending = members.some((member) => member.artifact === undefined);
+  // Only once a Commit succeeded, so a failed first one can still delete the
+  // App it created.
+  const protect = settings.protect ?? false;
+  if (!pending && protect !== (current?.protect ?? false)) {
+    yield* client.updateApp(app, { protect });
+  }
   const view = yield* settledView(client, app, (view) =>
     members.flatMap(
       (member) => exposureIn(view, member.script, [], { primary: false }).service ?? [],
@@ -894,8 +924,6 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       yield* Effect.logWarning(notice);
     }
   }
-  // A member still waiting on an Artifact not yet staged Committed nothing.
-  const pending = members.some((member) => member.artifact === undefined);
   return new Map(
     committing.map(({ fqn, previous }): [string, Deployed] => {
       const self = memberOf(fqn)!;

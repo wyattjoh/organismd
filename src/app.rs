@@ -29,6 +29,11 @@ pub struct App {
     /// still reads any App that never turned it off.
     #[serde(default = "recorded", skip_serializing_if = "is_recorded")]
     pub record_requests: bool,
+    /// Whether deleting the App is refused. It guards against accidents, so
+    /// whoever may change the App may turn it off. Stored only when on, as
+    /// `record_requests` is only when off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protect: bool,
     /// Legacy Registry field only; it no longer participates in allocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_weight: Option<u64>,
@@ -69,6 +74,8 @@ pub struct NewApp {
     #[serde(default)]
     pub record_requests: Option<bool>,
     #[serde(default)]
+    pub protect: bool,
+    #[serde(default)]
     placement_weight: Retired,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -91,6 +98,7 @@ impl NewApp {
             owner: self.owner,
             memory_mb: self.memory_mb,
             record_requests: self.record_requests.unwrap_or(true),
+            protect: self.protect,
             placement_weight: None,
             env: self.env,
             tailscale: None,
@@ -188,6 +196,8 @@ pub struct Patch {
     #[serde(default)]
     pub record_requests: Option<bool>,
     #[serde(default)]
+    pub protect: Option<bool>,
+    #[serde(default)]
     placement_weight: Retired,
     #[serde(default)]
     pub env: Option<BTreeMap<String, String>>,
@@ -231,7 +241,10 @@ impl Patch {
 
     /// Whether the change sets anything but the owner.
     pub fn changes_settings(&self) -> bool {
-        self.memory_mb.is_some() || self.record_requests.is_some() || self.env.is_some()
+        self.memory_mb.is_some()
+            || self.record_requests.is_some()
+            || self.protect.is_some()
+            || self.env.is_some()
     }
 
     /// Whether the change sets the memory limit and nothing else.
@@ -239,6 +252,7 @@ impl Patch {
         let Self {
             memory_mb,
             record_requests,
+            protect,
             env,
             owner,
             adopt,
@@ -249,6 +263,7 @@ impl Patch {
         } = self;
         memory_mb.is_some()
             && record_requests.is_none()
+            && protect.is_none()
             && env.is_none()
             && owner.is_none()
             && !adopt
@@ -275,6 +290,7 @@ impl Patch {
             name: app.name.clone(),
             memory_mb: self.memory_mb.unwrap_or(app.memory_mb),
             record_requests: self.record_requests.unwrap_or(app.record_requests),
+            protect: self.protect.unwrap_or(app.protect),
             placement_weight: app.placement_weight,
             env: self.env.unwrap_or_else(|| app.env.clone()),
             tailscale: app.tailscale.clone(),
@@ -449,6 +465,7 @@ mod tests {
             name: name.to_string(),
             memory_mb: None,
             record_requests: true,
+            protect: false,
             placement_weight: None,
             env: BTreeMap::new(),
             tailscale: None,

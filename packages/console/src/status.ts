@@ -157,6 +157,8 @@ export const AppStatus = Schema.Struct({
   storageUse: Schema.optionalKey(
     Schema.Struct({ bytes: Schema.Number, measuredAt: Schema.Number }),
   ),
+  /** Whether deleting the App is refused; absent when it isn't. */
+  protect: Schema.optionalKey(Schema.Boolean),
   deleting: Schema.Boolean,
   cleanupError: Schema.NullOr(Schema.String),
   nextCleanupRetry: Schema.NullOr(Schema.Number),
