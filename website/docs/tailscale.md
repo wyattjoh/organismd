@@ -196,7 +196,7 @@ To give an app's machine its own tags, set `appTags` on any of its workers:
 organism: { tailscale: { appTags: ["tag:shop"] } },
 ```
 
-Add each tag to your policy first, like `tag:organism-app`. When you change the tags, the machine logs in again under the same name, and serves nothing until it has them.
+Add each tag to your policy first, like `tag:organism-app`. When you change the tags, the machine leaves your tailnet and joins again. It keeps its name but gets a new address, and the app is off the tailnet for a few seconds.
 
 Apps you deployed before keep their services. An app with a machine keeps it when you turn the setting off.
 <!-- agents -->
@@ -208,7 +208,7 @@ Apps you deployed before keep their services. An app with a machine keeps it whe
 - Workers that set different `appTags`, or `appTags` that differ from the primary worker's `tags`, are refused in the plan. Order does not matter.
 - A deploy that gives the machine a tag from the daemon's `tailscale.tags` or `tailscale.apiServiceTags`, in `appTags` or the primary worker's `tags`, is refused with 400. The daemon's own `tailscale.appTags` can't hold one either.
 - `appTags` on an Organism without Tailscale is refused in the plan. On an app without a machine the deploy is refused with 400.
-- If the machine cannot take its new tags, its state is `error` and it retries. `organismctl app show` has the reason.
+- A tag change makes a new device: same name, new device id and address. If your policy does not allow the new tags, the machine keeps its old device and serves nothing, but the app can still call out. Its state is `error` and it retries. `organismctl app show` has the reason.
 - A capability grant for a primary worker's [access policy](#what-policies-do-not-do) has one of the machine's tags, by default `tag:organism-app`, as its `dst`.
 - Deleting an app logs its machine out, which removes it from your tailnet and frees its name. If that fails, the app stays `deleting` and the daemon retries.
 <!-- /agents -->

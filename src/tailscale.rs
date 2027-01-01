@@ -69,7 +69,8 @@ use crate::config::{self, TailscaleConfig};
 use crate::daemon::{check_owned_by_us, ensure_private_dir};
 use crate::log::pass_through;
 use crate::outbound::policy::HostedMachine;
-use crate::process::inherited_env;
+use crate::process::{inherited_env, supervise};
+use crate::public::write_atomic;
 use crate::supervisor::backoff::Backoff;
 
 mod machine;
@@ -1365,8 +1366,9 @@ impl Keeper for Tailscaled {
         Ok(())
     }
 
-    async fn keep(&self) {
+    async fn keep(&self) -> anyhow::Result<()> {
         self.keep_services().await;
+        Ok(())
     }
 
     /// The live Apps' services can't be served off the tailnet.
@@ -1387,28 +1389,41 @@ trait Keeper: Send + Sync {
     /// Readies the node once it is on the tailnet, which is part of joining.
     fn joined(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
     /// Keeps what the node serves in place until it needs to join the
-    /// tailnet again.
-    fn keep(&self) -> impl Future<Output = ()> + Send;
+    /// tailnet again. It fails when `tailscaled` must start again first.
+    fn keep(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
     /// The node couldn't join the tailnet, for `error`.
     fn off_tailnet(&self, error: &str);
 }
 
-/// Marks the failure of [`Keeper::prepare`]: a node that may let in what its
-/// `Keeper` has to keep out.
+/// Marks a failure after which `tailscaled` must not go on running.
 #[derive(Debug)]
-struct Unprepared;
+enum Restart {
+    /// Of [`Keeper::prepare`]: the node may let in what its `Keeper` has to
+    /// keep out.
+    Unprepared,
+    /// Of [`Node::log_out`]: this `tailscaled` has dropped its key from
+    /// memory, so only the next can log out.
+    LoggingOut,
+}
 
-impl std::fmt::Display for Unprepared {
+impl std::fmt::Display for Restart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("prepare the node")
+        f.write_str(match self {
+            Self::Unprepared => "prepare the node",
+            Self::LoggingOut => "log its old device out",
+        })
     }
 }
+
+/// Exists in a node's state directory while it may be off the tailnet but
+/// still logged in as its old device, which has to log out before it joins.
+const LOGOUT_FILE: &str = "organismd-logging-out";
 
 /// How a node joins the tailnet.
 struct Join {
     hostname: String,
-    /// The tags it joins with. Only a machine's change, which then logs in
-    /// again ([`Node::retag`]).
+    /// The tags it joins with. Only a machine's change, which then logs out
+    /// and joins again ([`Node::retag`]).
     tags: Mutex<Vec<String>>,
     /// The tags it never logs in with: organismd's own, for a machine.
     refused: Vec<String>,
@@ -1805,13 +1820,15 @@ impl Node {
 
     /// Joins the tailnet, then has `keeper` keep what the node serves in
     /// place, and joins again should the node ever need a login once more.
-    /// Returns only when `keeper` can't prepare the node, with the reason.
+    /// Returns only when `tailscaled` must start again, with the reason.
     async fn maintain(&self, keeper: &impl Keeper) -> String {
         loop {
-            if let Err(unprepared) = self.join_tailnet(keeper).await {
-                return unprepared;
+            if let Err(cause) = self.join_tailnet(keeper).await {
+                return cause;
             }
-            keeper.keep().await;
+            if let Err(error) = keeper.keep().await {
+                return format!("{error:#}");
+            }
             eprintln!(
                 "organismd: {}the node left the tailnet; joining it again",
                 self.who
@@ -1855,6 +1872,9 @@ impl Node {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // One that outlived organismd would hold its socket against the next
+        // one's.
+        supervise(&mut command, None);
         let mut child = command.spawn().context("start tailscaled")?;
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
@@ -1865,8 +1885,8 @@ impl Node {
 
     /// Brings the node onto the tailnet, retrying with backoff until it is
     /// `Running`. A node with persisted state needs no key; one that needs a
-    /// login gets a freshly minted one. A node `keeper` can't prepare must not
-    /// go on running: that is the error, at once.
+    /// login gets a freshly minted one. A failure marked [`Restart`] is the
+    /// error, at once.
     async fn join_tailnet(&self, keeper: &impl Keeper) -> Result<(), String> {
         let mut backoff = Backoff::default();
         let mut repeats = Repeats::default();
@@ -1878,7 +1898,7 @@ impl Node {
                 }
                 Err(error) => {
                     let cause = format!("{error:#}");
-                    if error.is::<Unprepared>() {
+                    if error.is::<Restart>() {
                         return Err(cause);
                     }
                     keeper.off_tailnet(&format!("join the tailnet: {cause}"));
@@ -1891,38 +1911,54 @@ impl Node {
 
     async fn try_join(&self, keeper: &impl Keeper) -> anyhow::Result<()> {
         self.status_once(|_| true).await?;
-        keeper.prepare().await.context(Unprepared)?;
+        keeper.prepare().await.context(Restart::Unprepared)?;
         {
             let _joining = self.joining.lock().await;
-            self.bring_up().await?;
+            self.bring_up(&self.join.tags(), None).await?;
         }
         keeper.joined().await
     }
 
-    async fn bring_up(&self) -> anyhow::Result<()> {
+    /// Brings the node onto the tailnet, with `tags` if it isn't yet, and with
+    /// `key`, which carries them, or else a fresh one if it needs a login. Hold
+    /// `joining`.
+    async fn bring_up(&self, tags: &[String], key: Option<Secret>) -> anyhow::Result<()> {
         let status = self.settled_status().await?;
-        let tags = self.join.tags();
         match status.backend_state.as_str() {
-            "Running" => return Ok(()),
+            "Running" => return self.forget_logout(),
             "Starting" => {}
             "NeedsLogin" => {
-                self.log_in(&tags).await?;
+                // It would join beside its old device, which has the name.
+                if self.state_dir.join(LOGOUT_FILE).try_exists()? {
+                    self.log_out().await?;
+                }
+                let key = match key {
+                    Some(key) => key,
+                    None => self.mint(tags).await?,
+                };
+                self.log_in(tags, key).await?;
                 println!(
                     "organismd: {}joining the tailnet as {} with a single-use auth key",
                     self.who, self.join.hostname
                 );
             }
             "Stopped" => {
+                // With other tags than it had this leaves it NeedsLogin, still
+                // as its old device.
+                if self.join.ephemeral {
+                    write_atomic(&self.state_dir.join(LOGOUT_FILE), b"")?;
+                }
                 self.local
                     .post(
                         "/localapi/v0/start",
-                        json!({ "UpdatePrefs": self.prefs(&tags)? }),
+                        json!({ "UpdatePrefs": self.prefs(tags)? }),
                     )
                     .await?;
             }
             other => bail!("tailscaled is {other}"),
         }
         let status = self.running(|_| true).await?;
+        self.forget_logout()?;
         let name = status
             .self_node
             .map(|node| node.dns_name.trim_end_matches('.').to_string())
@@ -1947,13 +1983,26 @@ impl Node {
         }))
     }
 
-    /// Logs the node in with a freshly minted key carrying `tags`.
-    async fn log_in(&self, tags: &[String]) -> anyhow::Result<()> {
-        let prefs = self.prefs(tags)?;
+    /// A fresh key to log in with that carries `tags`. None once the node is
+    /// stopping: a login cut short could leave a device that `tailscaled` has
+    /// no key for.
+    async fn mint(&self, tags: &[String]) -> anyhow::Result<Secret> {
+        // Before a key is minted for tags it may not have.
+        self.prefs(tags)?;
         let key = self.api.mint_key(&self.join, tags).await?;
+        if self.draining.load(Ordering::SeqCst) {
+            bail!("organismd is stopping the node");
+        }
+        Ok(key)
+    }
+
+    /// Logs the node in with `key`, which carries `tags`.
+    async fn log_in(&self, tags: &[String], key: Secret) -> anyhow::Result<()> {
+        let prefs = self.prefs(tags)?;
         // `start` alone leaves a node with no key in NeedsLogin;
         // `login-interactive` logs in with the key, as `tailscale up`
-        // does, and `tailscale up --force-reauth` for one that has joined.
+        // does. Each login makes another device, so a node that has one logs
+        // out first.
         self.local
             .post(
                 "/localapi/v0/start",
@@ -1966,20 +2015,49 @@ impl Node {
         Ok(())
     }
 
-    /// Logs the node, which has joined, in again under the tags it should
-    /// have, keeping its state and so its identity. It ends up with its
-    /// shields up.
+    /// Logs the node out, which removes its device from the tailnet and frees
+    /// its name at once when it is ephemeral. That drops its serve config and
+    /// prefs too. Until one succeeds the node never logs in. Hold `joining`.
+    async fn log_out(&self) -> anyhow::Result<()> {
+        write_atomic(&self.state_dir.join(LOGOUT_FILE), b"")?;
+        // Without a key this does nothing.
+        (self.local.post("/localapi/v0/logout", json!({})).await).context(Restart::LoggingOut)?;
+        self.status_once(|status| status.backend_state == "NeedsLogin")
+            .await?;
+        self.forget_logout()
+    }
+
+    /// The node has no old device any more, or is still on the tailnet as it.
+    fn forget_logout(&self) -> anyhow::Result<()> {
+        let path = self.state_dir.join(LOGOUT_FILE);
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).with_context(|| format!("remove {}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Has the node, which has joined, take on the tags it should have: it
+    /// logs out and joins again as another device of the same name. Logging in
+    /// over the old device would leave that one on the tailnet with the name.
+    /// It must serve nothing with its shields up, and ends up so.
     async fn retag(&self) -> anyhow::Result<()> {
-        let tags = self.join.tags();
-        println!(
-            "organismd: {}logging {} in again with the tags {}",
-            self.who,
-            self.join.hostname,
-            tags.join(", ")
-        );
         let _joining = self.joining.lock().await;
+        let tags = self.join.tags();
         let retagged = async {
-            self.log_in(&tags).await?;
+            // First, since the policy may let nobody mint one for these tags:
+            // the node then stays joined as it is, and the App's own calls go
+            // on.
+            let key = self.mint(&tags).await?;
+            println!(
+                "organismd: {}logging {} out to join again with the tags {}",
+                self.who,
+                self.join.hostname,
+                tags.join(", ")
+            );
+            self.log_out().await?;
+            self.bring_up(&tags, Some(key)).await?;
             self.running(|status| status.has_tags(&tags)).await
         };
         (retagged.await).with_context(|| format!("take on the tags {}", tags.join(", ")))?;
@@ -2588,7 +2666,10 @@ impl Api {
         let (status, body) = self
             .exchange(&what, self.http.get(url).bearer_auth(&token.0))
             .await?;
-        if status == reqwest::StatusCode::NOT_FOUND {
+        // A machine has the name, as an App's own does.
+        let machine = status == reqwest::StatusCode::BAD_REQUEST
+            && String::from_utf8_lossy(&body).contains("not a service");
+        if status == reqwest::StatusCode::NOT_FOUND || machine {
             return Ok(None);
         }
         if !status.is_success() {
