@@ -45,6 +45,14 @@ rusqlite = { version = "0.31.0", features = ["bundled", "hooks", "limits"] }
 [profile.dev.package."*"]
 debug = false
 
+# With debug assertions age reads its messages, from the source it was compiled
+# from, when it reports an error, and panics where that isn't there.
+[profile.dev.package.age]
+debug-assertions = false
+
+[profile.dev.package.rust-embed]
+debug-assertions = false
+
 [dev-dependencies]
 brotli-decompressor = "5"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
