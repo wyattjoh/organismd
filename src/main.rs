@@ -17,7 +17,7 @@ mod log;
 mod metrics;
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the export route and its command will use it")
+    expect(dead_code, reason = "the export route will use the rest")
 )]
 mod objects;
 mod outbound;
@@ -118,6 +118,20 @@ enum Command {
         #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_seconds: Option<u64>,
     },
+    /// Copy an App's Durable Objects to a file.
+    Do {
+        app: String,
+        #[command(subcommand)]
+        command: client::objects::Command,
+        /// organismd's API socket. Without it, ORGANISM_URL (with
+        /// ORGANISM_API_TOKEN) names the TCP API, else ORGANISM_SOCKET the
+        /// socket, else the default socket is used.
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+        /// Maximum seconds to wait for organismd to send anything more.
+        #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout_seconds: u64,
+    },
     /// Read and manage KV namespaces bound by an App.
     Kv {
         app: String,
@@ -172,6 +186,21 @@ async fn run(command: Command) -> ExitCode {
             let timeout = timeout.unwrap_or_else(|| command.default_timeout());
             match client::connection::resolve(inputs, timeout) {
                 Ok(connection) => client::d1::run(connection, &app, command).await,
+                Err(error) => Err(error),
+            }
+        }
+        Command::Do {
+            app,
+            command,
+            socket,
+            timeout_seconds,
+        } => {
+            let inputs = client::connection::Inputs::from_env(socket);
+            let timeout = std::time::Duration::from_secs(timeout_seconds);
+            match client::connection::resolve(inputs, timeout) {
+                Ok(connection) => client::objects::run(connection, &app, command)
+                    .await
+                    .map(|()| 0),
                 Err(error) => Err(error),
             }
         }
