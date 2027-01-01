@@ -20,6 +20,7 @@
 pub(crate) mod policy;
 mod tailnet;
 
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -71,10 +72,18 @@ const MAX_HEADERS: usize = 1024;
 const WORKER_THREADS: usize = 2;
 
 type Body = Either<Incoming, Full<Bytes>>;
+/// What a connection leads to.
+#[derive(Clone, Copy)]
+enum Dialed {
+    /// The filter connected to it itself.
+    Public(std::net::SocketAddr),
+    /// The App's machine did, on the tailnet.
+    Tailnet(IpAddr),
+}
+
 /// A connection the filter made itself, or the App's machine did.
-struct Dialed {
-    /// `None` when the App's machine made it.
-    address: Option<std::net::SocketAddr>,
+struct Connection {
+    dialed: Dialed,
     /// The name its certificate must have.
     name: String,
     stream: Stream<TcpStream, TokioIo<Upgraded>>,
@@ -229,8 +238,7 @@ impl Origin {
 /// as workerd makes it on the same connection.
 struct Kept {
     origin: Origin,
-    /// `None` when the App's machine made it.
-    address: Option<std::net::SocketAddr>,
+    dialed: Dialed,
     sender: SendRequest<Incoming>,
     since: Instant,
 }
@@ -307,7 +315,7 @@ impl Filter {
             headers.insert(header::UPGRADE, upgrade);
         }
 
-        let (address, sender, mut response) = self.send(&origin, request, kept).await?;
+        let (dialed, sender, mut response) = self.send(&origin, request, kept).await?;
         let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
         let upgrade = response.headers().get(header::UPGRADE).cloned();
         strip_connection_headers(response.headers_mut());
@@ -330,7 +338,7 @@ impl Filter {
         } else {
             *kept.lock().await = Some(Kept {
                 origin,
-                address,
+                dialed,
                 sender,
                 since: Instant::now(),
             });
@@ -344,33 +352,21 @@ impl Filter {
         origin: &Origin,
         mut request: Request<Incoming>,
         kept: &Mutex<Option<Kept>>,
-    ) -> Result<
-        (
-            Option<std::net::SocketAddr>,
-            SendRequest<Incoming>,
-            Response<Incoming>,
-        ),
-        Failure,
-    > {
-        let target = self.route(&origin.host, origin.port, Call::Fetch)?;
+    ) -> Result<(Dialed, SendRequest<Incoming>, Response<Incoming>), Failure> {
         let kept = kept.lock().await.take().filter(|kept| {
-            kept.origin == *origin
-                && kept.since.elapsed() < REUSE
-                && kept.sender.is_ready()
-                && match kept.address {
-                    Some(address) => target.is_none() && self.check_address(address).is_ok(),
-                    None => target.is_some(),
-                }
+            kept.origin == *origin && kept.since.elapsed() < REUSE && kept.sender.is_ready()
         });
-        if let Some(mut kept) = kept {
+        if let Some(mut kept) = kept
+            && self.still_leads_to(origin, kept.dialed).await?
+        {
             match kept.sender.try_send_request(request).await {
-                Ok(response) => return Ok((kept.address, kept.sender, response)),
+                Ok(response) => return Ok((kept.dialed, kept.sender, response)),
                 // Given back only when none of it was sent.
                 Err(mut error) => request = error.take_message().ok_or(Failure::Unreached)?,
             }
         }
-        let Dialed {
-            address,
+        let Connection {
+            dialed,
             name,
             stream,
         } = (self.dial(&origin.host, origin.port, Call::Fetch)).await?;
@@ -389,17 +385,35 @@ impl Filter {
             }
         };
         let response = (sender.send_request(request).await).map_err(|_| Failure::Unreached)?;
-        Ok((address, sender, response))
+        Ok((dialed, sender, response))
+    }
+
+    /// Whether a call to `origin` may still go to `dialed`, where a kept
+    /// connection leads. A machine that left the tailnet ends none of its
+    /// connections, and nobody answers on them any more.
+    async fn still_leads_to(&self, origin: &Origin, dialed: Dialed) -> Result<bool, Failure> {
+        let policy = self.policy.read().unwrap().clone();
+        let target =
+            (policy.route(&origin.host, origin.port, Call::Fetch)).map_err(Failure::Refused)?;
+        Ok(match (dialed, target, &policy.machine_socket) {
+            (Dialed::Public(address), None, _) => self.check_address(address).is_ok(),
+            (Dialed::Tailnet(address), Some(target), Some(socket)) => {
+                let confirmed =
+                    tailnet::still_at(&policy, socket, &target, address, origin.port, Call::Fetch);
+                (tokio::time::timeout(CONNECT_TIMEOUT, confirmed).await).unwrap_or(false)
+            }
+            _ => false,
+        })
     }
 
     /// Connects to `host`: through the App's machine when it is a declared
     /// tailnet destination, else to its first permitted address that answers.
     /// Only an address that just passed is ever dialed.
-    async fn dial(&self, host: &str, port: u16, call: Call) -> Result<Dialed, Failure> {
+    async fn dial(&self, host: &str, port: u16, call: Call) -> Result<Connection, Failure> {
         if self.route(host, port, call)?.is_some() {
-            let (name, stream) = self.dial_tailnet(host, port, call).await?;
-            return Ok(Dialed {
-                address: None,
+            let (name, address, stream) = self.dial_tailnet(host, port, call).await?;
+            return Ok(Connection {
+                dialed: Dialed::Tailnet(address),
                 name,
                 stream: Stream::Right(stream),
             });
@@ -421,8 +435,8 @@ impl Filter {
                 tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await
             {
                 let _ = stream.set_nodelay(true);
-                return Ok(Dialed {
-                    address: Some(address),
+                return Ok(Connection {
+                    dialed: Dialed::Public(address),
                     name: host.to_string(),
                     stream: Stream::Left(stream),
                 });
@@ -439,7 +453,7 @@ impl Filter {
         host: &str,
         port: u16,
         call: Call,
-    ) -> Result<(String, TokioIo<Upgraded>), Failure> {
+    ) -> Result<(String, IpAddr, TokioIo<Upgraded>), Failure> {
         let attempt = || async {
             let policy = self.policy.read().unwrap().clone();
             let target = policy.route(host, port, call).map_err(Failure::Refused)?;
@@ -913,6 +927,43 @@ mod tests {
             assert_eq!(called, Err(Some(Reason::Unseen)), "{peer}");
         }
         assert_eq!(machine.dialed().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_kept_connection_needs_its_address_confirmed_again() {
+        let machine = Machine::start(&[]);
+        let filter = machine.filter(&[80]);
+        let origin = Origin {
+            tls: false,
+            host: "db".into(),
+            port: 80,
+        };
+        let dialed = (filter.dial("db", 80, Call::Fetch).await.unwrap()).dialed;
+        assert!(filter.still_leads_to(&origin, dialed).await.unwrap());
+        let change = |path: &str, value: serde_json::Value| {
+            let mut status = machine.status.lock().unwrap();
+            std::mem::replace(status.pointer_mut(path).unwrap(), value)
+        };
+        // Its device is another, it is gone, or nothing can be told.
+        for (path, value) in [
+            (
+                "/Peer/nodekey:db/TailscaleIPs",
+                serde_json::json!(["100.64.0.5"]),
+            ),
+            ("/Peer", serde_json::Value::Null),
+            ("/BackendState", "NeedsLogin".into()),
+        ] {
+            let before = change(path, value);
+            assert!(
+                !filter.still_leads_to(&origin, dialed).await.unwrap(),
+                "{path}"
+            );
+            change(path, before);
+        }
+        assert!(filter.still_leads_to(&origin, dialed).await.unwrap());
+        filter.policy.write().unwrap().machine_socket = Some("/nowhere".into());
+        assert!(!filter.still_leads_to(&origin, dialed).await.unwrap());
+        assert_eq!(machine.dialed().len(), 1);
     }
 
     #[tokio::test]
