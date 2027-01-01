@@ -4,7 +4,7 @@
 mod harness;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -292,7 +292,7 @@ fn a_roll_keeps_the_versions_apart() {
     assert_eq!(counted, (before, 0));
 
     let done = AtomicBool::new(false);
-    let (second, answers, unanswered) = thread::scope(|scope| {
+    let (second, committing, answers, unanswered) = thread::scope(|scope| {
         let traffic = scope.spawn(|| {
             let (mut answers, mut unanswered) = (Vec::new(), 0);
             while !done.load(Ordering::Relaxed) {
@@ -307,13 +307,21 @@ fn a_roll_keeps_the_versions_apart() {
             (answers, unanswered)
         });
         thread::sleep(Duration::from_secs(1));
+        let asked = Instant::now();
         let second = daemon.commit_artifact("shop", greeter("two"));
+        let committing = asked..Instant::now();
         thread::sleep(Duration::from_millis(500));
         done.store(true, Ordering::Relaxed);
         let (answers, unanswered) = traffic.join().unwrap();
-        (second, answers, unanswered)
+        (second, committing, answers, unanswered)
     });
     assert_ne!(first, second);
+    assert!(
+        answers.iter().any(|(at, _)| committing.contains(at)),
+        "nothing was answered during the Commit"
+    );
+    // Only a request that meets the old port as it closes should fail.
+    assert!(unanswered <= 3, "{unanswered} went unanswered");
     let app = address(&daemon, "shop");
     for _ in 0..AFTER {
         assert_eq!(visit(&app, "/", 200).body, "two");
@@ -361,7 +369,7 @@ fn a_roll_keeps_the_versions_apart() {
         before + sure
     );
     eprintln!(
-        "old Version: {} answered during the Roll, {} of them counted; {unanswered} unanswered",
+        "old Version: {} answered beside the Roll, {} of them counted; {unanswered} unanswered",
         old.len(),
         counted - before
     );
@@ -394,10 +402,11 @@ export default {
 "#;
 
 /// A cron expression for one minute alone, far enough ahead for the Commit
-/// that declares it to be done.
-fn one_cron_run() -> String {
+/// that declares it to be done, and when that minute begins.
+fn one_cron_run() -> (String, u64) {
     let minute = (now_ms() + 20_000) / 60_000 + 1;
-    format!("{} {} * * *", minute % 60, minute / 60 % 24)
+    let expression = format!("{} {} * * *", minute % 60, minute / 60 % 24);
+    (expression, minute * 60_000)
 }
 
 #[test]
@@ -415,6 +424,7 @@ fn mixed_traffic_is_counted_exactly() {
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
     daemon.create_app("shop");
+    let (cron, cron_at) = one_cron_run();
     commit_workers(
         &daemon,
         "shop",
@@ -437,12 +447,13 @@ fn mixed_traffic_is_counted_exactly() {
                         "queues": {"consumers": [
                             {"queue": "jobs", "max_batch_size": 1, "max_batch_timeout": 0},
                         ]},
-                        "triggers": {"crons": [one_cron_run()]},
+                        "triggers": {"crons": [cron]},
                     }),
                 ),
             ),
         ],
     );
+    assert!(now_ms() < cron_at, "the Commit missed the cron's minute");
     let app = address(&daemon, "shop");
     let ok = first_answer(&app, "/") + OK - 1;
     for (path, status, times) in [
@@ -552,13 +563,46 @@ fn mixed_traffic_is_counted_exactly() {
     );
 }
 
+/// Asks for `/` again and again on one connection until `done`, so that a
+/// busy App isn't bounded by the ports a host can give connections: how many
+/// were answered, all of them 200.
+fn flood(address: &str, done: &AtomicBool) -> u64 {
+    let stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut answered = 0;
+    let mut line = String::new();
+    while !done.load(Ordering::Relaxed) {
+        writer
+            .write_all(b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n")
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("HTTP/1.1 200"), "{line:?}");
+        let mut length = None;
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "cut short");
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse::<usize>().ok();
+            }
+        }
+        let mut body = vec![0; length.expect("a Content-Length")];
+        reader.read_exact(&mut body).unwrap();
+        answered += 1;
+    }
+    answered
+}
+
 #[test]
 fn a_busy_app_leaves_anothers_counts_exact() {
-    const QUIET: u64 = 40;
-    const THREADS: usize = 4;
-    /// Each request is a connection of its own, and a host has only so many
-    /// ports to give them.
-    const MOST_EACH: u64 = 2_000;
+    const QUIET: u32 = 40;
+    const CONNECTIONS: usize = 4;
     const BUSY_FOR: Duration = Duration::from_secs(5);
 
     let harness = Harness::start();
@@ -569,38 +613,31 @@ fn a_busy_app_leaves_anothers_counts_exact() {
         daemon.commit_artifact(name, greeter(name));
         address(&daemon, name)
     });
-    let first = first_answer(&quiet, "/");
+    let expected = first_answer(&quiet, "/") + u64::from(QUIET);
     first_answer(&busy, "/");
 
-    let until = Instant::now() + BUSY_FOR;
-    let flood = thread::scope(|scope| {
-        let threads: Vec<_> = (0..THREADS)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut sent = 0;
-                    while sent < MOST_EACH && Instant::now() < until {
-                        visit(&busy, "/", 200);
-                        sent += 1;
-                    }
-                    sent
-                })
-            })
+    let done = AtomicBool::new(false);
+    let flooded = thread::scope(|scope| {
+        let threads: Vec<_> = (0..CONNECTIONS)
+            .map(|_| scope.spawn(|| flood(&busy, &done)))
             .collect();
-        // Spread over the flood.
+        // The flood goes on for as long as these take.
         for _ in 0..QUIET {
+            thread::sleep(BUSY_FOR / QUIET);
             visit(&quiet, "/", 200);
-            thread::sleep(BUSY_FOR / QUIET as u32);
         }
+        done.store(true, Ordering::Relaxed);
         threads
             .into_iter()
             .map(|thread| thread.join().unwrap())
             .sum::<u64>()
     });
-    assert!(flood > QUIET * 10, "only {flood} requests made it busy");
+    assert!(flooded > 1_000, "only {flooded} requests made it busy");
+    eprintln!("the busy App answered {flooded} requests");
 
-    wait_counted(&daemon, "quiet", first + QUIET);
+    wait_counted(&daemon, "quiet", expected);
     thread::sleep(SETTLE);
     let body = metrics(&daemon, "quiet");
-    assert_eq!(totals(&body), (first + QUIET, 0), "{body}");
+    assert_eq!(totals(&body), (expected, 0), "{body}");
     assert_eq!(body["dropped"], json!({"batches": 0, "exporter": false}));
 }
