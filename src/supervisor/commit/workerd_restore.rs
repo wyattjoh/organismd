@@ -96,7 +96,11 @@ impl Supervisor {
         });
     }
 
-    fn workerd_restore_lock(&self, name: &str, created: u64) -> Option<Arc<Mutex<()>>> {
+    pub(in crate::supervisor) fn workerd_restore_lock(
+        &self,
+        name: &str,
+        created: u64,
+    ) -> Option<Arc<Mutex<()>>> {
         let apps = self.apps.lock().unwrap();
         let entry = apps.get(name)?;
         (self.refuse_while_closing().is_ok()

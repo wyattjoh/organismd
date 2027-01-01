@@ -163,7 +163,9 @@ impl Supervisor {
     /// Records the mark of the copy its entry already names, before the App
     /// is stopped for it. Unless the bucket acknowledged it there is no copy:
     /// the entry and the record are as they were, the record at the latest
-    /// once its next write repairs it. The caller holds the App's Roll lock.
+    /// once its next write repairs it. The caller holds the App's Roll lock,
+    /// and supervises the App again if it isn't running: a crash restart that
+    /// came due during the copy has given up.
     #[cfg_attr(not(test), expect(dead_code, reason = "no copy is started yet"))]
     pub(super) async fn write_copy_mark(
         &self,

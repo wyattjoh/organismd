@@ -102,7 +102,7 @@ fn copying(supervisor: &Supervisor) -> bool {
 }
 
 #[test]
-fn an_entry_keeps_its_mark_and_refuses_changes_and_starts() {
+fn an_entry_keeps_its_mark_and_refuses_changes() {
     let record: Record = serde_json::from_value(json!({
         "app": { "name": "shop" }, "layout": Layout::of(crate::workerd::layout()),
         "created": 1, "generation": 0, "port": 1, "copying": mark(),
@@ -129,6 +129,20 @@ fn an_entry_keeps_its_mark_and_refuses_changes_and_starts() {
         ..record
     });
     assert!(tombstone.copying.is_none());
+}
+
+#[tokio::test]
+async fn a_crash_restart_starts_no_marked_app() {
+    let (supervisor, _) = copied().await;
+    let committed = |entry: &mut Entry| {
+        entry.layout = Layout::of(crate::workerd::layout());
+        entry.deployed = serde_json::from_value(json!({ "workers": [] })).unwrap();
+        assert!(entry.deployed.is_some());
+    };
+    assert!(supervisor.copied_entry("shop", 1, committed).is_ok());
+    assert!(supervisor.workerd_restore_lock("shop", 1).is_none());
+    assert!(supervisor.clear_copy_mark("shop", 1).await.is_ok());
+    assert!(supervisor.workerd_restore_lock("shop", 1).is_some());
 }
 
 #[tokio::test]
