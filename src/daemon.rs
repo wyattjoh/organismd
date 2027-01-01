@@ -253,6 +253,7 @@ async fn serve(
     let listener = bind_socket(&config.api.socket)?;
     let registry = Registry::new(bucket.clone());
     let bucket_for_tokens = bucket.clone();
+    let own_bucket = bucket.clone();
     let stacks = Arc::new(Stacks::new(bucket.clone(), sealer.clone()));
     // As bound, so a kernel-picked port counts too.
     let api_address = remote.as_ref().map(TcpListener::local_addr).transpose()?;
@@ -353,7 +354,7 @@ async fn serve(
             .map(|record| record.app.name.clone())
             .collect();
         storage::check_unset(config.storage_credentials.as_ref(), &existing)?;
-        storage::check_existing_apps(config.storage().mode, &existing)?;
+        storage::check_existing_apps(config.storage().mode, own_bucket.store(), &existing).await?;
         anyhow::Ok(records)
     }
     .await;

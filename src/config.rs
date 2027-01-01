@@ -113,6 +113,9 @@ pub struct StorageCredentialsConfig {
     /// owned by organismd's uid and readable by no one else.
     #[serde(default)]
     pub api_token_file: Option<PathBuf>,
+    /// Cloudflare's API, which only tests change; unset means the real one.
+    #[serde(default)]
+    pub api_url: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -184,6 +187,14 @@ impl StorageCredentialsConfig {
                 bail!("storageCredentials.apiTokenFile: only the r2 backend takes it")
             }
             _ => {}
+        }
+        if let Some(url) = &self.api_url {
+            if !r2 {
+                bail!("storageCredentials.apiUrl: only the r2 backend takes it");
+            }
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                bail!("storageCredentials.apiUrl: must be an http:// or https:// URL");
+            }
         }
         if r2 && self.admin_access_key_id.is_some() {
             bail!(
@@ -1462,6 +1473,14 @@ mod tests {
             (
                 r#"{ "mode": "bucketPerApp", "backend": "r2", "accountId": "acct", "apiTokenFile": "/run/t", "adminAccessKeyId": "a", "adminSecretKeyFile": "/run/s" }"#,
                 "storageCredentials.adminAccessKeyId: ",
+            ),
+            (
+                r#"{ "mode": "bucketPerApp", "backend": "r2", "accountId": "acct", "apiTokenFile": "/run/t", "apiUrl": "api.cloudflare.com" }"#,
+                "storageCredentials.apiUrl: ",
+            ),
+            (
+                r#"{ "mode": "prefix", "backend": "minio", "apiUrl": "https://api.cloudflare.com" }"#,
+                "storageCredentials.apiUrl: ",
             ),
             (r#"{ "mode": "prefix" }"#, "storageCredentials.backend: "),
             (

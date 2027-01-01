@@ -9,6 +9,7 @@
 // part of it.
 #![allow(dead_code)]
 
+mod cloudflare;
 mod daemon;
 pub mod layouts;
 mod ndjson;
@@ -19,6 +20,8 @@ mod store;
 mod tailscale;
 mod workers;
 
+#[allow(unused_imports)]
+pub use cloudflare::FakeCloudflare;
 // Not every test binary drives a daemon.
 #[allow(unused_imports)]
 pub use daemon::{

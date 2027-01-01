@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use async_trait::async_trait;
+use futures::TryStreamExt as _;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutPayload};
 use serde_json::json;
@@ -314,7 +315,11 @@ impl AppCredentials {
                 };
                 let token = read_private(file, "storageCredentials.apiTokenFile")?;
                 Box::new(r2::Buckets::new(
-                    r2::Api::new(r2::API, account, &token)?,
+                    r2::Api::new(
+                        settings.api_url.as_deref().unwrap_or(r2::API),
+                        account,
+                        &token,
+                    )?,
                     config.clone(),
                 ))
             }
@@ -1047,16 +1052,35 @@ impl Vault {
     }
 }
 
-/// Refuses `bucketPerApp` on an Organism that already has Apps (`apps`,
-/// the Registry's, deleting ones included): their data lives in Prefixes of
-/// the one bucket, and nothing copies a Prefix into a bucket of its own yet.
-pub fn check_existing_apps(mode: StorageMode, apps: &[String]) -> anyhow::Result<()> {
-    if mode != StorageMode::BucketPerApp || apps.is_empty() {
+/// Refuses `bucketPerApp` while any of `apps` (the Registry's, deleting ones
+/// included) has data in its Prefix of `bucket`, organismd's own: nothing
+/// copies a Prefix into a bucket of its own yet. An App that keeps its data
+/// in its own bucket has no object there.
+pub async fn check_existing_apps(
+    mode: StorageMode,
+    bucket: &dyn ObjectStore,
+    apps: &[String],
+) -> anyhow::Result<()> {
+    if mode != StorageMode::BucketPerApp {
+        return Ok(());
+    }
+    let mut stranded = Vec::new();
+    for app in apps {
+        let found = (bucket
+            .list(Some(&Path::from(app.as_str())))
+            .try_next()
+            .await)
+            .with_context(|| format!("list App {app}'s Prefix of this Organism's bucket"))?;
+        if found.is_some() {
+            stranded.push(app.as_str());
+        }
+    }
+    if stranded.is_empty() {
         return Ok(());
     }
     anyhow::bail!(
         "storageCredentials.mode: bucketPerApp keeps each App in a bucket of its own, but Apps {} keep their data in Prefixes of this Organism's bucket, and organismd can't copy a Prefix into a bucket yet; keep mode \"prefix\" or \"shared\", or delete these Apps first",
-        apps.join(", ")
+        stranded.join(", ")
     )
 }
 
@@ -1269,8 +1293,8 @@ mod tests {
 
     use async_trait::async_trait;
     use bytes::Bytes;
+    use futures::StreamExt as _;
     use futures::stream::BoxStream;
-    use futures::{StreamExt as _, TryStreamExt as _};
     use object_store::memory::InMemory;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
@@ -1513,19 +1537,39 @@ mod tests {
         assert!(error.to_string().contains("_organism/"), "{error}");
     }
 
-    #[test]
-    fn bucket_per_app_is_refused_while_apps_keep_their_data_in_prefixes() {
-        let apps = ["shop".to_string(), "shop-2".to_string()];
-        let error = check_existing_apps(StorageMode::BucketPerApp, &apps)
-            .unwrap_err()
-            .to_string();
+    #[tokio::test]
+    async fn bucket_per_app_is_refused_only_for_apps_with_data_in_their_prefix() {
+        let apps = ["shop", "moved", "shop-2"].map(String::from);
+        let bucket = InMemory::new();
+        let check = |mode| check_existing_apps(mode, &bucket, &apps);
+        // What organismd keeps of an App, or a sibling's Prefix, is no data
+        // of the App's own.
+        for key in ["_organism/apps/moved.json", "moved-2/data"] {
+            bucket.put(&Path::from(key), "x".into()).await.unwrap();
+        }
+        check(StorageMode::BucketPerApp).await.unwrap();
+        for key in ["shop/data", "shop-2/deep/data"] {
+            bucket.put(&Path::from(key), "x".into()).await.unwrap();
+        }
+        let error = check(StorageMode::BucketPerApp).await.unwrap_err();
         assert_eq!(
-            error,
+            error.to_string(),
             "storageCredentials.mode: bucketPerApp keeps each App in a bucket of its own, but Apps shop, shop-2 keep their data in Prefixes of this Organism's bucket, and organismd can't copy a Prefix into a bucket yet; keep mode \"prefix\" or \"shared\", or delete these Apps first"
         );
-        check_existing_apps(StorageMode::BucketPerApp, &[]).unwrap();
-        check_existing_apps(StorageMode::Prefix, &apps).unwrap();
-        check_existing_apps(StorageMode::Shared, &apps).unwrap();
+        check(StorageMode::Prefix).await.unwrap();
+        check(StorageMode::Shared).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bucket_per_app_is_refused_when_a_prefix_cannot_be_listed() {
+        let bucket = Confined::new("nothing/");
+        let error = check_existing_apps(StorageMode::BucketPerApp, &bucket, &["shop".into()])
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("list App shop's Prefix"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -1562,6 +1606,7 @@ mod tests {
             admin_secret_key_file: id.map(|_| file.clone()),
             account_id: None,
             api_token_file: None,
+            api_url: None,
         };
         let unset = admin_credentials(&settings(None), &own).unwrap();
         assert_eq!(unset.access_key_id, "organismd");
