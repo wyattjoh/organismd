@@ -14,6 +14,7 @@ use super::super::Supervisor;
 use super::super::operator::OperatorError;
 use super::Phase;
 use super::class::Class;
+use super::facets::refuse_facets;
 use super::run::{
     Admission, COPIER_IDLE, Copy, Ended, PROGRESS_INTERVAL, Work, answer, gone, malformed, refused,
     silent,
@@ -60,6 +61,7 @@ impl Work for Export {
 
         copy.progress.objects = ids.len() as u64;
         copy.enter(Phase::Inspecting);
+        refuse_facets(copy, class, &ids).await?;
         let mut kept = Vec::with_capacity(ids.len());
         for id in ids.drain(..) {
             copy.refresh(class).await?;

@@ -17,6 +17,7 @@
 
 mod alarms;
 pub mod back;
+pub mod facets;
 mod log;
 mod store;
 #[cfg(test)]

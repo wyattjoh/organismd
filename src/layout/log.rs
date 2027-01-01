@@ -25,6 +25,12 @@ pub const LIMIT: u64 = 1 << 30;
 /// The most a snapshot's header may take, in words of 8 bytes: 1 MiB.
 const HEADER_LIMIT: usize = 1 << 17;
 
+/// The most of a frame that [`Lanes`] keeps, in bytes.
+const FRAME_LIMIT: u64 = 1 << 20;
+
+/// The most segments a message may have, as `capnp` reads it.
+const SEGMENTS: u32 = 512;
+
 /// Only an alarm index is replayed, which is one database.
 pub const SECOND_LANE: &str = "it holds other databases than the index";
 
@@ -203,6 +209,46 @@ pub fn replay_within(
     Ok(replay)
 }
 
+/// The sequences of a batch's last frame, and whether it applied: a merged
+/// run's frames, one for each lane, share them.
+type Run = Option<((u32, u32), bool)>;
+
+/// Whether `frame` of the batch `file` is to be applied where `next` is the
+/// next frame, which then moves past it. `None` if it starts past that.
+fn applies(
+    frame: frame::Reader,
+    file: File,
+    next: &mut (u32, u32),
+    run: &mut Run,
+) -> anyhow::Result<Option<bool>> {
+    ensure!(
+        frame.get_session() == file.session,
+        "a frame of another session"
+    );
+    let last = frame.get_sequence();
+    let first = match frame.which()? {
+        frame::Pages(pages) => pages.get_first(),
+        _ => last,
+    };
+    ensure!(
+        first <= last && last < file.frame,
+        "a frame outside its batch"
+    );
+    let applies = match *run {
+        Some((sequences, applies)) if sequences == (first, last) => applies,
+        _ if (file.session, last) < *next => false,
+        _ if (file.session, first) > *next => return Ok(None),
+        // Pages that a frame before already applied are written again, the
+        // same or newer.
+        _ => {
+            *next = (file.session, last + 1);
+            true
+        }
+    };
+    *run = Some(((first, last), applies));
+    Ok(Some(applies))
+}
+
 impl Replay {
     /// The state the snapshot `file`, gzipped, holds (`Replay::snapshot`).
     pub fn snapshot(file: &[u8]) -> anyhow::Result<Self> {
@@ -267,40 +313,14 @@ impl Replay {
         *left = (left.checked_sub(frames.len() as u64))
             .context("the files unpack to more than is read, over the limit")?;
         let end = (file.session, file.frame);
-        // The last frame's sequences, and whether it applied: a merged run's
-        // frames, one for each lane, share them.
-        let mut run: Option<((u32, u32), bool)> = None;
+        let mut run = None;
         let mut rest = &frames[..];
         while let Some(message) = capnp::serialize::try_read_message(&mut rest, options())? {
             let frame = message.get_root::<frame::Reader>()?;
-            ensure!(
-                frame.get_session() == file.session,
-                "a frame of another session"
-            );
-            let last = frame.get_sequence();
-            let first = match frame.which()? {
-                frame::Pages(pages) => pages.get_first(),
-                _ => last,
+            let Some(applies) = applies(frame, file, &mut self.next, &mut run)? else {
+                self.skipped = self.skipped.max(Some(end));
+                return Ok(());
             };
-            ensure!(
-                first <= last && last < file.frame,
-                "a frame outside its batch"
-            );
-            let applies = match run {
-                Some((sequences, applies)) if sequences == (first, last) => applies,
-                _ if (file.session, last) < self.next => false,
-                _ if (file.session, first) > self.next => {
-                    self.skipped = self.skipped.max(Some(end));
-                    return Ok(());
-                }
-                // Pages that a frame before already applied are written again,
-                // the same or newer.
-                _ => {
-                    self.next = (file.session, last + 1);
-                    true
-                }
-            };
-            run = Some(((first, last), applies));
             if applies {
                 self.frame(frame, left)?;
             }
@@ -401,4 +421,170 @@ impl Replay {
         let lane = self.lanes.iter().flatten().find(|lane| lane.name == DB);
         Ok(&lane.context("no lane holds the database")?.database)
     }
+}
+
+/// Which databases an object has, by replaying its log as [`Replay`] does,
+/// but without what they hold: of a snapshot only the header is read, and of a
+/// frame at most [`FRAME_LIMIT`] bytes are kept.
+#[derive(Debug)]
+pub struct Lanes {
+    /// The session and sequence of the next frame.
+    next: (u32, u32),
+    /// For each lane by number, whether it is the object's own database, or
+    /// `None` for a number freed.
+    own: Vec<Option<bool>>,
+    /// As in [`Replay`].
+    skipped: Option<(u32, u32)>,
+}
+
+impl Lanes {
+    pub fn new(session: u32) -> Self {
+        Self {
+            next: (session, 0),
+            own: Vec::new(),
+            skipped: None,
+        }
+    }
+
+    /// Applies the next file of the session's [`plan`], whose gzipped bytes
+    /// are `body`.
+    pub fn apply(&mut self, file: File, body: impl Read) -> anyhow::Result<()> {
+        let mut body = flate2::read::GzDecoder::new(body);
+        let applied = match file.snapshot {
+            true => self.snapshot(file, &mut body),
+            false => self.batch(file, &mut body),
+        };
+        applied.with_context(|| file.key())
+    }
+
+    /// Whether any but the object's own database is left, now that the whole
+    /// plan is applied: a facet's.
+    pub fn facets(&self) -> anyhow::Result<bool> {
+        if let Some(end) = self.skipped.filter(|end| self.next < *end) {
+            bail!("the log is missing frames before {}", end.1);
+        }
+        Ok(self.own.contains(&Some(false)))
+    }
+
+    fn snapshot(&mut self, file: File, body: &mut impl Read) -> anyhow::Result<()> {
+        let mut bounded = options();
+        bounded.traversal_limit_in_words(Some(HEADER_LIMIT));
+        let message = capnp::serialize::read_message(body, bounded)?;
+        let header = message.get_root::<snapshot_header::Reader>()?;
+        self.next = (header.get_session(), header.get_frame());
+        ensure!(
+            self.next == (file.session, file.frame),
+            "it is another snapshot's"
+        );
+        self.own.clear();
+        for lane in header.get_lanes()? {
+            self.own.push(match lane.which()? {
+                snapshot_header::lane::Deleted(()) => None,
+                snapshot_header::lane::Sqlite(_) => Some(lane.get_name()?.to_str()? == DB),
+                _ => bail!("a lane of a kind workerd does not write"),
+            });
+        }
+        Ok(())
+    }
+
+    fn batch(&mut self, file: File, body: &mut impl Read) -> anyhow::Result<()> {
+        let end = (file.session, file.frame);
+        let mut run = None;
+        // To the end, where the decoder checks the checksum.
+        while let Some(head) = frame_head(body)? {
+            let message = capnp::serialize::read_message(&mut &head[..], options())?;
+            let frame = message.get_root::<frame::Reader>()?;
+            let Some(applies) = applies(frame, file, &mut self.next, &mut run)? else {
+                self.skipped = self.skipped.max(Some(end));
+                return Ok(());
+            };
+            if applies {
+                self.frame(frame)?;
+            }
+        }
+        ensure!(self.next >= end, "a batch shorter than its name says");
+        Ok(())
+    }
+
+    fn live(&self, number: u32) -> anyhow::Result<()> {
+        let live = self.own.get(number as usize).is_some_and(Option::is_some);
+        ensure!(live, "a frame on lane {number}, which is not live");
+        Ok(())
+    }
+
+    fn create(&mut self, number: u32, name: capnp::text::Reader) -> anyhow::Result<()> {
+        let number = number as usize;
+        if number == self.own.len() {
+            self.own.push(None);
+        }
+        let free = self.own.get(number).is_some_and(Option::is_none);
+        ensure!(free, "a new lane at a number that is not free");
+        self.own[number] = Some(name.to_str()? == DB);
+        Ok(())
+    }
+
+    fn frame(&mut self, frame: frame::Reader) -> anyhow::Result<()> {
+        let number = frame.get_lane();
+        match frame.which()? {
+            frame::NewLane(lane) => {
+                let lane = lane?;
+                ensure!(
+                    matches!(lane.which()?, lane_description::SqlitePages(())),
+                    "a lane of a kind workerd does not write"
+                );
+                self.create(number, lane.get_name()?)
+            }
+            frame::CloneLane(lane) => {
+                self.live(lane.get_from())?;
+                self.create(number, lane.get_name()?)
+            }
+            frame::DeleteLane(()) => {
+                self.live(number)?;
+                self.own[number as usize] = None;
+                Ok(())
+            }
+            frame::Initialize(_) | frame::Pages(_) => self.live(number),
+            _ => bail!("a frame of a kind workerd does not write"),
+        }
+    }
+}
+
+/// The next message of `frames`, `None` at their end: whole up to
+/// [`FRAME_LIMIT`], and of a larger one only the start of its first segment,
+/// where `capnp` puts the root with its numbers. The pages that make it large
+/// lie behind, so reading them is an error.
+fn frame_head(frames: &mut impl Read) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut first = Vec::new();
+    frames.by_ref().take(8).read_to_end(&mut first)?;
+    if first.is_empty() {
+        return Ok(None);
+    }
+    let word = |bytes: &[u8]| {
+        let bytes = bytes.first_chunk().context("a frame cut short")?;
+        anyhow::Ok(u32::from_le_bytes(*bytes))
+    };
+    let more = word(&first)?;
+    ensure!(more < SEGMENTS, "a frame of too many segments");
+    // The sizes of the other segments, and padding to a whole word.
+    let sizes = u64::from(more.next_multiple_of(2)) * 4;
+    let mut table = first;
+    frames.by_ref().take(sizes).read_to_end(&mut table)?;
+    ensure!(table.len() as u64 == 8 + sizes, "a frame cut short");
+    let mut size = 0;
+    for segment in (table[4..].as_chunks().0.iter()).take(more as usize + 1) {
+        size += u64::from(u32::from_le_bytes(*segment)) * 8;
+    }
+    if size > FRAME_LIMIT {
+        let kept = (u64::from(word(&table[4..])?) * 8).min(FRAME_LIMIT);
+        table = [0, (kept / 8) as u32].map(u32::to_le_bytes).concat();
+        frames.by_ref().take(kept).read_to_end(&mut table)?;
+        ensure!(table.len() as u64 == 8 + kept, "a frame cut short");
+        let skipped = std::io::copy(&mut frames.take(size - kept), &mut std::io::sink())?;
+        ensure!(skipped == size - kept, "a frame cut short");
+        return Ok(Some(table));
+    }
+    let start = table.len() as u64;
+    frames.take(size).read_to_end(&mut table)?;
+    ensure!(table.len() as u64 == start + size, "a frame cut short");
+    Ok(Some(table))
 }

@@ -1,6 +1,6 @@
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::TryStreamExt as _;
@@ -15,6 +15,7 @@ use object_store::{
 use super::*;
 
 mod back;
+mod facets;
 
 const NO_WAIT: Wait = Wait {
     limit: Duration::ZERO,
@@ -47,7 +48,11 @@ struct Faulty {
     writes: Arc<AtomicUsize>,
     /// A key that is listed one byte smaller than it is.
     understated: Option<&'static str>,
+    /// What another Instance writes, or deletes, just before a key is read.
+    takeover: Arc<Mutex<Option<Takeover>>>,
 }
+
+type Takeover = (&'static str, Vec<(&'static str, Option<Vec<u8>>)>);
 
 fn broken() -> object_store::Error {
     object_store::Error::Generic {
@@ -64,6 +69,7 @@ impl Faulty {
             from,
             writes: Arc::default(),
             understated: None,
+            takeover: Arc::default(),
         }
     }
 
@@ -140,6 +146,14 @@ impl ObjectStore for Faulty {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        let takeover =
+            (self.takeover.lock().unwrap()).take_if(|(key, _)| *key == location.as_ref());
+        for (key, body) in takeover.into_iter().flat_map(|(_, changes)| changes) {
+            match body {
+                Some(body) => put(&self.inner, key, body).await,
+                None => self.inner.delete(&Path::from(key)).await?,
+            }
+        }
         self.inner.get_opts(location, options).await
     }
 

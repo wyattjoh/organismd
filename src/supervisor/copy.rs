@@ -7,6 +7,7 @@ mod admit;
 mod class;
 mod discard;
 mod export;
+mod facets;
 mod import;
 mod launch;
 mod list;

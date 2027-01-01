@@ -519,6 +519,65 @@ fn what_cannot_be_exported_is_refused_and_named() {
     );
 }
 
+/// A facet's database is one of its own in the object's log, which the copier
+/// can't see.
+#[test]
+fn an_object_with_facets_refuses_the_export_until_they_are_deleted() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let mut address = store_app(&daemon);
+    ask(&address, "/put?name=plain&key=k&value=plain");
+    ask(&address, "/put?name=both&key=k&value=root");
+    let mut with = vec!["both", "alone"];
+    for name in &with {
+        ask(
+            &address,
+            &format!("/keep?name={name}&facet=private&value={name}"),
+        );
+    }
+    // Another class's are not in the way.
+    ask(&address, "/hall/keep?name=other&facet=private&value=hall");
+
+    while !with.is_empty() {
+        let (file, control) = rest(&mut open(&daemon, EXPORT));
+        assert!(file.is_empty(), "{} lines", file.len());
+        let done = json!({ "control": "done", "started": true });
+        assert_eq!(*control.last().unwrap(), done, "{}", daemon.logs());
+        let error = control.iter().find(|line| line["control"] == "error");
+        let why = error.unwrap()["message"].as_str().unwrap();
+        // Nothing is lost.
+        address = serving(&daemon, "shop");
+        assert_unmarked(&bucket);
+        assert_eq!(ask(&address, "/get?name=both&key=k"), "root");
+        for name in &with {
+            assert_eq!(
+                ask(&address, &format!("/kept?name={name}&facet=private")),
+                **name
+            );
+        }
+        let refusal = |name: &str| {
+            let id = ask(&address, &format!("/id?name={name}"));
+            format!("object {} has facets", id.as_str().unwrap())
+        };
+        let refused = with.iter().position(|name| why.contains(&refusal(name)));
+        let refused = with.remove(refused.unwrap_or_else(|| panic!("{why}")));
+        ask(&address, &format!("/shed?name={refused}&facet=private"));
+    }
+    let logs = daemon.logs();
+    assert!(
+        logs.contains("has facets") && !logs.contains("private"),
+        "{logs}"
+    );
+
+    // The one that had only a facet now holds nothing.
+    let values = export(&daemon, EXPORT);
+    assert_eq!(values[0]["objects"], 2, "{}", values[0]);
+    let address = serving(&daemon, "shop");
+    assert_eq!(ask(&address, "/get?name=both&key=k"), "root");
+    assert_eq!(ask(&address, "/hall/kept?name=other&facet=private"), "hall");
+}
+
 #[test]
 fn changes_answer_busy_during_a_copy_and_other_apps_serve() {
     let harness = Harness::start();

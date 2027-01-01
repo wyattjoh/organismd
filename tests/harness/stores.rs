@@ -23,6 +23,10 @@ class Store extends DurableObject {
   async get(key) { return (await this.ctx.storage.get(key)) ?? null; }
   async arm(at) { await this.ctx.storage.setAlarm(at); }
   async armed() { return await this.ctx.storage.getAlarm(); }
+  nook(name) { return this.ctx.facets.get(name, () => ({ class: this.ctx.exports.Nook })); }
+  async keep(name, value) { await this.nook(name).put("k", value); }
+  async kept(name) { return await this.nook(name).get("k"); }
+  async shed(name) { this.ctx.facets.delete(name); await this.ctx.storage.sync(); }
   async drop() { await this.ctx.storage.deleteAll(); await this.ctx.storage.deleteAlarm(); }
   async alarm(info) {
     await ran(this.env, "alarm");
@@ -31,6 +35,11 @@ class Store extends DurableObject {
 }
 export class Room extends Store {}
 export class Hall extends Store {}
+/** The class of facets alone. */
+export class Nook extends DurableObject {
+  async put(key, value) { await this.ctx.storage.put(key, value); }
+  async get(key) { return (await this.ctx.storage.get(key)) ?? null; }
+}
 export class Plain {
   constructor(ctx, env) { this.ctx = ctx; }
   async fetch(request) {
@@ -41,11 +50,15 @@ export class Plain {
 }
 
 const calls = {
+  id: (store) => store.id.toString(),
   sql: (store, q) => store.sql(q.q),
   put: (store, q) => store.put(q.key, q.value),
   get: (store, q) => store.get(q.key),
   arm: (store, q) => store.arm(Number(q.at)),
   armed: (store) => store.armed(),
+  keep: (store, q) => store.keep(q.facet, q.value),
+  kept: (store, q) => store.kept(q.facet),
+  shed: (store, q) => store.shed(q.facet),
   drop: (store) => store.drop(),
 };
 
