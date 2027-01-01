@@ -1075,6 +1075,22 @@ async fn d1_import_refuses_a_dump_too_large_for_the_ceiling_unless_forced() {
     // The least that an App can have.
     let (code, report, ..) = import(&small, 0, 1, &["--check"]).await;
     assert_eq!(code, Some(0), "{report}");
+
+    // The swap builds the indexes in one transaction, which D1 holds in memory,
+    // so they need more than the same bytes of rows.
+    let texts: Vec<_> = (0..10_000).map(|n| format!("('{n:01000}')")).collect();
+    let texts = texts.join(",");
+    let plain = dump("plain.sql", &texts);
+    let index =
+        format!("{texts}; CREATE INDEX by_body ON files (body); CREATE TABLE dbstat (name)");
+    let indexed = dump("indexed.sql", &index);
+    let mut needs = Vec::new();
+    for path in [&plain, &indexed] {
+        let (_, report, ..) = import(path, 0, 1, &["--check"]).await;
+        let (_, needed) = report.split_once("needs about ").expect(&report);
+        needs.push(needed.split_once(" MB").unwrap().0.parse::<u64>().unwrap());
+    }
+    assert!(needs[1] > needs[0] + 50, "{needs:?}");
 }
 
 /// What D1 refuses a batch with.

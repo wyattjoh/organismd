@@ -6,14 +6,19 @@ use crate::client::d1::dump::{Dump, Object};
 
 const MB: u64 = 1024 * 1024;
 
-/// About the Ceiling, in MB, that an Instance needs to hold a database of
-/// `bytes`, or nothing for one so small that any will do.
-fn needed_mb(bytes: u64) -> Option<u64> {
+/// About the Ceiling, in MB, that an Instance needs to import a database of
+/// `bytes`, `index_bytes` of them in indexes, or nothing for one so small that
+/// any will do.
+fn needed_mb(bytes: u64, index_bytes: u64) -> Option<u64> {
     /// What the runtime and the App's code take beside the database.
     const RUNTIME_MB: u64 = 128;
     const NEGLIGIBLE_BYTES: u64 = 8 * MB;
+    /// The swap builds the indexes in one transaction, which workerd holds in
+    /// memory until the bucket has it. Measured: 5 to 6 times their size.
+    const SWAP_COPIES: u64 = 6;
 
-    (bytes > NEGLIGIBLE_BYTES).then(|| RUNTIME_MB + bytes.div_ceil(MB))
+    (bytes > NEGLIGIBLE_BYTES)
+        .then(|| RUNTIME_MB + (bytes + SWAP_COPIES * index_bytes).div_ceil(MB))
 }
 
 /// All that was read of the dump and the App.
@@ -253,7 +258,7 @@ pub(super) fn findings(known: &Known<'_>) -> anyhow::Result<Vec<Finding>> {
     let unknown = lacking(&tracking.names, &recorded.names);
     let memory = match known.ceiling_mb {
         None => Some(Finding::NoCeiling),
-        Some(ceiling_mb) => needed_mb(dump.bytes()?)
+        Some(ceiling_mb) => needed_mb(dump.bytes()?, dump.index_bytes()?)
             .filter(|needed_mb| *needed_mb > ceiling_mb)
             .map(|needed_mb| Finding::TooLarge {
                 app: known.app.to_owned(),
