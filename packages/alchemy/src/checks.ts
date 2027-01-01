@@ -996,6 +996,15 @@ const organismOptionsRefusal = (props: Cloudflare.WorkerProps): string | undefin
   if (unknown !== undefined) {
     return `\`organism.${unknown}\` is not a setting; use ${OPTION_KEYS.slice(0, -1).join(", ")} or ${OPTION_KEYS.at(-1)}`;
   }
+  // Refused here, since its PATCH comes only after the new code is live.
+  const warnAt = (options as { storageWarnAtMb?: unknown }).storageWarnAtMb;
+  if (
+    warnAt !== undefined &&
+    warnAt !== UNRESOLVED &&
+    !(Number.isSafeInteger(warnAt) && (warnAt as number) > 0)
+  ) {
+    return "`organism.storageWarnAtMb` must be a whole number of MB greater than 0";
+  }
   return (
     outboundPropsRefusal((options as { outbound?: unknown }).outbound) ??
     tagsPropsRefusal(options as OrganismWorkerOptions, props)

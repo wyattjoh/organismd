@@ -1013,6 +1013,15 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       ).toBeUndefined();
     });
 
+    test("refuses a storage warning limit that isn't a positive whole number", async () => {
+      for (const storageWarnAtMb of [0, 1.5, -1]) {
+        expect(await sweep([worker({ organism: { storageWarnAtMb } })])).toContain(
+          "`organism.storageWarnAtMb` must be a whole number of MB greater than 0",
+        );
+      }
+      expect(await sweep([worker({ organism: { storageWarnAtMb: 1 } })])).toBeUndefined();
+    });
+
     test("refuses an `organism` key it doesn't know or tags it can't apply", async () => {
       expect(await sweep([worker({ organism: { memoryMB: 512 } })])).toContain(
         "Worker Api: `organism.memoryMB` is not a setting; use memoryMb, nodeEnv, outbound, protect, recordRequests, storageWarnAtMb or tailscale",
