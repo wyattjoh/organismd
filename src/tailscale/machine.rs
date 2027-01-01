@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -33,6 +33,10 @@ use crate::supervisor::backoff::Backoff;
 /// config may lead to, which `tailscaled` tells only once it has joined.
 const PORTS_FILE: &str = "organismd-ports.json";
 
+/// The file in a machine's state directory that says which App of its name it
+/// belongs to, as the Registry record's `created`.
+const APP_FILE: &str = "organismd-app.json";
+
 /// Every App that has a machine, by name.
 pub type AppMachines = BTreeMap<String, AppMachine>;
 
@@ -43,9 +47,12 @@ pub struct AppMachine {
     pub name: String,
     /// The tags it should have; `None` for `tailscale.appTags`.
     pub tags: Option<Vec<String>>,
+    /// Which App of its name this is, as the Registry record numbers it.
+    pub created: u64,
     pub target: MachineTarget,
     /// The App is being deleted: a machine that runs goes on, so the Instance
-    /// finishes the requests it accepted, but none is started.
+    /// finishes the requests it accepted, but none is started, and one that
+    /// doesn't run only holds its ports until [`Tailscaled::remove_machine`].
     pub draining: bool,
 }
 
@@ -145,6 +152,7 @@ pub(super) struct Machines {
 /// One App's machine.
 pub(super) struct Machine {
     pub(super) node: Node,
+    created: u64,
     /// What to serve; `None` leaves what it serves as it is.
     target: watch::Sender<Option<Option<ProxyTarget>>>,
     /// How its last good pass left it, and the tags it had.
@@ -154,6 +162,27 @@ pub(super) struct Machine {
 impl Machine {
     fn name(&self) -> &str {
         &self.node.join.hostname
+    }
+
+    /// Starts its `tailscaled`.
+    fn start(self: &Arc<Self>) {
+        let keeper = self.clone();
+        let task = tokio::spawn(async move { keeper.node.supervise(&*keeper).await });
+        *self.node.task.lock().unwrap() = Some(task);
+    }
+
+    /// Whether its `tailscaled` was started and not stopped since.
+    fn started(&self) -> bool {
+        self.node.task.lock().unwrap().is_some()
+    }
+
+    /// Records whose state its directory holds.
+    fn claim_state(&self) -> anyhow::Result<()> {
+        if state_owner(&self.node.state_dir) == Some(self.created) {
+            return Ok(());
+        }
+        let owner = json!(self.created).to_string();
+        write_atomic(&self.node.state_dir.join(APP_FILE), owner.as_bytes())
     }
 
     fn set_target(&self, target: MachineTarget) {
@@ -184,6 +213,12 @@ impl Machine {
         }
     }
 
+    /// The port it was last told to serve, whether or not it does yet.
+    pub(super) fn target_port(&self) -> Option<u16> {
+        let target = (*self.target.borrow()).flatten()?;
+        Some(target.address.port())
+    }
+
     /// Records how a pass left the machine, waking status's subscribers.
     fn settle(&self, state: MachineState, tags: Vec<String>) {
         let settled = (state, tags);
@@ -200,10 +235,9 @@ impl Machine {
         }
     }
 
-    /// Empties the serve config an organismd that didn't stop cleanly, or a
-    /// deleted App of this name, left: its port may be another Worker's by
-    /// now. Nothing once this process knows what the machine serves. Hold
-    /// `writes`.
+    /// Empties the serve config an organismd that didn't stop cleanly left:
+    /// its port may be another Worker's by now. Nothing once this process
+    /// knows what the machine serves. Hold `writes`.
     async fn clear_leftover(&self) -> anyhow::Result<()> {
         if self.node.served.borrow().known {
             return Ok(());
@@ -287,7 +321,7 @@ impl Machine {
         if given != format!("{}.{suffix}", self.name()) {
             self.serve(nothing(), None).await?;
             bail!(
-                "the tailnet named the machine {given:?}, not {name}, so it serves nothing; another device or Tailscale Service has the name {name}, or this machine was a deleted App's: free the name, then remove this machine from the tailnet, and organismd joins it again",
+                "the tailnet named the machine {given:?}, not {name}, so it serves nothing; another device or Tailscale Service has the name {name}: free the name, then remove this machine from the tailnet, and organismd joins it again",
                 name = self.name()
             );
         }
@@ -315,6 +349,9 @@ impl Machine {
 
     /// Stops serving, then stops `tailscaled`, keeping the machine's state.
     pub(super) async fn stop(&self) {
+        if !self.started() {
+            return;
+        }
         let drain = async {
             if let Err(error) = self.drain().await {
                 eprintln!("organismd: {}{error:#}", self.node.who);
@@ -345,6 +382,36 @@ impl Machine {
         .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {DRAIN_TIMEOUT:?}")))
         .context("empty its machine's serve config")
     }
+
+    /// Lets no connection in any more, serves nothing and logs out, which
+    /// removes an ephemeral machine from the tailnet at once. It may have been
+    /// started just for this. Stop `tailscaled` afterwards, whatever the
+    /// outcome: one whose logout failed has dropped its key from memory and
+    /// can log out only once it starts again.
+    async fn leave(&self) -> anyhow::Result<()> {
+        // First, so no pass that starts after a running one serves again.
+        self.node.draining.store(true, Ordering::SeqCst);
+        {
+            // A login under way ends first, or its device would stay.
+            let _joining = self.node.joining.lock().await;
+            self.node.leaving.cancel();
+        }
+        let _writing = self.node.writes.lock().await;
+        self.node.status_once(|_| true).await?;
+        (self.node.local.set_shields(true).await).context("raise its shields")?;
+        // Without a login it serves nothing and its config can't be read. So
+        // it is after a logout that failed, or whose answer got lost.
+        if self.node.settled_status().await?.backend_state != "NeedsLogin" {
+            self.node.bring_up().await?;
+            (self.node.serve_nothing().await).context("empty its serve config")?;
+        }
+        // Once logged out, this does nothing.
+        self.node
+            .local
+            .post("/localapi/v0/logout", json!({}))
+            .await?;
+        Ok(())
+    }
 }
 
 impl Keeper for Machine {
@@ -363,7 +430,7 @@ impl Keeper for Machine {
 
     /// The first pass closes the ports; until then the shields stay up.
     async fn joined(&self) -> anyhow::Result<()> {
-        Ok(())
+        self.claim_state()
     }
 
     /// Runs a pass whenever the target changes, retrying a failed one with
@@ -425,18 +492,13 @@ impl Keeper for Machine {
 
 impl Tailscaled {
     /// Sets the Apps with a machine: starts each that doesn't run yet, and
-    /// has each serve its App's Primary Worker under its App's tags. One no
-    /// longer listed, whose App's Instance has stopped, serves nothing until
-    /// [`Self::stop_machine`].
+    /// has each serve its App's Primary Worker under its App's tags. A deleted
+    /// App's that doesn't run is only listed, which keeps the ports it may
+    /// lead to from others, until [`Self::remove_machine`].
     pub fn set_machines(&self, apps: AppMachines) {
         let mut machines = self.machines.lock().unwrap();
         if machines.closed {
             return;
-        }
-        for (app, machine) in &machines.running {
-            if !apps.contains_key(app) {
-                machine.set_target(MachineTarget::Nothing);
-            }
         }
         for (app, wanted) in apps {
             let tags = wanted.tags.unwrap_or_else(|| self.config.app_tags.clone());
@@ -445,20 +507,36 @@ impl Tailscaled {
                 machine.set_target(wanted.target);
                 continue;
             }
+            let state_dir = self.state_dir_of(&app);
             if wanted.draining {
+                if matches!(state_dir.try_exists(), Ok(false)) {
+                    continue;
+                }
+            } else if let Err(error) = remove_foreign_state(&state_dir, wanted.created) {
+                eprintln!("organismd: App {app}: its machine doesn't start: {error:#}");
                 continue;
             }
-            let machine = self.new_machine(&app, wanted.name, tags);
+            let machine = self.new_machine(&app, wanted.name, tags, wanted.created);
             machine.set_target(wanted.target);
-            let keeper = machine.clone();
-            let task = tokio::spawn(async move { keeper.node.supervise(&*keeper).await });
-            *machine.node.task.lock().unwrap() = Some(task);
+            if !wanted.draining {
+                machine.start();
+            }
             machines.running.insert(app, machine);
         }
     }
 
-    fn new_machine(&self, app: &str, name: String, tags: Vec<String>) -> Arc<Machine> {
-        let state_dir = machine_state_dir(&self.data_dir.join("apps").join(app));
+    fn state_dir_of(&self, app: &str) -> PathBuf {
+        machine_state_dir(&self.data_dir.join("apps").join(app))
+    }
+
+    fn new_machine(
+        &self,
+        app: &str,
+        name: String,
+        tags: Vec<String>,
+        created: u64,
+    ) -> Arc<Machine> {
+        let state_dir = self.state_dir_of(app);
         // A machine without state never served anything.
         let known = matches!(state_dir.try_exists(), Ok(false));
         let left = match known {
@@ -502,13 +580,15 @@ impl Tailscaled {
         }
         let machine = Machine {
             node,
+            created,
             target: watch::channel(None).0,
             settled: Mutex::new((MachineState::Joining, Vec::new())),
         };
         if known {
             // So an organismd that finds the state can tell it served nothing.
             let recorded = (machine.node.create_state_dir())
-                .and_then(|()| machine.remember_ports(&BTreeSet::new()));
+                .and_then(|()| machine.remember_ports(&BTreeSet::new()))
+                .and_then(|()| machine.claim_state());
             if let Err(error) = recorded {
                 eprintln!("organismd: {}{error:#}", machine.node.who);
             }
@@ -520,21 +600,64 @@ impl Tailscaled {
         self.machines.lock().unwrap().running.get(app).cloned()
     }
 
-    /// Stops the machine of `app`, whose Instance has stopped, keeping its
-    /// state. Nothing starts it again while the App is deleted. One that
-    /// can't be made to serve nothing goes on, holding its ports.
-    pub async fn stop_machine(&self, app: &str) -> anyhow::Result<()> {
-        let Some(machine) = self.machine(app) else {
+    /// Logs the machine `name` of `app`, whose Instance has stopped, out of
+    /// the tailnet, which frees its name, then stops it and removes its state.
+    /// One that doesn't run but has state, as after a restart during the
+    /// delete, is started for it. After a failure it is stopped too, and holds
+    /// the ports it may lead to until a later call succeeds.
+    pub async fn remove_machine(&self, app: &str, name: &str, created: u64) -> anyhow::Result<()> {
+        let Some(machine) = self.leaving_machine(app, name, created)? else {
             return Ok(());
         };
-        machine.drain().await?;
+        let left = machine.leave().await;
         // Listed until it has stopped, so a fence meanwhile kills it.
         machine.node.stop(async {}).await;
-        self.machines.lock().unwrap().running.remove(app);
+        left.with_context(|| format!("log App {app}'s machine {name} out of the tailnet"))?;
+        remove_state(&machine.node.state_dir)?;
+        self.forget(&mut self.machines.lock().unwrap(), app);
+        println!("organismd: App {app}: its machine {name} left the tailnet");
+        Ok(())
+    }
+
+    /// The machine of `app` with a `tailscaled` to log out: the one that runs,
+    /// or else one started on its state only to leave; `None` without state.
+    fn leaving_machine(
+        &self,
+        app: &str,
+        name: &str,
+        created: u64,
+    ) -> anyhow::Result<Option<Arc<Machine>>> {
+        let mut machines = self.machines.lock().unwrap();
+        if let Some(machine) = machines.running.get(app)
+            && machine.started()
+        {
+            return Ok(Some(machine.clone()));
+        }
+        if machines.closed {
+            bail!("organismd is stopping");
+        }
+        let state_dir = self.state_dir_of(app);
+        let exists =
+            (state_dir.try_exists()).with_context(|| format!("inspect {}", state_dir.display()))?;
+        if !exists {
+            self.forget(&mut machines, app);
+            return Ok(None);
+        }
+        // It never logs in again, so its tags don't matter.
+        let machine = self.new_machine(app, name.to_string(), Vec::new(), created);
+        machine.node.leaving.cancel();
+        machine.start();
+        machines.running.insert(app.to_string(), machine.clone());
+        Ok(Some(machine))
+    }
+
+    /// Forgets the machine of `app`, which the Outbound filters no longer have
+    /// to know either.
+    fn forget(&self, machines: &mut super::Machines, app: &str) {
+        machines.running.remove(app);
         self.hosted.send_modify(|hosted| {
             hosted.remove(&Some(app.to_string()));
         });
-        Ok(())
     }
 
     /// Lets no machine start any more and returns those that run.
@@ -583,6 +706,31 @@ impl Tailscaled {
 /// The directory in `app_dir`, an App's data directory, that holds its
 /// machine's state. No Instance is granted it, and removing an Instance's
 /// directories leaves it.
-pub fn machine_state_dir(app_dir: &Path) -> std::path::PathBuf {
+pub fn machine_state_dir(app_dir: &Path) -> PathBuf {
     app_dir.join("tailscale")
+}
+
+/// Which App of its name the state in `state_dir` belongs to, when it says so.
+fn state_owner(state_dir: &Path) -> Option<u64> {
+    let owner = std::fs::read(state_dir.join(APP_FILE)).ok()?;
+    serde_json::from_slice(&owner).ok()
+}
+
+/// Removes the state in `state_dir` unless it is that of the App numbered
+/// `created`. An earlier App of the name can leave its state here when another
+/// host finished its delete; the tailnet drops that device by itself.
+fn remove_foreign_state(state_dir: &Path, created: u64) -> anyhow::Result<()> {
+    if state_owner(state_dir) == Some(created) {
+        return Ok(());
+    }
+    remove_state(state_dir)
+}
+
+fn remove_state(state_dir: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_dir_all(state_dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("remove {}", state_dir.display()))
+        }
+        _ => Ok(()),
+    }
 }

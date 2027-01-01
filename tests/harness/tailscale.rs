@@ -189,7 +189,12 @@ async fn keys(
     let request: Value = serde_json::from_str(&body).expect("a JSON key request");
     recorded.keys.push(request);
     let n = recorded.keys.len();
-    axum::Json(json!({ "id": format!("k{n}"), "key": format!("tskey-auth-fake{n}-secret") }))
+    // The kind of key is in its name, for the fake `tailscaled`.
+    let kind = match recorded.keys[n - 1]["capabilities"]["devices"]["create"]["ephemeral"] {
+        Value::Bool(true) => "ephemeral",
+        _ => "secret",
+    };
+    axum::Json(json!({ "id": format!("k{n}"), "key": format!("tskey-auth-fake{n}-{kind}") }))
         .into_response()
 }
 
@@ -328,6 +333,13 @@ impl FakeTailscaled {
         let next = path.with_extension("next");
         std::fs::write(&next, tailnet.to_string()).unwrap();
         std::fs::rename(next, path).unwrap();
+    }
+
+    /// Has each login from now on take `delay` after the tailnet has given the
+    /// device its name.
+    pub fn delay_logins(&self, delay: std::time::Duration) {
+        let path = self.dir.path().join("devices.json-login-delay");
+        std::fs::write(path, delay.as_millis().to_string()).unwrap();
     }
 
     /// Every spawn and LocalAPI call so far, oldest first.
