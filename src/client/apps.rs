@@ -221,6 +221,14 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
         if let Some(error) = &machine.error {
             fields.push(["MACHINE ERROR".into(), error.clone()]);
         }
+        let copy = match machine.copy.as_deref() {
+            Some("unavailable") => "no copy (organismd has no secrets identity)",
+            _ => machine.copy_state(),
+        };
+        fields.push(["MACHINE COPY".into(), copy.to_string()]);
+        if let Some(error) = &machine.copy_error {
+            fields.push(["MACHINE COPY ERROR".into(), error.clone()]);
+        }
     }
     for worker in &app.workers {
         fields.push(["WORKER".into(), worker.script.clone()]);

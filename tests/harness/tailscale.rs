@@ -398,9 +398,13 @@ impl FakeTailscaled {
 
     /// The names of the devices on the tailnet.
     pub fn devices(&self) -> Vec<String> {
+        self.device_ids().into_keys().collect()
+    }
+
+    /// The id of each device on the tailnet by its name.
+    pub fn device_ids(&self) -> BTreeMap<String, String> {
         let devices = std::fs::read(self.dir.path().join("devices.json")).unwrap();
-        let devices: Value = serde_json::from_slice(&devices).unwrap();
-        devices.as_object().unwrap().keys().cloned().collect()
+        serde_json::from_slice(&devices).unwrap()
     }
 
     /// What every machine sees of the tailnet beside itself from now on; see
