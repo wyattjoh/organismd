@@ -407,15 +407,8 @@ fn alarms_set_before_a_crash_go_back(harness: &Harness) {
     });
     daemon.kill();
     wait_lease_out();
-    // S3 stores nothing of a PUT that its client's death cut short. SeaweedFS
-    // stores an empty object, maybe a moment later, which neither workerd nor
-    // the way back reads.
-    let log = bucket.sizes("shop/v1/system/alarms/log");
-    let (cut, log): (Vec<_>, Vec<_>) = log.into_iter().partition(|(_, size)| *size == 0);
-    for (key, _) in cut {
-        bucket.delete(&key);
-    }
-    assert!(!log.is_empty());
+    delete_cut_log_writes(&bucket);
+    assert!(!bucket.keys("shop/v1/system/alarms/log").is_empty());
 
     let output = take_back(harness, &bucket, "shop");
     let armed = (0..ROOMS).filter(|room| room % 4 != 0);

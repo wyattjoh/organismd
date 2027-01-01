@@ -656,6 +656,7 @@ pub fn cut_conversion(
     }
     daemon.kill();
     wait_lease_out();
+    delete_cut_log_writes(bucket);
     None
 }
 
@@ -672,6 +673,18 @@ pub fn lease_end(bucket: &TestBucket) -> u64 {
 /// waits a sixth of its own TTL past its expiry.
 pub fn wait_lease_out() {
     thread::sleep(LEASE_TTL + FINISHING_LEASE_TTL / 6 + Duration::from_millis(500));
+}
+
+/// Deletes what SeaweedFS keeps of the log writes that the death of shop's
+/// Instance cut short: an empty object, maybe a moment later, so call it after
+/// [`wait_lease_out`]. S3 stores nothing of such a PUT, and both workerd and
+/// the way back fail on an empty log. Only Instances write these logs.
+pub fn delete_cut_log_writes(bucket: &TestBucket) {
+    for (key, size) in bucket.sizes("shop/v1") {
+        if size == 0 && key.contains("/log/") {
+            bucket.delete(&key);
+        }
+    }
 }
 
 /// Checks that shop has what [`small_app`] left, and works. `held` when an
