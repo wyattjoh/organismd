@@ -2,6 +2,7 @@
 paths:
   - "src/storage.rs"
   - "src/storage/**"
+  - "src/bucket.rs"
   - "src/config.rs"
   - "src/supervisor.rs"
   - "src/supervisor/commit.rs"
