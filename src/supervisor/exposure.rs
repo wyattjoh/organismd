@@ -9,7 +9,7 @@ use super::{Deletion, Entry, Error, Supervisor};
 use crate::app::App;
 use crate::config::{self, PublicConfig};
 use crate::registry::{Deployed, Machine};
-use crate::tailscale::ServiceExposure;
+use crate::tailscale::{ServiceExposure, same_tags};
 
 /// An App's Tailscale Services, each with the tags it sets, and its
 /// public hostnames.
@@ -133,21 +133,30 @@ impl Entry {
     }
 }
 
-/// Checks the exposure of each Worker of `commit` and returns it with its service tags deduplicated and its hostnames
-/// normalized. Whether another App holds them is [`Supervisor::reserve_exposure`]'s
-/// to check.
+/// Checks `tags`, which `field` holds, and deduplicates them.
+fn check_tags(field: &str, tags: &mut Vec<String>) -> Result<(), Error> {
+    config::check_tags(field, tags).map_err(Error::Invalid)?;
+    let mut seen = HashSet::new();
+    tags.retain(|tag| seen.insert(tag.clone()));
+    Ok(())
+}
+
+/// Checks the exposure of each Worker of `commit`, and its App's tags, and
+/// returns it with the tags deduplicated and its hostnames normalized.
+/// Whether another App holds them is [`Supervisor::reserve_exposure`]'s to
+/// check.
 pub(super) fn checked(mut commit: Deployed) -> Result<Deployed, Error> {
     let mut hostnames = HashSet::new();
+    if let Some(tags) = commit.app_tags.as_mut() {
+        check_tags("appTags", tags)?;
+    }
     for (index, worker) in commit.workers.iter_mut().enumerate() {
         if let Some(tags) = worker
             .service
             .as_mut()
             .and_then(|service| service.tags.as_mut())
         {
-            let field = format!("workers[{index}].service.tags");
-            config::check_tags(&field, tags).map_err(Error::Invalid)?;
-            let mut seen = HashSet::new();
-            tags.retain(|tag| seen.insert(tag.clone()));
+            check_tags(&format!("workers[{index}].service.tags"), tags)?;
         }
         for hostname in worker
             .public
@@ -170,8 +179,8 @@ impl Supervisor {
     /// The machine of App `name` once `commit` deploys: the `recorded` one,
     /// or for an App's `first` Commit with `tailscale.appMachines` on a new
     /// one, named after the Primary Worker's script, or after the App when
-    /// that Worker has no address. A machine keeps its name and the
-    /// configured App tags, so a Commit that asks for others is refused.
+    /// that Worker has no address. A machine keeps its name, so a Commit that
+    /// asks for another is refused, as is one whose tags it can't take.
     pub(super) fn commit_machine(
         &self,
         name: &str,
@@ -179,7 +188,18 @@ impl Supervisor {
         first: bool,
         commit: &Deployed,
     ) -> Result<Option<Machine>, Error> {
+        let app_tags = commit.app_tags.as_ref();
+        if app_tags.is_some() && self.tailscale.is_none() {
+            return Err(Error::Invalid(format!(
+                "appTags: Tailscale is not enabled on this Organism, so App {name} can't set tags"
+            )));
+        }
         if recorded.is_none() && !(first && self.app_machines) {
+            if app_tags.is_some() {
+                return Err(Error::Invalid(format!(
+                    "appTags: App {name} has no machine on the tailnet to carry them; an App gets one at its first Commit, on an Organism with tailscale.appMachines on"
+                )));
+            }
             return Ok(None);
         }
         let wanted = commit.primary_address().unwrap_or(name);
@@ -189,14 +209,37 @@ impl Supervisor {
                 machine.name
             )));
         }
-        let tagged = (commit.workers.iter()).position(|worker| {
-            worker.script == commit.default_script
-                && (worker.service.as_ref()).is_some_and(|service| service.tags.is_some())
-        });
-        if let Some(index) = tagged {
-            return Err(Error::Invalid(format!(
-                "workers[{index}].service.tags: this Worker is served by App {name}'s own machine, which carries the Organism's tailscale.appTags and can't take tags of its own yet; leave them out"
-            )));
+        let own_tag = |tags| (self.tailscale.as_ref())?.own_tag(tags);
+        let organisms = |tag: &str| {
+            format!(
+                "{tag} is a tag of organismd itself, which App {name}'s machine can't take; choose another"
+            )
+        };
+        if let Some(tag) = app_tags.and_then(|tags| own_tag(tags)) {
+            return Err(Error::Invalid(format!("appTags: {}", organisms(tag))));
+        }
+        if let Some(tags) = commit.primary_tags() {
+            let index = (commit.workers.iter())
+                .position(|worker| worker.script == commit.default_script)
+                .unwrap_or_default();
+            let refused =
+                |why: String| Error::Invalid(format!("workers[{index}].service.tags: {why}"));
+            // Its address is the machine's, so `check_exposure` doesn't see it.
+            if self.tailscale.is_none() {
+                return Err(refused(format!(
+                    "Tailscale is not enabled on this Organism, so Worker {wanted} can't set service tags"
+                )));
+            }
+            if let Some(tag) = own_tag(tags) {
+                return Err(refused(organisms(tag)));
+            }
+            if let Some(app_tags) = app_tags.filter(|app_tags| !same_tags(app_tags, tags)) {
+                return Err(refused(format!(
+                    "this Worker is served by App {name}'s own machine, whose tags appTags sets to {}, not {}; set one of them, or give both the same tags",
+                    app_tags.join(", "),
+                    tags.join(", ")
+                )));
+            }
         }
         Ok(Some(Machine {
             name: wanted.to_string(),

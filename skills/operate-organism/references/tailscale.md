@@ -13,7 +13,7 @@ An Organism can join a [Tailscale](https://tailscale.com) tailnet as a tagged no
   "apiServiceTags": ["tag:organism-api"], // the API Service's tags; required with apiService
   "port": 41642,                // optional: tailscaled's UDP port; default 0, a random one
   "appMachines": false,         // give each new App a machine, and separate each App's traffic from the tailnet's (below); default false
-  "appTags": ["tag:organism-app"], // the App machines' tags; default ["tag:organism-app"]
+  "appTags": ["tag:organism-app"], // the App machines' tags unless an App sets its own; default ["tag:organism-app"]
 }
 ```
 
@@ -51,22 +51,22 @@ The same setting sends each App's outbound calls (global `fetch`, WebSockets and
 
 ## Give each App a machine of its own
 
-The same setting gives each new App, one whose first Commit comes while it is on, a tailnet machine that serves its primary Worker ([ADR 0035](https://github.com/wyattjoh/organismd/blob/main/docs/adr/0035-app-machines.md)). organismd runs one more `tailscaled` for it, as it runs the node's: same version, userspace networking, private socket directory, a random UDP port, restarted alone with backoff when it exits, killed when the Bucket lease is lost. It joins with a single-use, pre-authorized, ephemeral key carrying `appTags`, minted with the same OAuth client. It serves HTTPS 443 and never hosts a Tailscale Service; the App's other Workers keep their `svc:<script>` on the node.
+The same setting gives each new App, one whose first Commit comes while it is on, a tailnet machine that serves its primary Worker ([ADR 0035](https://github.com/wyattjoh/organismd/blob/main/docs/adr/0035-app-machines.md)). organismd runs one more `tailscaled` for it, as it runs the node's: same version, userspace networking, private socket directory, a random UDP port, restarted alone with backoff when it exits, killed when the Bucket lease is lost. It joins with a single-use, pre-authorized, ephemeral key carrying its tags, minted with the same OAuth client. It serves HTTPS 443 and never hosts a Tailscale Service; the App's other Workers keep their `svc:<script>` on the node.
 
-- **Policy first.** `tag:organism` must own `tag:organism-app`, or no key can be minted, and a grant must reach it on 443. It needs no `autoApprovers` entry. A capability grant that a gated primary Worker checks names `tag:organism-app` as its `dst`.
+- **Policy first.** `tag:organism` must own `tag:organism-app`, or no key can be minted, and a grant must reach it on 443. It needs no `autoApprovers` entry. A capability grant that a gated primary Worker checks names one of the machine's tags as its `dst`.
 
   ```jsonc
   "tagOwners": { "tag:organism-app": ["tag:organism"] },
   "grants": [{ "src": ["autogroup:member"], "dst": ["tag:organism-app"], "ip": ["tcp:443"] }]
   ```
 
-- **Name.** The primary Worker's script, so its URL is the one a service would have; the App's name when that Worker has `workersDev: false`, and then the machine serves nothing. The name is unique across App names, Worker services, other machines, the API Service and the node's `hostname` (409 otherwise). A Commit that would rename a machine is refused (409), as are `organism.tailscale.tags` on its primary Worker (400).
+- **Name.** The primary Worker's script, so its URL is the one a service would have; the App's name when that Worker has `workersDev: false`, and then the machine serves nothing. The name is unique across App names, Worker services, other machines, the API Service and the node's `hostname` (409 otherwise). A Commit that would rename a machine is refused (409).
+- **Tags.** The App's `organism.tailscale.appTags`, else its primary Worker's `organism.tailscale.tags`, else the config's `appTags`; the first two may not differ, and none may be one of the config's `tags` or `apiServiceTags`, which are organismd's own. `tag:organism` must own each, and a grant must reach it on 443. When they change, on a deploy or a restart with another `appTags`, the machine logs in again with a new key and keeps its state directory. It serves nothing, shields up, until the tailnet reports exactly those tags; a failure shows as its `error` and is retried.
 - **State.** `organismctl status` has a table of machines, and `organismctl app show` `MACHINE` fields: `joining`, `joined` (nothing to serve), `serving` or `error` with the latest error. The Commit is answered before the machine joins, and a join that fails is retried and never fails the App's changes.
 - **Shields.** While a machine serves nothing (before its first serve config, under another name, with `workersDev: false`), organismd sets Tailscale's `ShieldsUp` on it, so no connection gets in; the App's own calls still get out. While it serves, its other TCP ports answer 404, as the node's do; UDP is still passed on to the host's loopback, so grant 443 only. A machine refuses connections for a moment when it starts or stops serving, never during an App update. If a machine's record of its last ports (`organismd-ports.json` in its state directory) is missing or damaged when organismd starts, no App gets a new port (409, "last ports are unknown") until that machine is back on the tailnet and emptied; organismd's log names the App. Apps that keep their ports go on.
 - **Another name.** When a device or service outside the Organism has the name, Tailscale names the machine `<name>-1` or the like. organismd then serves nothing on it and reports `error`. Free the name, then remove the App's machine in the admin console; organismd joins it again.
 - **Existing Apps** keep their services. **Turning the setting off** leaves each App that has a machine on it, through restarts and Commits, and gives new Apps services; only deleting the App ends its machine. Its Registry record shows it as `machine`.
-- **State on disk** is `<dataDir>/apps/<app>/tailscale`, so a restart brings the machine back as the same device. Losing it makes the machine join anew, under another name until Tailscale drops the old ephemeral device. `appTags` apply when a machine joins.
-- **Delete** drains the Instance, then stops the machine. It leaves that directory, and the device in the tailnet's list until Tailscale drops it. An App of the same name created before then comes back as that device; if its primary Worker has another script, the machine reads `error` until you remove the device.
+- **State on disk** is `<dataDir>/apps/<app>/tailscale`, so a restart brings the machine back as the same device. Losing it makes the machine join anew, under another name until Tailscale drops the old ephemeral device.- **Delete** drains the Instance, then stops the machine. It leaves that directory, and the device in the tailnet's list until Tailscale drops it. An App of the same name created before then comes back as that device; if its primary Worker has another script, the machine reads `error` until you remove the device.
 - **Before going back to an organismd without the setting**, delete each App that has a machine, too: an older organismd skips its record.
 
 ## Gate a Worker's tailnet ingress

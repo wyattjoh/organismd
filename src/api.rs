@@ -437,7 +437,7 @@ fn scoped_status(status: Value, scope: &Scope) -> Value {
         "workerdRecordRequests": status["workerdRecordRequests"],
         "workerdCommitSource": status["workerdCommitSource"],
         "apps": apps,
-        "tailscale": pick(&status["tailscale"], &["enabled", "magicDnsSuffix"]),
+        "tailscale": pick(&status["tailscale"], &["enabled", "magicDnsSuffix", "appMachines"]),
         "public": pick(&status["public"], &["enabled", "domains"]),
         "sandbox": pick(&status["sandbox"], &["mode"]),
         "storageCredentials": pick(&status["storageCredentials"], &["mode"]),
@@ -709,6 +709,9 @@ struct CommitRequest {
     /// The script of the Worker that serves the Hosts naming no Worker.
     #[serde(default)]
     default_script: Option<String>,
+    /// The tags of the App's machine on the tailnet.
+    #[serde(default)]
+    app_tags: Option<Vec<String>>,
     /// Worker vars this Commit adds to the Artifact's own.
     #[serde(default)]
     vars: BTreeMap<String, String>,
@@ -759,6 +762,7 @@ impl CommitRequest {
                 vars: self.vars,
                 secrets: None,
                 default_script: self.default_script,
+                app_tags: self.app_tags,
             },
             self.secrets,
             self.settings,

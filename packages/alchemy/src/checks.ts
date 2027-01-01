@@ -49,6 +49,7 @@ import {
   declaredItemsOf,
   localAccessId,
   propsOf,
+  type RecordedWorker,
   recordedWorkersOf,
   regroupingRefusal,
   workerNamedBy,
@@ -59,6 +60,7 @@ import {
   type Declaring,
   OPTION_KEYS,
   type OrganismWorkerOptions,
+  primaryTagsRefusal,
   tagsPropsRefusal,
 } from "./settings.ts";
 import { domainRefusal, selfUrlLabel, selfUrlNames, selfUrlPropsRefusal } from "./url.ts";
@@ -935,9 +937,14 @@ const d1MigrationsSweep = Effect.fn(function* (stack: Declared) {
 /**
  * Why the Workers of a component can't share their App's settings: two of
  * them giving one App-wide `organism` setting different values, naming
- * both. A value waiting on another resource is checked in reconcile.
+ * both, or the App's tags differing from those of its primary Worker, the
+ * recorded one while it is a member. A value waiting on another resource is
+ * checked in reconcile.
  */
-const appSettingsSweep = Effect.fn(function* (stack: Declared) {
+const appSettingsSweep = Effect.fn(function* (
+  stack: Declared,
+  recorded: readonly RecordedWorker[],
+) {
   for (const component of componentsOf(stack)) {
     const members: Declaring[] = [];
     for (const fqn of component.workers) {
@@ -947,7 +954,14 @@ const appSettingsSweep = Effect.fn(function* (stack: Declared) {
         options: isPlainData(options) ? (options as OrganismWorkerOptions) : undefined,
       });
     }
-    const refusal = appSettingsRefusal(members, (value) => value === UNRESOLVED);
+    const primary =
+      component.workers.find((fqn) =>
+        recorded.some((worker) => worker.fqn === fqn && worker.primary),
+      ) ?? component.primary;
+    const unknown = (value: unknown) => value === UNRESOLVED;
+    const refusal =
+      appSettingsRefusal(members, unknown) ??
+      primaryTagsRefusal(members, members[component.workers.indexOf(primary ?? "")]?.id, unknown);
     if (refusal !== undefined) {
       return `${componentLabel(component)}: ${refusal}`;
     }
@@ -1105,12 +1119,13 @@ const unsupportedResource = (refusal: string) =>
  */
 export const refuseUnsupported = Effect.fn(function* () {
   const stack = yield* Stack;
+  const recorded = yield* recordedWorkersOf(stack);
   const stackRefusal =
     (yield* consumersRefusal(stack)) ??
     workflowHostingRefusal(stack) ??
     sharedClassRefusal(stack) ??
-    (yield* appSettingsSweep(stack)) ??
-    regroupingRefusal(stack, yield* recordedWorkersOf(stack)) ??
+    (yield* appSettingsSweep(stack, recorded)) ??
+    regroupingRefusal(stack, recorded) ??
     awaitNamedCallees(stack).refusal ??
     (yield* d1MigrationsSweep(stack));
   if (stackRefusal !== undefined) {

@@ -790,7 +790,7 @@ fn a_deploy_token_reaches_only_its_scopes_apps() {
     assert_eq!(names(&scoped), ["blog"]);
     assert_eq!(
         scoped["tailscale"],
-        json!({ "enabled": false, "magicDnsSuffix": null })
+        json!({ "enabled": false, "magicDnsSuffix": null, "appMachines": false })
     );
     assert!(
         scoped["public"]["enabled"].is_boolean() && scoped["id"].is_string(),

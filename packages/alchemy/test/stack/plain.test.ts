@@ -45,6 +45,30 @@ describe.skipIf(tailscaleEnabled)("an App on an Organism without Tailscale", () 
   );
 });
 
+describe.skipIf(tailscaleEnabled)("tags on an Organism without Tailscale", () => {
+  for (const setting of ["tags", "appTags"]) {
+    test(
+      `refuses ${setting} at plan time`,
+      async () => {
+        const shop = stack({
+          "alchemy.run.ts": stackSource({
+            workerProps: `organism: { tailscale: { ${setting}: ["tag:shop"] } },`,
+          }),
+          "worker.ts": workerSource("hello"),
+        });
+        try {
+          const run = await shop.plan();
+          expect(run.exitCode).not.toBe(0);
+          expect(run.output).toContain("this Organism runs no Tailscale");
+        } finally {
+          await shop.dispose();
+        }
+      },
+      DEPLOY_TIMEOUT,
+    );
+  }
+});
+
 describe.skipIf(tailscaleEnabled)("a deployed Worker's console output", () => {
   const logger = stack({
     "alchemy.run.ts": stackSource({}),

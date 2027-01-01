@@ -29,6 +29,15 @@ describe("ownAppChanged", () => {
     expect(ownAppChanged({}, recorded, false)).toBe(false);
   });
 
+  test("plans no change for settings State gives back in another order", () => {
+    const options = { tailscale: { appTags: ["tag:app"], tags: ["tag:api"] } };
+    const declared = { tailscale: { tags: ["tag:api"], appTags: ["tag:app"] } };
+    const previous = { ...recorded, options };
+    expect(ownAppChanged({ organism: declared }, previous, false)).toBe(false);
+    declared.tailscale.appTags = ["tag:other"];
+    expect(ownAppChanged({ organism: declared }, previous, false)).toBe(true);
+  });
+
   test("plans an update for a member that recorded no App", () => {
     expect(ownAppChanged({}, { ...recorded, app: undefined }, false)).toBe(true);
   });

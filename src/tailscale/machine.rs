@@ -1,9 +1,10 @@
 //! App machines (ADR 0035): one `tailscaled` for each App whose Registry
 //! record gives it a machine, joined under the name recorded there with an
-//! ephemeral key and the App tags. It serves the App's Primary Worker over
-//! HTTPS 443 from that Worker's own listener, and never advertises or serves
-//! a Tailscale Service. A machine the tailnet gave any other name serves
-//! nothing.
+//! ephemeral key and the App's tags, else `tailscale.appTags`. It serves the
+//! App's Primary Worker over HTTPS 443 from that Worker's own listener, and
+//! never advertises or serves a Tailscale Service. A machine the tailnet gave
+//! any other name serves nothing, and one with other tags nothing until it has
+//! logged in again.
 //!
 //! Every serve config a machine gets closes its other ports, as the shared
 //! node's does (`closed_ports`). While it serves nothing its shields are up
@@ -22,7 +23,8 @@ use tokio::sync::watch;
 
 use super::{
     DRAIN_TIMEOUT, Join, Keeper, Node, ProxyTarget, RECHECK_INTERVAL, Repeats, Served,
-    ServiceState, ServiceView, Tailscaled, machine_config, machine_socket_path, serve_config,
+    ServiceState, ServiceView, Tailscaled, machine_config, machine_socket_path, same_tags,
+    serve_config,
 };
 use crate::public::write_atomic;
 use crate::supervisor::backoff::Backoff;
@@ -39,6 +41,8 @@ pub type AppMachines = BTreeMap<String, AppMachine>;
 pub struct AppMachine {
     /// Its name on the tailnet, as the Registry record holds it.
     pub name: String,
+    /// The tags it should have; `None` for `tailscale.appTags`.
+    pub tags: Option<Vec<String>>,
     pub target: MachineTarget,
     /// The App is being deleted: a machine that runs goes on, so the Instance
     /// finishes the requests it accepted, but none is started.
@@ -119,6 +123,17 @@ impl MachineView {
     }
 }
 
+/// What a pass found the machine to need next.
+enum Next {
+    /// Nothing: it serves what it should.
+    Keep,
+    /// To join the tailnet again.
+    Join,
+    /// To log in again, since it has other tags than it should. It serves
+    /// nothing meanwhile.
+    Retag,
+}
+
 /// The machines that run, by App.
 #[derive(Default)]
 pub(super) struct Machines {
@@ -158,6 +173,15 @@ impl Machine {
             *current = Some(target);
             changed
         });
+    }
+
+    /// Sets the tags it should have, which its next pass compares with those
+    /// the tailnet gives it.
+    fn set_tags(&self, tags: Vec<String>) {
+        let previous = std::mem::replace(&mut *self.node.join.tags.lock().unwrap(), tags.clone());
+        if previous != tags {
+            self.target.send_modify(|_| {});
+        }
     }
 
     /// Records how a pass left the machine, waking status's subscribers.
@@ -232,21 +256,24 @@ impl Machine {
         Ok(())
     }
 
-    /// One pass: checks that the tailnet gave the machine its own name, then
-    /// serves `target` and nothing else. Returns `false` when it needs to
-    /// join the tailnet again. Under any other name it serves nothing. Hold
-    /// `writes`.
-    async fn pass(&self, target: Option<Option<ProxyTarget>>) -> anyhow::Result<bool> {
+    /// One pass: checks that the tailnet gave the machine its own name and
+    /// tags, then serves `target` and nothing else. Under any other name or
+    /// tags it serves nothing. Hold `writes`.
+    async fn pass(&self, target: Option<Option<ProxyTarget>>) -> anyhow::Result<Next> {
         let node = &self.node;
         let status = node.local.status().await?;
         match status.backend_state.as_str() {
             "Running" => {}
-            "NeedsLogin" | "Stopped" => return Ok(false),
+            "NeedsLogin" | "Stopped" => return Ok(Next::Join),
             other => bail!("tailscaled is {other}"),
         }
         // First, whatever the target. Only now does tailscaled show and change
         // the config its state holds; until now the shields kept it unused.
         self.clear_leftover().await?;
+        // One that holds a tag of organismd's own can't log in with it again,
+        // so it serves nothing until its App has others.
+        let wanted = node.join.tags();
+        let tagged = status.has_tags(&wanted) && node.join.refused(&wanted).is_none();
         let suffix = status.magic_dns_suffix;
         if suffix.is_empty() {
             bail!("the machine has no MagicDNS suffix yet");
@@ -264,9 +291,14 @@ impl Machine {
                 name = self.name()
             );
         }
+        if !tagged {
+            self.serve(nothing(), None).await?;
+            self.settle(MachineState::Joining, tags);
+            return Ok(Next::Retag);
+        }
         let Some(target) = target else {
             self.settle(MachineState::Joining, tags);
-            return Ok(true);
+            return Ok(Next::Keep);
         };
         let config = target.map_or_else(nothing, |proxy| {
             machine_config(self.name(), &suffix, &proxy)
@@ -278,7 +310,7 @@ impl Machine {
             None => MachineState::Joined,
         };
         self.settle(state, tags);
-        Ok(true)
+        Ok(Next::Keep)
     }
 
     /// Stops serving, then stops `tailscaled`, keeping the machine's state.
@@ -317,10 +349,13 @@ impl Machine {
 
 impl Keeper for Machine {
     /// Raises the shields until the first pass has cleared what an earlier
-    /// organismd left. A config this one wrote may go on.
+    /// organismd left. A config this one wrote may go on, unless the App's
+    /// tags changed while `tailscaled` was down.
     async fn prepare(&self) -> anyhow::Result<()> {
         let _writing = self.node.writes.lock().await;
-        if self.node.served.borrow().known {
+        let tagged = same_tags(&self.settled.lock().unwrap().1, &self.node.join.tags());
+        let may_go_on = tagged || self.node.proxied().is_empty();
+        if may_go_on && self.node.served.borrow().known {
             return Ok(());
         }
         self.node.local.set_shields(true).await
@@ -332,7 +367,8 @@ impl Keeper for Machine {
     }
 
     /// Runs a pass whenever the target changes, retrying a failed one with
-    /// backoff and checking a good one again now and then.
+    /// backoff and checking a good one again now and then. Logs in again
+    /// without `writes`, which a drain needs in time.
     async fn keep(&self) {
         let mut targets = self.target.subscribe();
         let mut backoff = Backoff::default();
@@ -347,17 +383,25 @@ impl Keeper for Machine {
                     Some(self.pass(target).await)
                 }
             };
-            let delay = match passed {
+            let kept = match passed {
                 // The stop that drained it ends tailscaled.
                 None => return std::future::pending().await,
-                Some(Ok(false)) => return,
-                Some(Ok(true)) => {
+                Some(Ok(Next::Join)) => return,
+                Some(Ok(Next::Keep)) => Ok(()),
+                Some(Ok(Next::Retag)) => match self.node.retag().await {
+                    Ok(()) => continue,
+                    Err(error) => Err(error),
+                },
+                Some(Err(error)) => Err(error),
+            };
+            let delay = match kept {
+                Ok(()) => {
                     backoff = Backoff::default();
                     repeats = Repeats::default();
                     self.node.record_error(None);
                     RECHECK_INTERVAL
                 }
-                Some(Err(error)) => self.node.retry(
+                Err(error) => self.node.retry(
                     &mut backoff,
                     &mut repeats,
                     "serve the App on its machine",
@@ -381,8 +425,8 @@ impl Keeper for Machine {
 
 impl Tailscaled {
     /// Sets the Apps with a machine: starts each that doesn't run yet, and
-    /// has each serve its App's Primary Worker. One no longer listed, whose
-    /// App's Instance has stopped, serves nothing until
+    /// has each serve its App's Primary Worker under its App's tags. One no
+    /// longer listed, whose App's Instance has stopped, serves nothing until
     /// [`Self::stop_machine`].
     pub fn set_machines(&self, apps: AppMachines) {
         let mut machines = self.machines.lock().unwrap();
@@ -395,14 +439,16 @@ impl Tailscaled {
             }
         }
         for (app, wanted) in apps {
+            let tags = wanted.tags.unwrap_or_else(|| self.config.app_tags.clone());
             if let Some(machine) = machines.running.get(&app) {
+                machine.set_tags(tags);
                 machine.set_target(wanted.target);
                 continue;
             }
             if wanted.draining {
                 continue;
             }
-            let machine = self.new_machine(&app, wanted.name);
+            let machine = self.new_machine(&app, wanted.name, tags);
             machine.set_target(wanted.target);
             let keeper = machine.clone();
             let task = tokio::spawn(async move { keeper.node.supervise(&*keeper).await });
@@ -411,7 +457,7 @@ impl Tailscaled {
         }
     }
 
-    fn new_machine(&self, app: &str, name: String) -> Arc<Machine> {
+    fn new_machine(&self, app: &str, name: String, tags: Vec<String>) -> Arc<Machine> {
         let state_dir = machine_state_dir(&self.data_dir.join("apps").join(app));
         // A machine without state never served anything.
         let known = matches!(state_dir.try_exists(), Ok(false));
@@ -432,7 +478,11 @@ impl Tailscaled {
             Some(app),
             Join {
                 hostname: name,
-                tags: self.config.app_tags.clone(),
+                tags: Mutex::new(tags),
+                refused: (self.config.tags.iter())
+                    .chain(self.config.api_service_tags.iter().flatten())
+                    .cloned()
+                    .collect(),
                 ephemeral: true,
                 port: 0,
             },
