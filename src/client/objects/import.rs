@@ -184,9 +184,9 @@ pub async fn import(
 #[derive(Clone, Copy, PartialEq)]
 enum Left {
     Interrupted,
-    /// Every line up to the end was read.
+    /// The answer ended properly, so every line of it was read.
     Ended,
-    /// Lines may have been missed.
+    /// Lines may have been missed, as after a reset.
     Lost,
 }
 
@@ -231,6 +231,13 @@ impl Seen {
         if left == Left::Lost || !recent {
             return format!("{reported}it isn't known whether objects were written; {check}");
         }
+        if left == Left::Interrupted {
+            // The line that it writes may be on its way.
+            return format!(
+                "{reported}organismd cancels the import, and App {app} starts again, unless it had \
+                 just begun to write or an earlier import holds the App; {check}"
+            );
+        }
         // This command can't tell whether it repeats an import that failed.
         format!(
             "{reported}nothing was written; App {app} starts again, unless an earlier import holds \
@@ -265,7 +272,7 @@ async fn send(target: &Target<'_>, args: &Args, seen: &mut Seen) -> anyhow::Resu
     let mut reply = match connection.stream(Method::POST, &path, Some(body)).await {
         Ok(reply) => reply,
         Err(error @ Failure::NotSent(_)) => return Err(error.into()),
-        Err(error) => bail!("{error}; {}", seen.left(app, Left::Ended)),
+        Err(error) => bail!("{error}; {}", seen.left(app, Left::Lost)),
     };
     if !reply.status.is_success() {
         let body = error_body(&mut reply).await;
@@ -623,11 +630,7 @@ impl Words {
                     let reason = "the connection ended before the answer did";
                     return Err((reason.into(), Left::Ended));
                 }
-                Err(error) => {
-                    let silent = error.is_silence();
-                    let left = if silent { Left::Lost } else { Left::Ended };
-                    return Err((error.to_string(), left));
-                }
+                Err(error) => return Err((error.to_string(), Left::Lost)),
             };
         }
     }

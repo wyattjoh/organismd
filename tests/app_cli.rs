@@ -2732,7 +2732,7 @@ async fn each_end_of_an_import_is_told_apart() {
         (
             "a cut before the first write",
             Box::new(|| vec![progress("inspecting"), Step::Cut]),
-            vec!["the connection ended", NOTHING],
+            vec!["the connection ended", NOT_KNOWN, AGAIN],
         ),
         (
             "an end before the first write",
@@ -2755,7 +2755,7 @@ async fn each_end_of_an_import_is_told_apart() {
         (
             "a cut after an error that came before the first write",
             Box::new(|| vec![progress("inspecting"), error("no disk"), Step::Cut]),
-            vec!["organismd reported: no disk; nothing was written"],
+            vec!["organismd reported: no disk; it isn't known"],
         ),
         (
             "silence after an error",
@@ -3098,15 +3098,16 @@ async fn an_import_does_not_hold_the_file_in_memory() {
 
 #[tokio::test]
 async fn an_interrupted_import_says_what_becomes_of_it() {
-    let nothing = "interrupted; nothing was written; App shop starts again";
+    let cancels = "interrupted; organismd cancels the import, and App shop starts again, unless it \
+                   had just begun to write";
     let finishes = "interrupted; organismd finishes the import without this command; \
                     check `organismctl app show shop`";
     let left = "interrupted; nothing was written, and App shop was left as it is";
     for (signal, pace, phase, expected) in [
         (libc::SIGINT, Pace::Never, "uploading", left),
-        (libc::SIGINT, Pace::Fast, "inspecting", nothing),
-        (libc::SIGTERM, Pace::Fast, "inspecting", nothing),
-        (libc::SIGHUP, Pace::Fast, "inspecting", nothing),
+        (libc::SIGINT, Pace::Fast, "inspecting", cancels),
+        (libc::SIGTERM, Pace::Fast, "inspecting", cancels),
+        (libc::SIGHUP, Pace::Fast, "inspecting", cancels),
         (libc::SIGINT, Pace::Fast, "writing", finishes),
         (libc::SIGTERM, Pace::Fast, "writing", finishes),
         (libc::SIGHUP, Pace::Fast, "writing", finishes),
