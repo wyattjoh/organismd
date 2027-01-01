@@ -3853,6 +3853,15 @@ fn a_new_app_joins_as_its_own_machine_which_serves_its_primary_worker() {
     let node = machine_data(data.path(), "shop");
     let (status, body, _) = through_serve(serve_port(&node), "site");
     assert_eq!((status, body), (200, format!("site site.{SUFFIX}")));
+    // Counted as a request from outside, as one to the App's public port is.
+    let triggers = wait_until("the request to be counted", JOIN_TIMEOUT, || {
+        let (_, metrics) = daemon.request("GET", "/apps/shop/metrics?worker=site", None);
+        (metrics["series"].as_array()?.iter())
+            .flat_map(|series| series["points"].as_array().into_iter().flatten())
+            .find(|point| point["count"].as_u64() > Some(0))
+            .map(|point| point["triggers"].clone())
+    });
+    assert_eq!(triggers, json!({ "http": 1 }));
 
     // The record, the App's view, status and organismctl show it.
     assert_eq!(recorded_machine(&bucket, "shop"), json!({ "name": "site" }));
