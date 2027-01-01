@@ -202,26 +202,29 @@ wait_for_seaweedfs() {
   done
 }
 
-# The distribution suite ignores this fixture. Linux CI and devenv must run
-# the same generated Config against real workerd and SeaweedFS exactly once.
+# The distribution suite ignores these fixtures. Linux CI and devenv must run
+# the same generated Configs against real workerd and SeaweedFS exactly once.
 run_workerd_fixture() {
   if [[ "$(uname -s)" != Linux ]]; then
-    echo "Not run: generated workerd Config fixture requires Linux (CI runs it on Linux)."
+    echo "Not run: generated workerd Config fixtures require Linux (CI runs them on Linux)."
     return 0
   fi
-  local output
-  if ! output=$(ORGANISM_TEST_PORT_RANGE="${ORGANISM_TEST_PORT_RANGE:-30000-32767}" \
-    cargo test --bin organismctl \
-      workerd::launcher::tests::generated_app_config_runs_worker_durable_objects_and_bundled_services \
-      -- --ignored --exact --nocapture 2>&1); then
+  local fixture output
+  for fixture in \
+    generated_app_config_runs_worker_durable_objects_and_bundled_services \
+    copier::the_copier_reads_a_class_and_leaves_it_as_it_was; do
+    if ! output=$(ORGANISM_TEST_PORT_RANGE="${ORGANISM_TEST_PORT_RANGE:-30000-32767}" \
+      cargo test --bin organismctl "workerd::launcher::tests::$fixture" \
+        -- --ignored --exact --nocapture 2>&1); then
+      printf '%s\n' "$output"
+      return 1
+    fi
     printf '%s\n' "$output"
-    return 1
-  fi
-  printf '%s\n' "$output"
-  grep -Eq '1 passed; 0 failed' <<< "$output" || {
-    echo "Generated workerd Config fixture did not execute exactly once" >&2
-    return 1
-  }
+    grep -Eq '1 passed; 0 failed' <<< "$output" || {
+      echo "Generated workerd Config fixture $fixture did not execute exactly once" >&2
+      return 1
+    }
+  done
 }
 
 # tools/organism-migrate is a standalone workspace (its own Cargo.lock), so

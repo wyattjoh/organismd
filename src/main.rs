@@ -15,6 +15,11 @@ mod layout;
 mod lease;
 mod log;
 mod metrics;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the export route and its command will use it")
+)]
+mod objects;
 mod outbound;
 mod process;
 mod public;
