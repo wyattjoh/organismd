@@ -9,7 +9,14 @@ import { Chart, type ChartSeries, type ChartSpec } from "./chart.ts";
 import { formatTime, formatValue, type Unit } from "./chart-geometry.ts";
 import { type ConfigState, DeploysState, Live, MetricsState, workersIn } from "./data.ts";
 import { DeployStrip, deploysWithin, shortVersion } from "./deploy-markers.ts";
-import { BINS, type Bins, type MetricsFigures, MetricsRange } from "./metrics.ts";
+import {
+  BINS,
+  type Bins,
+  ERROR_OUTCOMES,
+  HTTP_ERROR,
+  type MetricsFigures,
+  MetricsRange,
+} from "./metrics.ts";
 import type { AppStatus } from "./status.ts";
 import { Tag } from "./ui/ui.ts";
 import { shortName, WorkerPicker } from "./worker-picker.ts";
@@ -237,6 +244,113 @@ export const totalsOf = ({ total }: MetricsFigures) => {
 
 const DURATION_MEANS = "How long the Worker ran, not how long a visitor waited.";
 
+// The types organismd or workerd make up, in plain words. An exception's type
+// says what it is.
+const ERROR_MEANINGS: Record<string, string> = {
+  [HTTP_ERROR]: "The Worker answered with an error status, 500 to 599.",
+  other:
+    "Types past the most that are kept, and names that don't look like an error type, which aren't shown.",
+  ...({
+    unknown: "The runtime didn't say why it failed.",
+    exception: "The Worker threw something it didn't catch, with no type recorded.",
+    exceededCpu: "Stopped for using more CPU time than it is allowed.",
+    killSwitch: "Stopped because the runtime had switched the Worker off.",
+    daemonDown: "The part of the runtime that runs it couldn't be reached.",
+    scriptNotFound: "There was no Worker of that name to run.",
+    canceled: "Cancelled before it finished, for example because the caller went away.",
+    exceededMemory: "Stopped for using more memory than it is allowed.",
+    loadShed: "Turned away because the runtime was overloaded.",
+    responseStreamDisconnected: "The caller went away while the response was being sent.",
+    internalError: "The runtime itself failed.",
+    exceededWallTime: "Stopped for running longer than it is allowed.",
+    aborted: "Ended by the runtime before it finished.",
+  } satisfies Record<(typeof ERROR_OUTCOMES)[number], string>),
+};
+
+const ErrorTypes = <M>(
+  h: Html.H<M>,
+  options: { app: string; figures: MetricsFigures; filtered: boolean; last: string },
+) => {
+  const { app, figures, filtered, last } = options;
+  const types = figures.errorTypes;
+  const sum = types?.reduce((total, { count }) => total + count, 0) ?? 0;
+  const errors = figures.total.errors ?? 0;
+  const count = (value: number) => value.toLocaleString("en-US");
+  const none = () => {
+    if (types === null) {
+      return "This organismd doesn't keep error types. Upgrade it to see which errors happened.";
+    }
+    return !filtered && errors > 0
+      ? "organismd has no types for these errors."
+      : `No errors in the ${last}.`;
+  };
+  const about = [
+    filtered && "These are the whole App's errors: types aren't kept for each Worker.",
+    !filtered &&
+      sum !== errors &&
+      "Types are counted by the whole hour, so their sum can differ a little from Errors.",
+  ].filter((text) => text !== false);
+  return h.section
+    .key("errors-by-type")
+    .attr("aria-label", "Errors by type")
+    .class(PANEL, "flex min-w-0 flex-col gap-3 p-5")
+    .children(
+      h.div
+        .class("flex flex-col gap-1")
+        .children(
+          h.h3.class("text-[14px] font-medium").children("Errors by type"),
+          types !== null &&
+            about.map((text) => h.p.key(text).class("text-[12px] text-muted").children(text)),
+        ),
+      types === null || types.length === 0
+        ? h.p.key("none").class("text-[13px] text-muted").children(none())
+        : h.ul
+            .key("types")
+            .class("flex flex-col divide-y divide-hair")
+            .children(
+              types.map(({ name, count: held }) => {
+                const share = (held / sum) * 100;
+                const means = ERROR_MEANINGS[name];
+                return h.li
+                  .key(name)
+                  .class("flex flex-col gap-1.5 py-3 first:pt-0 last:pb-0")
+                  .children(
+                    h.div
+                      .class("flex items-baseline justify-between gap-4 text-[13px]")
+                      .children(
+                        h.span.class("min-w-0 break-all").children(name),
+                        h.span
+                          .class("shrink-0 tabular-nums")
+                          .children(
+                            `${count(held)} `,
+                            h.span
+                              .class("inline-block w-14 text-right text-muted")
+                              .children(formatValue("percent", share)),
+                          ),
+                      ),
+                    h.div
+                      .attr("aria-hidden", "true")
+                      .class("h-1 overflow-hidden rounded-full bg-raised")
+                      .children(
+                        h.div.class("h-full rounded-full bg-err").attr("style", `width: ${share}%`),
+                      ),
+                    means !== undefined && h.p.class("text-[12px] text-muted").children(means),
+                  );
+              }),
+            ),
+      types !== null &&
+        types.length > 0 &&
+        h.p
+          .key("messages")
+          .class("text-[12px] break-words text-muted")
+          .children(
+            "An admin reads their messages with ",
+            h.code.class("text-soft").children(`organismctl app errors ${app}`),
+            ".",
+          ),
+    );
+};
+
 // Why there are no figures to draw.
 const unread = (state: MetricsState | null, range: MetricsRange): string | undefined => {
   if (state === null) return "Loading metrics…";
@@ -333,6 +447,7 @@ const WIDE = new Set(["Invocations by Version", "Duration"]);
 export const MetricsView = <M>(
   h: Html.H<M>,
   options: {
+    app: string;
     metrics: MetricsState | null;
     recordRequests: boolean | null;
     filtered: boolean;
@@ -428,6 +543,8 @@ export const MetricsView = <M>(
           h.p.key("duration-means").class("-mt-3 text-[12px] text-muted").children(DURATION_MEANS),
           panels(charts.requests).key("requests"),
         ],
+    // The App's, so it shows though the picked Worker counted nothing.
+    ErrorTypes(h, { app: options.app, figures, filtered, last }),
     charts.instances.length === 0
       ? h.p
           .key("unmeasured")
@@ -623,6 +740,7 @@ export const AppMetrics = Html.component({
   ],
   view: (h, { metrics, deploys }) =>
     MetricsView(h, {
+      app: h.props.app,
       metrics,
       deploys,
       range: h.props.range,
