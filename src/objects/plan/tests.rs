@@ -38,6 +38,7 @@ fn holding(names: &[&str]) -> Checked {
         rows: 0,
         keys: 0,
         alarm: None,
+        text: 0,
         indexes: 0,
         large: Box::default(),
     });
@@ -59,6 +60,7 @@ fn holding(names: &[&str]) -> Checked {
             sha256: "ab".repeat(32),
         },
         objects: objects.collect(),
+        largest: 0,
     }
 }
 
