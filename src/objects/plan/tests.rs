@@ -61,6 +61,8 @@ fn holding(names: &[&str]) -> Checked {
         },
         objects: objects.collect(),
         largest: 0,
+        schema: 0,
+        entries: 0,
     }
 }
 
