@@ -90,7 +90,7 @@ import {
 import { sourceSince } from "./git.ts";
 import { legacyPrimaryAlias } from "./legacy.ts";
 import { defaultScriptName } from "./name.ts";
-import { tagsRefusal } from "./settings.ts";
+import { appTagsRefusal, tagsRefusal } from "./settings.ts";
 import {
   hostnamesOf,
   hostnamesRefusal,
@@ -786,7 +786,7 @@ export const WorkerLive = () =>
        * Refuses a `domain` the Organism can't serve, one without its public
        * endpoint or a hostname that isn't one label under its domains, a
        * `Worker.URL` the Organism gives no URL of the Worker's own, and
-       * Service tags on an Organism without Tailscale.
+       * Service or App tags on an Organism without Tailscale.
        */
       const validateUrls = Effect.fn(function* (
         fqn: string,
@@ -804,6 +804,10 @@ export const WorkerLive = () =>
         const tags = props.organism?.tailscale?.tags;
         if (tags !== undefined) {
           yield* refuseIf(fqn, tagsRefusal(tags, yield* status));
+        }
+        const appTags = props.organism?.tailscale?.appTags;
+        if (appTags !== undefined) {
+          yield* refuseIf(fqn, appTagsRefusal(appTags, yield* status));
         }
       });
       /**

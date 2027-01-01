@@ -2115,6 +2115,7 @@ impl Entry {
         };
         Some(AppMachine {
             name: machine.name.clone(),
+            tags: (self.deployed.as_ref()).and_then(|deployed| deployed.machine_tags().cloned()),
             target,
             draining,
         })

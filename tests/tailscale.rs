@@ -1801,6 +1801,13 @@ fn service_tags_need_tailscale() {
         body.to_string().contains("Tailscale is not enabled"),
         "{body}"
     );
+    let workers = [("shop", None)];
+    let (status, body) = commit_tags(&daemon, "shop", &workers, json!(["tag:shop"]));
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        (body.to_string()).contains("appTags: Tailscale is not enabled"),
+        "{body}"
+    );
 }
 
 /// The Organism's id, which each service's ownership marker names.
@@ -3997,19 +4004,9 @@ fn machine_names_conflict_with_every_other_name_on_the_tailnet() {
     assert!(machine_events(&fake, data.path(), "blog").is_empty());
 
     // A machine keeps its name and the App tags.
-    let site = exposed(&daemon.stage(worker("site")), "site", json!({}));
     refused(
         commit_in_order(&daemon, "shop", &["site", "cart"], "cart"),
         "is named site",
-    );
-    let mut tagged = site.clone();
-    tagged["service"] = json!({ "tags": ["tag:shop"] });
-    let request = json!({ "workers": [tagged], "defaultScript": "site" });
-    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
-    assert_eq!(status, 400, "{body}");
-    assert!(
-        body.to_string().contains("workers[0].service.tags"),
-        "{body}"
     );
 
     // The name is free again once the App is gone.
@@ -4018,6 +4015,264 @@ fn machine_names_conflict_with_every_other_name_on_the_tailnet() {
     let (status, body) = commit_scripts(&daemon, "blog", &["cart"]);
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     wait_machine(&daemon, "blog", "serving");
+}
+
+/// Commits App `name` a `worker(script)` with a Service and its own tags, if
+/// any, for each of `workers`, the first its `defaultScript`, with `app_tags`
+/// for the whole App unless they are `null`.
+fn commit_tags(
+    daemon: &Daemon,
+    name: &str,
+    workers: &[(&str, Option<&str>)],
+    app_tags: Value,
+) -> (u16, Value) {
+    let default = workers[0].0;
+    let workers: Vec<Value> = (workers.iter())
+        .map(|(script, tag)| {
+            let service = tag.map_or(json!({}), |tag| json!({ "tags": [tag] }));
+            exposed(&daemon.stage(worker(script)), script, service)
+        })
+        .collect();
+    let mut request = json!({ "workers": workers, "defaultScript": default });
+    if !app_tags.is_null() {
+        request["appTags"] = app_tags;
+    }
+    daemon.request("POST", &format!("/apps/{name}/commit"), Some(request))
+}
+
+/// Waits until App `name`'s machine serves with exactly `tags`.
+fn wait_tagged(daemon: &Daemon, name: &str, tags: Value) -> Value {
+    let what = format!("{name}'s machine to serve as {tags}");
+    wait_until(&what, 2 * RESTART_TIMEOUT, || {
+        let machine = machine_view(daemon, name);
+        (machine["state"] == "serving" && machine["tags"] == tags).then_some(machine)
+    })
+}
+
+#[test]
+fn an_apps_tags_change_on_the_machine_it_has() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = || app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let commit = |daemon: &Daemon, primary: Option<&str>, app_tags: Value| {
+        let workers = [("site", primary), ("cart", Some("tag:cart"))];
+        let (status, body) = commit_tags(daemon, "shop", &workers, app_tags);
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    };
+    let logins = || machine_events_named(&fake, data.path(), "shop", "login-interactive");
+    let node = machine_data(data.path(), "shop");
+    let answer = || through_serve(serve_port(&node), "site");
+
+    // Without tags for the App its machine takes its Primary Worker's; another
+    // Worker's stay its Service's.
+    commit(&daemon, Some("tag:site"), Value::Null);
+    let first = wait_tagged(&daemon, "shop", json!(["tag:site"]));
+    wait_advertised(&fake, &["svc:cart"]);
+    assert_eq!(service_tags(&api, "svc:cart"), json!(["tag:cart"]));
+    let record = || {
+        let record = bucket.get("_organism/apps/shop.json").unwrap();
+        serde_json::from_str::<Value>(&record).unwrap()
+    };
+    assert_eq!(record()["deployed"].get("appTags"), None);
+
+    // The App's own log the same machine in again, which keeps its name,
+    // device and tailscaled. It lets nothing in meanwhile.
+    let before = machine_events(&fake, data.path(), "shop").len();
+    commit(&daemon, None, json!(["tag:shop", "tag:web", "tag:shop"]));
+    let machine = wait_tagged(&daemon, "shop", json!(["tag:shop", "tag:web"]));
+    for kept in ["name", "url", "pid", "restarts"] {
+        assert_eq!(machine[kept], first[kept], "{kept}");
+    }
+    assert_eq!(logins().len(), 2);
+    assert_eq!(logins()[0]["id"], logins()[1]["id"]);
+    let events = machine_events(&fake, data.path(), "shop").split_off(before);
+    let start = (events.iter().position(|event| event["event"] == "start")).unwrap();
+    assert_eq!(events[start]["prefs"]["ShieldsUp"], true);
+    let (shields, emptied) = (&events[0], &events[start - 1]);
+    assert_eq!(
+        (&shields["event"], &shields["up"]),
+        (&json!("shields"), &json!(true))
+    );
+    assert_eq!(emptied["event"], "serve-config", "{events:?}");
+    assert_eq!(
+        (&emptied["config"], &emptied["closed"]),
+        (&json!({}), &json!(true))
+    );
+    let keys = api.keys();
+    let key = &keys.last().unwrap()["capabilities"]["devices"]["create"];
+    assert_eq!(key["tags"], json!(["tag:shop", "tag:web"]));
+    assert_eq!(key["ephemeral"], true);
+    assert_eq!(answer().0, 200);
+    assert_eq!(service_tags(&api, "svc:cart"), json!(["tag:cart"]));
+    assert_eq!(
+        record()["deployed"]["appTags"],
+        json!(["tag:shop", "tag:web"])
+    );
+
+    // Another order, or the same tags on the Primary Worker, changes nothing.
+    commit(&daemon, None, json!(["tag:web", "tag:shop"]));
+    wait_tagged(&daemon, "shop", json!(["tag:shop", "tag:web"]));
+    assert_eq!(logins().len(), 2);
+
+    // While it can't log in again it serves nothing under the old tags; the
+    // App's other addresses go on.
+    api.fail_keys(usize::MAX);
+    commit(&daemon, Some("tag:narrow"), json!(["tag:narrow"]));
+    let machine = wait_machine(&daemon, "shop", "error");
+    let error = machine["error"].as_str().unwrap();
+    assert!(error.contains("take on the tags tag:narrow"), "{error}");
+    assert_eq!(machine["tags"], json!(["tag:shop", "tag:web"]));
+    wait_served_ports(data.path(), &["cart"], |_| true);
+    assert!(shields_up(data.path(), "shop"));
+    assert_eq!(answer().0, 503);
+    assert_eq!(logins().len(), 2);
+
+    // Nor after a restart, until it can.
+    daemon.stop();
+    let daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    wait_machine(&daemon, "shop", "error");
+    assert!(shields_up(data.path(), "shop"));
+    wait_served_ports(data.path(), &["cart"], |_| true);
+    api.fail_keys(0);
+    wait_tagged(&daemon, "shop", json!(["tag:narrow"]));
+    assert_eq!(logins()[2]["id"], logins()[0]["id"]);
+
+    // Without any, it has the Organism's.
+    commit(&daemon, None, Value::Null);
+    wait_tagged(&daemon, "shop", json!(["tag:organism-app"]));
+    assert_eq!(answer().0, 200);
+    assert_eq!(api.deletes(), Vec::<String>::new());
+}
+
+#[test]
+fn a_restart_with_other_app_tags_changes_the_machines_that_use_them() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = |tag: &str| {
+        let mut config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        config.tailscale.as_mut().unwrap()["appTags"] = json!([tag]);
+        config
+    };
+    let mut daemon = harness.daemon_with(&bucket, config("tag:before"));
+    running(&daemon, None);
+    for (app, tags) in [("shop", Value::Null), ("blog", json!(["tag:blog"]))] {
+        daemon.create_app(app);
+        let (status, body) = commit_tags(&daemon, app, &[(app, None)], tags);
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    }
+    wait_tagged(&daemon, "shop", json!(["tag:before"]));
+    wait_tagged(&daemon, "blog", json!(["tag:blog"]));
+
+    // An unclean stop leaves the machine serving under its old tags.
+    let port = wait_served_ports(data.path(), &["blog", "shop"], |_| true)["shop"];
+    daemon.stop();
+    leave_serving(data.path(), "shop", port);
+    api.fail_keys(usize::MAX);
+    let daemon = harness.daemon_with(&bucket, config("tag:after"));
+    running(&daemon, None);
+    wait_machine(&daemon, "shop", "error");
+    wait_tagged(&daemon, "blog", json!(["tag:blog"]));
+    wait_served_ports(data.path(), &["blog"], |_| true);
+    assert!(shields_up(data.path(), "shop"));
+
+    api.fail_keys(0);
+    wait_tagged(&daemon, "shop", json!(["tag:after"]));
+    wait_served_ports(data.path(), &["blog", "shop"], |_| true);
+    let check_logins = || {
+        for (app, count) in [("shop", 2), ("blog", 1)] {
+            let logins = machine_events_named(&fake, data.path(), app, "login-interactive");
+            assert_eq!(logins.len(), count, "{logins:?}");
+            assert!(logins.iter().all(|login| login["id"] == logins[0]["id"]));
+        }
+    };
+    check_logins();
+
+    // A tag that has become organismd's own no longer serves its App.
+    let mut daemon = daemon;
+    daemon.stop();
+    let mut taken = config("tag:after");
+    taken.tailscale.as_mut().unwrap()["tags"] = json!(["tag:organism", "tag:blog"]);
+    let daemon = harness.daemon_with(&bucket, taken);
+    running(&daemon, None);
+    let machine = wait_machine(&daemon, "blog", "error");
+    let error = machine["error"].as_str().unwrap();
+    assert!(error.contains("tag:blog is organismd's own tag"), "{error}");
+    wait_served_ports(data.path(), &["shop"], |_| true);
+    assert!(shields_up(data.path(), "blog"));
+    check_logins();
+}
+
+#[test]
+fn app_tags_a_machine_cannot_take_are_refused() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let off = || tailnet(&fake, &api, runtime.path(), data.path());
+    let refused = |daemon: &Daemon, primary: Option<&str>, tags: Value, named: &str| {
+        let (status, body) = commit_tags(daemon, "shop", &[("shop", primary)], tags);
+        assert_eq!(status, 400, "{body}");
+        assert!(body.to_string().contains(named), "{body}");
+    };
+
+    // An App without a machine has nothing to carry them.
+    let mut daemon = harness.daemon_with(&bucket, off());
+    running(&daemon, None);
+    daemon.create_app("shop");
+    refused(
+        &daemon,
+        None,
+        json!(["tag:shop"]),
+        "appTags: App shop has no machine",
+    );
+    daemon.stop();
+
+    let mut config = app_machines(off());
+    config.api_token = Some("admin-token".to_string());
+    let tailscale = config.tailscale.as_mut().unwrap();
+    tailscale["apiService"] = json!(API_SERVICE);
+    tailscale["apiServiceTags"] = json!(["tag:organism-api"]);
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    refused(&daemon, None, json!([]), "appTags: ");
+    refused(&daemon, None, json!(["shop"]), "appTags: ");
+    let many: Vec<String> = (0..17).map(|tag| format!("tag:shop-{tag}")).collect();
+    refused(
+        &daemon,
+        None,
+        json!(many),
+        "appTags: an App takes at most 16 tags, not 17",
+    );
+    let conflict = "workers[0].service.tags: this Worker is served by App shop's own machine";
+    refused(&daemon, Some("tag:other"), json!(["tag:shop"]), conflict);
+    assert_eq!(machine_view(&daemon, "shop"), Value::Null);
+    // Nor does it take organismd's own, in any case, from either.
+    for own in ["tag:extra", "tag:Extra", "tag:organism-api"] {
+        let why = format!("{own} is a tag of organismd itself");
+        let tags = json!(["tag:shop", own]);
+        refused(&daemon, None, tags, &format!("appTags: {why}"));
+        let primary = format!("workers[0].service.tags: {why}");
+        refused(&daemon, Some(own), Value::Null, &primary);
+    }
+    assert_eq!(machine_view(&daemon, "shop"), Value::Null);
+    let workers = [("shop", Some("tag:shop"))];
+    let (status, body) = commit_tags(&daemon, "shop", &workers, json!(["tag:Shop"]));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_tagged(&daemon, "shop", json!(["tag:shop"]));
 }
 
 /// Has App `app`'s stopped machine, named as the App, still serve `port`, as

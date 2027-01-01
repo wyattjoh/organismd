@@ -404,6 +404,10 @@ export type RecordedWorker = {
    */
   app: string | undefined;
   /**
+   * Whether it is its App's primary Worker.
+   */
+  primary: boolean;
+  /**
    * For the Worker that Commits its App: the FQNs of every member it last
    * Committed.
    */
@@ -450,7 +454,13 @@ const workersOf = (rows: readonly RecordedRow[]) =>
       return [];
     }
     const own = row.attr?.organism as
-      | { app?: string | undefined; members?: string[] | undefined }
+      | {
+          app?: string | undefined;
+          members?: string[] | undefined;
+          primary?: boolean | undefined;
+          // State from before the rename.
+          anchor?: boolean | undefined;
+        }
       | undefined;
     if (own === undefined) {
       return [];
@@ -462,6 +472,7 @@ const workersOf = (rows: readonly RecordedRow[]) =>
         instanceId: row.instanceId,
         script: String(row.attr?.workerName),
         app: own.app,
+        primary: own.primary ?? own.anchor ?? false,
         members: own.members ?? [],
         services: itemsOf((row.bindings ?? []) as BindingRow[]).flatMap((item) =>
           item.type === "service" && typeof item.service === "string"

@@ -4,6 +4,9 @@ import * as Effect from "effect/Effect";
 import {
   appSettingsOf,
   appSettingsRefusal,
+  appTagsOf,
+  appTagsRefusal,
+  primaryTagsRefusal,
   settingsChange,
   tagsRefusal,
 } from "../../src/settings.ts";
@@ -18,7 +21,7 @@ describe("the `organism` key on Worker props", () => {
         memoryMb: 512,
         nodeEnv: { RUST_LOG: "info" },
         recordRequests: false,
-        tailscale: { tags: ["tag:web"] },
+        tailscale: { tags: ["tag:web"], appTags: ["tag:web"] },
       },
     });
     Cloudflare.Website.Vite("Site", { organism: { memoryMb: 512 } });
@@ -92,6 +95,50 @@ describe("appSettingsRefusal", () => {
         { id: "Api", options: { recordRequests: true } },
       ]),
     ).toContain("Workers Greeter and Api set `organism.recordRequests` to false and true");
+  });
+});
+
+describe("an App's tags", () => {
+  const sets = (id: string, appTags?: string[], tags?: string[]) => ({
+    id,
+    options: { tailscale: { appTags, tags } },
+  });
+
+  test("come from whichever member sets them, and two agree in any order", () => {
+    const members = [
+      sets("Api"),
+      sets("Mail", ["tag:a", "tag:b"]),
+      sets("Web", ["tag:B", "tag:a"]),
+    ];
+    expect(appSettingsRefusal(members)).toBeUndefined();
+    expect(appTagsOf(members)).toEqual(["tag:a", "tag:b"]);
+    expect(appTagsOf([sets("Api")])).toBeUndefined();
+  });
+
+  test("are refused when two members differ", () => {
+    expect(appSettingsRefusal([sets("Api", ["tag:a"]), sets("Mail", ["tag:b"])])).toContain(
+      'Workers Api and Mail set `organism.tailscale.appTags` to ["tag:a"] and ["tag:b"]',
+    );
+  });
+
+  test("are refused when the primary Worker's own differ, and no other Worker's", () => {
+    const members = [sets("Mail", ["tag:app"], ["tag:mail"]), sets("Api", undefined, ["tag:api"])];
+    expect(primaryTagsRefusal(members, "Api")).toContain(
+      'Worker Mail sets `organism.tailscale.appTags` to ["tag:app"], but Api, the App\'s primary Worker, sets `organism.tailscale.tags` to ["tag:api"]',
+    );
+    const agreeing = [sets("Mail", ["tag:app"], ["tag:mail"]), sets("Api", undefined, ["tag:app"])];
+    expect(primaryTagsRefusal(agreeing, "Api")).toBeUndefined();
+    expect(primaryTagsRefusal([sets("Api", undefined, ["tag:api"])], "Api")).toBeUndefined();
+  });
+
+  test("are refused on an Organism without Tailscale or App machines it knows of", () => {
+    const tags = ["tag:app"];
+    expect(appTagsRefusal(tags, { tailscale: { enabled: false } })).toContain("runs no Tailscale");
+    expect(appTagsRefusal(tags, { tailscale: { enabled: true } })).toContain("upgrade it");
+    for (const appMachines of [true, false]) {
+      expect(appTagsRefusal(tags, { tailscale: { enabled: true, appMachines } })).toBeUndefined();
+    }
+    expect(appTagsRefusal(undefined, {})).toBeUndefined();
   });
 });
 

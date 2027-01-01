@@ -273,6 +273,9 @@ pub struct TailscaleView {
     /// The tailnet's MagicDNS suffix, kept from the last read.
     pub magic_dns_suffix: Option<String>,
     pub tags: Vec<String>,
+    /// Whether each new App gets a machine of its own (ADR 0035). Its presence
+    /// tells a deploy that a Commit may set `appTags`.
+    pub app_machines: bool,
     /// The running `tailscaled`'s process id.
     pub pid: Option<u32>,
     /// How often `tailscaled` exited on its own and was started again.
@@ -291,6 +294,7 @@ impl TailscaleView {
             dns_name: None,
             magic_dns_suffix: None,
             tags: Vec::new(),
+            app_machines: false,
             pid: None,
             restarts: 0,
             error: None,
@@ -543,7 +547,8 @@ impl Tailscaled {
         });
         let join = Join {
             hostname: config.hostname.clone(),
-            tags: config.tags.clone(),
+            tags: Mutex::new(config.tags.clone()),
+            refused: Vec::new(),
             ephemeral: false,
             port: config.port,
         };
@@ -577,6 +582,12 @@ impl Tailscaled {
     /// The name no App may take, since the API Service has it.
     pub fn api_service(&self) -> Option<&str> {
         self.config.api_service.as_deref()
+    }
+
+    /// The first of `tags` no App's machine may have
+    /// ([`TailscaleConfig::own_tag`]).
+    pub fn own_tag<'a>(&self, tags: &'a [String]) -> Option<&'a str> {
+        self.config.own_tag(tags)
     }
 
     /// The Tailnet node's own hostname.
@@ -893,6 +904,7 @@ impl Tailscaled {
         let mut diagnostics = self.node.diagnostics.lock().unwrap();
         let mut view = TailscaleView {
             enabled: true,
+            app_machines: self.config.app_machines,
             pid: diagnostics.pid,
             restarts: diagnostics.restarts,
             error: diagnostics.error.clone(),
@@ -1352,11 +1364,27 @@ trait Keeper: Send + Sync {
 /// How a node joins the tailnet.
 struct Join {
     hostname: String,
-    tags: Vec<String>,
+    /// The tags it joins with. Only a machine's change, which then logs in
+    /// again ([`Node::retag`]).
+    tags: Mutex<Vec<String>>,
+    /// The tags it never logs in with: organismd's own, for a machine.
+    refused: Vec<String>,
     /// Whether the tailnet forgets the node once it logs out or stays away.
     ephemeral: bool,
     /// `tailscaled`'s UDP port for peer traffic; 0 picks a random one.
     port: u16,
+}
+
+impl Join {
+    fn tags(&self) -> Vec<String> {
+        self.tags.lock().unwrap().clone()
+    }
+
+    /// The first of `tags` it never logs in with.
+    fn refused<'a>(&self, tags: &'a [String]) -> Option<&'a String> {
+        (tags.iter())
+            .find(|tag| (self.refused.iter()).any(|refused| refused.eq_ignore_ascii_case(tag)))
+    }
 }
 
 /// One `tailscaled` organismd runs and supervises: the shared Tailnet
@@ -1761,32 +1789,12 @@ impl Node {
 
     async fn bring_up(&self) -> anyhow::Result<()> {
         let status = self.settled_status().await?;
-        // It joins refusing every connection, until its `Keeper` has closed
-        // its ports. These replace every pref, so `prepare`'s alone wouldn't
-        // last.
-        let prefs = json!({
-            "WantRunning": true,
-            "Hostname": self.join.hostname,
-            "AdvertiseTags": self.join.tags,
-            "ShieldsUp": true,
-        });
+        let tags = self.join.tags();
         match status.backend_state.as_str() {
             "Running" => return Ok(()),
             "Starting" => {}
             "NeedsLogin" => {
-                let key = self.api.mint_key(&self.join).await?;
-                // `start` alone leaves a node with no key in NeedsLogin;
-                // `login-interactive` logs in with the key, as `tailscale up`
-                // does.
-                self.local
-                    .post(
-                        "/localapi/v0/start",
-                        json!({ "AuthKey": key.0, "UpdatePrefs": prefs }),
-                    )
-                    .await?;
-                self.local
-                    .post("/localapi/v0/login-interactive", json!({}))
-                    .await?;
+                self.log_in(&tags).await?;
                 println!(
                     "organismd: {}joining the tailnet as {} with a single-use auth key",
                     self.who, self.join.hostname
@@ -1794,23 +1802,94 @@ impl Node {
             }
             "Stopped" => {
                 self.local
-                    .post("/localapi/v0/start", json!({ "UpdatePrefs": prefs }))
+                    .post(
+                        "/localapi/v0/start",
+                        json!({ "UpdatePrefs": self.prefs(&tags)? }),
+                    )
                     .await?;
             }
             other => bail!("tailscaled is {other}"),
         }
+        let status = self.running(|_| true).await?;
+        let name = status
+            .self_node
+            .map(|node| node.dns_name.trim_end_matches('.').to_string())
+            .unwrap_or_default();
+        println!("organismd: {}on the tailnet as {name}", self.who);
+        Ok(())
+    }
+
+    /// The prefs the node joins with. It joins refusing every connection,
+    /// until its `Keeper` has closed its ports. These replace every pref, so
+    /// `prepare`'s alone wouldn't last. Refuses tags that are organismd's own,
+    /// which a Registry record may hold from before the config named them.
+    fn prefs(&self, tags: &[String]) -> anyhow::Result<Value> {
+        if let Some(tag) = self.join.refused(tags) {
+            bail!("{tag} is organismd's own tag; deploy the App with other tags");
+        }
+        Ok(json!({
+            "WantRunning": true,
+            "Hostname": self.join.hostname,
+            "AdvertiseTags": tags,
+            "ShieldsUp": true,
+        }))
+    }
+
+    /// Logs the node in with a freshly minted key carrying `tags`.
+    async fn log_in(&self, tags: &[String]) -> anyhow::Result<()> {
+        let prefs = self.prefs(tags)?;
+        let key = self.api.mint_key(&self.join, tags).await?;
+        // `start` alone leaves a node with no key in NeedsLogin;
+        // `login-interactive` logs in with the key, as `tailscale up`
+        // does, and `tailscale up --force-reauth` for one that has joined.
+        self.local
+            .post(
+                "/localapi/v0/start",
+                json!({ "AuthKey": key.0, "UpdatePrefs": prefs }),
+            )
+            .await?;
+        self.local
+            .post("/localapi/v0/login-interactive", json!({}))
+            .await?;
+        Ok(())
+    }
+
+    /// Logs the node, which has joined, in again under the tags it should
+    /// have, keeping its state and so its identity. It ends up with its
+    /// shields up.
+    async fn retag(&self) -> anyhow::Result<()> {
+        let tags = self.join.tags();
+        println!(
+            "organismd: {}logging {} in again with the tags {}",
+            self.who,
+            self.join.hostname,
+            tags.join(", ")
+        );
+        let retagged = async {
+            self.log_in(&tags).await?;
+            self.running(|status| status.has_tags(&tags)).await
+        };
+        (retagged.await).with_context(|| format!("take on the tags {}", tags.join(", ")))?;
+        Ok(())
+    }
+
+    /// The node's status once it is on the tailnet and `holds` is true of it.
+    async fn running(&self, holds: impl Fn(&LocalStatus) -> bool) -> anyhow::Result<LocalStatus> {
         let deadline = Instant::now() + RUNNING_TIMEOUT;
         loop {
             let status = self.local.status().await?;
-            if status.backend_state == "Running" {
-                let name = status
-                    .self_node
-                    .map(|node| node.dns_name.trim_end_matches('.').to_string())
-                    .unwrap_or_default();
-                println!("organismd: {}on the tailnet as {name}", self.who);
-                return Ok(());
+            let running = status.backend_state == "Running";
+            if running && holds(&status) {
+                return Ok(status);
             }
             if Instant::now() >= deadline {
+                if running {
+                    bail!(
+                        "the tailnet still gives the node the tags {:?} after {}s",
+                        status.tags(),
+                        RUNNING_TIMEOUT.as_secs()
+                    );
+                }
                 bail!(
                     "the node is still {} after {}s",
                     status.backend_state,
@@ -2018,6 +2097,29 @@ struct LocalStatus {
     self_node: Option<SelfNode>,
     #[serde(rename = "MagicDNSSuffix", default)]
     magic_dns_suffix: String,
+}
+
+impl LocalStatus {
+    /// The tags the tailnet gives the node.
+    fn tags(&self) -> &[String] {
+        (self.self_node.as_ref())
+            .and_then(|node| node.tags.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// Whether the node has exactly `tags`, in any order.
+    fn has_tags(&self, tags: &[String]) -> bool {
+        same_tags(self.tags(), tags)
+    }
+}
+
+/// Whether `a` and `b` are the same tags, in any order. Tailscale ignores
+/// their case.
+pub fn same_tags(a: &[String], b: &[String]) -> bool {
+    let set = |tags: &[String]| -> BTreeSet<String> {
+        tags.iter().map(|tag| tag.to_ascii_lowercase()).collect()
+    };
+    set(a) == set(b)
 }
 
 #[derive(Deserialize)]
@@ -2251,8 +2353,8 @@ impl Api {
         Ok(token)
     }
 
-    /// A single-use, pre-authorized auth key to `join` with.
-    async fn mint_key(&self, join: &Join) -> anyhow::Result<Secret> {
+    /// A single-use, pre-authorized auth key to `join` with, carrying `tags`.
+    async fn mint_key(&self, join: &Join, tags: &[String]) -> anyhow::Result<Secret> {
         let token = self.token().await?;
         let body = json!({
             "capabilities": {
@@ -2261,7 +2363,7 @@ impl Api {
                         "reusable": false,
                         "ephemeral": join.ephemeral,
                         "preauthorized": true,
-                        "tags": join.tags,
+                        "tags": tags,
                     }
                 }
             },

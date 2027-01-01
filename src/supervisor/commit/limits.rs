@@ -47,6 +47,12 @@ pub(super) fn check(commit: &Deployed) -> Result<(), Error> {
             )));
         }
     }
+    let app_tags = commit.app_tags.as_ref().map_or(0, Vec::len);
+    if app_tags > MAX_TAGS_PER_SERVICE {
+        return Err(Error::Invalid(format!(
+            "appTags: an App takes at most {MAX_TAGS_PER_SERVICE} tags, not {app_tags}"
+        )));
+    }
     // An asset-only Worker takes no vars, but only its Artifact, not loaded
     // yet, says it is one, so every Worker counts.
     let vars: usize = (commit.vars.iter())

@@ -30,6 +30,9 @@ import {
   type AppSettings,
   appSettingsOf,
   appSettingsRefusal,
+  appTagsOf,
+  keyOf,
+  primaryTagsRefusal,
   type OrganismWorkerOptions,
   settingsChange,
 } from "./settings.ts";
@@ -261,7 +264,7 @@ export const ownAppChanged = (
   previous.app === undefined ||
   previous.workersDev !== workersDevOf(props) ||
   !sameHostnames(previous.public?.hostnames ?? [], hostnamesOf(props.domain)) ||
-  JSON.stringify(previous.options) !== JSON.stringify(props.organism) ||
+  keyOf(previous.options) !== keyOf(props.organism) ||
   (commits && !committed(previous));
 
 /**
@@ -280,11 +283,11 @@ const committedOf = (own: OwnApp | undefined): Committed | undefined =>
 
 /**
  * The App's settings from every member's `organism` settings, refusing two
- * that disagree.
+ * that disagree, and App tags other than those of its `primary` Worker.
  */
-const settingsOf = Effect.fn(function* (members: readonly Member[]) {
+const settingsOf = Effect.fn(function* (members: readonly Member[], primary: Member) {
   const declaring = members.map((member) => ({ id: member.id, options: member.options }));
-  const refusal = appSettingsRefusal(declaring);
+  const refusal = appSettingsRefusal(declaring) ?? primaryTagsRefusal(declaring, primary.id);
   if (refusal !== undefined) {
     return yield* new UnsupportedWorkerError({ message: `Organism: ${refusal}` });
   }
@@ -420,8 +423,8 @@ const inKeyOrder = (secrets: Member["secrets"]): Member["secrets"] =>
 
 /**
  * A digest of what a Commit holds for each member, by FQN: its Artifact,
- * exposure, Access policy and secrets, the last through
- * {@link secretsDigest}, so it reveals nothing about them.
+ * exposure, Access policy, the tags it sets for the App and secrets, the last
+ * through {@link secretsDigest}, so it reveals nothing about them.
  */
 const memberDigests = Effect.fn(function* (
   client: Client.Client,
@@ -435,7 +438,14 @@ const memberDigests = Effect.fn(function* (
     members.map((member, index) => [
       member.fqn,
       createHash("sha256")
-        .update(JSON.stringify([entries[index], secretsDigest(inKeyOrder(member.secrets), key)]))
+        .update(
+          JSON.stringify([
+            entries[index],
+            secretsDigest(inKeyOrder(member.secrets), key),
+            // Left out without tags, as State from before them was digested.
+            ...(appTagsOf([member]) ?? []),
+          ]),
+        )
         .digest("hex"),
     ]),
   );
@@ -813,8 +823,9 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   const stack = yield* Stack;
   // The primary Worker owns the App it names; it Commits on a first deploy.
   const owner = rootOf(primary.fqn) ?? committing[0]!;
-  const settings = yield* settingsOf(members);
+  const settings = yield* settingsOf(members, primary);
   yield* refuseRecordRequests(client, app, settings);
+  const appTags = appTagsOf(members);
   const committer = {
     id: memberOf(owner.fqn)!.id,
     fqn: owner.fqn,
@@ -842,6 +853,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       // Left out without tags, as state from before them records it.
       ...(tagsOf(member) === undefined ? [] : [tagsOf(member)]),
     ]),
+    ...(appTags === undefined ? {} : { appTags }),
     // A policy-only change does not stage a new Artifact.
     ...(policies.length === 0 ? {} : { policies }),
   });
@@ -864,6 +876,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       workers,
       secrets: secretsOf(members),
       defaultScript,
+      appTags,
       settings: current === undefined ? undefined : settingsChange(settings, current),
       exposureChanged:
         outdated ||

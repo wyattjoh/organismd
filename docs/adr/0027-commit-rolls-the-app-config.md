@@ -23,6 +23,7 @@ One organismd serves every App, so what one Commit costs it is bounded by fixed 
 | `workers[].service` | 64 Services |
 | `workers[].public.hostnames` | 64 public hostnames across the Commit |
 | `workers[].service.tags` | 16 tags per Service |
+| `appTags` | 16 tags |
 | `vars` | 8 MiB of names and values, counted once for each Worker, since each Worker's Config carries them all |
 | `workers[].artifact` | 256 MiB of Artifacts as stored, counted once for each Worker, since the App Config embeds each Worker's modules on their own |
 

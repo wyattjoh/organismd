@@ -11,7 +11,7 @@ On a Tailscale-enabled Organism every Worker gets a Tailscale Service of its own
 - `organism: { tailscale: { tags: ["tag:shop"] } }` on a Worker replaces the daemon's default service tags for that Worker's service. Tags don't isolate Workers of one App: a client that reaches any of the App's services reaches every Worker of it, so Workers needing separate trust go in separate Apps (ADR 0019). On an Organism with `tailscale.appMachines` on, a service reaches only its own Worker from outside; the App stays the trust boundary, since its Workers still call each other.
 - Every App is served by the generated `__organism-router` service in its App Config, which sends a request whose Host starts with a Worker's script name to that Worker and the rest to the primary Worker, whose script is the App's name. Each script name with a service is unique across the Organism's Apps and services.
 
-Pin a Worker's `name` to choose its service name. On an Organism without Tailscale, `url` is `http://127.0.0.1:<port>` for an external ingress to front, there is no `service` attribute, and setting `organism.tailscale.tags` is refused.
+Pin a Worker's `name` to choose its service name. On an Organism without Tailscale, `url` is `http://127.0.0.1:<port>` for an external ingress to front, there is no `service` attribute, and setting `organism.tailscale.tags` or `appTags` is refused.
 
 ## Operator prerequisites
 
@@ -32,7 +32,7 @@ organismd automates none of these; confirm them with the user before relying on 
 
 2. **OAuth client** with only the `auth_keys` and `services` scopes, holding only `tag:organism`. It needs no `devices:core` scope. Its secret goes in the daemon's `ORGANISM_TAILSCALE_CLIENT_SECRET`, never the config file or a stack.
 
-3. **App machines**, only when the operator turns `tailscale.appMachines` on: `tag:organism` also owns `tag:organism-app`, with a grant to it on 443. Each new App then has a machine that serves its primary Worker at the URL its service would have; that Worker can't set `organism.tailscale.tags`, and changing which Worker is primary, its script or its `workersDev` is refused (409) until the App is deleted.
+3. **App machines**, only when the operator turns `tailscale.appMachines` on: `tag:organism` also owns `tag:organism-app`, with a grant to it on 443. Each new App then has a machine that serves its primary Worker at the URL its service would have; its tags are the App-wide `organism.tailscale.appTags`, which any Worker of the App may set, else that Worker's `organism.tailscale.tags` (refused when the two differ), else the operator's default; each tag needs the same owner and grant, and a change makes the machine log in again, serving nothing until it has them. `appTags` on an App without a machine is refused (400). Changing which Worker is primary, its script or its `workersDev` is refused (409) until the App is deleted.
 4. **Config.** The daemon config's `tailscale` section (`hostname`, `tags`, `serviceTags`) matches the policy. The optional `apiService` serves the Organism API as `svc:<apiService>` over HTTPS 443, proxying to `api.listen` (required with it); it carries the required `apiServiceTags`, never the `serviceTags`, so it needs its own `tagOwners`, `autoApprovers.services` and grant rules, and requests still need `ORGANISM_API_TOKEN`. No App may take its name. Set `port` to a fixed UDP port and open it in the host's firewall; with the default random port, a firewall that drops unsolicited UDP keeps every client on a DERP relay, slow and high-latency.
 
 ## Reading a service's state
