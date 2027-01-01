@@ -15,7 +15,7 @@ mod store;
 /// An hour in Unix milliseconds.
 pub const HOUR_MS: u64 = 60 * 60 * 1000;
 
-pub use errors::{Errors, OTHER, is_unprintable};
+pub use errors::{Errors, OTHER, is_unprintable, printable};
 pub use histogram::SCALE;
 pub use invocation::{Invocation, Source, Trigger};
 pub use ring::{Slices, roll_up};

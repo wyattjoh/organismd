@@ -64,7 +64,7 @@ impl Known<'_> {
 }
 
 pub(super) enum Finding {
-    /// Why D1 or an import can't take the dump.
+    /// Why D1 or an import can't take the dump, or the App's database.
     Unsupported(String),
     /// The dump has no rows but those of migration histories.
     NoRows,
@@ -210,8 +210,8 @@ fn clashes(known: &Known<'_>) -> Vec<String> {
     (relations.chain(triggers))
         .map(|name| {
             format!(
-                "the dump's {name:?} has the name of an index or trigger on the App's table {:?}, which the import keeps",
-                known.tracking.table
+                "the dump's {name:?} has the name of an index or trigger on the App's {}, which the import keeps",
+                named(&known.tracking.declared)
             )
         })
         .collect()
@@ -235,7 +235,9 @@ pub(super) fn findings(known: &Known<'_>) -> anyhow::Result<Vec<Finding>> {
         });
     let unsupported = (dump.problems().iter().cloned())
         .chain(temporary)
-        .chain(clashes(known));
+        .chain(clashes(known))
+        .chain(tracking.unclear.clone())
+        .chain(known.live.shadow.clone());
     let no_rows = (dump.tables().iter()).all(|table| table.rows == 0 || is_migrations(&table.name));
     let filled: Vec<_> = (known.live())
         .filter(|(table, rows)| *rows > 0 && !is_migrations(table))
@@ -248,14 +250,19 @@ pub(super) fn findings(known: &Known<'_>) -> anyhow::Result<Vec<Finding>> {
         true => (Vec::new(), tracking.names.clone()),
         false => (lacking(&recorded.names, &tracking.names), Vec::new()),
     };
-    let unrecognized = recorded.unrecognized.then(|| tracking.table.clone());
+    // There is nothing to compare with while the App's history isn't known.
+    let known_history = tracking.unclear.is_none();
+    let unrecognized = (recorded.unrecognized && known_history).then(|| tracking.table.clone());
     let mut left_out = Vec::new();
     for table in tracking.elsewhere() {
         if !dump.layout(table)?.is_empty() {
             left_out.push(table.clone());
         }
     }
-    let unknown = lacking(&tracking.names, &recorded.names);
+    let unknown = match known_history {
+        true => lacking(&tracking.names, &recorded.names),
+        false => Vec::new(),
+    };
     let memory = match known.ceiling_mb {
         None => Some(Finding::NoCeiling),
         Some(ceiling_mb) => needed_mb(dump.bytes()?, dump.index_bytes()?)

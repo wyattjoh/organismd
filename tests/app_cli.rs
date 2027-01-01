@@ -990,6 +990,14 @@ async fn d1_runs_over_the_tcp_api_named_by_the_environment() {
     );
 }
 
+/// The schema that an import reads, of a database that holds these tables.
+fn schema(tables: Value) -> Reply {
+    let none = json!({ "results": [] });
+    let staged = json!({ "results": [{ "staged": "[]" }] });
+    let tables = json!({ "results": tables });
+    Reply::new(200, json!([tables, none, none, none, staged, none]))
+}
+
 /// What organismd answers an import until it writes: the App's Workers, no
 /// tracking table, one table with `rows` rows, and the App with a Ceiling.
 fn before_an_import(rows: u64, ceiling_mb: u64) -> Vec<Reply> {
@@ -999,12 +1007,9 @@ fn before_an_import(rows: u64, ceiling_mb: u64) -> Vec<Reply> {
     app["instances"][0]["memoryMb"] = json!(ceiling_mb);
     vec![
         Reply::new(200, json!({ "workers": [{ "config": config }] })),
+        Reply::new(200, json!([none, { "results": [{ "schema": "[]" }] }])),
         Reply::new(200, json!([none])),
-        Reply::new(200, json!([none])),
-        Reply::new(
-            200,
-            json!([{ "results": [{ "name": "files" }] }, none, none, none, none]),
-        ),
+        schema(json!([{ "name": "files" }])),
         Reply::new(200, json!([{ "results": [{ "n": rows }] }])),
         Reply::new(200, app),
     ]
@@ -1115,16 +1120,17 @@ fn counted() -> Reply {
     Reply::new(200, json!([{ "results": [{ "n": 1 }] }]))
 }
 
+/// What the database holds after that import, or with another column.
+fn contents(column: &str) -> Reply {
+    let contents = json!([["table", "files", format!("[\"{column} \"]")]]).to_string();
+    Reply::new(200, json!([{ "results": [{ "contents": contents }] }]))
+}
+
 /// What organismd answers while an import removes its tables: the schema twice,
 /// then the drop.
 fn cleanup() -> Vec<Reply> {
     let none = json!({ "results": [] });
-    let schema = json!([none, none, none, none, none]);
-    vec![
-        Reply::new(200, json!([none])),
-        Reply::new(200, schema),
-        ok(),
-    ]
+    vec![Reply::new(200, json!([none])), schema(json!([])), ok()]
 }
 
 /// An import of one row against the scripted API, whose temporary directory it
@@ -1144,6 +1150,11 @@ impl Import {
     }
 
     fn start_with(sql: &str, replies: Vec<Reply>) -> Self {
+        Self::start_under(libc::SIG_DFL, sql, replies)
+    }
+
+    /// Starts it with SIGHUP ignored or not, which the tests may be themselves.
+    fn start_under(hangup: libc::sighandler_t, sql: &str, replies: Vec<Reply>) -> Self {
         let files = TempDir::new().unwrap();
         let (dump, temporary) = (files.path().join("dump.sql"), files.path().join("tmp"));
         std::fs::write(&dump, sql).unwrap();
@@ -1151,7 +1162,8 @@ impl Import {
         let mut all = before_an_import(0, 128);
         all.extend(replies);
         let server = Server::new(all);
-        let child = Command::new(ORGANISMCTL)
+        let mut command = Command::new(ORGANISMCTL);
+        command
             .args(["d1", "shop", "import", "db"])
             .arg(dump)
             .env("TMPDIR", temporary)
@@ -1160,9 +1172,15 @@ impl Import {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+            .kill_on_drop(true);
+        // SAFETY: signal is safe to call between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                libc::signal(libc::SIGHUP, hangup);
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
         Self {
             server,
             child,
@@ -1277,8 +1295,30 @@ async fn d1_import_finds_out_whether_a_swap_without_an_answer_took_effect() {
     let cases = [
         (
             "applied",
-            vec![Reply::lost(), d1_error(NO_MARKER), counted()],
+            vec![
+                Reply::lost(),
+                d1_error(NO_MARKER),
+                contents("body"),
+                counted(),
+                counted(),
+            ],
             imported,
+        ),
+        // Another import has ended since.
+        (
+            "replaced by another schema",
+            vec![Reply::lost(), d1_error(NO_MARKER), contents("other")],
+            unclear,
+        ),
+        (
+            "replaced by other rows",
+            vec![
+                Reply::lost(),
+                d1_error(NO_MARKER),
+                contents("body"),
+                Reply::new(200, json!([{ "results": [{ "n": 2 }] }])),
+            ],
+            unclear,
         ),
         ("not applied", dropped(vec![Reply::lost(), ok()]), unchanged),
         // The question's own answer is lost, and the Instance restarts.
@@ -1294,6 +1334,9 @@ async fn d1_import_finds_out_whether_a_swap_without_an_answer_took_effect() {
                 Reply::lost(),
                 d1_error("Network connection lost."),
                 d1_error(NO_MARKER),
+                Reply::lost(),
+                contents("body"),
+                counted(),
                 counted(),
             ],
             imported,
@@ -1366,7 +1409,10 @@ async fn d1_import_checks_its_ownership_and_the_history_as_it_swaps() {
     let first = |part: &str| swap.iter().position(|sql| sql.contains(part)).unwrap();
     let changes = first("DROP TABLE").min(first(SWAP));
     assert!(first("another import has taken over") < changes, "{swap:?}");
-    assert!(first("changed the migration history") < changes, "{swap:?}");
+    assert!(
+        first("the schema of the database has changed") < changes,
+        "{swap:?}"
+    );
 }
 
 #[tokio::test]
@@ -1411,7 +1457,11 @@ async fn d1_import_stops_on_a_signal_unless_the_swap_is_on_its_way() {
     let endless =
         "CREATE TABLE files AS WITH RECURSIVE n(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n)
         SELECT max(n) AS body FROM n;";
-    for (signal, code) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
+    for (signal, code) in [
+        (libc::SIGINT, 130),
+        (libc::SIGTERM, 143),
+        (libc::SIGHUP, 129),
+    ] {
         let import = Import::start_with(endless, vec![]);
         import
             .wait_until(|import| import.temporary_files() > 0)
@@ -1428,12 +1478,45 @@ async fn d1_import_stops_on_a_signal_unless_the_swap_is_on_its_way() {
     replies.extend(cleanup());
     let import = Import::start(replies);
     import.wait_until(|import| import.sent(ROW) == 1).await;
-    import.signal(libc::SIGINT);
+    import.signal(libc::SIGHUP);
     let (code, printed, requests) = import.end().await;
-    assert_eq!(code, Some(130), "{printed}");
+    assert_eq!(code, Some(129), "{printed}");
     assert!(printed.contains(UNCHANGED), "{printed}");
     assert!(!printed.contains("temporary tables"), "{printed}");
     assert_eq!(holding(&requests, SWAP), 0);
+
+    // A terminal that closes sends it twice, which cuts no cleanup short.
+    let mut replies = vec![ok(), ok(), slow(60), slow(1)];
+    replies.extend(cleanup());
+    let import = Import::start(replies);
+    import.wait_until(|import| import.sent(ROW) == 1).await;
+    import.signal(libc::SIGHUP);
+    import
+        .wait_until(|import| import.sent("abandoned") == 1)
+        .await;
+    import.signal(libc::SIGHUP);
+    let (code, printed, requests) = import.end().await;
+    assert_eq!(code, Some(129), "{printed}");
+    assert!(!printed.contains("temporary tables"), "{printed}");
+    assert_eq!(holding(&requests, "abandoned"), 2, "marked, then dropped");
+
+    // Nor the wait for the swap.
+    let mut import = Import::start(vec![ok(), ok(), ok(), slow(2), counted()]);
+    import.wait_until(|import| import.sent(SWAP) == 1).await;
+    import.signal(libc::SIGHUP);
+    let _printed = import.read_until("waiting to learn").await;
+    import.signal(libc::SIGHUP);
+    let (code, printed, _) = import.end().await;
+    assert_eq!(code, Some(0), "{printed}");
+
+    // As nohup starts it, which a closed terminal must not stop.
+    let replies = vec![ok(), ok(), slow(1), ok(), counted()];
+    let sql = "CREATE TABLE files (body); INSERT INTO files VALUES ('the only row');";
+    let import = Import::start_under(libc::SIG_IGN, sql, replies);
+    import.wait_until(|import| import.sent(ROW) == 1).await;
+    import.signal(libc::SIGHUP);
+    let (code, printed, _) = import.end().await;
+    assert_eq!(code, Some(0), "{printed}");
 
     // Twice, while it cleans up.
     let import = Import::start(vec![ok(), ok(), slow(60), slow(60)]);

@@ -7,7 +7,7 @@
 | Option | Applies to | Default |
 | --- | --- | --- |
 | `--socket <path>` | every command but `daemon` and `layout` | `ORGANISM_SOCKET`, else the [default socket](/docs/configuration). `d1` also reads [`ORGANISM_URL`](#from-another-machine) |
-| `--timeout-seconds <n>` | `app`, `token`, `d1`, `kv`, `r2` | `60` |
+| `--timeout-seconds <n>` | `app`, `token`, `d1`, `kv`, `r2` | `60`, or `600` for [`d1 … import`](#d1) |
 | `--help`, `--version` | `organismctl` (`--help` on every command) | |
 
 Commands exit with `0` on success, `1` on failure and `2` on incorrect arguments. Errors go to standard error.
@@ -141,10 +141,10 @@ Name the database by its deployed identity, which `app config` shows.
 | `--force` | Import even if the app's memory limit seems too low. |
 | `--timeout-seconds <n>` | How long the command waits for each answer: 600 for `import`, 60 for the other `d1` commands. |
 
-`import` exits with 0 once the data is imported, and with 1 if it failed or if the outcome is unclear, which the error says. If Ctrl-C stopped it, it exits with 130, and after SIGTERM with 143. `--check` exits with 0 if the import would go ahead, and with 1 if not.
+`import` exits with 0 once the data is imported, and with 1 if it failed or if the outcome is unclear, which the error says. If Ctrl-C stopped it, it exits with 130, after SIGTERM with 143, and when its terminal closed (SIGHUP) with 129; under `nohup` it goes on. `--check` exits with 0 if the import would go ahead, and with 1 if not.
 
 <!-- agents -->
-An import stopped before it puts the tables in place leaves the live data unchanged, and tries for up to 10 seconds to remove its temporary tables; the next import removes any that are left. Once it is putting the tables in place, it waits for the outcome and reports that instead; a second Ctrl-C exits at once, with the outcome unclear. Progress goes to standard error. Codes 1, 130 and 143 can also follow an import that took effect, when the row counts differ or were not compared; the error says so.
+An import stopped before it puts the tables in place leaves the live data unchanged, and tries for up to 10 seconds to remove its temporary tables; the next import removes any that are left. Once it is putting the tables in place, it waits for the outcome and reports that instead; a second Ctrl-C exits at once, with the outcome unclear. Progress goes to standard error. Codes 1, 129, 130 and 143 can also follow an import that took effect, when the row counts differ or were not compared; the error says so.
 
 Organism itself ends any request to a database after `rollTimeoutSeconds`, 120 by default, and restarts the app, since its SQL may still run. A higher `--timeout-seconds` doesn't change that.
 <!-- /agents -->

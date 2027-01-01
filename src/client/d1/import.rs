@@ -23,11 +23,11 @@ use tempfile::TempDir;
 
 use super::super::apps::app_path;
 use super::super::connection::{Connection, Failure};
-use super::dump::{self, Dump, Param, Row, Stage, Statement, is_reserved, quote};
-use crate::layout::printable;
+use super::dump::{self, Dump, Param, Row, SHADOWS, Stage, Statement, is_reserved, quote};
+use crate::metrics::printable;
 use crate::token;
 use findings::{Known, Verdict, findings};
-use history::{Recorded, Tracking};
+use history::{Recorded, Tracking, is_migrations};
 use stop::{Signals, Stopped};
 
 /// The table that holds the id of the import that owns the database. Every
@@ -40,9 +40,31 @@ const TAKEN_OVER: &str = "another import has taken over";
 /// What D1's error says once a deploy has migrated the database.
 const MIGRATED: &str = "a deploy has changed the migration history of the App since the import \
      began; the migrations it applied stay, so run the import again";
+/// What it says once something else has changed what this import read.
+const SCHEMA_CHANGED: &str =
+    "the schema of the database has changed since the import began, run it again";
+const ROWS_CHANGED: &str =
+    "the rows of the database have changed since the import began, run it again";
+const IMPORTS_CHANGED: &str =
+    "the temporary tables of other imports have changed since the import began, run it again";
+/// What it says of a batch that is sent again, but was applied.
+const LOADED: &str = "D1 loaded rows that it said it had failed on, so the import stops";
 
-/// About the most bytes of rows in one request. workerd takes 32 MiB, and may
-/// count a text twice.
+/// The objects of a database that are neither SQLite's nor workerd's own, nor
+/// belong to an import's temporary tables.
+const OWN_OBJECTS: &str = "lower(substr(tbl_name, 1, 7)) <> 'sqlite_'
+     AND lower(substr(tbl_name, 1, 4)) <> '_cf_'
+     AND lower(substr(tbl_name || '_', 1, 17)) <> '_organism_import_'";
+/// The tables whose names answer for a pragma that [`Target::live`] asks.
+const ASKED: [&str; 3] = [
+    "pragma_table_list",
+    "pragma_table_info",
+    "pragma_foreign_key_list",
+];
+
+/// The most bytes of rows in one request, unless it is a single row. workerd
+/// takes 32 MiB, and counts a text twice if it isn't all Latin-1, and a blob
+/// that is sent as numbers three times. So a row of 8 MiB, D1's limit, fits.
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
 const PROGRESS_EVERY: Duration = Duration::from_secs(2);
 /// What no import can keep.
@@ -133,7 +155,7 @@ async fn prepare(
         Ok((dump, recorded))
     })
     .await??;
-    let live = target.live(&tracking.table).await?;
+    let live = target.live(&tracking.declared).await?;
     let rows = target.counts(&live.tables).await?;
     let rows: Option<Vec<_>> = rows.into_iter().collect();
     let known = Known {
@@ -227,16 +249,19 @@ async fn import(
 
     let run = token::hex(&token::random::<8>()?);
     let stage = dump.stage(&format!("{MARKER}_{run}_"))?;
+    let claim = |links: &[Link]| claim(&live, &tracking, options.replace, links, &run);
+    // An earlier import may still ask whether its swap took effect.
+    let displaces = live.temporary.iter().any(|table| is_marker(table));
     let loaded = tokio::select! {
         biased;
         () = signals.next() => {
             progress("stopping, and removing what was loaded");
             Err(Fault::Stopped)
         }
-        loaded = load(&target, &dump, &stage, &live, &run) => loaded,
+        loaded = load(&target, &dump, &stage, &live.links, claim, &run) => loaded,
     };
     if let Err(fault) = loaded {
-        return Err(give_up(&target, &mut signals, &tracking.table, &run, fault).await);
+        return Err(give_up(&target, &mut signals, displaces, &run, fault).await);
     }
     progress("putting the imported tables in place");
     let swap = |links: &[Link]| {
@@ -244,7 +269,7 @@ async fn import(
         history.extend(names.iter().flat_map(|names| tracking.replace(names)));
         swap(&dump, &stage, &live, links, &run, history)
     };
-    let placed = put_in_place(&target, &live.links, &run, swap);
+    let placed = put_in_place(&target, &dump, &tracking.declared, &live.links, &run, swap);
     let told = || {
         progress("waiting to learn whether the import took effect; stop it again to exit at once")
     };
@@ -256,7 +281,7 @@ async fn import(
             return Err(target.ended(format!("{error:#}; {unclear}")));
         }
         Some(Err(fault)) => {
-            return Err(give_up(&target, &mut signals, &tracking.table, &run, fault).await);
+            return Err(give_up(&target, &mut signals, displaces, &run, fault).await);
         }
         None => {
             return Err(target.ended(format!(
@@ -313,6 +338,8 @@ fn report(known: &Known<'_>, verdicts: Vec<Verdict>) -> anyhow::Result<()> {
 /// the live data is as it was.
 async fn put_in_place<'s>(
     target: &Target<'_>,
+    dump: &Dump,
+    declared: &[String],
     links: &[Link],
     run: &str,
     swap: impl Fn(&[Link]) -> Vec<Statement<'s>>,
@@ -323,15 +350,19 @@ async fn put_in_place<'s>(
         Err(fault) => return Err(fault),
     };
     progress(format!("{fault}; asking D1 whether the import took effect"));
-    // Of this run, only the swap removes a marker that isn't abandoned yet. So
-    // without one the swap took effect, even if an earlier answer to this was
-    // lost, and once it is abandoned a swap still on its way fails. Only another
-    // import that began and ended meanwhile would look the same.
+    // Only a swap leaves no marker: this run's, even if an earlier answer to this
+    // was lost, or that of another import which began meanwhile, since one that
+    // fails leaves its own. Once this run is abandoned, a swap still on its way
+    // fails.
     match repeat(BUSY_TIMEOUT, async || abandon(target, run).await).await {
         Ok(()) => Err(Fault::Refused(anyhow!(
             "{fault}; D1 says that the import did not take effect"
         ))),
         Err(Fault::Ended) => {
+            let holds = async || target.holds(dump, declared).await;
+            repeat(BUSY_TIMEOUT, holds)
+                .await
+                .map_err(|left| Fault::Unknown(anyhow!("{fault}; {left}")))?;
             progress("D1 says that the import took effect");
             Ok(())
         }
@@ -347,7 +378,7 @@ async fn put_in_place<'s>(
 async fn give_up(
     target: &Target<'_>,
     signals: &mut Signals<'_>,
-    tracking_table: &str,
+    displaces: bool,
     run: &str,
     fault: Fault,
 ) -> anyhow::Error {
@@ -355,13 +386,18 @@ async fn give_up(
         Some(_) => STOPPED_TIMEOUT,
         None => DISCARD_TIMEOUT,
     };
+    let mut stays = "";
     let left = match fault {
         // Whatever there is belongs to the other import.
         Fault::TakenOver | Fault::Ended => None,
         _ => tokio::select! {
             biased;
             () = signals.next() => Some("stopped before D1 answered".into()),
-            discarded = discard(target, tracking_table, run, within) => match discarded {
+            discarded = discard(target, displaces, run, within) => match discarded {
+                Ok(()) if displaces => {
+                    stays = "; it leaves the table \"_organism_import\", which the next import removes";
+                    None
+                }
                 Ok(()) | Err(Fault::TakenOver) => None,
                 // The claim may be on its way still, unless D1 refused it.
                 Err(Fault::Ended) => matches!(fault, Fault::Unknown(_) | Fault::Stopped)
@@ -372,7 +408,7 @@ async fn give_up(
     };
     let unchanged = "this import left the live data unchanged";
     target.ended(match left {
-        None => format!("{fault}; {unchanged}"),
+        None => format!("{fault}; {unchanged}{stays}"),
         Some(left) => format!(
             "{fault}; {unchanged}, but its temporary tables may be left, which the next import removes: {left}"
         ),
@@ -425,16 +461,22 @@ fn is_temporary(table: &str) -> bool {
     (table.strip_prefix(MARKER)).is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
 }
 
+/// The marker's own name, which SQLite takes in any case.
+fn is_marker(table: &str) -> bool {
+    table.eq_ignore_ascii_case(MARKER)
+}
+
 /// Takes the database over from any earlier import, then fills the temporary
-/// tables. A lost answer ends it: rows are never sent twice.
-async fn load(
+/// tables. A lost answer ends it, and no row is ever loaded twice.
+async fn load<'s>(
     target: &Target<'_>,
     dump: &Dump,
     stage: &Stage<'_>,
-    live: &Live,
+    links: &[Link],
+    claim: impl Fn(&[Link]) -> Vec<Statement<'s>>,
     run: &str,
 ) -> Result<(), Fault> {
-    (target.query_dropping(&live.links, |links| claim(live, links, run))).await?;
+    target.query_dropping(links, claim).await?;
     target.query(&create(stage, run)).await?;
 
     let total = total(dump);
@@ -443,6 +485,7 @@ async fn load(
     let mut bytes = 0;
     let mut pace = Pace::default();
     let mut loaded = 0;
+    let mut number = 0;
     let mut reported = Instant::now();
     progress(format!("loading {total} rows"));
     loop {
@@ -452,15 +495,22 @@ async fn load(
             bytes += row.size();
             waiting.push(row);
         }
-        let count = waiting.len().min(pace.rows);
-        if count == 0 {
+        if waiting.is_empty() {
             break;
         }
-        let mut batch = vec![owned(run)];
+        // A large row goes alone, or the request may be over workerd's limit.
+        let mut size = 0;
+        let fits = (waiting.iter().take(pace.rows)).take_while(|row| {
+            size += row.size();
+            size <= BATCH_BYTES
+        });
+        let count = fits.count().max(1);
+        let mut batch = next_batch(run, number);
         batch.extend(stage.statements(&waiting[..count]));
         match target.query(&batch).await {
             Ok(reply) => {
                 pace.loaded(count, reply.took);
+                number += 1;
                 bytes -= waiting.drain(..count).map(|row| row.size()).sum::<usize>();
                 loaded += count as u64;
             }
@@ -539,14 +589,61 @@ fn text(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// Fails its whole transaction unless `run` still owns the database. D1 has no
+/// Fails its whole transaction with `message` if `condition` holds. D1 has no
 /// RAISE outside a trigger, and this error repeats the path that it was given.
+fn fail_if<'a>(
+    message: &str,
+    condition: impl Display,
+    params: impl IntoIterator<Item = &'a Param>,
+) -> Statement<'a> {
+    Statement {
+        sql: format!(
+            "SELECT json_extract('{{}}', {}) WHERE {condition}",
+            text(message)
+        ),
+        params: params.into_iter().collect(),
+    }
+}
+
+/// Fails its whole transaction unless `run` still owns the database.
 fn owned(run: &str) -> Statement<'static> {
-    sql(format!(
-        "SELECT json_extract('{{}}', {}) WHERE NOT EXISTS (SELECT 1 FROM {MARKER} WHERE run = {})",
-        text(TAKEN_OVER),
-        text(run)
-    ))
+    let run = text(run);
+    let lost = format!("NOT EXISTS (SELECT 1 FROM {MARKER} WHERE run = {run})");
+    fail_if(TAKEN_OVER, lost, [])
+}
+
+/// What starts the batch of rows of this number, whose transaction fails if
+/// one of the same number was applied.
+fn next_batch(run: &str, number: u64) -> Vec<Statement<'static>> {
+    let applied = format!("(SELECT batch FROM {MARKER}) <> {number}");
+    vec![
+        owned(run),
+        fail_if(LOADED, applied, []),
+        sql(format!("UPDATE {MARKER} SET batch = {number} + 1")),
+    ]
+}
+
+/// Lists the database's own objects, with their SQL.
+fn schema() -> String {
+    format!(
+        "SELECT json_group_array(json_array(type, name, sql) ORDER BY type, name) AS schema
+         FROM sqlite_schema WHERE {OWN_OBJECTS}"
+    )
+}
+
+/// Lists the same for a comparison of a dump with what an import made of it, in
+/// which SQLite has written the tables' SQL anew: so this has their columns. The
+/// App's tracking tables are left out.
+fn contents(declared: &[String]) -> String {
+    let declared: Vec<_> = declared.iter().map(|table| text(table)).collect();
+    format!(
+        "SELECT json_group_array(json_array(type, name, iif(type = 'table', (
+             SELECT json_group_array(c.name || ' ' || c.type || iif(c.pk, '!', '') ORDER BY c.cid) || ''
+             FROM pragma_table_xinfo(s.name, 'main') AS c), sql)) ORDER BY type, name) AS contents
+         FROM sqlite_schema AS s
+         WHERE sql IS NOT NULL AND {OWN_OBJECTS} AND tbl_name COLLATE NOCASE NOT IN ({})",
+        declared.join(", ")
+    )
 }
 
 fn defer_foreign_keys() -> Statement<'static> {
@@ -554,22 +651,51 @@ fn defer_foreign_keys() -> Statement<'static> {
 }
 
 /// Drops the tables, once the rows of `links` have let go of their parents, but
-/// for those that a constraint keeps from it.
+/// for those that a constraint keeps from it. Where a row can't be without a
+/// parent, it becomes its own if it can.
 fn drop_tables<'a>(tables: &[String], links: &[Link]) -> Vec<Statement<'a>> {
-    let links = links.iter().filter(|(table, _)| tables.contains(table));
-    let cut = links.map(|(table, column)| {
-        let (table, column) = (quote(table), quote(column));
-        format!("UPDATE OR IGNORE {table} SET {column} = NULL WHERE {column} IS NOT NULL")
+    let links = links.iter().filter(|link| tables.contains(&link.table));
+    let cut = links.flat_map(|link| {
+        let (table, column) = (quote(&link.table), quote(&link.column));
+        let set = format!("UPDATE OR IGNORE {table} SET {column} =");
+        let own = link.own_key.as_ref().map(|key| {
+            let key = quote(key);
+            format!("{set} {key} WHERE {column} IS NOT NULL AND {column} IS NOT {key}")
+        });
+        let clear = format!("{set} NULL WHERE {column} IS NOT NULL");
+        [clear].into_iter().chain(own)
     });
     let drop = (tables.iter()).map(|table| format!("DROP TABLE {}", quote(table)));
     cut.chain(drop).map(sql).collect()
 }
 
-fn claim(live: &Live, links: &[Link], run: &str) -> Vec<Statement<'static>> {
+/// Removes what earlier imports left and sets the marker, unless the database is
+/// no longer what the operator was told of.
+fn claim<'a>(
+    live: &'a Live,
+    tracking: &'a Tracking,
+    replace: bool,
+    links: &[Link],
+    run: &str,
+) -> Vec<Statement<'a>> {
     let mut batch = vec![defer_foreign_keys()];
+    batch.extend(tracking.unchanged());
+    // Without --replace all of them were empty.
+    let empty = (live.tables.iter()).filter(|table| !replace && !is_migrations(table));
+    batch.extend(empty.map(|table| {
+        let filled = format!("EXISTS (SELECT 1 FROM {})", quote(table));
+        fail_if(ROWS_CHANGED, filled, [])
+    }));
+    let staged = format!("({STAGED}) IS NOT ?");
+    batch.push(fail_if(IMPORTS_CHANGED, staged, [&live.staged]));
     batch.extend(drop_tables(&live.temporary, links));
-    batch.push(sql(format!("CREATE TABLE {MARKER} (run TEXT NOT NULL)")));
-    batch.push(sql(format!("INSERT INTO {MARKER} VALUES ({})", text(run))));
+    batch.push(sql(format!(
+        "CREATE TABLE {MARKER} (run TEXT NOT NULL, batch INTEGER NOT NULL)"
+    )));
+    batch.push(sql(format!(
+        "INSERT INTO {MARKER} VALUES ({}, 0)",
+        text(run)
+    )));
     batch
 }
 
@@ -644,10 +770,11 @@ async fn abandon(target: &Target<'_>, run: &str) -> Result<(), Fault> {
 }
 
 /// Removes the temporary tables of an import that didn't take effect, if it
-/// still owns the database.
+/// still owns the database. One that `displaces` another's marker leaves its own:
+/// the other may yet ask, and would take none for its own success.
 async fn discard(
     target: &Target<'_>,
-    tracking_table: &str,
+    displaces: bool,
     run: &str,
     within: Duration,
 ) -> Result<(), Fault> {
@@ -655,7 +782,9 @@ async fn discard(
     repeat(within, async || abandon(target, run).await).await?;
     let abandoned = abandoned(run);
     let drop = async || {
-        let live = target.live(tracking_table).await?;
+        let mut live = target.live(&[]).await?;
+        live.temporary
+            .retain(|table| !(displaces && is_marker(table)));
         let batch = |links: &[Link]| {
             let mut batch = vec![defer_foreign_keys(), owned(&abandoned)];
             batch.extend(drop_tables(&live.temporary, links));
@@ -671,8 +800,13 @@ async fn discard(
     }
 }
 
-/// A table, and a column of its that references another.
-type Link = (String, String);
+/// A column that references a table, whose rows go with the other's.
+struct Link {
+    table: String,
+    column: String,
+    /// The key that it references, if that is one of the same table.
+    own_key: Option<String>,
+}
 
 /// What the database holds before the import, its migration history and the
 /// tables of SQLite and workerd aside.
@@ -680,16 +814,23 @@ struct Live {
     /// Imports' own tables, the marker among them; like `tables`, each before
     /// those it references.
     temporary: Vec<String>,
+    /// What [`STAGED`] answered.
+    staged: Param,
     tables: Vec<String>,
     views: Vec<String>,
     triggers: Vec<String>,
-    /// The tables, and the columns in them, whose rows a delete would cascade to
-    /// when a table that they reference is dropped.
+    /// Those through which a delete would cascade when a table is dropped.
     links: Vec<Link>,
-    /// The indexes and triggers of the tracking table, which stay.
+    /// The indexes and triggers of the App's tracking tables, which stay.
     kept_indexes: Vec<String>,
     kept_triggers: Vec<String>,
+    /// Why an import can't trust what SQLite says of this database, if so.
+    shadow: Option<String>,
 }
+
+/// Lists the imports' own tables.
+const STAGED: &str = "SELECT json_group_array(name ORDER BY name) AS staged FROM sqlite_schema
+     WHERE type = 'table' AND lower(substr(name || '_', 1, 17)) = '_organism_import_'";
 
 /// Puts each table before those that it references, as far as loops allow.
 fn children_first(tables: Vec<String>, references: &[(String, String)]) -> Vec<String> {
@@ -817,13 +958,20 @@ fn fault(status: StatusCode, body: &[u8]) -> Fault {
         return Fault::Unknown(error);
     };
     let says = |text: &str| message.contains(text);
+    let refusals = [
+        MIGRATED,
+        SCHEMA_CHANGED,
+        ROWS_CHANGED,
+        IMPORTS_CHANGED,
+        LOADED,
+    ];
     let from_d1 = status == StatusCode::BAD_REQUEST && message.starts_with("D1 database ");
     if says(TAKEN_OVER) {
         Fault::TakenOver
     } else if says(&format!("no such table: {MARKER}:")) {
         Fault::Ended
-    } else if says(MIGRATED) {
-        Fault::Refused(anyhow!(MIGRATED))
+    } else if let Some(refusal) = refusals.into_iter().find(|refusal| says(refusal)) {
+        Fault::Refused(anyhow!(refusal))
     } else if says("Network connection lost") || says("its SQL may have run") {
         Fault::Unknown(error)
     } else if says("internal error; reference") {
@@ -918,7 +1066,15 @@ impl Target<'_> {
     ) -> Result<Reply, Fault> {
         match self.query(&batch(&[])).await {
             Err(Fault::Refused(error)) if error.to_string().contains(TOO_DEEP) => {
-                self.query(&batch(links)).await
+                let reply = self.query(&batch(links)).await;
+                reply.map_err(|fault| match fault {
+                    Fault::Refused(error) if error.to_string().contains(TOO_DEEP) => {
+                        Fault::Refused(anyhow!(
+                            "rows that the import removes reference each other in chains too long for D1 to delete, through ON DELETE CASCADE columns that can't be cleared: delete those rows first, the last of each chain before the others ({error})"
+                        ))
+                    }
+                    fault => fault,
+                })
             }
             answer => answer,
         }
@@ -953,38 +1109,50 @@ impl Target<'_> {
 
     /// The one of `tables` that is the App's, and the migrations it records.
     async fn tracking(&self, tables: &[String]) -> anyhow::Result<Tracking> {
-        let found = self.query(&[sql(history::existing(tables))]).await?;
-        let found = (found.results.first()).map_or_else(Vec::new, |found| found.texts("name"));
+        let queries = [history::existing(tables), schema()];
+        let found = self.query(&queries.map(sql)).await?;
+        let texts = |at: usize, column| {
+            (found.results.get(at)).map_or_else(Vec::new, |found| found.texts(column))
+        };
+        let schema = texts(1, "schema").pop();
+        let schema = schema.context("D1 did not list the schema of the database")?;
+        let found = texts(0, "name");
+        let tracking = |table: &String| Tracking::new(table.clone(), tables, schema);
         let table = match (&found[..], tables) {
             ([table], _) => table,
-            ([], [table]) => return Ok(Tracking::missing(table.clone())),
-            (found, _) => bail!(
-                "the App's Workers name different migrations tables for database {:?}, and {} of them exist, so it is not clear which one counts: {}; give each Worker the same migrations_table",
-                self.database,
-                if found.is_empty() { "none" } else { "several" },
-                named(tables)
-            ),
+            ([], [table]) => return Ok(tracking(table)),
+            (found, _) => {
+                let unclear = format!(
+                    "the App's Workers name different migrations tables for database {:?}, and {} of them exist, so it is not clear which one counts: {}; give each Worker the same migrations_table",
+                    self.database,
+                    if found.is_empty() { "none" } else { "several" },
+                    named(tables)
+                );
+                return Ok(tracking(&tables[0]).unclear(unclear));
+            }
         };
-        let missing = (tables.iter()).filter(|name| !name.eq_ignore_ascii_case(table));
-        let missing = missing.cloned().collect();
         let listed = self.query(&[sql(history::list(table))]).await?;
         let listed = listed.results.first().map(|listed| listed.texts("names"));
         let listed = listed.and_then(|mut names| names.pop());
         listed
-            .and_then(|listed| Tracking::listed(table.clone(), listed, missing).ok())
+            .and_then(|listed| tracking(table).listed(listed).ok())
             .with_context(|| format!("D1 did not list the migrations in {table:?}"))
     }
 
-    async fn live(&self, tracking_table: &str) -> Result<Live, Fault> {
-        // They would answer in place of what the import asks SQLite for.
-        let shadows = "SELECT name FROM sqlite_schema WHERE type IN ('table', 'view')
-             AND (lower(substr(name, 1, 7)) = 'pragma_' OR lower(name) = 'json_each')";
-        let shadows = self.query(&[sql(shadows)]).await?;
+    /// Reads what the database holds beside the App's `tracking` tables.
+    async fn live(&self, tracking: &[String]) -> Result<Live, Fault> {
+        let shadows = self.query(&[sql(SHADOWS)]).await?;
         let shadows = shadows.results.first();
-        if let Some(name) = shadows.and_then(|found| found.texts("name").pop()) {
-            return Err(Fault::Refused(anyhow!(
-                "the database holds {name:?}, a name that SQLite uses for itself, so an import can't read its schema: rename it or drop it first"
-            )));
+        let shadows = shadows.map_or_else(Vec::new, |found| found.texts("name"));
+        let asked = |name: &&String| ASKED.iter().any(|asked| asked.eq_ignore_ascii_case(name));
+        let asked = shadows.iter().find(asked);
+        let shadow = asked.or(shadows.first()).map(|name| {
+            format!(
+                "the database holds {name:?}, a name that SQLite uses for itself, so an import can't rely on what it reads there: rename it or drop it first"
+            )
+        });
+        if let (Some(_), Some(shadow)) = (asked, &shadow) {
+            return Err(Fault::Refused(anyhow!(shadow.clone())));
         }
         // A virtual table takes its shadow tables with it.
         let queries = [
@@ -992,23 +1160,33 @@ impl Target<'_> {
             "SELECT name FROM sqlite_schema WHERE type = 'view'",
             "SELECT name, tbl_name FROM sqlite_schema WHERE type = 'trigger'",
             "SELECT name, tbl_name FROM sqlite_schema WHERE type = 'index'",
-            // No link if it can't be set to NULL.
+            STAGED,
+            // No link if it is part of the primary key.
             "SELECT s.name AS child, f.\"table\" AS parent, ifnull(f.\"to\", '') AS key, iif(
                  f.on_delete = 'CASCADE' AND EXISTS (
                      SELECT 1 FROM pragma_table_info(s.name) AS c WHERE c.name = f.\"from\" AND NOT c.pk),
-                 f.\"from\", '') AS link
+                 f.\"from\", '') AS link, iif(
+                 lower(f.\"table\") = lower(s.name) AND NOT EXISTS (
+                     SELECT 1 FROM pragma_foreign_key_list(s.name) AS o WHERE o.id = f.id AND o.seq > 0),
+                 coalesce(f.\"to\", (SELECT c.name FROM pragma_table_info(s.name) AS c WHERE c.pk), ''),
+                 '') AS own
              FROM sqlite_schema AS s, pragma_foreign_key_list(s.name) AS f WHERE s.type = 'table'",
         ];
         let reply = self.query(&queries.map(sql)).await?;
-        let [tables, views, triggers, indexes, references] = &reply.results[..] else {
-            let error = anyhow!("D1 answered {} of 5 statements", reply.results.len());
+        let [tables, views, triggers, indexes, staged, references] = &reply.results[..] else {
+            let error = anyhow!("D1 answered {} of 6 statements", reply.results.len());
             return Err(Fault::Refused(error));
         };
-        let taken =
-            |table: &String| !is_reserved(table) && !tracking_table.eq_ignore_ascii_case(table);
+        let staged = staged.texts("staged").pop();
+        let staged = staged
+            .context("D1 did not list the temporary tables")
+            .map_err(Fault::Refused)?;
+        let kept = |table: &String| tracking.iter().any(|kept| kept.eq_ignore_ascii_case(table));
+        let taken = |table: &String| !is_reserved(table) && !kept(table);
         let tables = tables.texts("name").into_iter().filter(taken);
         let (temporary, tables) = tables.partition(|table| is_temporary(table));
         let (keys, links) = (references.texts("key"), references.texts("link"));
+        let own_keys = references.texts("own");
         let references: Vec<_> = (references.texts("child").into_iter())
             .zip(references.texts("parent"))
             .collect();
@@ -1020,7 +1198,6 @@ impl Target<'_> {
                 .map(|(name, _)| name)
                 .collect()
         };
-        let kept = |table: &String| tracking_table.eq_ignore_ascii_case(table);
         let temporary = children_first(temporary, &references);
         let tables = children_first(tables, &references);
         // Only loops leave a child to be dropped with its parent or after it.
@@ -1035,17 +1212,23 @@ impl Target<'_> {
                 parent.eq_ignore_ascii_case(table) && key.eq_ignore_ascii_case(column)
             })
         };
-        let links = (references.iter().zip(links))
-            .filter(|((child, parent), link)| {
+        let links = (references.iter().zip(links).zip(own_keys))
+            .filter(|(((child, parent), link), _)| {
                 let outlives = place(parent).is_some_and(|at| Some(at) <= place(child));
                 outlives && !link.is_empty() && !is_key(child, link)
             })
-            .map(|((child, _), link)| (child.clone(), link))
+            .map(|(((child, _), column), own_key)| Link {
+                table: child.clone(),
+                column,
+                own_key: Some(own_key).filter(|key| !key.is_empty()),
+            })
             .collect();
         Ok(Live {
             links,
             temporary,
+            staged: Param::Text(staged),
             tables,
+            shadow,
             views: views.texts("name"),
             triggers: names(triggers, &taken),
             kept_indexes: names(indexes, &kept),
@@ -1092,17 +1275,37 @@ impl Target<'_> {
         Ok(running.memory_mb)
     }
 
-    /// Checks that every table holds as many rows as the dump's.
-    async fn compare(&self, dump: &Dump) -> anyhow::Result<()> {
+    /// Refuses a database that doesn't hold what the import of `dump` makes.
+    async fn holds(&self, dump: &Dump, declared: &[String]) -> Result<(), Fault> {
+        let contents = contents(declared);
+        let expected = dump.text(&contents).map_err(Fault::Refused)?;
+        let found = self.query(&[sql(contents)]).await?;
+        let found = found.results.first().map(|found| found.texts("contents"));
+        if found != Some(vec![expected]) || !self.different(dump).await?.is_empty() {
+            return Err(Fault::Refused(anyhow!(
+                "the database doesn't hold what the dump does, so another import or the App may have changed it since"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The tables that hold another number of rows than the dump's.
+    async fn different(&self, dump: &Dump) -> Result<Vec<String>, Fault> {
         let names = dump.tables().iter().map(|table| &table.name);
         let counts = self.counts(names).await?;
-        let different: Vec<_> = (dump.tables().iter().zip(counts))
+        let different = (dump.tables().iter().zip(counts))
             .filter(|(table, count)| *count != Some(table.rows))
             .map(|(table, count)| {
                 let count = count.map_or("an unknown number of".into(), |n| n.to_string());
                 format!("{:?} holds {count} rows, not {}", table.name, table.rows)
             })
             .collect();
+        Ok(different)
+    }
+
+    /// Checks that every table holds as many rows as the dump's.
+    async fn compare(&self, dump: &Dump) -> anyhow::Result<()> {
+        let different = self.different(dump).await?;
         ensure!(
             different.is_empty(),
             "the row counts differ from the dump's, unless the App has written since: {}",

@@ -310,6 +310,51 @@ fn a_loop_of_rows_is_refused_naming_its_tables() {
     assert!(error.contains("rows of table \"a\" reference"), "{error}");
 }
 
+/// D1 follows no chain of more than 10 rows as it deletes them.
+#[test]
+fn a_chain_that_d1_could_never_delete_is_refused() {
+    let chain = |tables: &str, rows: &str, length: usize| {
+        format!(
+            "{tables} CREATE TABLE n (n INTEGER PRIMARY KEY);
+            INSERT INTO n WITH RECURSIVE n(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n WHERE n < {length})
+                SELECT n FROM n;
+            {rows}"
+        )
+    };
+    let pair = "CREATE TABLE a (id INTEGER PRIMARY KEY, up INTEGER NOT NULL REFERENCES b(id) ON DELETE CASCADE);
+        CREATE TABLE b (id INTEGER PRIMARY KEY, up INTEGER REFERENCES a(id) ON DELETE CASCADE, top);";
+    let pair_rows = "INSERT INTO a SELECT n, n - 1 FROM n WHERE n % 2 = 0;
+        INSERT INTO b SELECT n, nullif(n - 1, 0), 0 FROM n WHERE n % 2;";
+    // The second column can be set to NULL.
+    load(chain(pair, pair_rows, 40)).unwrap();
+    // Unless a change of it would cascade too.
+    let keyed = pair.replace(
+        "top)",
+        "top); CREATE TABLE c (up INTEGER REFERENCES b(up)); CREATE UNIQUE INDEX b_up ON b(up)",
+    );
+    let tree = "CREATE TABLE t (a INTEGER NOT NULL, id INTEGER NOT NULL, up INTEGER NOT NULL, UNIQUE (a, id),
+        FOREIGN KEY (a, up) REFERENCES t (a, id) ON DELETE CASCADE);";
+    let tree_rows = "INSERT INTO t SELECT 1, n, max(n - 1, 1) FROM n;";
+    for (tables, rows, named) in [
+        (keyed.as_str(), pair_rows, "tables \"a\" and \"b\""),
+        (tree, tree_rows, "table \"t\""),
+    ] {
+        load(chain(tables, rows, 10)).unwrap();
+        let error = refusal(chain(tables, rows, 11));
+        for part in [named, "11 rows", "ON DELETE CASCADE"] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        load(chain(&tables.replace("ON DELETE CASCADE", ""), rows, 40)).unwrap();
+    }
+
+    let own = "CREATE TABLE t (id INTEGER PRIMARY KEY, up INTEGER NOT NULL REFERENCES t ON DELETE CASCADE, name);";
+    let own_rows = "INSERT INTO t SELECT n, max(n - 1, 1), 'same' FROM n;";
+    load(chain(own, own_rows, 40)).unwrap();
+    // Rows that become their own parents may clash with their children.
+    let unique = own.replace("name)", "name, UNIQUE (up, id))");
+    refusal(chain(&unique, own_rows, 40));
+}
+
 #[test]
 fn a_long_chain_of_rows_is_not_quadratic() {
     let rows = 100_000;
@@ -633,6 +678,7 @@ fn a_dump_cannot_stand_in_for_what_sqlite_says_of_it() {
         "CREATE TABLE pragma_page_count (page_count); INSERT INTO pragma_page_count VALUES (0);",
         "CREATE VIEW PRAGMA_table_list AS SELECT 1 AS wr;",
         "CREATE TABLE t (a); ALTER TABLE t RENAME TO pragma_foreign_key_list;",
+        "CREATE TABLE Json_each (a); INSERT INTO Json_each VALUES (1);",
     ] {
         let error = refusal(sql);
         assert!(

@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bucket::Bucket;
 use crate::lease;
-use crate::metrics::is_unprintable;
+use crate::metrics::printable;
 use alarms::{Id, Row};
 use store::Store;
 
@@ -100,7 +100,8 @@ const LEASE_WAIT: Wait = Wait {
 #[derive(Debug)]
 pub enum Error {
     /// The stored data is not what a conversion may touch. Another run ends
-    /// the same. The reason is [`printable`].
+    /// the same. The reason is [`printable`], since `object_store` refuses only
+    /// ASCII control characters in a key, and the App names its keys.
     Refused(String),
     /// Another run may succeed.
     Retry(anyhow::Error),
@@ -229,16 +230,6 @@ impl Budget {
             format!("its records and alarms take more than {limit} bytes to convert"),
         )
     }
-}
-
-/// `message` with what a terminal would act on escaped: it reaches one.
-/// `object_store` refuses only ASCII ones in a key, and the App names its keys.
-pub(crate) fn printable(message: &str) -> String {
-    let escape = |c: char| match is_unprintable(c) {
-        true => c.escape_default().to_string(),
-        false => c.to_string(),
-    };
-    message.chars().map(escape).collect()
 }
 
 fn refused<T>(app: &Store<'_>, why: impl fmt::Display) -> Result<T> {
