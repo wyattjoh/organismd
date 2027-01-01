@@ -1016,3 +1016,47 @@ fn a_large_export_streams_with_bounded_memory() {
         json!([{ "n": SIZE }])
     );
 }
+
+/// A copy must not go on once another organismd may have the bucket.
+#[test]
+fn an_export_that_lost_the_bucket_lease_stops_and_the_next_organismd_starts_the_app() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let config = DaemonConfig {
+        lease_ttl_seconds: Some(LEASE_TTL.as_secs()),
+        endpoint: Some(proxy.endpoint.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config);
+    let address = store_app(&daemon);
+    fill(&address, "big");
+    let stream = held_export(&daemon, "shop");
+    let copier = workerd_pid(&daemon).unwrap();
+    proxy.stall();
+    daemon.wait(TIMEOUT);
+    assert!(!process_alive(copier), "the copier outlived the lease");
+    proxy.resume();
+    drop(stream);
+    daemon.wait_for_log(
+        "failed: organismd no longer holds the Bucket lease",
+        TIMEOUT,
+    );
+    assert_eq!(record(&bucket, "shop")["copying"]["operation"], "export");
+    wait_lease_out();
+
+    let config = DaemonConfig {
+        lease_ttl_seconds: Some(FINISHING_LEASE_TTL.as_secs()),
+        ..DaemonConfig::default()
+    };
+    let daemon = harness.daemon_with(&bucket, config);
+    let address = serving(&daemon, "shop");
+    assert_unmarked(&bucket);
+    wait_until("the room to open", TIMEOUT, || {
+        let (status, body) = http_get(
+            &address,
+            "/sql?name=big&q=SELECT%20count(*)%20AS%20n%20FROM%20big",
+        );
+        (status == 200).then(|| assert_eq!(body, "[{\"n\":48}]"))
+    });
+}
