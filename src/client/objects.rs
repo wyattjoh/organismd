@@ -22,6 +22,9 @@ use super::connection::{Connection, Failure, Reply};
 use crate::metrics::is_unprintable;
 use crate::objects::{self, End, FORMAT, Header, Kind, Lines, ObjectEnd, Piece, Tally};
 
+/// The limit unless `--timeout-seconds` is given.
+pub const TIMEOUT_SECONDS: u64 = 60;
+
 /// How often progress is shown, unless its phase changes.
 const PROGRESS: Duration = Duration::from_secs(5);
 
@@ -61,10 +64,11 @@ pub enum Command {
     Discard,
 }
 
-/// `socket` is `--socket`, which a command to run next has to name as well.
+/// `socket` and `timeout_seconds` are the options, which a command to run next has to give as well.
 pub async fn run(
     connection: Connection,
     socket: Option<&Path>,
+    timeout_seconds: u64,
     app: &str,
     command: Command,
 ) -> anyhow::Result<()> {
@@ -79,6 +83,7 @@ pub async fn run(
     let target = import::Target {
         connection: &connection,
         socket,
+        timeout_seconds,
         app,
     };
     let result = match command {

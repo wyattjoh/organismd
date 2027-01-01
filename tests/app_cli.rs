@@ -2663,7 +2663,8 @@ async fn an_import_without_options_asks_for_none() {
 
 #[tokio::test]
 async fn each_end_of_an_import_is_told_apart() {
-    const NOTHING: &str = "nothing was written; App shop starts again";
+    const NOTHING: &str = "nothing was written; App shop starts again, unless an earlier import \
+                           holds it; check `organismctl app show shop`, and run the same import";
     const FINISHES: &str = "organismd finishes the import without this command; \
                             check `organismctl app show shop`";
     let refusal = |id: &str, message: &str| {
@@ -2715,8 +2716,9 @@ async fn each_end_of_an_import_is_told_apart() {
             vec![
                 "writing: 12 of 40 objects, 1MiB",
                 "no disk; App shop stays stopped: an import ended after 12 of 40: no \u{fffd}disk",
-                "(`organismctl do shop import Room rooms.ndjson --worker 'a b' --replace`)",
-                "(`organismctl do shop discard`)",
+                "(`organismctl do --timeout-seconds 1 shop import Room rooms.ndjson --worker 'a b' \
+                 --replace`)",
+                "(`organismctl do --timeout-seconds 1 shop discard`)",
             ],
         ),
         (
@@ -2737,7 +2739,20 @@ async fn each_end_of_an_import_is_told_apart() {
         (
             "a cut after an error that came after the first write",
             Box::new(|| vec![progress("writing"), error("no disk"), Step::Cut]),
-            vec!["organismd reported: no disk; check `organismctl app show shop`"],
+            vec![
+                "organismd reported: no disk; check `organismctl app show shop`",
+                AGAIN,
+            ],
+        ),
+        (
+            "a cut after an error that came before the first write",
+            Box::new(|| vec![progress("inspecting"), error("no disk"), Step::Cut]),
+            vec!["organismd reported: no disk; nothing was written"],
+        ),
+        (
+            "silence after an error",
+            Box::new(|| vec![error("no disk"), Step::Hang]),
+            vec!["organismd reported: no disk; it isn't known"],
         ),
         (
             "silence before the first write",
@@ -2784,15 +2799,16 @@ async fn each_end_of_an_import_is_told_apart() {
 }
 
 #[tokio::test]
-async fn a_held_apps_commands_name_the_socket_that_was_given() {
+async fn a_held_apps_commands_can_be_pasted() {
     let reply = streamed(vec![progress("writing"), held()]);
     let import = Import::new(false, Pace::Fast, reply).await;
-    let args = ["import", "Room", "rooms.ndjson", "--socket", "api.sock"];
+    std::fs::write(import.dir.path().join("-rooms"), PLAIN).unwrap();
+    let args = ["--socket", "api.sock", "import", "Room", "--", "-rooms"];
     let mut command = import.command(&args);
     command.env_remove("ORGANISM_SOCKET");
     let ran = run(command, import.dir.path()).await;
     for expected in [
-        "`organismctl do --socket api.sock shop import Room rooms.ndjson`",
+        "`organismctl do --socket api.sock shop import Room ./-rooms`",
         "`organismctl do --socket api.sock shop discard`",
     ] {
         assert!(ran.stderr.contains(expected), "{}", ran.stderr);
@@ -3157,7 +3173,8 @@ async fn an_import_runs_over_https() {
         }
     });
     let args = ["import", "Room", "rooms.ndjson"];
-    let mut env = at_url(url);
+    // Behind a path, as a proxy may have it.
+    let mut env = at_url(format!("{url}/organism/"));
     let ran = run(do_command(dir, &env, &args), dir).await;
     assert_eq!(ran.code, Some(1));
     assert!(
@@ -3175,7 +3192,78 @@ async fn an_import_runs_over_https() {
         import.taken.lock().unwrap()[0].sha256,
         hex(PLAIN.as_bytes())
     );
+    assert_eq!(
+        import.requests(),
+        ["/organism/apps/shop/durable-objects/Room/import"]
+    );
     proxy.abort();
+}
+
+#[tokio::test]
+async fn an_import_interrupted_before_any_answer_claims_nothing() {
+    let late = || Reply {
+        delay: Duration::from_secs(60),
+        ..streamed(vec![])
+    };
+    for import in Import::both(late).await {
+        let mut command = import.command(&["import", "Room", "rooms.ndjson"]);
+        let child = command.spawn().unwrap();
+        let pid = child.id().unwrap() as i32;
+        let taken = async {
+            while import.requests().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        (tokio::time::timeout(TEST_TIMEOUT, taken).await).expect("the file is sent");
+        // SAFETY: the child is not reaped, so the pid is still its own.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        let ran = finish(child, import.dir.path()).await;
+        assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+        for expected in ["interrupted; ", NOT_KNOWN, AGAIN] {
+            assert!(ran.stderr.contains(expected), "{}", ran.stderr);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_changes_while_it_is_sent_never_arrives_whole() {
+    use std::os::unix::fs::FileExt as _;
+
+    let whole = large(48);
+    let pace = Pace::Slow(Duration::from_millis(50));
+    for shrink in [false, true] {
+        for import in Import::both_at(pace, || streamed(vec![imported(), send(STARTED)])).await {
+            let path = import.dir.path().join("rooms.ndjson");
+            std::fs::write(&path, &whole).unwrap();
+            let child = (import.command(&["import", "Room", "rooms.ndjson"]).spawn()).unwrap();
+            let log = import.dir.path().join("log");
+            let sending = async {
+                while !std::fs::read_to_string(&log)
+                    .unwrap()
+                    .contains("uploading: ")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            (tokio::time::timeout(Duration::from_secs(60), sending).await).expect("it is sent");
+            let file = File::options().write(true).open(&path).unwrap();
+            if shrink {
+                file.set_len(whole.len() as u64 - 9).unwrap();
+            } else {
+                file.write_all_at(b"y", whole.len() as u64 / 2).unwrap();
+            }
+            let ran = finish(child, import.dir.path()).await;
+            assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+            for expected in [
+                "rooms.ndjson changed while it was sent",
+                "nothing was written, and App shop was left as it is",
+            ] {
+                assert!(ran.stderr.contains(expected), "{}", ran.stderr);
+            }
+            // The scripted API notes an upload once it has all of it.
+            assert!(import.requests().is_empty());
+        }
+    }
 }
 
 #[tokio::test]
@@ -3202,7 +3290,7 @@ async fn a_discard_says_what_stays() {
         (
             Box::new(|| vec![error("no disk"), held()]),
             1,
-            "Run `organismctl do shop discard` again",
+            "Run `organismctl do --timeout-seconds 1 shop discard` again",
         ),
         (
             Box::new(|| vec![error("no import\u{9b}"), send(STARTED)]),

@@ -8,7 +8,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, anyhow, bail};
 use axum::body::Body;
@@ -18,15 +18,19 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::AsyncReadExt as _;
+use tokio::time::Instant;
 
 use super::super::apps::app_path;
 use super::super::connection::{Connection, Failure, Reply};
 use super::super::{answered, mebibytes};
-use super::{Done, MAX_HELD, Shown, check, error_body, printable};
+use super::{Done, MAX_HELD, Shown, TIMEOUT_SECONDS, check, error_body, printable};
 use crate::objects::{self, Kind, Lines, Piece};
 
 /// The most bytes of a names file, which is held in memory.
 const MAX_NAMES: u64 = 256 << 20;
+
+/// After how long without a word one of organismd's may have been lost.
+const OVERDUE: Duration = Duration::from_secs(15);
 
 /// How much of the file is read at a time.
 const CHUNK: u64 = 256 * 1024;
@@ -66,45 +70,51 @@ pub struct Args {
 pub struct Target<'a> {
     pub connection: &'a Connection,
     pub socket: Option<&'a Path>,
+    pub timeout_seconds: u64,
     pub app: &'a str,
 }
 
 impl Target<'_> {
     /// A `do` command on the App, to be pasted into a shell.
-    fn command(&self, rest: &[&OsStr]) -> String {
+    fn command(&self, rest: impl IntoIterator<Item = String>) -> String {
         let mut words = vec!["organismctl".into(), "do".into()];
         if let Some(socket) = self.socket {
-            words.extend(["--socket".into(), quoted(socket.as_os_str())]);
+            words.extend(["--socket".into(), quoted_path(socket)]);
+        }
+        if self.timeout_seconds != TIMEOUT_SECONDS {
+            let seconds = self.timeout_seconds.to_string();
+            words.extend(["--timeout-seconds".into(), seconds]);
         }
         words.push(quoted(OsStr::new(self.app)));
-        words.extend(rest.iter().map(|word| quoted(word)));
+        words.extend(rest);
         words.join(" ")
     }
 
     fn discard(&self) -> String {
-        self.command(&[OsStr::new("discard")])
+        self.command(["discard".into()])
     }
 }
 
 impl Args {
     fn again(&self, target: &Target) -> String {
         let mut rest = vec![
-            OsStr::new("import"),
-            OsStr::new(&self.class),
-            self.file.as_os_str(),
+            "import".into(),
+            quoted(OsStr::new(&self.class)),
+            quoted_path(&self.file),
         ];
         if let Some(worker) = &self.worker {
-            rest.extend([OsStr::new("--worker"), OsStr::new(worker)]);
+            rest.extend(["--worker".into(), quoted(OsStr::new(worker))]);
         }
         if let Some(names) = &self.names {
-            rest.extend([OsStr::new("--names"), names.as_os_str()]);
+            rest.extend(["--names".into(), quoted_path(names)]);
         }
         let flags = [
             ("--skip-unnamed", self.skip_unnamed),
             ("--replace", self.replace),
         ];
-        rest.extend((flags.iter()).filter_map(|(flag, on)| on.then_some(OsStr::new(*flag))));
-        target.command(&rest)
+        let given = flags.iter().filter(|(_, on)| *on);
+        rest.extend(given.map(|(flag, _)| flag.to_string()));
+        target.command(rest)
     }
 
     fn path(&self, app: &str) -> String {
@@ -141,6 +151,14 @@ fn quoted(word: &OsStr) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
+/// The same for a path, which must not read as an option.
+fn quoted_path(path: &Path) -> String {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        return quoted(Path::new(".").join(path).as_os_str());
+    }
+    quoted(path.as_os_str())
+}
+
 pub async fn import(
     target: Target<'_>,
     args: &Args,
@@ -149,7 +167,7 @@ pub async fn import(
     let mut seen = Seen {
         check: args.check,
         sent: Arc::default(),
-        answered: false,
+        heard: None,
         writing: false,
         imported: None,
         refused: 0,
@@ -177,8 +195,8 @@ struct Seen {
     check: bool,
     /// Whether organismd may have the whole file. Before that it does nothing.
     sent: Arc<AtomicBool>,
-    /// Whether the answer began.
-    answered: bool,
+    /// When organismd last said anything.
+    heard: Option<Instant>,
     /// Whether objects may have been written.
     writing: bool,
     /// How many objects were written, and how many left out.
@@ -191,26 +209,33 @@ struct Seen {
 impl Seen {
     /// What becomes of the import without this command.
     fn left(&self, app: &str, left: Left) -> String {
-        let check = check(app);
+        // Before this command's own reason, as it was there first.
+        let reported = (self.error.as_ref())
+            .map(|error| format!("organismd reported: {error}; "))
+            .unwrap_or_default();
         if self.check || !self.sent.load(Ordering::Relaxed) {
-            return format!("nothing was written, and App {app} was left as it is");
+            return format!("{reported}nothing was written, and App {app} was left as it is");
         }
-        if let Some(error) = (self.error.as_ref()).filter(|_| self.writing) {
-            return format!("organismd reported: {error}; {check}");
+        let check = format!(
+            "{}, and run the same import again if the App is held",
+            check(app)
+        );
+        if self.writing && self.error.is_some() {
+            return format!("{reported}{check}");
         }
-        let again = "and run the same import again if the App is held";
         if self.writing {
-            let finishes = "organismd finishes the import without this command";
-            return match left {
-                Left::Interrupted => format!("{finishes}; {check}"),
-                // It may have been organismd that ended.
-                Left::Ended | Left::Lost => format!("{finishes}; {check}, {again}"),
-            };
+            return format!("organismd finishes the import without this command; {check}");
         }
-        if left == Left::Lost || (left == Left::Ended && !self.answered) {
-            return format!("it isn't known whether objects were written; {check}, {again}");
+        // organismd says something every five seconds, so the line that it writes may be overdue.
+        let recent = self.heard.is_some_and(|heard| heard.elapsed() < OVERDUE);
+        if left == Left::Lost || !recent {
+            return format!("{reported}it isn't known whether objects were written; {check}");
         }
-        format!("nothing was written; App {app} starts again; {check}")
+        // This command can't tell whether it repeats an import that failed.
+        format!(
+            "{reported}nothing was written; App {app} starts again, unless an earlier import holds \
+             it; {check}"
+        )
     }
 }
 
@@ -246,13 +271,16 @@ async fn send(target: &Target<'_>, args: &Args, seen: &mut Seen) -> anyhow::Resu
         let body = error_body(&mut reply).await;
         return Err(answered(reply.status, &body));
     }
-    seen.answered = true;
+    seen.heard = Some(Instant::now());
 
     let mut words = Words::new(reply);
     let done = loop {
         match words.next().await {
             Ok(Word::Done(done)) => break done,
-            Ok(word) => seen.take(word, app, args)?,
+            Ok(word) => {
+                seen.heard = Some(Instant::now());
+                seen.take(word, app, args)?;
+            }
             Err((reason, left)) => bail!("{reason}; {}", seen.left(app, left)),
         }
     };
@@ -312,6 +340,9 @@ impl Seen {
         }
         let class = &args.class;
         if let Some((objects, skipped)) = self.imported {
+            if let Some(error) = &self.error {
+                eprintln!("{}", printable(error));
+            }
             if !done.started {
                 let state = done.app_state(app);
                 bail!("all {objects} {class} objects were imported, but {state}");
