@@ -282,7 +282,11 @@ impl Supervisor {
                 }
                 _ => {
                     let (app, warnings) = patch.applied(&entry.app).map_err(Error::Invalid)?;
-                    self.check_budget(&apps, &app)?;
+                    // Any other change, such as turning protection off, takes no
+                    // memory, so it goes on though the budget was lowered since.
+                    if app.memory_mb != entry.app.memory_mb {
+                        self.check_budget(&apps, &app)?;
+                    }
                     app::log_warnings(&warnings);
                     if entry.is_workerd()
                         && entry.deployed.is_some()
