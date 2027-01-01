@@ -12,6 +12,7 @@ use hyper::Method;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use tempfile::NamedTempFile;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::Instant;
 
 use super::apps::app_path;
@@ -46,7 +47,13 @@ pub enum Command {
 pub async fn run(connection: Connection, app: &str, command: Command) -> anyhow::Result<()> {
     let Command::Export { class, out, worker } = command;
     // Caught before there is a temporary file, so that it is always removed.
-    let interrupted = crate::daemon::shutdown_requested();
+    let (interrupted, hung_up) = (crate::daemon::shutdown_requested(), hung_up());
+    let interrupted = async {
+        tokio::select! {
+            () = interrupted => {}
+            () = hung_up => {}
+        }
+    };
     let result = tokio::select! {
         result = export(&connection, app, &class, &out, worker.as_deref()) => result,
         () = interrupted => Err(anyhow!("interrupted, so no file was written; {}", check(app))),
@@ -112,6 +119,23 @@ async fn export(
         end.objects
     );
     Ok(())
+}
+
+/// Resolves when the terminal closes, unless that is ignored, as under nohup.
+fn hung_up() -> impl Future<Output = ()> {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: a null new action changes nothing, and all zeroes is a valid `sigaction`.
+    let ignored = unsafe {
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), action.as_mut_ptr());
+        action.assume_init().sa_sigaction == libc::SIG_IGN
+    };
+    let hangup = (!ignored).then(|| signal(SignalKind::hangup()).expect("handle SIGHUP"));
+    async move {
+        match hangup {
+            Some(mut hangup) => _ = hangup.recv().await,
+            None => std::future::pending().await,
+        }
+    }
 }
 
 /// What to do when this command can't tell whether the App runs.
@@ -323,7 +347,10 @@ struct Output {
 impl Output {
     /// Refuses a `path` that something has, a dangling symlink included.
     fn new(path: &Path) -> anyhow::Result<Self> {
+        // `file_name` passes over a slash or `/.` at the end, which name a directory.
+        let written = path.as_os_str().as_encoded_bytes();
         let name = (path.file_name())
+            .filter(|name| written.ends_with(name.as_encoded_bytes()))
             .with_context(|| format!("--out {} doesn't name a file", path.display()))?;
         let parent = (path.parent())
             .filter(|parent| *parent != OsStr::new(""))

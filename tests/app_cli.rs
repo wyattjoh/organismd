@@ -1806,7 +1806,9 @@ const OBJECT: &str = concat!(
     "\n"
 );
 const PROGRESS: &str = concat!(
-    r#"{"control":"progress","phase":"exporting","objects":1,"bytes":2097152}"#,
+    r#"{"control":"progress","phase":"exporting"#,
+    "\u{202e}",
+    r#"","objects":1,"bytes":2097152}"#,
     "\n"
 );
 const STARTED: &str = concat!(r#"{"control":"done","started":true}"#, "\n");
@@ -1859,10 +1861,14 @@ impl Export {
     }
 
     fn command(&self, flags: &[&str]) -> Command {
+        self.command_to(self.out(), flags)
+    }
+
+    fn command_to(&self, out: PathBuf, flags: &[&str]) -> Command {
         let mut command = Command::new(ORGANISMCTL);
         command
             .args(["do", "shop", "export", "Room", "--out"])
-            .arg(self.out())
+            .arg(out)
             .args(flags)
             .env_remove("ORGANISM_SOCKET")
             .env_remove("ORGANISM_URL")
@@ -1917,8 +1923,9 @@ async fn an_export_is_written_byte_for_byte_without_control_lines() {
         assert_eq!(mode.mode() & 0o7777, 0o600);
         assert_eq!(export.files(), ["rooms.ndjson"]);
         let shown = stderr(&output);
-        let progress = shown.matches("exporting: 1 objects, 2MiB").count();
+        let progress = shown.matches("exporting\u{fffd}: 1 objects, 2MiB").count();
         assert_eq!(progress, 1, "{shown}");
+        assert!(!shown.contains('\u{202e}'), "{shown:?}");
         assert!(!shown.contains(TOKEN), "{shown}");
         assert_eq!(
             export.requests(),
@@ -1981,6 +1988,14 @@ async fn an_export_never_replaces_a_file() {
         let error = stderr(&output);
         assert!(error.contains("already exists"), "{error}");
         assert!(!target.exists());
+
+        for directory in ["new/", "new/."] {
+            let out = export.dir.path().join(directory);
+            let output = export.command_to(out, &[]).output().await.unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            let error = stderr(&output);
+            assert!(error.contains("doesn't name a file"), "{error}");
+        }
         assert!(export.requests().is_empty());
         assert_eq!(export.files(), ["rooms.ndjson"]);
     }
@@ -2173,7 +2188,8 @@ async fn a_refused_or_unanswered_export_leaves_no_file() {
 
 #[tokio::test]
 async fn an_export_is_kept_when_the_app_does_not_start_again() {
-    let stopped = json!({ "control": "done", "started": false, "startError": "no memory" });
+    let why = format!("no memory{}", " at all".repeat(1000));
+    let stopped = json!({ "control": "done", "started": false, "startError": why });
     let stopped = format!("{stopped}\n");
     let reply = || streamed(vec![send(exported()), send(stopped.clone())]);
     for export in Export::both(reply).await {
@@ -2182,7 +2198,7 @@ async fn an_export_is_kept_when_the_app_does_not_start_again() {
         let error = stderr(&output);
         assert!(
             error.contains("holds the whole export")
-                && error.contains("App shop is still being started (no memory)"),
+                && error.contains("App shop is still being started (no memory at all"),
             "{error}"
         );
         assert_eq!(std::fs::read_to_string(export.out()).unwrap(), exported());
@@ -2192,7 +2208,7 @@ async fn an_export_is_kept_when_the_app_does_not_start_again() {
 
 #[tokio::test]
 async fn an_interrupted_export_leaves_no_file() {
-    for signal in [libc::SIGINT, libc::SIGTERM] {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         let (sent, mut waiting) = tokio::sync::mpsc::unbounded_channel();
         let reply = || {
             let sent = sent.clone();
@@ -2218,6 +2234,44 @@ async fn an_interrupted_export_leaves_no_file() {
             assert!(error.contains("interrupted"), "{error}");
             assert!(export.files().is_empty(), "{:?}", export.files());
         }
+    }
+}
+
+#[tokio::test]
+async fn an_export_under_nohup_outlives_its_terminal() {
+    let pid = Arc::new(Mutex::new(0));
+    let reply = || {
+        let pid = pid.clone();
+        // SAFETY: the child waits for the rest of the answer, so the pid is its own.
+        let hang_up = move || unsafe {
+            assert_eq!(libc::kill(*pid.lock().unwrap(), libc::SIGHUP), 0);
+        };
+        streamed(vec![
+            send(HEADER),
+            Step::Do(Box::new(hang_up)),
+            send(&exported()[HEADER.len()..]),
+            send(STARTED),
+        ])
+    };
+    for export in Export::both(reply).await {
+        let mut command = export.command(&[]);
+        // SAFETY: `signal` may be called between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        // Held until the pid is stored, so that the answer waits for it.
+        let mut child = {
+            let mut pid = pid.lock().unwrap();
+            let child = command.spawn().unwrap();
+            *pid = child.id().unwrap() as i32;
+            child
+        };
+        let status = tokio::time::timeout(TEST_TIMEOUT, child.wait()).await;
+        assert!(status.unwrap().unwrap().success());
+        assert_eq!(std::fs::read_to_string(export.out()).unwrap(), exported());
     }
 }
 

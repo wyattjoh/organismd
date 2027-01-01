@@ -28,6 +28,9 @@ pub const FORMAT: u32 = 1;
 /// The most bytes a line that [`Lines`] hands over whole may have, its newline included.
 const MAX_RECORD: usize = 4096;
 
+/// The same for a control line, which may hold an error's text.
+const MAX_CONTROL: usize = 64 * 1024;
+
 const HEADS: [(&[u8], Kind); 7] = [
     (b"{\"kind\":\"header\"", Kind::Header),
     (b"{\"kind\":\"object\"", Kind::Object),
@@ -53,6 +56,13 @@ impl Kind {
     /// Whether a line of this kind is small, and handed over whole.
     fn is_record(self) -> bool {
         matches!(self, Self::ObjectEnd | Self::End | Self::Control)
+    }
+
+    fn max_bytes(self) -> usize {
+        match self {
+            Self::Control => MAX_CONTROL,
+            _ => MAX_RECORD,
+        }
     }
 }
 
@@ -191,8 +201,9 @@ impl Lines {
                         self.state = State::Given(false);
                         return Ok(Some(Piece::Record(kind, &self.held)));
                     }
-                    if self.held.len() == MAX_RECORD {
-                        return Err(Malformed(format!("a line of over {MAX_RECORD} bytes")));
+                    let max = kind.max_bytes();
+                    if self.held.len() == max {
+                        return Err(Malformed(format!("a line of over {max} bytes")));
                     }
                 }
                 State::Given(_) => unreachable!("left above"),
@@ -397,13 +408,18 @@ mod tests {
         ] {
             assert!(read([start.as_bytes()]).is_err(), "{start}");
         }
-        let mut record = b"{\"control\":\"".to_vec();
-        record.resize(MAX_RECORD - 1, b'x');
-        assert!(read([record.as_slice()]).is_ok());
-        record.push(b'\n');
-        assert!(read([record.as_slice()]).is_ok());
-        record.insert(20, b'x');
-        assert!(read([record.as_slice()]).is_err());
+        for (start, max) in [
+            ("{\"control\":\"", MAX_CONTROL),
+            ("{\"kind\":\"end\"", MAX_RECORD),
+        ] {
+            let mut record = start.as_bytes().to_vec();
+            record.resize(max - 1, b'x');
+            assert!(read([record.as_slice()]).is_ok());
+            record.push(b'\n');
+            assert!(read([record.as_slice()]).is_ok());
+            record.insert(20, b'x');
+            assert!(read([record.as_slice()]).is_err());
+        }
     }
 
     #[test]
