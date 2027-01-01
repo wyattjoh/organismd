@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds the workerd that nix/workerd.nix installs on x86_64-linux: the release
 # of src/workerd-version with workerd-connect-tls.patch, built as Cloudflare
-# builds its own, and tested. Needs Nix, about 25 GB of disk and up to
-# 26 GB of memory. Uploads nothing.
+# builds its own, and tested. Needs Nix, about 25 GB of disk and
+# 12 GB of memory (Bazel may plan for up to 26 GB). Uploads nothing.
 #
 #   nix/workerd-build.sh <work directory>
 #
