@@ -173,6 +173,14 @@ impl Rig {
         (status, serde_json::from_slice(&body).unwrap())
     }
 
+    /// The names of the files that the Prefix keeps of an object.
+    async fn kept(&self, id: &str) -> BTreeSet<String> {
+        let files = self.files().await.into_keys();
+        files
+            .filter_map(|file| Some(file.split_once(id)?.1.to_owned()))
+            .collect()
+    }
+
     async fn export(&self, id: &str) -> Export {
         let (status, body) = self.ask(Method::POST, &format!("/export/{id}")).await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -358,6 +366,12 @@ async fn the_copier_reads_a_class_and_leaves_it_as_it_was() {
         ("ROOM", "many", "many"),
         ("ROOM", "contentless", "contentless"),
         ("ROOM", "hidden", "hidden"),
+        ("ROOM", "drifted", "drifted"),
+        ("ROOM", "orphaned", "orphaned"),
+        ("ROOM", "surrogate", "surrogate"),
+        ("ROOM", "surrogate-sql", "surrogateSql"),
+        ("ROOM", "surrogate-name", "surrogateName"),
+        ("ROOM", "surrogate-counter", "surrogateCounter"),
         ("ROOM", "request", "request"),
         ("ROOM", "unreadable", "unreadable"),
         ("ROOM", "reserved", "reserved"),
@@ -369,6 +383,7 @@ async fn the_copier_reads_a_class_and_leaves_it_as_it_was() {
         ("PLAIN", "plain", "seed"),
         ("PLAIN", "plain-unreadable", "unreadable"),
         ("PLAIN", "plain-read", "alarms"),
+        ("PLAIN", "plain-surrogate", "surrogate"),
     ] {
         ids.insert(name, rig.call(class, name, method).await.0);
     }
@@ -432,6 +447,13 @@ async fn the_copier_reads_a_class_and_leaves_it_as_it_was() {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     assert!(copier.stop().await.unwrap().success());
+    // SQLite takes FTS5's check of an index against its content for a write. It leaves the same as
+    // reading an object that needs none: workerd turns its log into a snapshot.
+    let only_read = rig.kept(&ids["values"]).await;
+    assert!(!only_read.is_empty());
+    for name in ["tables", "drifted"] {
+        assert_eq!(rig.kept(&ids[name]).await, only_read, "{name}");
+    }
 
     // A Worker's date can be as old as it likes.
     let copier = rig
@@ -517,6 +539,26 @@ async fn check_refusals(rig: &Rig, ids: &BTreeMap<&str, String>) {
             "hidden",
             r#"table "masks": its columns hide the rowid under all three of its names"#,
         ),
+        (
+            "drifted",
+            "table \"docs\": its index differs from its content, from which an import would build it \
+             again",
+        ),
+        (
+            "surrogate-sql",
+            "table \"odd\": its name or SQL is no UTF-8, as with an unpaired surrogate (shown as \
+             U+FFFD)",
+        ),
+        (
+            "surrogate-name",
+            "view \"odd\u{fffd}\u{fffd}\u{fffd}\": its name or SQL is no UTF-8, as with an unpaired \
+             surrogate (shown as U+FFFD)",
+        ),
+        (
+            "surrogate-counter",
+            "AUTOINCREMENT counter of \"\u{fffd}\u{fffd}\u{fffd}\": its name or SQL is no UTF-8, \
+             as with an unpaired surrogate (shown as U+FFFD)",
+        ),
     ] {
         let error = json!({"error": format!("object {}: {reason}", ids[name])});
         let expected = (StatusCode::UNPROCESSABLE_ENTITY, error);
@@ -526,14 +568,22 @@ async fn check_refusals(rig: &Rig, ids: &BTreeMap<&str, String>) {
             .await;
         assert_eq!((status, serde_json::from_slice(&body).unwrap()), expected);
     }
+    let (status, body) = rig.inspect(&ids["orphaned"]).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let error = body["error"].as_str().unwrap();
+    let reason = r#"table "docs": its index can't be compared with its content: no such table"#;
+    assert!(error.contains(reason), "{error}");
     for (name, reason) in [
         ("request", r#"key "request": unsupported type Request"#),
         ("unreadable", UNREADABLE),
+        ("surrogate", SURROGATE),
     ] {
         check_late_refusal(rig, &ids[name], reason).await;
     }
 }
 
+const SURROGATE: &str = "key \"\u{fffd}\u{fffd}\u{fffd}x\": it has an unpaired surrogate, \
+                         shown here as U+FFFD";
 const UNREADABLE: &str = "key \"né\u{1f600}xt\": its value can't be read: ";
 
 /// A value is read only when it is its turn, so the object's lines end in the refusal.
@@ -718,7 +768,14 @@ fn check_entries(export: &Export) {
             "map",
             r#"{"v":1,"root":["r",0],"nodes":[["M",[["when",["r",1]]]],["D",1767225600000]]}"#,
         ),
+        ("nothing", r#"{"v":1,"root":["u"],"nodes":[]}"#),
         ("surrogate", r#"{"v":1,"root":"\ud800","nodes":[]}"#),
+        // Keys that hold what a surrogate is replaced with.
+        ("\u{fffd}", r#"{"v":1,"root":"replaced","nodes":[]}"#),
+        (
+            "\u{fffd}\u{fffd}\u{fffd}",
+            r#"{"v":1,"root":"thrice","nodes":[]}"#,
+        ),
     ];
     assert_eq!(export.keys(), expected);
 }
@@ -800,9 +857,11 @@ async fn check_without_sqlite(rig: &Rig, ids: &BTreeMap<&str, String>, due: i64)
     assert_eq!(plain.object["schema"], json!([]));
     let map = r#"{"v":1,"root":["r",0],"nodes":[["M",[["k",["i","1"]]]]]}"#;
     let first = r#"{"v":1,"root":"first","nodes":[]}"#;
-    assert_eq!(plain.keys(), [("a", first), ("b", map)]);
+    let one = r#"{"v":1,"root":1,"nodes":[]}"#;
+    assert_eq!(plain.keys(), [("a", first), ("b", map), ("\u{fffd}", one)]);
     assert_eq!(plain.end.alarm, Some(due));
     let inspected = rig.inspect(&ids["plain-read"]).await;
     assert_eq!(inspected, (StatusCode::OK, json!({"empty": true})));
     check_late_refusal(rig, &ids["plain-unreadable"], UNREADABLE).await;
+    check_late_refusal(rig, &ids["plain-surrogate"], SURROGATE).await;
 }

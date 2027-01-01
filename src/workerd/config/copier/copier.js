@@ -12,6 +12,7 @@ const SELECT_CHARS = 30_000;
 
 const utf8 = new TextEncoder();
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const SAME = Symbol("same");
 // SQLite takes no two letters for one but ASCII's.
 export const folded = (name) => name.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
 export const quote = (name) => `"${name.replaceAll('"', '""')}"`;
@@ -86,7 +87,35 @@ export class Copier {
   schema() {
     return this.sqlite
       ? readSchema(this.storage.sql)
-      : { entries: [], tables: [], sequence: [] };
+      : { entries: [], tables: [], sequence: [], external: [] };
+  }
+
+  /**
+   * Refuses an FTS5 table whose index differs from its external content, such as one without the
+   * drafts: an import has only the content to build the index from.
+   */
+  checkIndexes({ external }) {
+    for (const name of external) {
+      const table = quote(name);
+      try {
+        // The command only reads, but it is an INSERT: rolled back, it can't reach the bucket.
+        this.storage.transactionSync(() => {
+          this.storage.sql.exec(
+            `INSERT INTO ${table}(${table}, rank) VALUES ('integrity-check', 1)`,
+          );
+          throw SAME;
+        });
+      } catch (error) {
+        if (error === SAME) continue;
+        const why = reason(error);
+        throw new Refused(
+          `table ${shown(name)}: its index ` +
+            (why.includes("SQLITE_CORRUPT_VTAB")
+              ? "differs from its content, from which an import would build it again"
+              : `can't be compared with its content: ${why}`),
+        );
+      }
+    }
   }
 
   /** The value of the import's mark in a list, or an empty one. */
@@ -124,6 +153,7 @@ export class Copier {
       if (mark.length) {
         throw new Refused(`key ${shown(MARK)}: organismd keeps this key for its imports`);
       }
+      this.checkIndexes(schema);
     } catch (error) {
       return failed(this.ctx.id, error);
     }
@@ -239,7 +269,9 @@ export class Copier {
     const entries = [];
     let bytes = 0;
     let last = after;
+    const doubtful = [];
     const add = ([key, value]) => {
+      if (key.includes("\ufffd")) doubtful.push([last, key]);
       last = key;
       if (key === MARK) return true;
       let text;
@@ -275,7 +307,16 @@ export class Copier {
       if (error instanceof Refused) throw error;
       throw await this.unreadable(last, error);
     }
+    for (const [before, key] of doubtful) await this.exact(before, key);
     return { entries, last, more: !more };
+  }
+
+  // workerd hands a key's unpaired surrogate over as U+FFFD, under which nothing finds the key. As
+  // its bytes sort before U+FFFD's, such a key lies between the one before it and its own name.
+  async exact(before, key) {
+    const { size } = await this.storage.list({ startAfter: before, end: key, limit: 1 });
+    if (!size) return;
+    throw new Refused(`key ${shown(key)}: it has an unpaired surrogate, shown here as U+FFFD`);
   }
 
   // A list fails on a value that can't be read back without saying which key has it. Whether a
@@ -365,9 +406,17 @@ function readSchema(sql) {
   for (const table of sql.exec("PRAGMA table_list")) {
     if (table.schema === "main") kinds.set(table.name, table);
   }
+  // As bytes, since workerd replaces what is no UTF-8 in a string.
   const master = sql
-    .exec("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY rowid")
+    .exec(
+      "SELECT type, CAST(name AS BLOB) AS name, CAST(sql AS BLOB) AS sql FROM sqlite_master " +
+        "WHERE sql IS NOT NULL ORDER BY rowid",
+    )
     .toArray()
+    .map(({ type, name, sql }) => {
+      const what = () => `${type} ${shown(new TextDecoder().decode(name))}`;
+      return { type, name: exactly(name, what), sql: exactly(sql, what) };
+    })
     .filter(({ name }) => !/^(?:sqlite_|_cf_)/i.test(name));
   const virtual = new Map();
   for (const { type, name, sql: text } of master) {
@@ -401,15 +450,33 @@ function readSchema(sql) {
   const sequence = kinds.has("sqlite_sequence")
     ? [
         ...sql
-          .exec("SELECT name, CAST(seq AS TEXT), typeof(seq) FROM sqlite_sequence ORDER BY rowid")
+          .exec(
+            "SELECT name, CAST(seq AS TEXT), typeof(seq), CAST(name AS BLOB) FROM sqlite_sequence " +
+              "ORDER BY rowid",
+          )
           .raw(),
-      ].map(([name, last, type]) => {
+      ].map(([name, last, type, bytes]) => {
         // An App can write what it likes there.
-        if (type === "integer" && name !== null) return [name, last];
+        if (type === "integer" && name !== null) {
+          exactly(bytes, () => `AUTOINCREMENT counter of ${shown(String(name))}`);
+          return [name, last];
+        }
         throw new Refused(`table ${shown(String(name))}: its AUTOINCREMENT counter is no integer`);
       })
     : [];
-  return { entries, tables, sequence };
+  const external = [...virtual].filter(([, { module, rows }]) => module === "fts5" && !rows);
+  return { entries, tables, sequence, external: external.map(([name]) => name) };
+}
+
+/** The text that `bytes` hold, or a refusal of `what` they belong to. */
+function exactly(bytes, what) {
+  try {
+    return strictUtf8.decode(bytes);
+  } catch {
+    throw new Refused(
+      `${what()}: its name or SQL is no UTF-8, as with an unpaired surrogate (shown as U+FFFD)`,
+    );
+  }
 }
 
 function readTable(sql, name, { wr }, virtual) {

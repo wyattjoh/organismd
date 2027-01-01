@@ -150,9 +150,9 @@ organismctl do APP_NAME export CLASS --out rooms.ndjson                   # --wo
 What is refused:
 
 - **Before the App stops:** an unknown class or Worker (404), a class that several Workers have without `--worker`, an App without a Commit, and one that is being Rolled or changed (409).
-- **Once it has stopped, naming the object and the table or key:** contentless FTS5 tables and any other virtual table that can't be read back (other FTS5 tables and R-trees can), a table whose columns hide the rowid under all three of its names, and key-value data that holds a `Request`, a `Response`, a `Blob` or a stub, can't be read, or has over 32 MiB as text. Nothing is skipped. The App starts again. Change or delete what is named through the App, and export again.
+- **Once it has stopped, naming the object and the table or key:** contentless FTS5 tables and any other virtual table that can't be read back (other FTS5 tables and R-trees can), an FTS5 table whose index differs from its external content, a table whose columns hide the rowid under all three of its names, a key, a name or a statement with an unpaired surrogate (shown as U+FFFD; what truly holds U+FFFD is exported), and key-value data that holds a `Request`, a `Response`, a `Blob` or a stub, can't be read, or has over 32 MiB as text. Nothing is skipped. The App starts again. Change or delete what is named through the App, and export again.
 
-An FTS5 table with external content is in the file as its definition, without its index.
+An FTS5 table with external content is in the file as its definition, without its index, and the import builds the index from the content. So the export has FTS5 compare the two (`integrity-check` with rank 1), and refuses an index that leaves out rows, holds other text than the content, or can't be compared. If the App can do with an index of every row as stored, have it run `INSERT INTO docs(docs) VALUES ('rebuild')` and export again. Never decide that for the user, since rows left out on purpose become searchable.
 
 The export ends, and the App starts again, when the client goes away (Ctrl-C included) or takes nothing for 60 seconds, its API token is revoked or expires, or the copier fails or sends nothing for 60 seconds. The copier has the App's memory Ceiling: if it is killed on very large values, raise `memoryMb`. An object whose alarm is due and that takes several minutes to read can fail too, since workerd cuts an alarm handler off after 15 minutes. `--timeout-seconds` bounds each wait for organismd, which sends progress every five seconds, not the whole export.
 
@@ -182,7 +182,7 @@ What happens, in order:
 4. organismd records in the App's record that the import writes, and then writes the objects one after another, each read back and compared.
 5. The App starts.
 
-**Who can end it.** Until step 4, Ctrl-C, a lost connection, or a token that ends cancels the import: nothing was written and the App starts again. (A repeat of a failed import that ends before it writes leaves the App stopped, as it was.) **From step 4 on organismd finishes the import and starts the App without the command.** The command says which of the two it is, or that it can't tell; then check `app show`. Only a failure of the import, a stop, crash or lost Bucket lease of organismd, or a DELETE of the App ends it then.
+**Who can end it.** Until step 4, Ctrl-C, a lost connection, or a token that ends cancels the import: nothing was written and the App starts again. (A repeat of a failed import that ends before it writes leaves the App stopped, as it was.) **From step 4 on organismd finishes the import and starts the App without the command.** The command says which of the two it is, or that it can't tell, as when the connection is lost; after Ctrl-C it can't rule out that organismd had just begun to write. Then check `app show`. Only a failure of the import, a stop, crash or lost Bucket lease of organismd, or a DELETE of the App ends it then.
 
 | Option | Effect |
 | --- | --- |
@@ -220,6 +220,7 @@ What can fail only in step 4, and will again: the index of a full-text table ove
 | `0` | Every object was imported, and the App runs. |
 | `1`, "objects were imported, but" | All objects are whole, but the App isn't running yet. Check `app show`. |
 | `1`, "nothing was written" | The import was refused or cancelled. |
+| `1`, "organismd cancels the import" | It was interrupted. Check `app show`, in case organismd had just begun to write. |
 | `1`, "organismd finishes the import without this command" | It goes on. Check `app show`. |
 | `1`, "it isn't known whether objects were written" | Check `app show`, and run the same import again if the App is held. |
 | `1`, "stays stopped" | The App is held. The message has both commands in full. |
