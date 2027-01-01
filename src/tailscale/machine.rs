@@ -12,20 +12,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
+use super::copies::{Found, Identity, Local, STATE_FILE};
 use super::{
-    DRAIN_TIMEOUT, Join, Keeper, Node, ProxyTarget, RECHECK_INTERVAL, Repeats, Served,
-    ServiceState, ServiceView, Tailscaled, machine_config, machine_socket_path, same_tags,
-    serve_config,
+    Copies, DRAIN_TIMEOUT, Join, Keeper, LOGOUT_DUE, LOGOUT_FILE, Node, ProxyTarget,
+    RECHECK_INTERVAL, Repeats, Served, ServiceState, ServiceView, Tailscaled, machine_config,
+    machine_socket_path, same_tags, serve_config,
 };
 use crate::public::write_atomic;
 use crate::supervisor::backoff::Backoff;
@@ -37,6 +40,11 @@ const PORTS_FILE: &str = "organismd-ports.json";
 /// The file in a machine's state directory that says whose state it holds
 /// ([`StateOwner`]).
 const APP_FILE: &str = "organismd-app.json";
+
+/// The file in a machine's state directory that lists the digests of the
+/// sealed copies this host made of it, the last one and one whose write may
+/// not have landed. Any other copy is a later one, from another host.
+const COPY_FILE: &str = "organismd-copy.json";
 
 /// Whose state a machine's state directory holds.
 #[derive(Deserialize, Serialize)]
@@ -93,6 +101,19 @@ pub enum MachineState {
     Error,
 }
 
+/// Where the sealed copy of a machine's identity stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MachineCopy {
+    /// The bucket has one of its present identity.
+    Stored,
+    /// It is yet to be made, such as before the machine has joined.
+    #[default]
+    Pending,
+    /// None is made, since organismd has no secrets identity.
+    Unavailable,
+}
+
 /// An App's machine as its view reports it.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,6 +130,10 @@ pub struct MachineView {
     /// How often its `tailscaled` exited on its own and was started again.
     pub restarts: u32,
     pub error: Option<String>,
+    /// The sealed copy of its identity, which another host would need.
+    pub copy: MachineCopy,
+    /// Why the copy couldn't be made, which is retried.
+    pub copy_error: Option<String>,
 }
 
 impl MachineView {
@@ -122,6 +147,8 @@ impl MachineView {
             pid: None,
             restarts: 0,
             error: None,
+            copy: MachineCopy::default(),
+            copy_error: None,
         }
     }
 
@@ -160,20 +187,42 @@ pub(super) struct Machines {
     pub(super) running: BTreeMap<String, Arc<Machine>>,
     /// What the supervisor last handed over.
     wanted: AppMachines,
-    /// The Apps whose machine is being logged out of a name a Commit changed.
-    renaming: BTreeMap<String, Renaming>,
+    /// The Apps whose machine has a step to finish before it may run.
+    readying: BTreeMap<String, Readying>,
     /// Held for each App whose machine is being logged out, so a rename and
     /// a delete never both do it.
     leaving: BTreeMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
-/// A rename under way ([`Tailscaled::rename_machine`]).
+/// A machine being logged out of a name a Commit changed
+/// ([`Tailscaled::rename_machine`]), or looked for among the sealed copies
+/// ([`Tailscaled::restore_machine`]).
 #[derive(Default)]
-struct Renaming {
+struct Readying {
     /// Why its last step failed.
     error: Option<String>,
     /// Ends it: the App's delete has logged the machine out.
     ended: CancellationToken,
+}
+
+/// What a look for a machine's sealed copy came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Looked {
+    NotYet,
+    /// The state directory is the one to go by, if it holds any.
+    AsItWas,
+    /// The state directory now holds the identity it had.
+    Restored,
+}
+
+/// What becomes of a machine that is logged out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leaving {
+    /// It joins again as another device.
+    ToJoinAgain,
+    /// Its App is deleted. Its copy goes after the logout, since a delete
+    /// retried on another host needs it to log the machine out.
+    ForGood,
 }
 
 /// One App's machine.
@@ -188,6 +237,15 @@ pub(super) struct Machine {
     target: watch::Sender<Option<Option<ProxyTarget>>>,
     /// How its last good pass left it, and the tags it had.
     settled: Mutex<(MachineState, Vec<String>)>,
+    /// Where its sealed copy stands, and why that couldn't be made.
+    copy: Mutex<(MachineCopy, Option<String>)>,
+    /// The identity last copied. Held while the copy is written, and by
+    /// whatever logs the machine out.
+    copying: tokio::sync::Mutex<Option<Identity>>,
+    /// Woken when the machine may have got another identity.
+    relogged: Notify,
+    /// Whether its identity came from its copy and it has yet to come up on it.
+    restored: AtomicBool,
 }
 
 impl Machine {
@@ -362,6 +420,12 @@ impl Machine {
             .map(|node| (node.dns_name, node.tags.unwrap_or_default()))
             .unwrap_or_default();
         let nothing = || serve_config(&BTreeMap::new(), "");
+        // A device it was giving up goes, whatever its name and tags.
+        if node.logout_due() {
+            self.serve(nothing(), None).await?;
+            self.settle(MachineState::Joining, tags);
+            return Ok(Next::Retag);
+        }
         let given = dns_name.trim_end_matches('.');
         if given != format!("{}.{suffix}", self.name()) {
             self.serve(nothing(), None).await?;
@@ -454,7 +518,9 @@ impl Machine {
         // Without a login it serves nothing and its config can't be read. So
         // it is after a logout that failed, or whose answer got lost.
         if self.node.settled_status().await?.backend_state != "NeedsLogin" {
-            self.node.bring_up(&self.node.join.tags(), None).await?;
+            self.node
+                .bring_up(self, &self.node.join.tags(), None)
+                .await?;
             (self.node.serve_nothing().await).context("empty its serve config")?;
             self.node.served.send_replace(Served {
                 known: true,
@@ -463,7 +529,7 @@ impl Machine {
             self.remember_ports(&BTreeSet::new())?;
         }
         // Once logged out, this does nothing.
-        self.node.log_out().await
+        self.node.log_out(self).await
     }
 }
 
@@ -475,26 +541,154 @@ impl Keeper for Machine {
         let _writing = self.node.writes.lock().await;
         let tagged = same_tags(&self.settled.lock().unwrap().1, &self.node.join.tags());
         let may_go_on = tagged || self.node.proxied().is_empty();
-        if may_go_on && self.node.served.borrow().known {
+        if !self.node.logout_due() && may_go_on && self.node.served.borrow().known {
             return Ok(());
         }
         self.node.local.set_shields(true).await
     }
 
     async fn free_name(&self) -> anyhow::Result<()> {
+        let leaving = self.node.state_dir.join(LOGOUT_FILE).exists();
+        if self.restored.swap(false, Ordering::SeqCst) && !leaving {
+            println!(
+                "organismd: {}the tailnet no longer has the device of its machine's sealed copy; joining afresh as {}, with a new address",
+                self.node.who,
+                self.name()
+            );
+        }
         let shared = self.shared.upgrade().context("organismd is stopping")?;
         shared.free_name(&self.app, self.name()).await
     }
 
     /// The first pass closes the ports; until then the shields stay up.
     async fn joined(&self) -> anyhow::Result<()> {
+        self.restored.store(false, Ordering::SeqCst);
         self.claim_state()
+    }
+
+    /// Serves, and keeps the sealed copy beside, which never holds that up.
+    async fn keep(&self) -> anyhow::Result<()> {
+        let kept = tokio::select! {
+            biased;
+            kept = self.keep_serving() => kept,
+            () = self.keep_copied() => Ok(()),
+        };
+        // It has to join again, perhaps as another device.
+        self.record_copy(MachineCopy::Pending, None);
+        kept
+    }
+
+    /// Marks the sealed copy before the logout and clears it after: a host that
+    /// restores it in between knows that the device may have to log out before
+    /// the machine joins as another. No copy is made meanwhile.
+    async fn giving_up(
+        &self,
+        logout: impl Future<Output = anyhow::Result<()>> + Send,
+    ) -> anyhow::Result<()> {
+        let mut stored = self.copying.lock().await;
+        *stored = None;
+        let shared = self.shared.upgrade().context("organismd is stopping")?;
+        let copies = shared.copies()?;
+        let local = Identity::read(&self.node.state_dir, self.name()).ok();
+        copies
+            .retire(&self.app, self.created, local, |made| {
+                self.remember_copies(made)
+            })
+            .await?;
+        self.record_copy(MachineCopy::Pending, None);
+        logout.await?;
+        copies.clear(&self.app, self.created).await
+    }
+
+    /// The node's own error already says so.
+    fn off_tailnet(&self, _error: &str) {}
+}
+
+impl Machine {
+    /// Makes the sealed copy, and makes it again whenever the identity has
+    /// changed, retrying with backoff. Never returns.
+    async fn keep_copied(&self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return std::future::pending().await;
+        };
+        let Some(copies) = shared.copies.get().filter(|copies| copies.made()) else {
+            self.record_copy(MachineCopy::Unavailable, None);
+            return std::future::pending().await;
+        };
+        let mut backoff = Backoff::default();
+        let mut repeats = Repeats::default();
+        loop {
+            let delay = match self.copy_identity(copies).await {
+                Ok(()) => {
+                    backoff = Backoff::default();
+                    repeats = Repeats::default();
+                    self.record_copy(MachineCopy::Stored, None);
+                    RECHECK_INTERVAL
+                }
+                Err(error) => {
+                    let cause = format!("{error:#}");
+                    let delay = backoff.delay(Duration::ZERO);
+                    if repeats.report(&cause) {
+                        eprintln!(
+                            "organismd: {}its machine has no sealed copy of its identity: {cause}; retrying in {}s (failure {})",
+                            self.node.who,
+                            delay.as_secs_f64(),
+                            repeats.count
+                        );
+                    }
+                    self.record_copy(MachineCopy::Pending, Some(cause));
+                    delay
+                }
+            };
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                () = self.relogged.notified() => {}
+            }
+        }
+    }
+
+    /// Makes the machine's present identity its copy, unless it is
+    /// already.
+    async fn copy_identity(&self, copies: &Copies) -> anyhow::Result<()> {
+        let mut stored = self.copying.lock().await;
+        if self.node.leaving.is_cancelled() {
+            return std::future::pending().await;
+        }
+        // Else it would look like one to go on as.
+        if self.node.logout_due() {
+            bail!("the machine has yet to log out of the identity it gives up");
+        }
+        let identity = Identity::read(&self.node.state_dir, self.name())?;
+        if stored.as_ref() == Some(&identity) {
+            return Ok(());
+        }
+        copies
+            .save(&self.app, self.created, &identity, |made| {
+                self.remember_copies(made)
+            })
+            .await?;
+        *stored = Some(identity);
+        Ok(())
+    }
+
+    /// Records the digests of the copies this host made.
+    fn remember_copies(&self, made: &[String]) -> anyhow::Result<()> {
+        let path = self.node.state_dir.join(COPY_FILE);
+        write_atomic(&path, json!(made).to_string().as_bytes())
+    }
+
+    fn record_copy(&self, copy: MachineCopy, error: Option<String>) {
+        let next = (copy, error);
+        let previous = std::mem::replace(&mut *self.copy.lock().unwrap(), next.clone());
+        if previous != next {
+            self.node.notify();
+        }
     }
 
     /// Runs a pass whenever the target changes, retrying a failed one with
     /// backoff and checking a good one again now and then. Logs out and joins
     /// again without `writes`, which a drain needs in time.
-    async fn keep(&self) -> anyhow::Result<()> {
+    async fn keep_serving(&self) -> anyhow::Result<()> {
         let mut targets = self.target.subscribe();
         let mut backoff = Backoff::default();
         let mut repeats = Repeats::default();
@@ -513,11 +707,16 @@ impl Keeper for Machine {
                 None => return std::future::pending().await,
                 Some(Ok(Next::Join)) => return Ok(()),
                 Some(Ok(Next::Keep)) => Ok(()),
-                Some(Ok(Next::Retag)) => match self.node.retag().await {
-                    Ok(()) => continue,
-                    Err(error) if error.is::<super::Restart>() => return Err(error),
-                    Err(error) => Err(error),
-                },
+                Some(Ok(Next::Retag)) => {
+                    let retagged = self.node.retag(self).await;
+                    // It may have joined as another device in a failed one too.
+                    self.relogged.notify_one();
+                    match retagged {
+                        Ok(()) => continue,
+                        Err(error) if error.is::<super::Restart>() => return Err(error),
+                        Err(error) => Err(error),
+                    }
+                }
                 Some(Err(error)) => Err(error),
             };
             let delay = match kept {
@@ -544,9 +743,6 @@ impl Keeper for Machine {
             }
         }
     }
-
-    /// The node's own error already says so.
-    fn off_tailnet(&self, _error: &str) {}
 }
 
 impl Tailscaled {
@@ -562,12 +758,20 @@ impl Tailscaled {
         }
         machines.wanted.clone_from(&apps);
         for (app, wanted) in apps {
-            self.place(&mut machines, &app, wanted);
+            self.place(&mut machines, &app, wanted, Looked::NotYet);
         }
     }
 
-    /// Has the machine of `app` become what `wanted` says.
-    fn place(self: &Arc<Self>, machines: &mut Machines, app: &str, wanted: AppMachine) {
+    /// Has the machine of `app` become what `wanted` says. One that doesn't run
+    /// is first `looked` for among the sealed copies, listed meanwhile for its
+    /// name and ports.
+    fn place(
+        self: &Arc<Self>,
+        machines: &mut Machines,
+        app: &str,
+        wanted: AppMachine,
+        looked: Looked,
+    ) {
         let tags = (wanted.tags).unwrap_or_else(|| self.config.app_tags.clone());
         if let Some(machine) = machines.running.get(app) {
             if machine.fits(&wanted.name) {
@@ -595,6 +799,13 @@ impl Tailscaled {
         if wanted.draining {
             return;
         }
+        if looked == Looked::NotYet {
+            self.restore(machines, app);
+            return;
+        }
+        machine
+            .restored
+            .store(looked == Looked::Restored, Ordering::SeqCst);
         if renamed {
             self.rename(machines, app);
             return;
@@ -603,22 +814,162 @@ impl Tailscaled {
         machine.start();
     }
 
-    /// Has the machine of `app` leave the tailnet and come back under the name
-    /// its record now gives it, unless that is under way.
-    fn rename(self: &Arc<Self>, machines: &mut Machines, app: &str) {
-        if machines.renaming.contains_key(app) {
+    /// Looks for the sealed copy of the machine of `app`, unless something else
+    /// is under way for it, then has it run.
+    fn restore(self: &Arc<Self>, machines: &mut Machines, app: &str) {
+        self.ready(machines, app, |tailscaled, app| async move {
+            tailscaled.restore_machine(&app).await;
+        });
+    }
+
+    /// Runs `step` for the machine of `app`, unless one is under way.
+    fn ready<F>(
+        self: &Arc<Self>,
+        machines: &mut Machines,
+        app: &str,
+        step: impl FnOnce(Arc<Self>, String) -> F,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        if machines.readying.contains_key(app) {
             return;
         }
-        let renaming = Renaming::default();
-        let ended = renaming.ended.clone();
-        machines.renaming.insert(app.to_string(), renaming);
-        let (tailscaled, app) = (self.clone(), app.to_string());
+        let readying = Readying::default();
+        let ended = readying.ended.clone();
+        machines.readying.insert(app.to_string(), readying);
+        let step = step(self.clone(), app.to_string());
         tokio::spawn(async move {
             tokio::select! {
                 biased;
                 () = ended.cancelled() => {}
-                () = tailscaled.rename_machine(&app) => {}
+                () = step => {}
             }
+        });
+    }
+
+    /// Puts the identity of the machine of `app` back from its sealed copy, if
+    /// it has one, then starts the machine. While the copy can't be read none
+    /// starts: another device would take the place of the one it holds.
+    async fn restore_machine(self: &Arc<Self>, app: &str) {
+        let mut backoff = Backoff::default();
+        let mut repeats = Repeats::default();
+        let looked = loop {
+            let found = {
+                let leaving = self.leaving(app);
+                let _leaving = leaving.lock().await;
+                let wanted = {
+                    let machines = self.machines.lock().unwrap();
+                    (machines.wanted.get(app).cloned())
+                        .filter(|wanted| !machines.closed && !wanted.draining)
+                };
+                let Some(wanted) = wanted else {
+                    break Looked::NotYet;
+                };
+                self.bring_back(app, wanted.created).await
+            };
+            let error = match found {
+                Ok(true) => break Looked::Restored,
+                Ok(false) => break Looked::AsItWas,
+                Err(error) => error,
+            };
+            self.hold_up(
+                app,
+                &mut backoff,
+                &mut repeats,
+                "restore the machine",
+                &error,
+            )
+            .await;
+        };
+        self.readied(app, looked);
+    }
+
+    /// Has the state directory of `app`'s machine, which doesn't run, hold what
+    /// its sealed copy says, unless this host made that copy or there is none.
+    /// `tailscaled`'s file comes last, so that a start cut short does it again.
+    /// Whether it wrote one. Hold [`Self::leaving`].
+    async fn bring_back(&self, app: &str, created: u64) -> anyhow::Result<bool> {
+        let state_dir = self.state_dir_of(app);
+        remove_foreign_state(&state_dir, created)?;
+        let local = state_dir.join(STATE_FILE).exists().then(|| Local {
+            identity: state_owner(&state_dir)
+                .and_then(|owner| Identity::read(&state_dir, &owner.name).ok()),
+            made: copies_made(&state_dir),
+        });
+        let Found::Other {
+            identity,
+            leaving,
+            digest,
+        } = self.copies()?.look(app, created, local).await?
+        else {
+            return Ok(false);
+        };
+        let name = identity.name.clone();
+        println!("organismd: App {app}: restoring its machine {name} from its sealed copy");
+        remove_state(&state_dir)?;
+        create_state_dir(&state_dir)?;
+        write_atomic(&state_dir.join(PORTS_FILE), b"[]")?;
+        write_atomic(
+            &state_dir.join(COPY_FILE),
+            json!([digest]).to_string().as_bytes(),
+        )?;
+        let owner = json!(StateOwner { created, name });
+        write_atomic(&state_dir.join(APP_FILE), owner.to_string().as_bytes())?;
+        if leaving {
+            write_atomic(&state_dir.join(LOGOUT_FILE), LOGOUT_DUE)?;
+        }
+        write_atomic(&state_dir.join(STATE_FILE), &identity.state_file())?;
+        Ok(true)
+    }
+
+    /// Records why the machine of `app` can't be readied yet, and waits.
+    async fn hold_up(
+        &self,
+        app: &str,
+        backoff: &mut Backoff,
+        repeats: &mut Repeats,
+        what: &str,
+        error: &anyhow::Error,
+    ) {
+        let cause = format!("{error:#}");
+        let delay = match self.machine(app) {
+            Some(machine) => machine.node.retry(backoff, repeats, what, &cause),
+            None => RECHECK_INTERVAL,
+        };
+        if let Some(readying) = self.machines.lock().unwrap().readying.get_mut(app) {
+            readying.error = Some(cause);
+        }
+        self.node.notify();
+        tokio::time::sleep(delay).await;
+    }
+
+    /// Has the machine of `app`, now readied, become what its App wants.
+    fn readied(self: &Arc<Self>, app: &str, looked: Looked) {
+        {
+            let mut machines = self.machines.lock().unwrap();
+            machines.readying.remove(app);
+            if !machines.closed
+                && let Some(wanted) = machines.wanted.get(app).cloned()
+            {
+                // One listed for what it held, which its state now tells.
+                if looked != Looked::NotYet
+                    && (machines.running.get(app)).is_some_and(|machine| !machine.started())
+                {
+                    machines.running.remove(app);
+                }
+                self.place(&mut machines, app, wanted, looked);
+            }
+        }
+        self.node.notify();
+        // A name may be free for a Service that waited for it.
+        self.services.send_modify(|_| {});
+    }
+
+    /// Has the machine of `app` leave the tailnet and come back under the name
+    /// its record now gives it, unless that is under way.
+    fn rename(self: &Arc<Self>, machines: &mut Machines, app: &str) {
+        self.ready(machines, app, |tailscaled, app| async move {
+            tailscaled.rename_machine(&app).await;
         });
     }
 
@@ -636,36 +987,22 @@ impl Tailscaled {
                 let Some(next) = self.successor(app) else {
                     break;
                 };
-                self.log_out(app, &next.name, next.created).await
+                self.log_out(app, &next.name, next.created, Leaving::ToJoinAgain)
+                    .await
             };
             let Err(error) = left else {
                 break;
             };
-            let cause = format!("{error:#}");
-            let delay = match self.machine(app) {
-                Some(machine) => {
-                    (machine.node).retry(&mut backoff, &mut repeats, "rename the machine", &cause)
-                }
-                None => RECHECK_INTERVAL,
-            };
-            if let Some(renaming) = self.machines.lock().unwrap().renaming.get_mut(app) {
-                renaming.error = Some(cause);
-            }
-            self.node.notify();
-            tokio::time::sleep(delay).await;
+            self.hold_up(
+                app,
+                &mut backoff,
+                &mut repeats,
+                "rename the machine",
+                &error,
+            )
+            .await;
         }
-        {
-            let mut machines = self.machines.lock().unwrap();
-            machines.renaming.remove(app);
-            if !machines.closed
-                && let Some(wanted) = machines.wanted.get(app).cloned()
-            {
-                self.place(&mut machines, app, wanted);
-            }
-        }
-        self.node.notify();
-        // The old name is free for a Service that waited for it.
-        self.services.send_modify(|_| {});
+        self.readied(app, Looked::NotYet);
     }
 
     /// What the machine of `app` should become, while it is another and the
@@ -702,8 +1039,11 @@ impl Tailscaled {
         created: u64,
     ) -> Arc<Machine> {
         let state_dir = self.state_dir_of(app);
-        // A machine without state never served anything.
-        let known = matches!(state_dir.try_exists(), Ok(false));
+        // A machine without state never served anything. One that was only
+        // looked for among the sealed copies has the empty list and no more.
+        let known = matches!(state_dir.try_exists(), Ok(false))
+            || matches!(state_dir.join(STATE_FILE).try_exists(), Ok(false))
+                && Machine::recorded_ports(&state_dir).is_ok_and(|ports| ports.is_empty());
         let left = match known {
             true => Ok(Vec::new()),
             false => Machine::recorded_ports(&state_dir),
@@ -728,6 +1068,7 @@ impl Tailscaled {
                     .collect(),
                 ephemeral: true,
                 port: 0,
+                portable: (self.copies.get()).is_some_and(Copies::made),
             },
             state_dir,
             machine_socket_path(&self.data_dir, app),
@@ -750,10 +1091,14 @@ impl Tailscaled {
             created,
             target: watch::channel(None).0,
             settled: Mutex::new((MachineState::Joining, Vec::new())),
+            copy: Mutex::default(),
+            copying: tokio::sync::Mutex::new(None),
+            relogged: Notify::new(),
+            restored: AtomicBool::new(false),
         };
         if known {
             // So an organismd that finds the state can tell it served nothing.
-            let recorded = (machine.node.create_state_dir())
+            let recorded = create_state_dir(&machine.node.state_dir)
                 .and_then(|()| machine.remember_ports(&BTreeSet::new()))
                 .and_then(|()| machine.claim_state());
             if let Err(error) = recorded {
@@ -780,10 +1125,10 @@ impl Tailscaled {
     ) -> anyhow::Result<()> {
         let leaving = self.leaving(app);
         let _leaving = leaving.lock().await;
-        self.log_out(app, name, created).await?;
+        self.log_out(app, name, created, Leaving::ForGood).await?;
         // Else it would speak for, and hold up, an App created again.
-        if let Some(renaming) = self.machines.lock().unwrap().renaming.remove(app) {
-            renaming.ended.cancel();
+        if let Some(readying) = self.machines.lock().unwrap().readying.remove(app) {
+            readying.ended.cancel();
         }
         Ok(())
     }
@@ -791,15 +1136,31 @@ impl Tailscaled {
     /// Logs the machine of `app` out of the tailnet and removes its state,
     /// for a delete or a rename: `name`, or the one its state says it has.
     /// Hold [`Self::leaving`].
-    async fn log_out(self: &Arc<Self>, app: &str, name: &str, created: u64) -> anyhow::Result<()> {
+    async fn log_out(
+        self: &Arc<Self>,
+        app: &str,
+        name: &str,
+        created: u64,
+        leaving: Leaving,
+    ) -> anyhow::Result<()> {
+        let copies = self.copies()?;
+        // Only its copy can log out a machine that last ran on another host.
+        if leaving == Leaving::ForGood
+            && !(self.machine(app)).is_some_and(|machine| machine.started())
+        {
+            self.bring_back(app, created).await?;
+        }
         let Some(machine) = self.leaving_machine(app, name, created)? else {
-            return Ok(());
+            return copies.remove(app).await;
         };
         let name = machine.name();
         let left = machine.leave().await;
         // Listed until it has stopped, so a fence meanwhile kills it.
         machine.node.stop(async {}).await;
         left.with_context(|| format!("log App {app}'s machine {name} out of the tailnet"))?;
+        if leaving == Leaving::ForGood {
+            copies.remove(app).await?;
+        }
         remove_state(&machine.node.state_dir)?;
         self.forget(&mut self.machines.lock().unwrap(), app);
         println!("organismd: App {app}: its machine {name} left the tailnet");
@@ -862,10 +1223,17 @@ impl Tailscaled {
                 .or_else(|| (self.node.diagnostics.lock().unwrap().magic_dns_suffix).clone())?;
             Some(format!("https://{name}.{suffix}"))
         };
-        let unknown = MachineView::unknown(name.to_string());
-        let renaming = (self.machines.lock().unwrap().renaming.get(app))
-            .map(|renaming| renaming.error.clone());
-        if let Some(error) = renaming {
+        let made = (self.copies.get()).is_some_and(Copies::made);
+        let unknown = MachineView {
+            copy: match made {
+                true => MachineCopy::Pending,
+                false => MachineCopy::Unavailable,
+            },
+            ..MachineView::unknown(name.to_string())
+        };
+        let readying = (self.machines.lock().unwrap().readying.get(app))
+            .map(|readying| readying.error.clone());
+        if let Some(error) = readying {
             return MachineView {
                 url: url(None),
                 state: match error {
@@ -884,6 +1252,10 @@ impl Tailscaled {
             };
         };
         let (state, tags) = machine.settled.lock().unwrap().clone();
+        let (copy, copy_error) = match made {
+            true => machine.copy.lock().unwrap().clone(),
+            false => (MachineCopy::Unavailable, None),
+        };
         let (pid, restarts, error, suffix) = {
             let node = machine.node.diagnostics.lock().unwrap();
             let suffix = node.magic_dns_suffix.clone();
@@ -899,6 +1271,8 @@ impl Tailscaled {
             pid,
             restarts,
             error,
+            copy,
+            copy_error,
             ..unknown
         }
     }
@@ -909,6 +1283,21 @@ impl Tailscaled {
 /// directories leaves it.
 pub fn machine_state_dir(app_dir: &Path) -> PathBuf {
     app_dir.join("tailscale")
+}
+
+/// Makes `state_dir` unless it exists, for organismd's user alone.
+pub(super) fn create_state_dir(state_dir: &Path) -> anyhow::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(state_dir)
+        .with_context(|| format!("create {}", state_dir.display()))
+}
+
+/// What [`COPY_FILE`] in `state_dir` lists.
+fn copies_made(state_dir: &Path) -> Vec<String> {
+    let made = std::fs::read(state_dir.join(COPY_FILE)).unwrap_or_default();
+    serde_json::from_slice(&made).unwrap_or_default()
 }
 
 /// Whose state `state_dir` holds, when it says so.

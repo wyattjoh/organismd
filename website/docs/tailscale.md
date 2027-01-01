@@ -242,7 +242,7 @@ The app calls them as its own machine, so your policy must also grant `tag:organ
 
 ## Limits
 
-- On a new host, or after losing `dataDir`, Organism joins as a new device with a suffix such as `organism-1`. Services keep their addresses. Remove the old device yourself.
+- On a new host, or after losing `dataDir`, Organism joins as a new device with a suffix such as `organism-1`. Services keep their addresses. Remove the old device yourself. An app's machine comes back as the same device if you have a [secrets identity](/docs/secrets#the-secrets-identity): Organism keeps an encrypted copy of it in your bucket. `organismctl app show` says whether there is one.
 <!-- agents -->
 - Changing `hostname` or `tags` has no effect on a node that has already joined.
 - `tailscaled`'s socket is in a private directory, `$XDG_RUNTIME_DIR/organism-<hash>/`, else `$XDG_STATE_HOME/organism/run/organism-<hash>/`. The daemon creates it with mode `0700`. It refuses to start if the directory has another mode or owner or is a symlink, or if another user could replace it. The error names the directory.

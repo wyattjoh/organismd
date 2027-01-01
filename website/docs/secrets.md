@@ -58,7 +58,7 @@ Use your daemon's user and your file's path, and make sure that user can travers
 
 Under systemd, you can set `"secrets": {}` and provide a credential named `organism-secrets-identity` instead. The file that `LoadCredential=` reads can stay owned by root.<!-- agents --> The credential systemd makes from it must be a regular file, owned by root or the daemon's user, that gives others no access; group access is allowed.<!-- /agents --><!-- agents --> The daemon refuses to start if the key is in the `ORGANISM_SECRETS_IDENTITY` environment variable.<!-- /agents -->
 
-The identity also protects redacted Alchemy state and, in the scoped [storage credential modes](/docs/security#storage-credentials), each app's storage key. Without one, Organism refuses a deploy that carries secrets. It never falls back to plaintext.
+The identity also protects redacted Alchemy state and, in the scoped [storage credential modes](/docs/security#storage-credentials), each app's storage key. It also encrypts the copies of [app machines](/docs/tailscale#app-machines) in your bucket. Without one, Organism refuses a deploy that carries secrets. It never falls back to plaintext.
 
 ### Back it up
 

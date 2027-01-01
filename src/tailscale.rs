@@ -73,7 +73,9 @@ use crate::process::{inherited_env, supervise};
 use crate::public::write_atomic;
 use crate::supervisor::backoff::Backoff;
 
+mod copies;
 mod machine;
+pub use copies::Copies;
 use machine::Machines;
 pub use machine::{AppMachine, MachineTarget, MachineView, machine_state_dir};
 
@@ -535,6 +537,9 @@ pub struct Tailscaled {
     /// For the filters too.
     hosted: Arc<watch::Sender<Hosted>>,
     machines: Mutex<Machines>,
+    /// The sealed copies of the machines' identities, once organismd holds the
+    /// Bucket lease.
+    copies: OnceLock<Copies>,
     /// The TCP API's bound address, which the API Service proxies to.
     api_listen: OnceLock<SocketAddr>,
 }
@@ -563,6 +568,7 @@ impl Tailscaled {
             refused: Vec::new(),
             ephemeral: false,
             port: config.port,
+            portable: false,
         };
         let hosted = Arc::new(watch::Sender::new(Hosted::new()));
         let state_dir = data_dir.join("tailscale");
@@ -576,8 +582,20 @@ impl Tailscaled {
             services: watch::channel(None).0,
             suffix: watch::channel(None).0,
             machines: Mutex::default(),
+            copies: OnceLock::new(),
             api_listen: OnceLock::new(),
         })
+    }
+
+    /// Keeps the machines' identities in `copies` too. Call it once organismd
+    /// holds the Bucket lease, before any machine is handed over.
+    pub fn keep_copies(&self, copies: Copies) {
+        let _ = self.copies.set(copies);
+    }
+
+    fn copies(&self) -> anyhow::Result<&Copies> {
+        (self.copies.get())
+            .context("machines are copied only once organismd holds the Bucket lease")
     }
 
     /// Starts supervising the Tailnet node's `tailscaled`: it is spawned,
@@ -1431,6 +1449,14 @@ impl Keeper for Tailscaled {
         Ok(())
     }
 
+    /// It never logs out.
+    async fn giving_up(
+        &self,
+        logout: impl Future<Output = anyhow::Result<()>> + Send,
+    ) -> anyhow::Result<()> {
+        logout.await
+    }
+
     /// The live Apps' services can't be served off the tailnet.
     fn off_tailnet(&self, error: &str) {
         let apps = self.services.borrow().clone();
@@ -1453,6 +1479,12 @@ trait Keeper: Send + Sync {
     /// Keeps what the node serves in place until it needs to join the
     /// tailnet again. It fails when `tailscaled` must start again first.
     fn keep(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Readies what depends on the node's device for its `logout`, then runs
+    /// that.
+    fn giving_up(
+        &self,
+        logout: impl Future<Output = anyhow::Result<()>> + Send,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
     /// The node couldn't join the tailnet, for `error`.
     fn off_tailnet(&self, error: &str);
 }
@@ -1481,6 +1513,10 @@ impl std::fmt::Display for Restart {
 /// still logged in as its old device, which has to log out before it joins.
 const LOGOUT_FILE: &str = "organismd-logging-out";
 
+/// What [`LOGOUT_FILE`] holds once the node is to give its device up. Empty,
+/// a node that turns out to be on the tailnet goes on as it is.
+const LOGOUT_DUE: &[u8] = b"due";
+
 /// How a node joins the tailnet.
 struct Join {
     hostname: String,
@@ -1493,7 +1529,13 @@ struct Join {
     ephemeral: bool,
     /// `tailscaled`'s UDP port for peer traffic; 0 picks a random one.
     port: u16,
+    /// Whether its identity must work on another host ([`PORTABLE`]).
+    portable: bool,
 }
+
+/// Keeps `tailscaled` from tying its state to this host's TPM, which it
+/// otherwise does where it can, and a copy would be worth nothing elsewhere.
+const PORTABLE: [&str; 2] = ["--encrypt-state=false", "--hardware-attestation=false"];
 
 impl Join {
     fn tags(&self) -> Vec<String> {
@@ -1898,16 +1940,8 @@ impl Node {
         }
     }
 
-    fn create_state_dir(&self) -> anyhow::Result<()> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.state_dir)
-            .with_context(|| format!("create {}", self.state_dir.display()))
-    }
-
     fn spawn(&self) -> anyhow::Result<Child> {
-        self.create_state_dir()?;
+        machine::create_state_dir(&self.state_dir)?;
         // It may come back under others.
         self.tell_addresses(Vec::new());
         // Again before every start: tailscaled would make a directory lost
@@ -1930,6 +1964,7 @@ impl Node {
             .arg(format!("--socket={}", self.local.socket.display()))
             .arg(format!("--port={}", self.join.port))
             .arg("--no-logs-no-support")
+            .args(self.join.portable.then_some(PORTABLE).into_iter().flatten())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1979,23 +2014,27 @@ impl Node {
         }
         {
             let _joining = self.joining.lock().await;
-            self.bring_up(&self.join.tags(), None).await?;
+            self.bring_up(keeper, &self.join.tags(), None).await?;
         }
         keeper.joined().await
     }
 
-    /// Brings the node onto the tailnet, with `tags` if it isn't yet, and with
-    /// `key`, which carries them, or else a fresh one if it needs a login. Hold
-    /// `joining`.
-    async fn bring_up(&self, tags: &[String], key: Option<Secret>) -> anyhow::Result<()> {
+    /// Brings the node onto the tailnet, with `tags` and `key`, else a fresh
+    /// one, if it isn't yet. Hold `joining`.
+    async fn bring_up(
+        &self,
+        keeper: &impl Keeper,
+        tags: &[String],
+        key: Option<Secret>,
+    ) -> anyhow::Result<()> {
         let status = self.settled_status().await?;
         match status.backend_state.as_str() {
-            "Running" => return self.forget_logout(),
+            "Running" => return self.keep_device(),
             "Starting" => {}
             "NeedsLogin" => {
                 // It would join beside its old device, which has the name.
                 if self.state_dir.join(LOGOUT_FILE).try_exists()? {
-                    self.log_out().await?;
+                    self.log_out(keeper).await?;
                 }
                 let key = match key {
                     Some(key) => key,
@@ -2010,7 +2049,8 @@ impl Node {
             "Stopped" => {
                 // With other tags than it had this leaves it NeedsLogin, still
                 // as its old device.
-                if self.join.ephemeral {
+                let marker = self.state_dir.join(LOGOUT_FILE);
+                if self.join.ephemeral && !marker.try_exists()? {
                     write_atomic(&self.state_dir.join(LOGOUT_FILE), b"")?;
                 }
                 self.local
@@ -2023,7 +2063,7 @@ impl Node {
             other => bail!("tailscaled is {other}"),
         }
         let status = self.running(|_| true).await?;
-        self.forget_logout()?;
+        self.keep_device()?;
         let name = status
             .self_node
             .map(|node| node.dns_name.trim_end_matches('.').to_string())
@@ -2064,6 +2104,10 @@ impl Node {
     /// Logs the node in with `key`, which carries `tags`.
     async fn log_in(&self, tags: &[String], key: Secret) -> anyhow::Result<()> {
         let prefs = self.prefs(tags)?;
+        // A logout since the key was minted may have taken a while.
+        if self.draining.load(Ordering::SeqCst) {
+            bail!("organismd is stopping the node");
+        }
         // `start` alone leaves a node with no key in NeedsLogin;
         // `login-interactive` logs in with the key, as `tailscale up`
         // does. Each login makes another device, so a node that has one logs
@@ -2083,16 +2127,36 @@ impl Node {
     /// Logs the node out, which removes its device from the tailnet and frees
     /// its name at once when it is ephemeral. That drops its serve config and
     /// prefs too. Until one succeeds the node never logs in. Hold `joining`.
-    async fn log_out(&self) -> anyhow::Result<()> {
-        write_atomic(&self.state_dir.join(LOGOUT_FILE), b"")?;
-        // Without a key this does nothing.
-        (self.local.post("/localapi/v0/logout", json!({})).await).context(Restart::LoggingOut)?;
-        self.status_once(|status| status.backend_state == "NeedsLogin")
-            .await?;
+    async fn log_out(&self, keeper: &impl Keeper) -> anyhow::Result<()> {
+        write_atomic(&self.state_dir.join(LOGOUT_FILE), LOGOUT_DUE)?;
+        let logout = async {
+            // Without a key this does nothing.
+            (self.local.post("/localapi/v0/logout", json!({})).await)
+                .context(Restart::LoggingOut)?;
+            self.status_once(|status| status.backend_state == "NeedsLogin")
+                .await?;
+            anyhow::Ok(())
+        };
+        keeper.giving_up(logout).await?;
         self.forget_logout()
     }
 
-    /// The node has no old device any more, or is still on the tailnet as it.
+    /// Whether the node was to give its device up, and has yet to log out of
+    /// it, which it does even when it is still on the tailnet as it.
+    fn logout_due(&self) -> bool {
+        std::fs::read(self.state_dir.join(LOGOUT_FILE)).is_ok_and(|marker| marker == LOGOUT_DUE)
+    }
+
+    /// The node is on the tailnet, as the device it goes on as unless a logout
+    /// is due.
+    fn keep_device(&self) -> anyhow::Result<()> {
+        match self.logout_due() {
+            true => Ok(()),
+            false => self.forget_logout(),
+        }
+    }
+
+    /// The node has no old device any more, or goes on as it.
     fn forget_logout(&self) -> anyhow::Result<()> {
         let path = self.state_dir.join(LOGOUT_FILE);
         match std::fs::remove_file(&path) {
@@ -2107,7 +2171,7 @@ impl Node {
     /// logs out and joins again as another device of the same name. Logging in
     /// over the old device would leave that one on the tailnet with the name.
     /// It must serve nothing with its shields up, and ends up so.
-    async fn retag(&self) -> anyhow::Result<()> {
+    async fn retag(&self, keeper: &impl Keeper) -> anyhow::Result<()> {
         let _joining = self.joining.lock().await;
         let tags = self.join.tags();
         let retagged = async {
@@ -2121,8 +2185,8 @@ impl Node {
                 self.join.hostname,
                 tags.join(", ")
             );
-            self.log_out().await?;
-            self.bring_up(&tags, Some(key)).await?;
+            self.log_out(keeper).await?;
+            self.bring_up(keeper, &tags, Some(key)).await?;
             self.running(|status| status.has_tags(&tags)).await
         };
         (retagged.await).with_context(|| format!("take on the tags {}", tags.join(", ")))?;
