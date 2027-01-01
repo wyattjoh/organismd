@@ -73,7 +73,7 @@ Added 2027-01-01. `organismctl do <app> import <Class> <file>` writes an exporte
 
 The file is staged on the host after all: organismd takes the whole upload into an unnamed file under `dataDir`, which the kernel frees however organismd ends. So a slow connection no longer makes the outage longer, a cut or damaged file never stops the App, and the file can be read twice. The file is untrusted, since any token with `operator` may send one. `organismctl` runs the same check before it sends anything.
 
-The check also finds the largest row or key-value value, and with it the memory the import needs: 160 MB and 19 MB for each MiB of that element, at least 256 MB, as measured with workerd 1.20261229.1. Under a smaller Ceiling the import is refused with that figure. Otherwise the kernel would kill the copier halfway, and the App would be held.
+The check also finds the largest row or key-value value, and with it the memory the import needs: 160 MB and 19 MB for each MiB of that element, at least 256 MB, as measured with workerd 1.20261229.1. A large schema needs more: 72 MB for each MiB of it, and 1 MB for every 16 entries. Under a smaller Ceiling the import is refused with that figure. Otherwise the kernel would kill the copier halfway, and the App would be held.
 
 ### The rehearsal
 

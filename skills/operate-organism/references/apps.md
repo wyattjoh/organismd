@@ -195,7 +195,7 @@ What happens, in order:
 
 **The names file** is UTF-8 with a name on each line, at most 256 MiB. Empty lines are skipped. A line that starts with a double quote is a JSON string, for a name with a newline or a leading quote. A name given twice, or one that no object of the file has, is refused. A name with an unpaired surrogate can't be given with the command.
 
-**Memory.** The copier runs under the App's Ceiling and needs 160 MB and 19 MB for each MiB of the file's largest row or key-value value, at least 256 MB. Less is refused before the App stops, with the `memoryMb` to set. An object with an external-content FTS5 table needs 160 MB and 33 MB for each MiB of its rows, and at most 64 MiB of them; that is refused in step 3. Under `limits.mode` `none` only the 64 MiB hold.
+**Memory.** The copier runs under the App's Ceiling and needs 160 MB and 19 MB for each MiB of the file's largest row or key-value value, at least 256 MB. To that come 72 MB for each MiB of the largest schema and 1 MB for every 16 of its tables, indexes, views and triggers. Less is refused before the App stops, with the `memoryMb` to set. An object with an external-content FTS5 table needs 160 MB and 33 MB for each MiB of its rows, and at most 64 MiB of them; that is refused in step 3. Under `limits.mode` `none` only the 64 MiB hold.
 
 **The upload.** organismd takes one at a time (else 503 with `Retry-After`). It may take 10 minutes plus the file's size at 64 KiB/s, and may not pause for 30 seconds. The disk of `dataDir` needs twice the file's size and 1 GiB free (else 507).
 
