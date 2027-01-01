@@ -21,8 +21,7 @@ use rusqlite::limits::Limit;
 use rusqlite::{Connection, OptionalExtension as _, ffi};
 
 use order::Step;
-#[expect(unused_imports, reason = "the import command will use them")]
-pub use rows::{Param, Row, Rows, Statement};
+pub use rows::{Row, Statement};
 use source::Source;
 
 /// D1's limits: a statement is shorter than this,
@@ -33,6 +32,8 @@ const MAX_PARAMETERS: usize = 100;
 const MAX_COLUMNS: usize = 100;
 /// and a row, as a value, takes no more bytes than this.
 const MAX_ROW_BYTES: i64 = 8 * 1024 * 1024;
+/// The largest blob whose hex D1 still takes as one value.
+const MAX_HEX_BLOB_BYTES: usize = MAX_ROW_BYTES as usize / 2;
 /// The most that a table's column names may take in each INSERT, which leaves
 /// room for 100 values of any kind.
 const MAX_COLUMN_NAMES_BYTES: usize = 40_000;
@@ -105,13 +106,15 @@ pub struct StagedIndex {
 
 impl Dump {
     /// Loads and validates the export at `path`. Its SQL is not trusted: it can
-    /// reach nothing outside a temporary database.
-    pub fn open(path: &Path) -> anyhow::Result<Self> {
+    /// reach nothing outside a temporary database. The tables `left_out`, with
+    /// their indexes and triggers, are no part of what the dump recreates, but
+    /// [`Dump::read`] still reads them.
+    pub fn open(path: &Path, left_out: &[&str]) -> anyhow::Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        Self::load(bytes).with_context(|| format!("import {}", path.display()))
+        Self::load(bytes, left_out).with_context(|| format!("import {}", path.display()))
     }
 
-    fn load(sql: Vec<u8>) -> anyhow::Result<Self> {
+    fn load(sql: Vec<u8>, left_out: &[&str]) -> anyhow::Result<Self> {
         // NUL-terminated, or SQLite copies all that is left for each statement.
         let sql = CString::new(sql).map_err(|error| {
             let at = error.nul_position();
@@ -140,13 +143,17 @@ impl Dump {
         connection.set_limit(Limit::SQLITE_LIMIT_ATTACHED, attached);
 
         check_integrity(&connection)?;
-        let (mut tables, sources) = source::read(&connection)?;
+        let skips = |table: &str| {
+            let mut left_out = left_out.iter();
+            is_reserved(table) || left_out.any(|name| name.eq_ignore_ascii_case(table))
+        };
+        let (mut tables, sources) = source::read(&connection, &skips)?;
         check_foreign_keys(&connection, &tables)?;
         for (table, source) in tables.iter_mut().zip(&sources) {
             table.rows = check_rows(&connection, table, source)?;
         }
         let [views, triggers, indexes] =
-            ["view", "trigger", "index"].map(|kind| objects(&connection, kind));
+            ["view", "trigger", "index"].map(|kind| objects(&connection, kind, &skips));
         let (views, triggers, indexes) = (views?, triggers?, indexes?);
 
         let work = private_file(dir.path(), "work.sqlite")?;
@@ -191,6 +198,10 @@ impl Dump {
     }
 
     /// Calls `each` with every row of a table, generated columns included.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reading the migration history will use it")
+    )]
     pub fn read(
         &self,
         table: &str,
@@ -281,7 +292,7 @@ impl Table {
     }
 }
 
-fn quote(name: &str) -> String {
+pub fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -291,7 +302,7 @@ fn quoted_list<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 /// Whether a name belongs to SQLite or workerd, which no import may write.
-fn is_reserved(name: &str) -> bool {
+pub fn is_reserved(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.starts_with("sqlite_") || name.starts_with("_cf_")
 }
@@ -514,7 +525,11 @@ fn check_length(sql: &str, kind: &str, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn objects(connection: &Connection, kind: &str) -> anyhow::Result<Vec<Object>> {
+fn objects(
+    connection: &Connection,
+    kind: &str,
+    skips: &impl Fn(&str) -> bool,
+) -> anyhow::Result<Vec<Object>> {
     let objects: Vec<Object> = connection
         .prepare(
             "SELECT name, tbl_name, sql FROM main.sqlite_schema
@@ -527,7 +542,7 @@ fn objects(connection: &Connection, kind: &str) -> anyhow::Result<Vec<Object>> {
                 sql: row.get(2)?,
             })
         })?
-        .filter(|object| !matches!(object, Ok(object) if is_reserved(&object.table)))
+        .filter(|object| !matches!(object, Ok(object) if skips(&object.table)))
         .collect::<rusqlite::Result<_>>()?;
     for object in &objects {
         check_length(&object.sql, kind, &object.name)?;

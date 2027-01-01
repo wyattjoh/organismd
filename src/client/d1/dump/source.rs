@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use anyhow::{Context, ensure};
 use rusqlite::{Connection, params};
 
-use super::{Column, Table, autoincrement, is_reserved, quote};
+use super::{Column, Table, autoincrement, quote};
 
 /// A table as its rows are read: each has an integer id, its rowid or, in a
 /// table WITHOUT ROWID, one that `work.ids<n>` gives to its primary key.
@@ -32,8 +32,12 @@ pub(super) struct ForeignKey {
     has_index: bool,
 }
 
-/// Reads the schema of every table that an import takes.
-pub(super) fn read(connection: &Connection) -> anyhow::Result<(Vec<Table>, Vec<Source>)> {
+/// Reads the schema of every table that an import takes, which is each one that
+/// `skips` doesn't name.
+pub(super) fn read(
+    connection: &Connection,
+    skips: &impl Fn(&str) -> bool,
+) -> anyhow::Result<(Vec<Table>, Vec<Source>)> {
     let found: Vec<(String, String)> = connection
         .prepare("SELECT name, sql FROM main.sqlite_schema WHERE type = 'table' ORDER BY rowid")?
         .query_map((), |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -41,7 +45,7 @@ pub(super) fn read(connection: &Connection) -> anyhow::Result<(Vec<Table>, Vec<S
     let mut tables = Vec::new();
     let mut sources = Vec::new();
     for (name, sql) in found {
-        if is_reserved(&name) {
+        if skips(&name) {
             continue;
         }
         let (columns, stored) = columns(connection, &name)?;
@@ -59,7 +63,7 @@ pub(super) fn read(connection: &Connection) -> anyhow::Result<(Vec<Table>, Vec<S
         });
     }
     for (table, source) in tables.iter().zip(&mut sources) {
-        source.foreign_keys = foreign_keys(connection, table, &tables)?;
+        source.foreign_keys = foreign_keys(connection, table, &tables, skips)?;
     }
     Ok((tables, sources))
 }
@@ -151,6 +155,7 @@ fn foreign_keys(
     connection: &Connection,
     table: &Table,
     tables: &[Table],
+    skips: &impl Fn(&str) -> bool,
 ) -> anyhow::Result<Vec<ForeignKey>> {
     let found: Vec<(i64, String, String, Option<String>)> = connection
         .prepare(
@@ -165,7 +170,7 @@ fn foreign_keys(
     for columns in found.chunk_by(|a, b| a.0 == b.0) {
         let parent = &columns[0].1;
         ensure!(
-            !is_reserved(parent),
+            !skips(parent),
             "table {:?} references {parent:?}, which an import leaves out",
             table.name
         );
