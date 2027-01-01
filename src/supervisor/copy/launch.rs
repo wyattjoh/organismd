@@ -106,6 +106,7 @@ impl Supervisor {
                 compatibility_date: &class.compatibility_date,
                 compatibility_flags: &flags,
                 addresses: &scripts,
+                writes: false,
             },
             &ClusterSettings {
                 bucket: bucket.clone(),
