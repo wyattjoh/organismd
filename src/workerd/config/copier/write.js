@@ -100,7 +100,10 @@ export class Copier extends Exporter {
     if (!(await this.contents()).empty) refuse("it still holds data after it was emptied");
   }
 
-  /** Runs the request's steps, each a line, in one transaction. */
+  /**
+   * Runs the request's steps, each a line, in one transaction. workerd resets an object whose
+   * transaction takes over 30 seconds, and the sender's pauses count.
+   */
   async steps(request) {
     if (this.sqlite) {
       // Within a transaction foreign_keys has no effect.
