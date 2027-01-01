@@ -17,6 +17,7 @@ use super::Phase;
 use super::admit::{Destination, Staged};
 use super::class::Class;
 use super::export::inspect;
+use super::facets::refuse_facets;
 use super::run::{Admission, Asked, COPIER_IDLE, Copy, Ended, Work, control};
 use crate::access::{Scope, Validity};
 use crate::objects::check::{Failed, Object};
@@ -98,6 +99,8 @@ impl Work for Import {
         let done = copy.repeats.unwrap_or(0);
         let targets = self.staged.plan.targets.get(done as usize..);
         let targets = targets.unwrap_or_default();
+        let ids: Vec<_> = targets.iter().map(|target| target.id.to_string()).collect();
+        refuse_facets(copy, class, &ids).await?;
 
         let mut refused = Refused(0);
         copy.progress.objects = targets.len() as u64;

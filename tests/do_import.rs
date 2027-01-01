@@ -578,6 +578,38 @@ fn what_the_app_cannot_take_is_refused_before_any_write() {
     assert_same(&daemon, EXPORT, &good);
 }
 
+/// An import would leave a facet's database beside what it writes.
+#[test]
+fn a_target_with_facets_is_refused_until_they_are_deleted() {
+    let harness = Harness::start();
+    let file = some_rooms(&harness, 8);
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let address = store_app(&daemon);
+    ask(&address, "/keep?name=b&facet=private&value=ours");
+    let id = ask(&address, "/id?name=b");
+    let refusal = format!("object {} has facets", id.as_str().unwrap());
+
+    let path = format!("{IMPORT}?replace=true");
+    let control = lines(&mut send(&daemon, &path, &file));
+    let error = control.iter().find(|line| line["control"] == "error");
+    let why = error.unwrap()["message"].as_str().unwrap();
+    assert!(why.contains(&refusal), "{why}");
+    let done = json!({ "control": "done", "started": true });
+    assert_eq!(*control.last().unwrap(), done, "{}", daemon.logs());
+    assert!(
+        control.iter().all(|line| line["phase"] != "writing"),
+        "{control:?}"
+    );
+    let address = serving(&daemon, "shop");
+    assert_eq!(ask(&address, "/kept?name=b&facet=private"), "ours");
+    assert_eq!(ask(&address, "/get?name=a&key=k"), Value::Null);
+
+    ask(&address, "/shed?name=b&facet=private");
+    import(&daemon, &path, &file);
+    assert_same(&daemon, EXPORT, &file);
+}
+
 #[test]
 fn writing_is_recorded_before_the_first_write() {
     let harness = Harness::start();
@@ -641,7 +673,8 @@ fn a_killed_copier_before_the_first_write_starts_the_app() {
     let address = store_app(&daemon);
     ask(&address, "/put?name=a&key=k&value=ours");
     let mut stream = send(&daemon, IMPORT, &file);
-    stream.until(EXPORT_TIMEOUT, |line| line["phase"] == "stopping");
+    // The facets check reads the rooms too, before the rehearsal.
+    stream.until(EXPORT_TIMEOUT, |line| line["phase"] == "rehearsing");
     // Room a can't be read, so its inspection waits.
     let namespace = namespaces(&bucket).into_iter().next().unwrap();
     proxy.hold_matching(&format!("/shop/v1/do/{namespace}/"));

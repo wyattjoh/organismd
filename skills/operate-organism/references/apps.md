@@ -178,7 +178,7 @@ What happens, in order:
 
 1. `organismctl` checks the whole file, and the names, before it sends anything.
 2. organismd takes the upload into an unnamed file under `dataDir` and checks it again. The App still serves, so a slow connection doesn't make the outage longer.
-3. The App stops, and a copier tries every schema and key-value entry in an object of its own, which keeps nothing. Without `--replace` it looks whether the target objects hold data. Everything refused up to here is listed (at most 1,000 reasons), nothing was written, and the App starts again.
+3. The App stops, and a copier tries every schema and key-value entry in an object of its own, which keeps nothing. An object with facets, or whose log in the bucket can't be read, ends the import by its ID, `--replace` or not; have the App remove them with `ctx.facets.delete(name)`. Without `--replace` it looks whether the target objects hold data. Everything refused up to here is listed (at most 1,000 reasons), nothing was written, and the App starts again.
 4. organismd records in the App's record that the import writes, and then writes the objects one after another, each read back and compared.
 5. The App starts.
 
