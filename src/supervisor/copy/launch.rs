@@ -181,6 +181,8 @@ impl Supervisor {
                 bucket,
                 region: region.to_owned(),
                 credentials,
+                // It has no Outbound filter, so no TLS of workerd's own either.
+                ca_env: false,
                 sockets,
                 socket_names: SocketNames {
                     public: "public".into(),
