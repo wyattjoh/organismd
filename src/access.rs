@@ -173,6 +173,13 @@ impl Principal {
         }
     }
 
+    /// Whether an App's error messages are this principal's to read. They are
+    /// cleaned, but cleaning can miss (ADR 0036), so only an admin reads them:
+    /// not an observer, and not a deploy token in its own Scope.
+    pub fn reads_error_messages(&self) -> bool {
+        matches!(self, Self::Admin)
+    }
+
     /// Refuses unless the principal may reach routes of `reach`. A deploy
     /// token's Scope is checked by the route itself.
     pub fn permits(&self, reach: Reach) -> Result<(), Error> {

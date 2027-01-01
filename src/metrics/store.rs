@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::errors::{Errors, HTTP_5XX, OTHER};
 use super::histogram::{BUCKET_BYTES, Histogram};
 use super::ring::{Slice, Slices};
 use super::{Invocation, Source, Trigger};
@@ -20,7 +21,6 @@ const RETAINED_MINUTES: u64 = 24 * 60;
 /// How many Versions of an App are counted apart in one hour; the rest are
 /// counted together as [`OTHER`].
 const VERSIONS_PER_HOUR: usize = 8;
-const OTHER: &str = "other";
 
 /// How many Instances of an App are kept in one hour; a further one isn't, as
 /// folding two together would give a figure neither had.
@@ -63,6 +63,8 @@ const HOUR_VERSION_BYTES: usize = 32;
 const CELL_OVERHEAD_BYTES: usize = 16;
 const CELL_BYTES: usize = size_of::<Cell>() + CELL_OVERHEAD_BYTES;
 const INSTANCE_HOUR_BYTES: usize = 128;
+/// Beside its entries, which [`Errors::bytes`] estimates.
+const HOUR_ERRORS_BYTES: usize = 128;
 const SAMPLE_BYTES: usize = size_of::<(u64, Usage)>();
 
 fn name_bytes(name: &str) -> usize {
@@ -96,7 +98,7 @@ impl Counts {
             Trigger::Cron => 3,
             Trigger::Other => 4,
         };
-        let failed = !invocation.ok || class == 4;
+        let failed = failed(invocation);
         self.count = self.count.saturating_add(1);
         self.errors = self.errors.saturating_add(u32::from(failed));
         self.triggers[trigger] = self.triggers[trigger].saturating_add(1);
@@ -117,6 +119,11 @@ impl Counts {
         }
         self.duration.merge(&other.duration);
     }
+}
+
+/// Whether `invocation` is an error: it did not end `ok`, or answered a 5xx.
+fn failed(invocation: &Invocation) -> bool {
+    !invocation.ok || matches!(invocation.status, Some(500..=599))
 }
 
 fn duration(invocation: &Invocation) -> u64 {
@@ -270,6 +277,8 @@ struct App {
     /// Each Instance's minutes of an hour, in order and with no spare
     /// capacity.
     instances: BTreeMap<InstanceHour, Vec<(u64, Usage)>>,
+    /// By hour, what its errors were.
+    errors: BTreeMap<u64, Errors>,
     names: Names,
     /// The hours that changed since they were last copied to be stored.
     unsaved: BTreeSet<u64>,
@@ -288,6 +297,9 @@ impl App {
             + self.instances.len() * INSTANCE_HOUR_BYTES
             + self.instances.values().map(Vec::len).sum::<usize>() * SAMPLE_BYTES
             + self.names.bytes()
+            + (self.errors.values())
+                .map(|errors| HOUR_ERRORS_BYTES + errors.bytes())
+                .sum::<usize>()
     }
 
     /// Removes the minutes before `oldest`, the hours wholly before it and the
@@ -316,6 +328,11 @@ impl App {
             for version in hour.remove() {
                 *bytes -= HOUR_VERSION_BYTES + self.names.release(version);
             }
+        }
+        while let Some(hour) = self.errors.first_entry()
+            && (*hour.key() + 1) * 60 <= oldest
+        {
+            *bytes -= HOUR_ERRORS_BYTES + hour.remove().bytes();
         }
         let names = &mut self.names;
         self.instances.retain(|&(hour, _, version, _), samples| {
@@ -404,6 +421,27 @@ impl App {
             *bytes += MINUTE_BYTES;
             Minute::default()
         })
+    }
+
+    /// Lets `add` change the errors of `hour`, with the memory `limit` leaves
+    /// them. The hour's entry is made whatever the limit: there are at most
+    /// as many as it has minutes.
+    fn errors(
+        &mut self,
+        hour: u64,
+        bytes: &mut usize,
+        limit: usize,
+        add: impl FnOnce(&mut Errors, &mut usize) -> bool,
+    ) -> bool {
+        let errors = self.errors.entry(hour).or_insert_with(|| {
+            *bytes += HOUR_ERRORS_BYTES;
+            Errors::default()
+        });
+        let left = limit.saturating_sub(*bytes);
+        let mut room = left;
+        let whole = add(errors, &mut room);
+        *bytes += left - room;
+        whole
     }
 
     fn changed(&mut self, minute: u64) {
@@ -505,6 +543,16 @@ impl App {
             return false;
         };
         counts.add(invocation);
+        if failed(invocation) {
+            let (kind, message) = match &invocation.error {
+                Some(error) => (&*error.kind, &*error.message),
+                None if invocation.ok => (HTTP_5XX, ""),
+                None => (OTHER, ""),
+            };
+            self.errors(at / 60, bytes, limits.0, |errors, room| {
+                errors.record(kind, message, room)
+            });
+        }
         self.changed(at);
         true
     }
@@ -561,6 +609,7 @@ impl Store {
                 minutes: BTreeMap::new(),
                 versions: BTreeMap::new(),
                 instances: BTreeMap::new(),
+                errors: BTreeMap::new(),
                 names: Names::default(),
                 unsaved: BTreeSet::new(),
                 unfolded: BTreeSet::new(),
@@ -601,6 +650,9 @@ pub struct Read {
     pub instances: BTreeMap<InstanceKey, Vec<(u64, Usage)>>,
     pub dropped: u64,
     pub exporter: bool,
+    /// What the errors were in each hour that begins in the range, whichever
+    /// Worker was asked for.
+    pub errors: Vec<Errors>,
     /// The first minute with a cell of any of the App's Workers.
     pub since: Option<u64>,
 }
@@ -619,6 +671,7 @@ impl Read {
             }
             read.dropped += u64::from(slice.dropped);
             read.exporter |= slice.exporter;
+            read.errors.push(slice.errors);
             if !slice.cells.is_empty() {
                 read.since = Some(hour * 60);
             }
@@ -881,6 +934,11 @@ impl Metrics {
                 let instance = (key.generation, &*key.version, key.ceiling_mb);
                 refused |= !app.sample(at, instance, usage, bytes, limits);
             }
+            if slice.errors != Errors::default() {
+                refused |= !app.errors(hour, bytes, limits.0, |errors, room| {
+                    errors.merge(&slice.errors, room)
+                });
+            }
             app.unfolded.insert(hour);
             if refused {
                 app.partial.insert(hour);
@@ -919,6 +977,8 @@ impl Metrics {
         // Up to the minute an end [`MAX_AHEAD_MS`] ahead may lie in; a clock
         // set back leaves later ones.
         let (mut next, last) = (since_ms.div_ceil(60_000), (now + MAX_AHEAD_MS) / 60_000);
+        // An hour's errors count whole or not at all.
+        let first_hour = since_ms.div_ceil(HOUR_MS);
         let gone = (name.to_owned(), created);
         let mut read = Read::default();
         let mut piece = Vec::new();
@@ -979,6 +1039,10 @@ impl Metrics {
                 }
             }
             next = end;
+            if next > last {
+                let kept = app.errors.range(first_hour..);
+                read.errors = kept.map(|(_, errors)| errors.clone()).collect();
+            }
             drop(store);
             for (at, key, counts) in piece.drain(..) {
                 read.series.entry(key).or_default().push((at, counts));
@@ -1014,6 +1078,11 @@ fn copy_hour(app: &App, hour: u64) -> Slices {
             (at, slice)
         })
         .collect();
+    if let Some(errors) = app.errors.get(&hour) {
+        // Kept per hour: they go with the hour's first slice.
+        let first = slices.keys().next().copied().unwrap_or(hour * 60);
+        slices.entry(first).or_default().errors = errors.clone();
+    }
     let sampled = app.instances.range(hours(hour..hour + 1));
     for (&(_, generation, version, ceiling_mb), samples) in sampled {
         let key = InstanceKey {
@@ -1055,6 +1124,7 @@ mod tests {
             ok: true,
             ended_ms,
             duration_us: 1500,
+            error: None,
         }
     }
 

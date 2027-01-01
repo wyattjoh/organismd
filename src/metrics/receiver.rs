@@ -401,7 +401,7 @@ pub(crate) mod tests {
         fn record(&self, source: &Source, invocations: &[Invocation]) {
             self.versions.lock().unwrap().insert(source.version.clone());
             let mut all = self.invocations.lock().unwrap();
-            all.extend(invocations.iter().map(|one| Invocation { ..*one }));
+            all.extend(invocations.iter().cloned());
         }
 
         fn dropped(&self, _: &Source) {
