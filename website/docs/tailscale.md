@@ -198,7 +198,7 @@ organism: { tailscale: { appTags: ["tag:shop"] } },
 
 Add each tag to your policy first, like `tag:organism-app`. When you change the tags, the machine leaves your tailnet and joins again. It keeps its name but gets a new address, and the app is off the tailnet for a few seconds.
 
-An app you deployed before keeps its services until its next deploy that changes something. Then its primary worker moves from its service to the machine and keeps its URL. Expect a short outage: the service goes first, then the machine joins and gets a new certificate, which took about 35 seconds on a test tailnet. Turn the setting on, then deploy one app at a time. An app with a machine keeps it when you turn the setting off; only deleting the app ends it.
+An app you deployed before keeps its services until its next deploy that changes something. Then its primary worker moves from its service to the machine and keeps its URL. Expect an outage of a minute or two: the service goes first, then the machine joins and waits for a new certificate. Turn the setting on, then deploy one app at a time. An app with a machine keeps it when you turn the setting off; only deleting the app ends it.
 
 A deploy that makes another worker primary renames the machine and swaps the two addresses, with an outage like the first.
 <!-- agents -->
@@ -214,6 +214,8 @@ A deploy that makes another worker primary renames the machine and swaps the two
 - `appTags` on an Organism without Tailscale is refused in the plan. On an app without a machine the deploy is refused with 400.
 - A tag change makes a new device: same name, new device id and address. If your policy does not allow the new tags, the machine keeps its old device and serves nothing, but the app can still call out. Its state is `error` and it retries. `organismctl app show` has the reason.
 - A capability grant for a primary worker's [access policy](#what-policies-do-not-do) has one of the machine's tags, by default `tag:organism-app`, as its `dst`.
+- On a test tailnet callers saw 91 s of outage for the move and 61 s for a change of primary worker, nearly all of it waiting for the certificate.
+- The Organism node and every app's machine share one Let's Encrypt account for each data directory, since Let's Encrypt allows 10 new accounts per IP address every 3 hours. It also allows 50 certificates every 7 days for a tailnet's name and 5 for one machine's name. A move, a rename and a restore on another host each take a new certificate, so spread a large number of apps over days.
 - Deleting an app logs its machine out, which removes it from your tailnet and frees its name. If that fails, the app stays `deleting` and the daemon retries.
 <!-- /agents -->
 
