@@ -297,7 +297,9 @@ export class Copier extends Exporter {
   async finish({ schema, sequence, rows, keys, alarm }) {
     const { sql } = this.storage;
     if (this.sqlite) {
-      if (sequence.length) this.count(sequence);
+      // Writing the rows counted them, also where the App had dropped its counters.
+      const counters = "SELECT 1 FROM sqlite_master WHERE name = 'sqlite_sequence'";
+      if (sequence.length || sql.exec(counters).toArray().length) this.count(sequence);
       const made = new Set(
         sql.exec("SELECT name FROM sqlite_master WHERE type = 'index'").raw().toArray().flat(),
       );

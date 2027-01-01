@@ -178,6 +178,10 @@ export class Room extends Alarmed {
       this.exec("INSERT INTO people VALUES (1, 2, 10), (2, 1, 11), (9007199254740993, 1, 10)");
       this.exec("INSERT INTO houses VALUES (10, 2), (11, 1)");
     });
+    // Without a counter, which only a new row would bring back.
+    this.exec("CREATE TABLE reset(id INTEGER PRIMARY KEY AUTOINCREMENT, v)");
+    this.exec("INSERT INTO reset VALUES (4, 'four')");
+    this.exec("DELETE FROM sqlite_sequence");
     this.exec("create table if not exists  cased (x,  y) -- after it");
     this.exec("CREATE TABLE before(a, b, c /* kept */)");
     this.exec("ALTER TABLE before RENAME TO \"it's after\"");
