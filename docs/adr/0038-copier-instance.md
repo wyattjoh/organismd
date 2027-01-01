@@ -98,7 +98,7 @@ If an import fails after `writing`, the App stays stopped, and `startError` says
 - **A discard.** It empties the half-written object, keeps the whole ones, and starts the App. Emptying all of them could throw away hours of work.
 - **Deleting the App.**
 
-Nothing brings back what `--replace` overwrote. A held App takes one change, of `memoryMb`, because a lack of memory may be what failed. It is recorded without a Roll, and the next import uses it.
+Nothing brings back what `--replace` overwrote. A held App takes two changes, each recorded without a Roll: of `memoryMb`, because a lack of memory may be what failed, which the next import uses, and of `protect`, because a protected App can be deleted only once that is off.
 
 ### What can still fail after the first write
 

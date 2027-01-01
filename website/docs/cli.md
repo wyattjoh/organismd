@@ -296,9 +296,9 @@ If it fails before it writes, nothing has changed and the app starts again. An a
 
 - **Run the same import again**, with the same file and flags. It goes on where it stopped.
 - **Give it up** with `organismctl do shop discard`. This empties the object that was half written, keeps those that are whole, and starts the app. Data that `--replace` overwrote does not come back. To import again later, add `--replace`.
-- **Delete the app**, with all its data.
+- **Delete the app**, with all its data. If it is [protected](#protect-an-app), turn that off first.
 
-Deploys and other changes are refused with a `409` until then, except a new memory limit: `organismctl app update shop --memory-mb 1024`. The next import uses it.
+Deploys and other changes are refused with a `409` until then, except `--protect` and a new memory limit: `organismctl app update shop --memory-mb 1024`. The next import uses it.
 
 <!-- agents -->
 A few things are found only while writing: a full-text index over a view or over generated columns that is too large to build, an index over an expression that is too large to build, and a row that only SQLite refuses. If the same import fails again for such a reason, discard it.

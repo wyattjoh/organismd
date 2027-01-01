@@ -24,15 +24,15 @@ impl Supervisor {
     /// lands the change is the App's whatever becomes of the lease; the
     /// change then answers 409 if the lease was lost before it finished.
     /// An App held after a failed import takes a new memory limit, which its
-    /// next import or start uses, and no other change.
+    /// next import or start uses, and `protect`, and no other change.
     pub async fn update(
         self: &Arc<Self>,
         name: &str,
         patch: Patch,
         authority: Authority,
     ) -> Result<AppView, Error> {
-        let only_memory = patch.only_memory();
-        let (lock, created) = self.changing_entry(name, only_memory, |entry| {
+        let fits_held = patch.fits_held();
+        let (lock, created) = self.changing_entry(name, fits_held, |entry| {
             (entry.roll_lock.clone(), entry.created)
         })?;
         let supervisor = self.clone();
@@ -66,7 +66,7 @@ impl Supervisor {
                     )
                     .await?;
             }
-            let view = supervisor.changing_entry(&name, only_memory, |entry| entry.view())?;
+            let view = supervisor.changing_entry(&name, fits_held, |entry| entry.view())?;
             let view = supervisor.with_service(view);
             let done = format!("the change to App {name} is recorded and rolled out");
             authority
@@ -205,11 +205,11 @@ impl Supervisor {
     fn changing_entry<T>(
         &self,
         name: &str,
-        only_memory: bool,
+        fits_held: bool,
         read: impl FnOnce(&mut Entry) -> T,
     ) -> Result<T, Error> {
         let mut apps = self.apps.lock().unwrap();
-        changing_in(&apps, name, only_memory)?;
+        changing_in(&apps, name, fits_held)?;
         Ok(read(apps.get_mut(name).expect("present")))
     }
 
@@ -228,12 +228,12 @@ impl Supervisor {
     ) -> Result<Option<App>, Error> {
         let _settings = self.app_settings.lock().await;
         self.refuse_while_closing()?;
-        let only_memory = patch.only_memory();
+        let fits_held = patch.fits_held();
         // Neither a create nor, while this change holds the App's lock, a
         // delete can replace the App from here on.
         let (managed_by, fallback) = {
             let apps = self.apps.lock().unwrap();
-            let entry = changing_in(&apps, name, only_memory)?;
+            let entry = changing_in(&apps, name, fits_held)?;
             check_incarnation(name, created, entry.created)?;
             (entry.managed_by.clone(), entry.record())
         };
@@ -253,7 +253,7 @@ impl Supervisor {
         }
         let record = {
             let apps = self.apps.lock().unwrap();
-            let entry = changing_in(&apps, name, only_memory)?;
+            let entry = changing_in(&apps, name, fits_held)?;
             match (takeover, authority.managed_by()) {
                 // It changes nothing the Instance runs, so it never Rolls.
                 (Some(owner), Some(manager)) => {
@@ -301,7 +301,7 @@ impl Supervisor {
             }
         };
         self.write_record(&record, &authority, fallback).await?;
-        self.changing_entry(name, only_memory, |entry| {
+        self.changing_entry(name, fits_held, |entry| {
             entry.app = record.app;
             entry.managed_by = record.managed_by;
             entry.previous_owner = record.previous_owner;
@@ -312,16 +312,17 @@ impl Supervisor {
     }
 }
 
-/// [`live_in`] for a PATCH, which may change the memory limit of an App held
-/// after a failed import: a repeat may need more, and no Instance runs.
+/// [`live_in`] for a PATCH, which may change the memory limit and `protect` of
+/// an App held after a failed import: a repeat may need more, a delete needs
+/// protection off, and no Instance runs.
 fn changing_in<'a>(
     apps: &'a BTreeMap<String, Entry>,
     name: &str,
-    only_memory: bool,
+    fits_held: bool,
 ) -> Result<&'a Entry, Error> {
     let entry = present_in(apps, name)?;
     let failed = (entry.copying.as_ref()).is_some_and(|copy| copy.refusal(name).is_some());
-    match failed && only_memory {
+    match failed && fits_held {
         true => Ok(entry),
         false => live_in(apps, name),
     }

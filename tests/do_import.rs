@@ -137,6 +137,21 @@ fn a_held_app_says_why_and_refuses_changes_but_not_a_delete() {
     assert_eq!(record(&bucket, "shop")["copying"]["writing"], writing());
     assert_no_instance(&daemon, "shop");
 
+    // Protection holds there too, and can still be turned off.
+    let protect = |on: bool| {
+        let (status, view) = daemon.request("PATCH", "/apps/shop", Some(json!({ "protect": on })));
+        assert_eq!(status, 200, "{view}");
+        assert_eq!(view["startError"], REASON, "{view}");
+    };
+    protect(true);
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 409, "{response}");
+    let error = response["error"].as_str().unwrap();
+    assert!(error.contains("--protect off"), "{response}");
+    assert_eq!(record(&bucket, "shop")["copying"]["writing"], writing());
+    protect(false);
+    assert_no_instance(&daemon, "shop");
+
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{response}");
     assert_eq!(bucket.keys("shop/"), Vec::<String>::new());
