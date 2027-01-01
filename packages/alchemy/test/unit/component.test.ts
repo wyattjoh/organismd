@@ -7,7 +7,7 @@ import {
   deployMember,
   type OwnApp,
   ownAppChanged,
-  refuseRecordRequests,
+  refuseNewerSettings,
 } from "../../src/component.ts";
 
 /**
@@ -130,10 +130,28 @@ describe("an App's create", () => {
     });
   });
 
+  test("never creates an App protected", () => {
+    expect(createBody("shop", "owner", settings({ protect: true }))).not.toHaveProperty("protect");
+  });
+
+  test("refuses protect on a daemon too old for it", async () => {
+    const run = (status: object, protect: boolean | undefined) =>
+      Effect.runPromiseExit(
+        refuseNewerSettings(
+          { status: () => Effect.succeed(status) } as unknown as Client,
+          "shop",
+          settings({ protect }),
+        ),
+      );
+    expect(String((await run({}, true)) as unknown)).toContain("organism.protect: true");
+    expect(Exit.isSuccess(await run({ workerdProtect: true }, true))).toBe(true);
+    expect(Exit.isSuccess(await run({}, false))).toBe(true);
+  });
+
   test("refuses to turn recording off on a daemon too old for it", async () => {
     const run = (status: object, recordRequests: boolean | undefined) =>
       Effect.runPromiseExit(
-        refuseRecordRequests(
+        refuseNewerSettings(
           { status: () => Effect.succeed(status) } as unknown as Client,
           "shop",
           settings({ recordRequests }),

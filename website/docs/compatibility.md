@@ -83,7 +83,7 @@ yield* Cloudflare.Worker("Api", {
 });
 ```
 
-The accepted keys are `memoryMb`, `nodeEnv`, [`outbound`](/docs/tailscale#call-your-tailnet), `recordRequests`, `tailscale.tags` and [`tailscale.appTags`](/docs/tailscale#app-machines). An unknown key is refused. `recordRequests: false` stops [counting the app's requests](/docs/observability#request-metrics).
+The accepted keys are `memoryMb`, `nodeEnv`, [`outbound`](/docs/tailscale#call-your-tailnet), `protect`, `recordRequests`, `tailscale.tags` and [`tailscale.appTags`](/docs/tailscale#app-machines). An unknown key is refused. `recordRequests: false` stops [counting the app's requests](/docs/observability#request-metrics). `protect: true` [refuses to delete the app](/docs/cli#protect-an-app).
 
 ## Check your stack
 

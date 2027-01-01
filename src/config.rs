@@ -1309,6 +1309,7 @@ mod tests {
         .unwrap();
         let public = config.public.unwrap();
         let app = |name: &str, hostname: Option<&str>| crate::app::App {
+            protect: false,
             name: name.to_string(),
             owner: None,
             memory_mb: None,

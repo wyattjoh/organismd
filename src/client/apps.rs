@@ -75,6 +75,9 @@ pub struct Update {
     /// Record the App's requests (ADR 0036). Changing it Rolls the App.
     #[arg(long, value_name = "on|off", value_parser = parse_switch)]
     record_requests: Option<bool>,
+    /// Refuse to delete the App until this is turned off again.
+    #[arg(long, value_name = "on|off", value_parser = parse_switch)]
+    protect: Option<bool>,
     /// Replace the whole App environment; repeat for each variable to keep.
     #[arg(long, value_name = "KEY=VALUE", value_parser = parse_env, conflicts_with = "clear_env")]
     env: Vec<(String, String)>,
@@ -129,6 +132,9 @@ impl Update {
         }
         if let Some(record) = self.record_requests {
             patch.insert("recordRequests".into(), json!(record));
+        }
+        if let Some(protect) = self.protect {
+            patch.insert("protect".into(), json!(protect));
         }
         if self.clear_env || !self.env.is_empty() {
             let mut env = Map::new();
@@ -308,6 +314,10 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
         [
             "RECORD REQUESTS".into(),
             super::optional(app.record_requests.map(|on| if on { "on" } else { "off" })),
+        ],
+        [
+            "PROTECT".into(),
+            if app.protect { "on" } else { "off" }.into(),
         ],
         [
             "ENV KEYS".into(),

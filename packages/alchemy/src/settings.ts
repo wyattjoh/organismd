@@ -34,6 +34,12 @@ export type OrganismWorkerOptions = {
    */
   recordRequests?: boolean | undefined;
   /**
+   * Whether deleting the App is refused, so a destroy can't take its data.
+   * It guards against accidents: a deploy without it turns it off. App-wide,
+   * as `memoryMb` is. Turned on only after the App's first Commit.
+   */
+  protect?: boolean | undefined;
+  /**
    * The tailnet destinations the App's Workers may call; every other one is
    * refused. App-wide, as `memoryMb` is. Needs an Organism with
    * `tailscale.appMachines` on.
@@ -78,6 +84,7 @@ export const OPTION_KEYS = [
   "memoryMb",
   "nodeEnv",
   "outbound",
+  "protect",
   "recordRequests",
   "tailscale",
 ] as const;
@@ -91,9 +98,11 @@ export type AppSettings = {
   recordRequests: boolean | undefined;
   /** Part of every Commit, unlike the others. */
   outbound?: OutboundDestination[] | undefined;
+  /** Never part of a create or Commit: sent on its own after the Commit. */
+  protect?: boolean | undefined;
 };
 
-const APP_WIDE = ["memoryMb", "nodeEnv", "outbound", "recordRequests"] as const;
+const APP_WIDE = ["memoryMb", "nodeEnv", "outbound", "protect", "recordRequests"] as const;
 
 /**
  * One member of an App with the settings it declares.
@@ -194,6 +203,7 @@ export const appSettingsOf = (members: readonly Declaring[]): AppSettings => {
     nodeEnv: of("nodeEnv") ?? {},
     recordRequests: of("recordRequests"),
     outbound: of("outbound"),
+    protect: of("protect"),
   };
 };
 

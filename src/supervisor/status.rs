@@ -28,6 +28,8 @@ pub struct Status {
     pub workerd_commit_settings: bool,
     /// Whether an App takes the `recordRequests` setting.
     pub workerd_record_requests: bool,
+    /// Whether an App takes the `protect` setting.
+    pub workerd_protect: bool,
     /// Whether a Commit can name the git commit it was made from.
     pub workerd_commit_source: bool,
     /// Whether a Commit can declare the tailnet destinations of its App,
@@ -129,6 +131,7 @@ impl Supervisor {
             workerd_durable_object_moves: true,
             workerd_commit_settings: true,
             workerd_record_requests: true,
+            workerd_protect: true,
             workerd_commit_source: true,
             workerd_commit_outbound: self.app_machines && self.sandbox.is_some(),
             storage_credentials: self.storage.credentials().view(),

@@ -283,6 +283,19 @@ test("the Apps table flags an App with an OOM killed Instance", async () => {
   ]);
 });
 
+test("the Apps table marks a protected App", async () => {
+  const shown = rows(
+    await table(
+      [{ ...named("vault", undefined, [usage(400)]), protect: true }, named("shop", undefined, [])],
+      null,
+    ),
+  );
+  expect(shown).toEqual([
+    "vault Protected Healthy v1 1 / 1 ready 40% auto — —",
+    "shop Down v1 0 / 0 ready — auto — —",
+  ]);
+});
+
 test("the status Schema keeps each Instance's cgroup figures and no celld state", async () => {
   const status = Schema.decodeUnknownSync(Status)(fixtureStatus);
   const chat = status.apps.find((candidate) => candidate.name === "chat-07aa");

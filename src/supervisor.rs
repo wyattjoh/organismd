@@ -291,6 +291,9 @@ pub struct AppView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u64>,
     pub record_requests: bool,
+    /// Whether deleting the App is refused; absent when it isn't.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub protect: bool,
     pub env: BTreeMap<String, String>,
     /// What the App stored when last measured; absent until it has been.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1190,6 +1193,12 @@ impl Supervisor {
             if entry.deletion == Deletion::Active {
                 return Err(Error::Conflict(format!(
                     "App {name} is already being deleted"
+                )));
+            }
+            // Only a delete that hasn't begun: one that has goes on.
+            if entry.app.protect && entry.deletion == Deletion::Live {
+                return Err(Error::Conflict(format!(
+                    "App {name} is protected from deletion; turn protection off with `organismctl app update {name} --protect off`"
                 )));
             }
             if expected_generation.is_some_and(|expected| {
@@ -2263,6 +2272,7 @@ impl Entry {
             managed_by: self.managed_by.clone(),
             memory_mb: self.app.memory_mb,
             record_requests: self.app.record_requests,
+            protect: self.app.protect,
             env: self.app.env.clone(),
             storage_use: self.storage_use,
             deleting: self.deletion != Deletion::Live,
