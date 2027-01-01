@@ -111,7 +111,7 @@ fn a_kill_loses_no_more_than_what_was_not_yet_saved() {
 
 /// A day object as organismd writes it, holding `count` requests of `shop` in
 /// `hour`.
-fn day_object(created: u64, hour: u64, count: u64) -> Vec<u8> {
+fn day_object(created: u64, hour: u64, count: u64, exporter: bool) -> Vec<u8> {
     let cell = json!([
         0,
         1,
@@ -130,7 +130,7 @@ fn day_object(created: u64, hour: u64, count: u64) -> Vec<u8> {
         "slices": [{
             "offset": hour % 24,
             "dropped": 0,
-            "exporter": false,
+            "exporter": exporter,
             "cells": [cell],
             "instances": [],
         }],
@@ -155,7 +155,7 @@ fn longer_ranges_read_the_days_of_this_incarnation_and_a_delete_takes_them() {
     shop(&daemon);
     let hour = now_ms() / HOUR_MS - 3 * 24;
     let day = format!("{PREFIX}/day-{:02}", hour / 24 % 31);
-    bucket.put_bytes(&day, &day_object(created(&bucket), hour, 4));
+    bucket.put_bytes(&day, &day_object(created(&bucket), hour, 4, false));
 
     let (status, body) = daemon.request("GET", "/apps/shop/metrics?range=7d", None);
     assert_eq!(status, 200, "{body}");
@@ -210,6 +210,48 @@ fn longer_ranges_read_the_days_of_this_incarnation_and_a_delete_takes_them() {
     assert_eq!(counted(&daemon, "30d"), 1);
 }
 
+/// The 7 or 30 day answer of App `shop`.
+fn long_range(daemon: &Daemon, range: &str) -> Value {
+    let path = format!("/apps/shop/metrics?range={range}");
+    let (status, body) = daemon.request("GET", &path, None);
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+#[test]
+fn longer_ranges_take_the_warning_before_them_and_say_what_a_newer_day_leaves_out() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, saving_often());
+    shop(&daemon);
+    let day_of = |hour: u64| format!("{PREFIX}/day-{:02}", hour / 24 % 31);
+
+    for (range, days) in [("7d", 7), ("30d", 30)] {
+        // Again should the hour turn between the write and the read.
+        let mut key = String::new();
+        wait_until("the warning of the hour before", WITHIN, || {
+            let before = now_ms() / HOUR_MS - days * 24;
+            key = day_of(before);
+            bucket.put_bytes(&key, &day_object(created(&bucket), before, 4, true));
+            let body = long_range(&daemon, range);
+            (body["dropped"]["exporter"] == true && body["series"] == json!([])).then_some(())
+        });
+        bucket.delete(&key);
+    }
+
+    let hour = now_ms() / HOUR_MS - 3 * 24;
+    let mut newer = day_object(created(&bucket), hour, 4, false);
+    newer[4] = 9;
+    bucket.put_bytes(&day_of(hour), &newer);
+    let body = long_range(&daemon, "7d");
+    assert_eq!(body["complete"], false, "{body}");
+    assert_eq!(body["leftOut"], true, "{body}");
+    let (status, body) = daemon.request("GET", "/apps/shop/metrics", None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body.get("complete"), None, "{body}");
+    assert_eq!(body.get("leftOut"), None, "{body}");
+}
+
 #[test]
 fn a_store_that_hangs_on_metrics_delays_no_count_deploy_or_stop() {
     let harness = Harness::start();
@@ -253,6 +295,20 @@ fn a_store_that_hangs_on_metrics_delays_no_count_deploy_or_stop() {
         daemon.logs()
     );
     assert_eq!(objects(&bucket), Vec::<String>::new());
+
+    // What is stored can't be loaded meanwhile, which an answer says.
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..saving_often()
+        },
+    );
+    daemon.wait_restored();
+    let (status, body) = daemon.request("GET", "/apps/shop/metrics", None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["complete"], false, "{body}");
+    assert_eq!(body.get("leftOut"), None, "{body}");
     proxy.release_held();
 }
 

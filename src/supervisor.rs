@@ -2067,7 +2067,7 @@ mod port_tests {
     /// below the kernel's ephemeral range so no other test's socket takes
     /// one meanwhile, and in `ORGANISM_TEST_PORT_RANGE` when it is set. Each
     /// call takes other blocks, so tests running side by side share none.
-    fn supervisor() -> (Supervisor, u16) {
+    pub(super) fn supervisor() -> (Supervisor, u16) {
         static NEXT: std::sync::LazyLock<std::sync::atomic::AtomicU16> =
             std::sync::LazyLock::new(|| {
                 let seed = crate::token::random::<2>().map(u16::from_ne_bytes).unwrap();
@@ -2116,8 +2116,46 @@ mod port_tests {
         (supervisor, first)
     }
 
+    /// What stores the metrics writes through the bucket the Supervisor was
+    /// given, and so its lease's fence.
+    #[tokio::test]
+    async fn no_metrics_write_gets_past_a_lost_bucket_lease() {
+        let config = crate::config::Config::parse(
+            r#"{"bucket":"own","endpoint":"http://127.0.0.1:1","budget":{"memoryMb":2048}}"#,
+        )
+        .unwrap();
+        let credentials = crate::config::Credentials {
+            access_key_id: "test".to_string(),
+            secret_access_key: "test".to_string(),
+            session_token: None,
+        };
+        let fence = tokio_util::sync::CancellationToken::new();
+        let bucket = Bucket::new(&config, &credentials)
+            .unwrap()
+            .fenced(fence.clone());
+        let supervisor = Supervisor::new(
+            StorageAccess::new(
+                &config,
+                Arc::new(crate::storage::AppCredentials::new(&config, &credentials, None).unwrap()),
+            ),
+            bucket.clone(),
+            config.bucket.clone(),
+            config.data_dir.clone(),
+            config.budget.clone(),
+            Registry::new(bucket),
+            None,
+        );
+        fence.cancel();
+        // Refused here, not by the store, which nothing listens for.
+        let path = object_store::path::Path::from("_organism/metrics/shop/hour-00");
+        let objects = supervisor.saver.objects();
+        let refused = crate::metrics::saver::Objects::put(objects, &path, Vec::new()).await;
+        let error = format!("{:#}", refused.unwrap_err());
+        assert!(error.contains("lease"), "{error}");
+    }
+
     /// The Apps, each tracked with the public port its record names.
-    fn apps(ports: &[(&str, u16)]) -> BTreeMap<String, Entry> {
+    pub(super) fn apps(ports: &[(&str, u16)]) -> BTreeMap<String, Entry> {
         (ports.iter())
             .map(|(name, port)| {
                 let record: Record = serde_json::from_value(serde_json::json!({

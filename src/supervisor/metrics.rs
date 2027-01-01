@@ -11,7 +11,7 @@ use serde::{Serialize, Serializer};
 use super::{Error, Supervisor, not_found};
 use crate::access::{self, Principal};
 use crate::log::AppLogs;
-use crate::metrics::saver::{Saver, take_the_fuller};
+use crate::metrics::saver::{Missing, Saver, take_the_fuller};
 use crate::metrics::{
     Counts, Errors, HOUR_MS, InstanceKey, Metrics, OTHER, Read, SCALE, Slices, Trigger, Usage,
     roll_up,
@@ -80,9 +80,13 @@ pub struct Answer {
     /// App is to be.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     unrecorded: bool,
-    /// Left out unless false: stored figures of the range haven't loaded yet.
+    /// Left out unless false: stored figures of the range are missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     complete: Option<bool>,
+    /// Left out unless true: some of those missing stay missing, rather than
+    /// still being loaded.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    left_out: bool,
     histogram: Edges,
     dropped: Dropped,
     series: Vec<Series>,
@@ -307,20 +311,21 @@ impl AppMetrics {
         let start = end.saturating_sub(range.millis);
         // Asked before the figures are read, so that an answer never claims
         // what it was too early for.
-        // Minutes the limit kept out of memory are missing from a 24 hour
-        // answer alone; longer ones read the stored hours again.
-        let from = match range.step_seconds {
-            60 => start / HOUR_MS,
-            _ => u64::MAX,
-        };
-        let loaded = self.saver.loaded(&self.app, self.created, from);
-        let stored = match range.step_seconds {
-            60 => None,
-            // From the hour before, for a warning of workerd's.
-            _ => Some(self.stored(start.saturating_sub(HOUR_MS), end).await?),
+        let long = range.step_seconds != 60;
+        let mut missing = self
+            .saver
+            .missing(&self.app, self.created, start / HOUR_MS, long);
+        // From the hour before, for a warning of workerd's.
+        let stored = match long {
+            false => None,
+            true => {
+                let (hours, newer) = self.stored(start.saturating_sub(HOUR_MS), end).await?;
+                missing.left_out |= newer;
+                Some(hours)
+            }
         };
         let encode = move || {
-            let answer = self.answer(range, (start, end), stored, loaded, worker.as_deref());
+            let answer = self.answer(range, (start, end), stored, missing, worker.as_deref());
             let body = serde_json::to_vec(&answer).expect("an answer is JSON");
             (body, place)
         };
@@ -329,7 +334,7 @@ impl AppMetrics {
     }
 
     /// What the daily ring holds of the whole hours from `start` to `end`.
-    async fn stored(&self, start: u64, end: u64) -> Result<Slices, Error> {
+    async fn stored(&self, start: u64, end: u64) -> Result<(Slices, bool), Error> {
         let (first, last) = whole_hours(start, end);
         let read = self
             .saver
@@ -358,7 +363,7 @@ impl AppMetrics {
         range: Range,
         (start, end): (u64, u64),
         stored: Option<Slices>,
-        loaded: bool,
+        missing: Missing,
         worker: Option<&str>,
     ) -> Answer {
         let Read {
@@ -417,7 +422,8 @@ impl AppMetrics {
             since,
             recording: self.recording,
             unrecorded: self.unrecorded,
-            complete: (!loaded).then_some(false),
+            complete: (missing.loading || missing.left_out).then_some(false),
+            left_out: missing.left_out,
             histogram: Edges {
                 scale: SCALE,
                 unit: "us",

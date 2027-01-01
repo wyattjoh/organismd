@@ -34,11 +34,20 @@ const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
 const BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// Of those, one Instance's.
 const SHARE_BYTES: usize = 24 * 1024 * 1024;
+/// The last of the budget, which an Instance already holding
+/// [`RESERVE_HELD_BYTES`] may not take from, so that those sending much leave
+/// room for the others.
+const RESERVE_BYTES: usize = 16 * 1024 * 1024;
+const RESERVE_HELD_BYTES: usize = 4 * 1024 * 1024;
+/// The most a body holds of the budget beyond what has arrived of it.
+const GROWTH_BYTES: usize = 256 * 1024;
 /// workerd makes at most 16 exports at once.
 const MAX_CONNECTIONS: usize = 16;
 /// Batches of one Instance being read, waiting or decoding: every export
 /// workerd has under way, and some that still wait. Their bytes are bounded by
-/// [`SHARE_BYTES`].
+/// [`SHARE_BYTES`], so 16 at once fit only when they average at most 1.5 MiB,
+/// and while others hold the budget only up to [`RESERVE_HELD_BYTES`] and a
+/// little. What doesn't fit is refused with 503 and counted as dropped.
 const MAX_WAITING: usize = 24;
 /// Batches decoding at once, across all Instances.
 const MAX_DECODING: usize = 2;
@@ -244,10 +253,16 @@ struct Taken {
 impl Taken {
     fn new(instance: &Instance, bytes: usize) -> Option<Self> {
         let take = |from: &Arc<Semaphore>| from.clone().try_acquire_many_owned(bytes as u32).ok();
-        Some(Self {
-            share: take(&instance.share)?,
-            budget: take(&instance.receivers.budget)?,
-        })
+        let share = take(&instance.share)?;
+        let budget = take(&instance.receivers.budget)?;
+        // What the Instance held before this, and what its other connections
+        // take meanwhile, which can only refuse the more.
+        let held = SHARE_BYTES - instance.share.available_permits() - bytes;
+        let reserved = instance.receivers.budget.available_permits() < RESERVE_BYTES;
+        if bytes > 0 && held >= RESERVE_HELD_BYTES && reserved {
+            return None;
+        }
+        Some(Self { share, budget })
     }
 
     fn add(&mut self, more: Self) {
@@ -364,11 +379,13 @@ async fn receive(request: Request<Incoming>, instance: &Instance) -> StatusCode 
         let Ok(data) = frame.into_data() else {
             continue;
         };
-        // Doubling, but never past what was declared. What is set aside is
-        // taken before it is, so the share bounds the memory itself.
+        // Doubling while small, never far past what arrived nor past what was
+        // declared. What is set aside is taken before it is, so the share
+        // bounds the memory itself.
         let end = body.len() + data.len();
         if end > body.capacity() {
-            let capacity = (2 * end).min(length as usize).max(end);
+            let ahead = (2 * end).min(end + GROWTH_BYTES);
+            let capacity = ahead.min(length as usize).max(end);
             let Some(more) = Taken::new(instance, capacity - body.capacity()) else {
                 return StatusCode::SERVICE_UNAVAILABLE;
             };
@@ -756,6 +773,76 @@ pub(crate) mod tests {
         let all = MAX_CONNECTIONS * spans;
         eventually(|| served.recorded.counted() == all).await;
         assert_eq!(served.recorded.drops(), 0);
+    }
+
+    /// Sends the head of the largest body and `sent` of it, and stops there.
+    async fn stall(path: &Path, sent: &[u8]) -> UnixStream {
+        let mut stream = UnixStream::connect(path).await.unwrap();
+        let head = head(MAX_BODY_BYTES);
+        let write = async {
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(sent).await
+        };
+        // A refusal closes before all is written.
+        let _ = tokio::time::timeout(Duration::from_secs(10), write)
+            .await
+            .expect("the receiver reads or closes");
+        stream
+    }
+
+    #[tokio::test]
+    async fn a_stalled_body_holds_little_more_than_arrived() {
+        let served = served();
+        let sent = vec![0; 1_600 * 1024];
+        let _stalled = stall(&served.path, &sent).await;
+        let used = || BUDGET_BYTES - served.receivers.budget.available_permits();
+        eventually(|| used() >= sent.len()).await;
+        assert!(used() <= sent.len() + GROWTH_BYTES, "{}", used());
+    }
+
+    #[tokio::test]
+    async fn instances_that_send_and_stall_leave_another_its_batches() {
+        let metrics = Metrics::default();
+        let mut receivers = Receivers::new(Arc::new(metrics.clone()));
+        receivers.request_timeout = Duration::from_secs(60);
+        let serve = |app: &str| {
+            let socket = receivers.bind().unwrap();
+            let path = socket.path().to_owned();
+            let source = Source {
+                app: app.into(),
+                ..source()
+            };
+            (socket.serve(source), path)
+        };
+        let hostile = [serve("one"), serve("two"), serve("three")];
+        let (_shop, shop) = serve("shop");
+        let sent = vec![0; 1_600 * 1024];
+        let (body, spans) = large();
+        // Under 4 MiB in all, which is what it has while the others hold so much.
+        let (rounds, batches) = (3, 3);
+        for _ in 0..rounds {
+            let mut stalled = Vec::new();
+            for (_, path) in &hostile {
+                for _ in 0..MAX_CONNECTIONS {
+                    stalled.push(stall(path, &sent).await);
+                }
+            }
+            let free = || receivers.budget.available_permits();
+            eventually(|| free() <= RESERVE_BYTES + GROWTH_BYTES).await;
+            let statuses = at_once(&shop, &body, batches).await;
+            assert_eq!(statuses, vec![200; batches]);
+            drop(stalled);
+            eventually(|| free() == BUDGET_BYTES).await;
+        }
+        let counted = || {
+            let read = metrics.read(crate::lease::now_ms(), "shop", 1, 0, None);
+            let points = read.series.values().flatten();
+            let count: u64 = points.map(|(_, counts)| u64::from(counts.count)).sum();
+            (count, read.dropped)
+        };
+        let all = (rounds * batches * spans) as u64;
+        eventually(|| counted().0 == all).await;
+        assert_eq!(counted(), (all, 0));
     }
 
     #[tokio::test]

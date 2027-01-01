@@ -13,6 +13,7 @@ import {
   highestOf,
   highestStack,
   linePath,
+  loneBins,
   scaleOf,
   timeTicks,
   xOf,
@@ -410,6 +411,24 @@ export const ChartView = <M>(
           .class("pointer-events-none absolute inset-y-0 border-l border-dashed border-soft/60")
           .style({ left: `${at * 100}%` }),
       ),
+      // Over the deploy lines, one of which may well mark the same bin. Not in
+      // the plot, which would stretch a circle.
+      !stacked &&
+        spec.series.flatMap((series) =>
+          loneBins(series.values).map((bin) =>
+            h.span
+              .key(`dot-${series.name}-${bin}`)
+              .attr("aria-hidden", "true")
+              .class(
+                "pointer-events-none absolute size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full",
+              )
+              .style({
+                left: `${xOf(bin, bins)}%`,
+                top: `${yOf(series.values[bin]!, top)}%`,
+                backgroundColor: series.color,
+              }),
+          ),
+        ),
       active !== null &&
         h.span
           .key("cursor")

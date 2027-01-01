@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import {
   AppsTable,
   InstanceCard,
+  cardHref,
   cpuUse,
   memoryInUse,
   nextSort,
@@ -66,6 +67,16 @@ const app = (memoryMb: number | undefined, instances: InstanceView[]): AppStatus
     total: instances.length,
   },
   converged: true,
+});
+
+test("the Overview's card opens its own 24 hours, whatever range was looked at last", () => {
+  const page = {
+    _tag: "AppOverview" as const,
+    params: { app: "shop" },
+    search: { range: "30d" as const },
+  };
+  expect(cardHref(page, undefined)).toBe("/apps/shop/metrics");
+  expect(cardHref(page, "api")).toBe("/apps/shop/metrics?worker=api");
 });
 
 test("an Instance card shows its memory against its Ceiling, CPU and OOM kills", async () => {

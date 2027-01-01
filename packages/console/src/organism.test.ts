@@ -2,6 +2,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import { expect, test } from "bun:test";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as TestClock from "effect/testing/TestClock";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { NO_RANGE, OVERSIZED } from "./metrics.ts";
 import { MAX_METRICS_BYTES, Organism } from "./organism.ts";
@@ -52,6 +53,54 @@ test("the private API does not redirect or fall back to the configured URL", asy
     expect(await request({ ORGANISM_RUNTIME_URL: url })).toBeUndefined();
     expect(privateCalls).toBe(1);
     expect(visited).toEqual(["/apps/missing/workers", "/gone"]);
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("a read of metrics is given up 35 seconds after it is sent", async () => {
+  const asked = Promise.withResolvers<void>();
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      asked.resolve();
+      return new Promise<Response>(() => {});
+    },
+  });
+  const read = Effect.gen(function* () {
+    const organism = yield* Organism;
+    let given = false;
+    yield* organism
+      .metrics("shop", "30d")
+      .pipe(
+        Effect.ignore,
+        Effect.ensuring(Effect.sync(() => (given = true))),
+        Effect.forkChild({ startImmediately: true }),
+      );
+    yield* Effect.promise(() => asked.promise);
+    yield* TestClock.adjust("34 seconds");
+    const early = given;
+    yield* TestClock.adjust("1 second");
+    return [early, given];
+  });
+  try {
+    const given = await Effect.runPromise(
+      read.pipe(
+        Effect.provide(TestClock.layer()),
+        Effect.provide(FetchHttpClient.layer),
+        Effect.provideService(Cloudflare.Workers.WorkerEnvironment, {}),
+        Effect.provideService(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromEnvRecord({
+            ORGANISM_URL: server.url.origin,
+            ORGANISM_API_TOKEN: "fixture-bearer",
+          }),
+        ),
+        Effect.scoped,
+      ),
+    );
+    expect(given).toEqual([false, true]);
   } finally {
     server.stop(true);
   }

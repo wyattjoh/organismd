@@ -494,6 +494,30 @@ mod tests {
         }
     }
 
+    /// An App that is to be recorded, whose running Instance has no socket.
+    #[tokio::test]
+    async fn an_instance_with_no_export_socket_is_said_to_be_unrecorded() {
+        use crate::supervisor::port_tests::{apps, supervisor};
+
+        let (supervisor, first) = supervisor();
+        let (_running, exit) = watch::channel(None);
+        let mut apps = apps(&[("shop", first)]);
+        let mut unrecorded = instance(exit);
+        unrecorded.recorded = false;
+        apps.get_mut("shop").unwrap().workerd = Some(Arc::new(unrecorded));
+        *supervisor.apps.lock().unwrap() = apps;
+
+        let metrics = supervisor.metrics_for("shop", &crate::access::Principal::Admin);
+        let metrics = metrics.unwrap_or_else(|error| panic!("{}", error.message()));
+        let range = crate::supervisor::metrics::Range::parse("24h").unwrap();
+        let Ok((body, ())) = metrics.body(range, None, ()).await else {
+            panic!("no answer");
+        };
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["recording"], true, "{body}");
+        assert_eq!(body["unrecorded"], true, "{body}");
+    }
+
     fn gone() -> InstanceExit {
         InstanceExit {
             at: Instant::now(),

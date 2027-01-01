@@ -36,6 +36,7 @@ const harness = (metricsEveryMs = 60_000) => {
   let emit: ((raw: unknown) => Promise<void>) | undefined;
   let signal: AbortSignal | undefined;
   let watches = 0;
+  let endWatch: (() => void) | undefined;
   let workers = fixtureCommittedWorkers;
   // Every upstream history read, newest last.
   const reads: Read[] = [];
@@ -49,9 +50,10 @@ const harness = (metricsEveryMs = 60_000) => {
         watches++;
         emit = callback;
         signal = active;
-        return new Promise<void>((resolve) =>
-          active.addEventListener("abort", () => resolve(), { once: true }),
-        );
+        return new Promise<void>((resolve) => {
+          endWatch = resolve;
+          active.addEventListener("abort", () => resolve(), { once: true });
+        });
       },
       workers: async (app) => {
         lookups.push(app);
@@ -96,6 +98,8 @@ const harness = (metricsEveryMs = 60_000) => {
       if (emit === undefined) throw new Error("not watching");
       await emit(raw);
     },
+    // organismd going away, as when it restarts.
+    dropStream: () => endWatch!(),
     setWorkers: (next: typeof workers) => {
       workers = next;
     },
@@ -1158,6 +1162,85 @@ test("reads of 24 hours go before longer ones that asked first", async () => {
     await h.stop();
   }
 });
+
+const watching = (h: ReturnType<typeof harness>, ranges: readonly ("24h" | "7d" | "30d")[]) =>
+  ranges.map((range, i) => {
+    const viewer = recorder();
+    h.feed.add(viewer);
+    h.feed.watchMetrics(viewer, { ...all, app: fixtureStatus.apps[i]!.name, range });
+    return viewer;
+  });
+
+test("only two reads of 24 hours go ahead of a longer one that waits", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  const ranges = ["24h", "30d", "24h", "24h", "24h"] as const;
+  const viewers = watching(h, ranges);
+  try {
+    for (let i = 0; i < ranges.length; i++) {
+      h.measures[i]!.answer(measured(h.measures[i]!.app));
+      await Bun.sleep(10);
+    }
+    expect(h.measures.map(({ range }) => range)).toEqual(["24h", "24h", "24h", "30d", "24h"]);
+  } finally {
+    for (const viewer of viewers) h.feed.remove(viewer);
+    await h.stop();
+  }
+});
+
+test("a viewer waiting its turn behind reads that keep failing is told they failed", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  const viewers = watching(h, ["24h", "24h", "24h"]);
+  const states = () => metricsFrames(viewers[2]!.messages).map(({ state }) => state);
+  try {
+    h.measures[0]!.fail(new Error("refused"));
+    await Bun.sleep(10);
+    expect(states()).toEqual([]);
+    h.measures[1]!.fail(new Error("refused"));
+    await Bun.sleep(10);
+    expect(states()).toEqual(["failed"]);
+    h.measures[2]!.answer(measured(h.measures[2]!.app));
+    await Bun.sleep(10);
+    expect(states()).toEqual(["failed", "ready"]);
+  } finally {
+    for (const viewer of viewers) h.feed.remove(viewer);
+    await h.stop();
+  }
+});
+
+test("figures are read again, one at a time, once organismd is back", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  const viewers = watching(h, ["24h", "24h"]);
+  const answer = async (i: number) => {
+    h.measures[i]!.answer(measured(h.measures[i]!.app));
+    await Bun.sleep(10);
+  };
+  try {
+    await answer(0);
+    await answer(1);
+    expect(h.measures).toHaveLength(2);
+    h.dropStream();
+    // Longer than the first wait before reconnecting.
+    await Bun.sleep(1_100);
+    expect(h.watches).toBe(2);
+    expect(h.measures).toHaveLength(2);
+    await h.emit(fixtureStatus);
+    await Bun.sleep(10);
+    expect(h.measures).toHaveLength(3);
+    await answer(2);
+    expect(h.measures).toHaveLength(4);
+    await answer(3);
+    // Nothing more until the next turn, a later snapshot notwithstanding.
+    await h.emit(fixtureStatus);
+    await Bun.sleep(10);
+    expect(h.measures).toHaveLength(4);
+  } finally {
+    for (const viewer of viewers) h.feed.remove(viewer);
+    await h.stop();
+  }
+}, 8_000);
 
 test("past MAX_METRICS_FOLLOWS a viewer is told it waits, until another read ends", async () => {
   const h = harness();
