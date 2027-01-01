@@ -388,6 +388,40 @@ fn no_app_code_runs_during_an_export_and_every_alarm_fires_once_at_its_time() {
     assert!(fired(&bucket, "late").is_empty());
 }
 
+/// Arms an alarm that falls due while an export is held, and one much later.
+fn arm(address: &str) -> (u64, u64) {
+    let (due, later) = (now_ms() + 10_000, now_ms() + 3_600_000);
+    for (name, at) in [("due", due), ("late", later)] {
+        ask(address, &format!("/arm?name={name}&at={at}"));
+    }
+    (due, later)
+}
+
+/// Waits until the copier holds the alarm that is `due`, and returns the time.
+fn overdue(bucket: &TestBucket, due: u64) -> u64 {
+    sleep_until(due + 2_000);
+    assert!(fired(bucket, "due").is_empty(), "the App's alarm ran");
+    now_ms()
+}
+
+/// Checks the alarms of [`arm`] once the App serves again, after a kill at
+/// `killed`. Its Instance can't open an object until the copier's lease ends.
+fn assert_alarms(bucket: &TestBucket, address: &str, (due, later): (u64, u64), killed: u64) {
+    wait_until("the late alarm", TIMEOUT, || {
+        let (status, body) = http_get(address, "/armed?name=late");
+        (status == 200).then(|| assert_eq!(body, later.to_string()))
+    });
+    wait_until("the due alarm to fire", Duration::from_secs(75), || {
+        (!fired(bucket, "due").is_empty()).then_some(())
+    });
+    // Long enough for a second run.
+    std::thread::sleep(Duration::from_secs(5));
+    let ran = fired(bucket, "due");
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert!(ran[0].0 > killed && ran[0].1 == due, "{ran:?}");
+    assert!(fired(bucket, "late").is_empty());
+}
+
 #[test]
 fn a_failed_export_starts_the_app_again() {
     let harness = Harness::start();
@@ -413,13 +447,16 @@ fn a_failed_export_starts_the_app_again() {
         assert_unmarked(&bucket);
     };
 
+    let alarms = arm(&address);
     let mut stream = held_export(&daemon, "shop");
+    let killed = overdue(&bucket, alarms.0);
     signal(workerd_pid(&daemon).unwrap(), libc::SIGKILL);
     let (why, done) = failure(&mut stream);
     assert!(why.contains("object ") && why.contains("signal"), "{why}");
     daemon.wait_for_log("the Instance that copies broke off", TIMEOUT);
     assert_eq!(done, json!({ "control": "done", "started": true }));
     serves("after its copier was killed");
+    assert_alarms(&bucket, &address, alarms, killed);
 
     drop(held_export(&daemon, "shop"));
     serves("after the client went away");
@@ -701,7 +738,9 @@ fn a_restarted_organismd_waits_for_the_copier_then_starts_the_app() {
     let mut daemon = harness.daemon_with(&bucket, config);
     let address = store_app(&daemon);
     fill(&address, "big");
+    let alarms = arm(&address);
     let stream = held_export(&daemon, "shop");
+    let killed = overdue(&bucket, alarms.0);
     daemon.kill();
     drop(stream);
     assert_eq!(record(&bucket, "shop")["copying"]["operation"], "export");
@@ -732,6 +771,7 @@ fn a_restarted_organismd_waits_for_the_copier_then_starts_the_app() {
         );
         (status == 200).then(|| assert_eq!(body, "[{\"n\":48}]"))
     });
+    assert_alarms(&bucket, &address, alarms, killed);
 }
 
 /// A stop ends the copy, leaves no mark, and the next organismd starts the App.
