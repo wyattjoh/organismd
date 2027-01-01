@@ -245,3 +245,29 @@ fn an_app_created_again_does_not_inherit_its_figure() {
     proxy.release_held();
     wait_use(&daemon, &bucket);
 }
+
+#[test]
+fn an_app_is_first_measured_soon_after_it_starts() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    // Measures about every 240 s, each App first within a twelfth of that.
+    let config = || DaemonConfig {
+        env: vec![("ORGANISM_TEST_STORAGE_USE_MS".into(), "240000".into())],
+        ..measuring_often()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    let apps = ["shop", "vault", "blog"];
+    for app in apps {
+        daemon.create_app(app);
+    }
+    let all_measured = |daemon: &Daemon| {
+        wait_until("every App's first turn", Duration::from_secs(40), || {
+            apps.iter()
+                .all(|app| view(daemon, app)["storageUse"].is_object())
+                .then_some(())
+        });
+    };
+    all_measured(&daemon);
+    assert!(daemon.stop().success());
+    all_measured(&harness.daemon_with(&bucket, config()));
+}
