@@ -243,6 +243,11 @@ export class Room extends Alarmed {
     this.exec("CREATE TABLE counted(id INTEGER PRIMARY KEY AUTOINCREMENT)");
     this.exec("INSERT INTO sqlite_sequence(name, seq) VALUES ('counted', NULL)");
   }
+  // Of an object an import wrote: what it made first, and how many rows its FTS5 index finds.
+  async imported() {
+    const [{ n }] = this.exec("SELECT count(*) AS n FROM docs('needle')");
+    return { made: await this.made(), found: n };
+  }
   async reserved() {
     await this.ctx.storage.put("__organismd_import", 1);
   }

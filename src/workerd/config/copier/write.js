@@ -21,6 +21,12 @@ const BOUND_VALUES = 100;
 // How much later than asked for workerd may set an alarm that is overdue.
 const ALARM_SLACK_MS = 5_000;
 const MAX_TIME = 8.64e15;
+const MIB = 2 ** 20;
+// How much an external-content FTS5 table may index, and the memory in MB it takes: without any, and
+// for each MiB. organismd's `src/objects/memory.rs` has the same.
+const MAX_EXTERNAL = 64 * MIB;
+const BASE_MB = 160;
+const EXTERNAL_MB = 33;
 
 // How SQLite itself begins the statement it keeps for each type.
 const STATEMENTS = {
@@ -147,8 +153,11 @@ export class Copier extends Exporter {
     }
   }
 
-  /** Marks the object and creates its tables, and the indexes of those in `early`. */
-  async begin({ import: copy, schema, early }) {
+  /**
+   * Marks the object and creates its tables, and the indexes of those in `early`. `text` is the
+   * size of its rows, and `external` the most that may be if an FTS5 table has external content.
+   */
+  async begin({ import: copy, schema, early, text, external: most }) {
     if (!(await this.contents()).empty) refuse("it holds data");
     if (typeof copy !== "string" || !copy) refuse("the import has no ID");
     await this.storage.put(MARK, copy);
@@ -163,13 +172,17 @@ export class Copier extends Exporter {
         refuse(`table ${shown(part)}: its name makes it a part of ${shown(entry.name)}`);
       }
     }
-    if (!early.length) return;
-    if (external.length) {
+    if (external.length && !(text <= most)) {
+      const size = Math.ceil(text / MIB);
       refuse(
-        `table ${shown(external[0].name)}: the index of an FTS5 table with external content is built ` +
-          "in one transaction, which an object with a table this large may not fit in",
+        `table ${shown(external[0].name)}: its index has to be built at once, and the object has ` +
+          `${size} MiB of rows, ` +
+          (text > MAX_EXTERNAL
+            ? `more than the ${MAX_EXTERNAL / MIB} MiB that can be imported with such a table`
+            : `for which the App needs ${Math.ceil(BASE_MB + (EXTERNAL_MB * text) / MIB)} MB of memory`),
       );
     }
+    if (!early.length) return;
     // SQLite knows an index's table once the index exists. Without rows that costs next to nothing.
     const large = new Set(early.map(folded));
     for (const entry of schema.filter(({ type }) => type === "index")) {
@@ -282,6 +295,8 @@ export class Copier extends Exporter {
       }
     }
     const read = await this.keys(after ?? undefined, entries.length, Infinity);
+    // The list may not be at its end, and while it is open SQLite drops no index. Another ends it.
+    await this.mark();
     if ((await listed(read.entries)).sha256 === sha256) return;
     // A class with another compatibility date may keep less of a value.
     const at = entries.findIndex((entry, i) => JSON.stringify(entry) !== read.entries[i]);
@@ -321,8 +336,17 @@ export class Copier extends Exporter {
       }
     }
     await this.compare({ schema, sequence, rows, keys });
+    if (this.rehearses) this.tryRows();
     if (alarm !== null) await this.setAlarm(alarm);
     await this.storage.delete(MARK);
+  }
+
+  // Long names can make a statement too long that only a table's second batch needs.
+  tryRows() {
+    for (const table of this.schema().tables) {
+      const after = table.key.map(() => binding("integer", "0"));
+      this.page(table, after, 1);
+    }
   }
 
   count(sequence) {

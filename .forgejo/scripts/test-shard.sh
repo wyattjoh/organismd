@@ -215,7 +215,9 @@ run_workerd_fixture() {
     copier::the_copier_reads_a_class_and_leaves_it_as_it_was \
     copier::write::the_copier_writes_what_it_read_into_another_prefix \
     copier::write::a_refused_import_changes_nothing_in_the_bucket \
-    copier::write::a_cleared_object_keeps_nothing_and_its_alarm_never_runs; do
+    copier::write::a_cleared_object_keeps_nothing_and_its_alarm_never_runs \
+    copier::write::the_requests_of_a_file_write_all_of_it \
+    copier::write::an_import_stays_under_the_least_ceiling; do
     if ! output=$(ORGANISM_TEST_PORT_RANGE="${ORGANISM_TEST_PORT_RANGE:-30000-32767}" \
       cargo test --bin organismctl "workerd::launcher::tests::$fixture" \
         -- --ignored --exact --nocapture 2>&1); then

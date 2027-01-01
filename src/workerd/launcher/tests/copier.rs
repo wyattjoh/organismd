@@ -30,6 +30,8 @@ struct Rig {
     public: SocketAddr,
     cluster: SocketAddr,
     started: u32,
+    /// Of the next Instance, in MB. It takes a delegated cgroup.
+    ceiling: Option<u64>,
 }
 
 impl Rig {
@@ -42,6 +44,7 @@ impl Rig {
             public,
             cluster,
             started: 0,
+            ceiling: None,
         }
     }
 
@@ -80,6 +83,11 @@ impl Rig {
             self.cluster,
         )
         .unwrap();
+        let cgroup = self.ceiling.map(|ceiling| {
+            let parent = crate::workerd::cgroup::delegated_parent().unwrap();
+            let name = format!("organism-copier-{}-{}", std::process::id(), self.started);
+            InstanceCgroup::create(&parent, &name, ceiling).unwrap()
+        });
         let mut instance = Instance::launch(InstanceSpec {
             program: crate::workerd::locate().unwrap(),
             config,
@@ -94,7 +102,7 @@ impl Rig {
                 operator: "operator".into(),
             },
             sandbox: None,
-            cgroup: None,
+            cgroup,
             metrics: None,
         })
         .await

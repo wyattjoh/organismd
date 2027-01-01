@@ -5,6 +5,7 @@
 //! values are accepted is the copier's to find out. Rows that are out of their table's order aren't
 //! seen here either, since nothing in the file says what that order is.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, BufRead, Read as _};
@@ -41,8 +42,8 @@ const MAX_SCHEMA: usize = 100_000;
 const MAX_SETTINGS: usize = 100;
 /// The last time a JavaScript `Date` can hold.
 const MAX_ALARM: i64 = 8_640_000_000_000_000;
-/// From this many bytes of rows in the file on, a table is large.
-const LARGE: u64 = 256 << 20;
+/// The most bytes of rows in an object whose indexes may all be created after them.
+const LATE: u64 = 16 << 20;
 
 /// The most characters that a refusal shows of a name, and has in all.
 const MAX_NAME: usize = 200;
@@ -80,6 +81,8 @@ pub struct Checked {
     pub end: End,
     /// In the file's order.
     pub objects: Vec<Object>,
+    /// The bytes of the largest row or key-value entry.
+    pub largest: u64,
 }
 
 /// An object of a checked file. There may be a million, so this is small.
@@ -93,24 +96,26 @@ pub struct Object {
     pub rows: u64,
     pub keys: u64,
     pub alarm: Option<i64>,
+    /// The bytes of its rows in the file.
+    pub text: u64,
     /// How many indexes its schema creates.
     pub indexes: u32,
-    /// The tables whose indexes must be created before their rows: to create one afterwards takes a
-    /// single transaction, which fails near 1 GiB.
+    /// The largest tables, whose indexes must be created before their rows. To create one afterwards
+    /// takes memory for all of it at once, so the other tables have at most 16 MiB together.
     pub large: Box<[Box<str>]>,
 }
 
 /// Checks all of `file`, which starts with its header.
 pub fn check(file: impl BufRead) -> Result<Checked, Failed> {
-    check_with(file, LARGE)
+    check_with(file, LATE)
 }
 
-fn check_with(mut file: impl BufRead, large: u64) -> Result<Checked, Failed> {
+fn check_with(mut file: impl BufRead, late: u64) -> Result<Checked, Failed> {
     let mut line = Vec::new();
     if !read_line(&mut file, &mut line, MAX_LINE)? {
         return Err(Failed::Refused("it is empty".into()));
     }
-    let mut checker = Checker::new(&line, large).map_err(|reason| at(1, &reason))?;
+    let mut checker = Checker::new(&line, late).map_err(|reason| at(1, &reason))?;
     for number in 2_u64.. {
         let more = read_line(&mut file, &mut line, MAX_LINE).map_err(|failed| match failed {
             Failed::Refused(reason) => at(number, &checker.within(&reason)),
@@ -215,7 +220,8 @@ impl<'a> KvLine<'a> {
 struct Checker {
     header: Header,
     ids: Ids,
-    large: u64,
+    late: u64,
+    largest: u64,
     tally: Tally,
     /// How many bytes of the file were read.
     offset: u64,
@@ -230,7 +236,10 @@ struct Open {
     /// Of its schema, in order.
     tables: Vec<Box<str>>,
     table: Option<Table>,
-    large: Vec<Box<str>>,
+    /// Each table that has rows, by its place in `tables`, and the bytes of those.
+    sizes: Vec<(usize, u64)>,
+    /// The bytes of the largest row or entry.
+    largest: u64,
     /// The last key read.
     key: Option<String>,
 }
@@ -240,12 +249,10 @@ struct Table {
     /// Which of [`Open::tables`] it is.
     index: usize,
     columns: Vec<String>,
-    /// The bytes of its rows.
-    bytes: u64,
 }
 
 impl Checker {
-    fn new(line: &[u8], large: u64) -> Result<Self, String> {
+    fn new(line: &[u8], late: u64) -> Result<Self, String> {
         #[derive(Deserialize)]
         struct Format {
             format: u32,
@@ -288,7 +295,8 @@ impl Checker {
         Ok(Self {
             ids: Ids::new(&header.unique_key),
             header,
-            large,
+            late,
+            largest: 0,
             tally,
             offset: line.len() as u64,
             seen: HashSet::new(),
@@ -323,16 +331,21 @@ impl Checker {
                 return Err("it belongs to no object".into());
             };
             let result = match kind {
-                Kind::Rows => open.rows(text, self.large),
+                Kind::Rows => open.rows(text),
                 Kind::Kv => open.kv(text),
-                _ => open.end(line),
+                _ => open.end(line, self.late),
             };
             result.map_err(|reason| format!("object {}: {reason}", open.object.id))?;
         }
         self.tally.bytes(line);
         self.offset += line.len() as u64;
         if kind == Kind::ObjectEnd {
-            let mut object = self.open.take().expect("open above").object;
+            let Open {
+                mut object,
+                largest,
+                ..
+            } = self.open.take().expect("open above");
+            self.largest = self.largest.max(largest);
             object.bytes = self.offset - object.offset;
             self.tally.object(&ObjectEnd {
                 id: String::new(),
@@ -373,12 +386,14 @@ impl Checker {
                 rows: 0,
                 keys: 0,
                 alarm: None,
+                text: 0,
                 indexes: 0,
                 large: Box::default(),
             },
             tables: Vec::new(),
             table: None,
-            large: Vec::new(),
+            sizes: Vec::new(),
+            largest: 0,
             key: None,
         };
         (open.schema(line.schema))
@@ -422,6 +437,7 @@ impl Checker {
             header: self.header,
             end,
             objects: self.objects,
+            largest: self.largest,
         })
     }
 }
@@ -480,14 +496,14 @@ impl Open {
         Ok(())
     }
 
-    fn rows(&mut self, line: &str, large: u64) -> Result<(), String> {
+    fn rows(&mut self, line: &str) -> Result<(), String> {
         let page = RowsLine::read(line)?;
         let name = shown(&page.table);
-        self.page(&page, large)
+        self.page(&page)
             .map_err(|reason| format!("table {name}: {reason}"))
     }
 
-    fn page(&mut self, page: &RowsLine<'_>, large: u64) -> Result<(), String> {
+    fn page(&mut self, page: &RowsLine<'_>) -> Result<(), String> {
         if self.key.is_some() {
             return Err("its rows come after the object's keys".into());
         }
@@ -518,14 +534,19 @@ impl Open {
                 if columns.is_empty() {
                     return Err("it has no columns".into());
                 }
+                if insert_length(&page.table, &columns) > MAX_SQL {
+                    return Err("its columns' names are too long to write a row".into());
+                }
+                self.sizes.push((next + index, 0));
                 last.insert(Table {
                     index: next + index,
                     columns,
-                    bytes: 0,
                 })
             }
         };
+        let largest = &mut self.largest;
         let rows = check_page(page.rows, page.sha256, "rows", |row| {
+            *largest = (*largest).max(row.get().len() as u64);
             let cells = each(row, table.columns.len(), "values in a row", check_cell)?;
             if cells != table.columns.len() {
                 return Err(format!(
@@ -535,10 +556,10 @@ impl Open {
             }
             Ok(())
         })?;
-        let before = table.bytes;
-        table.bytes += page.rows.get().len() as u64;
-        if before < large && table.bytes >= large {
-            self.large.push((*page.table).into());
+        let bytes = page.rows.get().len() as u64;
+        self.object.text += bytes;
+        if let Some((_, size)) = self.sizes.last_mut() {
+            *size += bytes;
         }
         self.object.rows += rows as u64;
         Ok(())
@@ -546,8 +567,9 @@ impl Open {
 
     fn kv(&mut self, line: &str) -> Result<(), String> {
         let page = KvLine::read(line)?;
-        let last = &mut self.key;
+        let (last, largest) = (&mut self.key, &mut self.largest);
         let keys = check_page(page.entries, page.sha256, "keys", |entry| {
+            *largest = (*largest).max(entry.get().len() as u64);
             let (key, value) = pair(entry).ok_or("an entry isn't a key and its value")?;
             let key = text(key, |key| Ok(key.to_owned()))?;
             if key == RESERVED_KEY {
@@ -570,7 +592,7 @@ impl Open {
         Ok(())
     }
 
-    fn end(&mut self, line: &[u8]) -> Result<(), String> {
+    fn end(&mut self, line: &[u8], late: u64) -> Result<(), String> {
         if line.len() > Kind::ObjectEnd.max_bytes() {
             return Err("its last line is too long".into());
         }
@@ -591,9 +613,30 @@ impl Open {
             return Err(format!("its alarm is at {alarm}, which is no time"));
         }
         object.alarm = end.alarm;
-        object.large = std::mem::take(&mut self.large).into();
+        self.sizes.sort_by_key(|(_, bytes)| Reverse(*bytes));
+        let mut rest = object.text;
+        object.large = (self.sizes.iter())
+            .take_while(|(_, bytes)| {
+                let early = rest > late;
+                rest -= bytes;
+                early
+            })
+            .map(|(index, _)| self.tables[*index].clone())
+            .collect();
         Ok(())
     }
+}
+
+/// The most bytes of the statement with which `write.js` inserts a row. The table can be there, and
+/// be read, where this is over the limit: each name takes its quotes, and each value its cast.
+fn insert_length(table: &str, columns: &[String]) -> usize {
+    let quoted = |name: &str| name.len() + name.matches('"').count() + 2;
+    let columns = columns.iter().map(|name| quoted(name));
+    "INSERT INTO () VALUES ()".len()
+        + quoted(table)
+        + columns
+            .map(|name| name + ",+CAST(? AS INTEGER),".len())
+            .sum::<usize>()
 }
 
 /// Whether SQLite or workerd keeps names like this one for itself.

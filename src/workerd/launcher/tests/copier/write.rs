@@ -4,12 +4,21 @@ use bytes::Bytes;
 use futures::TryStreamExt as _;
 use object_store::ObjectStore as _;
 
-use super::*;
+use std::io::Cursor;
 
+use super::*;
+use crate::objects::check::{Object, check};
+use crate::objects::made::{self, Made};
+use crate::objects::memory::external;
+use crate::objects::steps::{Requests, Steps};
+
+const ROOM: &[u8] = include_bytes!("../../../../objects/fixtures/room.ndjson");
+const PLAIN: &[u8] = include_bytes!("../../../../objects/fixtures/plain.ndjson");
 const COPY: &str = "copy-1";
 
 /// An object's exported lines, and the steps that write them.
 struct Lines {
+    text: String,
     schema: Box<RawValue>,
     sequence: Box<RawValue>,
     /// `rows` and `kv`, each as it stands in the file.
@@ -30,6 +39,7 @@ impl Lines {
         let end = crate::objects::parse(lines.pop().unwrap().as_bytes()).unwrap();
         let Head { schema, sequence } = serde_json::from_str(lines.remove(0)).unwrap();
         Self {
+            text: text.into(),
             schema,
             sequence,
             pages: lines.into_iter().map(str::to_owned).collect(),
@@ -46,8 +56,9 @@ impl Lines {
     }
 
     fn begin(&self, early: &[&str]) -> String {
+        let external = external(None);
         format!(
-            r#"{{"step":"begin","import":"{COPY}","schema":{},"early":{}}}"#,
+            r#"{{"step":"begin","import":"{COPY}","schema":{},"early":{},"text":0,"external":{external}}}"#,
             self.schema,
             json!(early)
         )
@@ -106,6 +117,33 @@ fn entry(key: &str, document: &str) -> String {
     format!(r#"{{"step":"kv","after":null,"entries":{entries},"sha256":"{digest}"}}"#)
 }
 
+fn bodies<R: std::io::BufRead>(mut requests: Requests<'_, R>) -> Vec<Vec<u8>> {
+    std::iter::from_fn(|| requests.next().unwrap()).collect()
+}
+
+/// Compares two objects, whose pages may end at other rows or keys.
+fn same(written: &Export, file: &Export) {
+    let schema = |export: &Export| {
+        let mut entries: Vec<_> = (export.object["schema"].as_array().unwrap().iter())
+            .map(Value::to_string)
+            .collect();
+        entries.sort();
+        entries
+    };
+    let id = &file.end.id;
+    assert_eq!(schema(written), schema(file), "{id}");
+    assert_eq!(written.object["sequence"], file.object["sequence"], "{id}");
+    assert!(written.tables == file.tables, "{id}: other rows");
+    assert!(written.keys == file.keys, "{id}: other keys");
+    assert_eq!(written.end, file.end);
+}
+
+fn refused_for((status, body): (StatusCode, Value), reason: &str) {
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains(reason), "{error}\nisn't: {reason}");
+}
+
 impl Rig {
     async fn steps(&self, path: &str, steps: &[String]) -> (StatusCode, Value) {
         let body = Bytes::from(steps.join("\n") + "\n");
@@ -118,11 +156,51 @@ impl Rig {
         assert_eq!(answer, (StatusCode::OK, json!({})), "{id}");
     }
 
+    /// Sends a request as organismd will.
+    async fn post(&self, path: &str, body: Vec<u8>) -> (StatusCode, Value) {
+        let (status, body) = self.send(Method::POST, path, Some(body.into())).await;
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// Rehearses all of a checked file, then writes it, and compares what an export then reads.
+    async fn import(&self, steps: &mut Steps, objects: &[Object], file: &[u8]) {
+        let done = (StatusCode::OK, json!({}));
+        for object in objects {
+            for body in bodies(steps.rehearse(object, Cursor::new(file)).unwrap()) {
+                assert_eq!(self.post("/rehearse", body).await, done, "{}", object.id);
+            }
+        }
+        for object in objects {
+            let id = object.id.to_string();
+            assert_eq!(self.inspect(&id).await.1, json!({"empty": true}));
+            let mut left = bodies(steps.write(object, Cursor::new(file)).unwrap());
+            let last = left.pop().unwrap();
+            for body in left {
+                assert_eq!(self.post(&format!("/write/{id}"), body).await, done);
+                // An import that is cut here leaves its mark.
+                let marked = json!({"empty": false, "import": COPY});
+                assert_eq!(self.inspect(&id).await.1, marked);
+            }
+            assert_eq!(self.post(&format!("/write/{id}"), last).await, done);
+            let of_file = &file[object.offset as usize..][..object.bytes as usize];
+            same(&self.export(&id).await, &Export::read(of_file));
+        }
+    }
+
+    /// Checks that the rehearsal of an object, which no check has seen, is refused.
+    async fn refuses(&self, made: &Made, reason: &str) {
+        let mut steps = Steps::new(COPY, external(None));
+        let (object, file) = made.unchecked();
+        let requests = bodies(steps.rehearse(&object, Cursor::new(&file)).unwrap());
+        let [body] = &requests[..] else {
+            panic!("{} requests", requests.len());
+        };
+        let answer = self.post("/rehearse", body.clone()).await;
+        refused_for(answer, reason);
+    }
+
     async fn refused(&self, path: &str, steps: &[String], reason: &str) {
-        let (status, body) = self.steps(path, steps).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-        let error = body["error"].as_str().unwrap();
-        assert!(error.contains(reason), "{error}\nisn't: {reason}");
+        refused_for(self.steps(path, steps).await, reason);
     }
 
     async fn clear(&self, id: &str) {
@@ -198,44 +276,18 @@ async fn the_copier_writes_what_it_read_into_another_prefix() {
 
     rig.prefix = "copy";
     let copier = rig.writer(("Room", true), DATE).await;
-    for name in names {
-        let (id, lines) = (&ids[name], &read[name]);
-        // Without its rows, as they aren't rehearsed.
-        let rehearsed: Vec<_> = std::iter::once(lines.begin(&[]))
-            .chain(
-                lines
-                    .pages()
-                    .into_iter()
-                    .filter(|step| step.contains(r#""step":"kv""#)),
-            )
-            .chain([lines.finish(0, None)])
-            .collect();
-        let answer = rig.steps("/rehearse", &rehearsed).await;
-        assert_eq!(answer, (StatusCode::OK, json!({})), "{name}");
-        assert_eq!(rig.inspect(id).await.1, json!({"empty": true}), "{name}");
-
-        let early: &[&str] = if name == "indexed" { &["big"] } else { &[] };
-        let pages = lines.pages();
-        let finish = lines.finish(lines.end.rows, None);
-        if pages.iter().map(String::len).sum::<usize>() < 1 << 20 && name != "indexed" {
-            let steps: Vec<_> = [vec![lines.begin(early)], pages, vec![finish]].concat();
-            rig.write(id, &steps).await;
-        } else {
-            rig.write(id, &[lines.begin(early)]).await;
-            for page in pages {
-                rig.write(id, &[page]).await;
-            }
-            let marked = json!({"empty": false, "import": COPY});
-            assert_eq!(rig.inspect(id).await.1, marked, "{name}");
-            rig.write(id, &[finish]).await;
+    let objects: Vec<_> = (read.values())
+        .map(|lines| (lines.text.clone(), lines.end.clone()))
+        .collect();
+    let file = made::sealed(&objects);
+    let mut checked = check(&*file).unwrap();
+    for object in &mut checked.objects {
+        if object.id.to_string() == ids["indexed"] {
+            object.large = ["big".into()].into();
         }
-        assert_eq!(rig.inspect(id).await.1, json!({"empty": false}), "{name}");
-        let written = rig.lines(id).await;
-        assert_eq!(written.schema(), lines.schema(), "{name}");
-        assert_eq!(written.sequence.get(), lines.sequence.get(), "{name}");
-        assert!(written.pages == lines.pages, "{name}: other rows or keys");
-        assert_eq!(written.end, lines.end, "{name}");
     }
+    let mut steps = Steps::new(COPY, external(None));
+    rig.import(&mut steps, &checked.objects, &file).await;
 
     let now = crate::lease::now_ms() as i64;
     let (future, soon) = (now + 3_600_000, now + 3_000);
@@ -425,8 +477,8 @@ async fn a_refused_import_changes_nothing_in_the_bucket() {
             r#"table "t": "#,
         ),
     ] {
-        let steps = bare(&json!([{"type": kind, "name": name, "sql": sql}]));
-        rig.refused("/rehearse", &steps, reason).await;
+        let schema = json!([{"type": kind, "name": name, "sql": sql}]);
+        rig.refuses(&Made::new("a", schema), reason).await;
     }
     let notes = "CREATE VIRTUAL TABLE notes USING fts5(body)";
     for setting in [
@@ -440,27 +492,53 @@ async fn a_refused_import_changes_nothing_in_the_bucket() {
         let mut schema = json!([table("notes", notes)]);
         schema[0]["settings"] = json!([[setting, ["integer", "1"]]]);
         let reason = format!("setting \"{setting}\" is unknown");
-        rig.refused("/rehearse", &bare(&schema), &reason).await;
+        rig.refuses(&Made::new("a", schema), &reason).await;
     }
     let sizeless = "CREATE VIRTUAL TABLE notes USING fts5(body, columnsize=0)";
     let part = json!([
         table("notes_docsize", "CREATE TABLE notes_docsize(x)"),
         table("notes", sizeless),
     ]);
-    rig.refused("/rehearse", &bare(&part), "makes it a part of")
+    rig.refuses(&Made::new("a", part), "makes it a part of")
         .await;
-    let external = json!([
+    let counter = Made::new("a", json!([])).sequence(json!([["t", "1"]]));
+    rig.refuses(&counter, "its AUTOINCREMENT counters").await;
+    // Each statement of a first page fits, and one of a later page doesn't.
+    let (a, b) = ("a".repeat(15_000), "b".repeat(15_000));
+    let long = format!("CREATE TABLE t({a}, {b}, PRIMARY KEY({a}, {b})) WITHOUT ROWID");
+    rig.refuses(
+        &Made::new("a", json!([table("t", &long)])),
+        r#"table "t": "#,
+    )
+    .await;
+    let outside = json!([
         table("big", "CREATE TABLE big(x)"),
         table(
             "docs",
             "CREATE VIRTUAL TABLE docs USING fts5(x, content='big')"
         ),
     ]);
-    let answer = rig.steps("/rehearse", &bare(&external)).await;
-    assert_eq!(answer, (StatusCode::OK, json!({})));
-    let mut steps = bare(&external);
-    steps[0] = steps[0].replace(r#""early":[]"#, r#""early":["big"]"#);
-    rig.refused("/rehearse", &steps, "external content").await;
+    let (mut object, lines) = Made::new("a", outside).unchecked();
+    let text = 2 << 20;
+    for (most, size, reason) in [
+        (text, text, None),
+        (
+            text - 1,
+            text,
+            Some("for which the App needs 226 MB of memory"),
+        ),
+        (64 << 20, 64 << 20, None),
+        (64 << 20, (64 << 20) + 1, Some("more than the 64 MiB")),
+    ] {
+        object.text = size;
+        let mut steps = Steps::new(COPY, most);
+        let body = bodies(steps.rehearse(&object, Cursor::new(&lines)).unwrap()).remove(0);
+        let answer = rig.post("/rehearse", body).await;
+        match reason {
+            Some(reason) => refused_for(answer, reason),
+            None => assert_eq!(answer, (StatusCode::OK, json!({}))),
+        }
+    }
     for (key, document, reason) in [
         (
             "__organismd_import",
@@ -495,8 +573,19 @@ async fn a_refused_import_changes_nothing_in_the_bucket() {
             "reads back differently",
         ),
     ] {
-        rig.refused("/rehearse", &[entry(key, document)], reason)
-            .await;
+        let made = Made::new("a", json!([])).kv(&[(key, document)]);
+        rig.refuses(&made, reason).await;
+    }
+    // What a rehearsal leaves open must not hinder the next.
+    let keys = Made::new("a", json!([])).kv(&[("k", r#"{"v":1,"root":1,"nodes":[]}"#)]);
+    let (mut early, lines) = Made::new("b", json!(documents_schema())).unchecked();
+    early.large = ["other".into()].into();
+    for (object, lines) in [keys.unchecked(), (early, lines)] {
+        let mut steps = Steps::new(COPY, external(None));
+        for body in bodies(steps.rehearse(&object, Cursor::new(&lines)).unwrap()) {
+            let answer = rig.post("/rehearse", body).await;
+            assert_eq!(answer, (StatusCode::OK, json!({})));
+        }
     }
     rig.refused("/rehearse", &["{".into()], "no JSON").await;
     rig.refused("/rehearse", &[r#"{"step":"drop"}"#.into()], "unknown step")
@@ -568,4 +657,130 @@ async fn a_cleared_object_keeps_nothing_and_its_alarm_never_runs() {
         }
         assert!(app.stop().await.unwrap().success());
     }
+}
+
+/// About `mib` MiB of text in rows of 16 KiB, no two alike; every 64th has the word "needle".
+fn documents(mib: usize) -> Vec<Value> {
+    (0..mib * 64)
+        .map(|id| {
+            let word = if id % 64 == 0 { "needle" } else { "hay" };
+            let mut body = format!("{word}{}", " ".repeat(usize::from(id % 64 != 0)));
+            for i in 0.. {
+                if body.len() >= 16 << 10 {
+                    break;
+                }
+                body += &format!(" w{}", (id * 1031 + i * 7919) % 100_003);
+            }
+            json!([integer(id as i64), text(&body)])
+        })
+        .collect()
+}
+
+fn documents_schema() -> Vec<Value> {
+    vec![
+        table("big", "CREATE TABLE big(id INTEGER PRIMARY KEY, body)"),
+        json!({"type": "index", "name": "by_body", "sql": "CREATE INDEX by_body ON big(body)"}),
+    ]
+}
+
+#[tokio::test]
+#[ignore = "requires live SeaweedFS and pinned workerd; run explicitly in the Linux test shard"]
+async fn the_requests_of_a_file_write_all_of_it() {
+    let mut rig = Rig::new();
+    for (prefix, class, file) in [
+        ("room", ("Room", true), ROOM),
+        ("plain", ("Plain", false), PLAIN),
+    ] {
+        rig.prefix = prefix;
+        let copier = rig.writer(class, DATE).await;
+        let checked = check(file).unwrap();
+        let mut steps = Steps::new(COPY, external(None));
+        rig.import(&mut steps, &checked.objects, file).await;
+        assert!(copier.stop().await.unwrap().success());
+    }
+
+    // The longest statement that the check allows: 49 columns and a rowid.
+    let names: Vec<_> = (0..49)
+        .map(|i| format!("c{i:02}{}", "x".repeat(2011)))
+        .collect();
+    let wide = format!("CREATE TABLE wide({})", names.join(","));
+    let columns: Vec<_> = std::iter::once("_rowid_")
+        .chain(names.iter().map(String::as_str))
+        .collect();
+    let row = |rowid: i64| Value::Array((0..50).map(|i| integer(rowid + i)).collect());
+    let value = format!(r#"{{"v":1,"root":"{}","nodes":[]}}"#, "x".repeat(1 << 20));
+    let mut schema = documents_schema();
+    let docs = "CREATE VIRTUAL TABLE docs USING fts5(body, content='big', content_rowid='id')";
+    schema.push(table("docs", docs));
+    let large = Made::new("large", json!(schema)).rows("big", &["id", "body"], &documents(20));
+    let large_id = large.id.to_string();
+    let file = made::file(&[
+        Made::new("wide", json!([table("wide", &wide)])).rows("wide", &columns, &[row(1), row(2)]),
+        Made::new("two", json!([])).kv(&[("a", &value), ("b", &value), ("c", &value)]),
+        large,
+    ]);
+    let checked = check(&*file).unwrap();
+    assert_eq!(*checked.objects[2].large, ["big".into()]);
+
+    rig.prefix = "made";
+    let copier = rig.writer(("Room", true), DATE).await;
+    let mut steps = Steps::new(COPY, external(Some(256)));
+    let large = &checked.objects[2];
+    let tried = bodies(steps.rehearse(large, Cursor::new(&file)).unwrap()).remove(0);
+    let needed = 160 + (33 * large.text).div_ceil(1 << 20);
+    let reason = format!("for which the App needs {needed} MB of memory");
+    refused_for(rig.post("/rehearse", tried).await, &reason);
+    let mut steps = Steps::new(COPY, external(Some(needed)));
+    rig.import(&mut steps, &checked.objects, &file).await;
+    assert!(copier.stop().await.unwrap().success());
+
+    let app = rig.start(|cluster| app_config(cluster).0).await;
+    let (id, imported) = rig.call("ROOM", "large", "imported").await;
+    assert_eq!(id, large_id);
+    // The large table's index came before its rows, and the index of its text after them.
+    let made = json!(["big", "by_body", "docs"]);
+    assert_eq!(
+        imported["made"].as_array().unwrap()[..3],
+        made.as_array().unwrap()[..]
+    );
+    assert_eq!(imported["found"], 20);
+    assert!(app.stop().await.unwrap().success());
+}
+
+/// What a copier needs without any large value. `ORGANISM_TEST_CGROUP=1` says that the test has a
+/// delegated cgroup, and the copier then has the least Ceiling that an import may have.
+#[tokio::test]
+#[ignore = "requires live SeaweedFS and pinned workerd; run explicitly in the Linux test shard"]
+async fn an_import_stays_under_the_least_ceiling() {
+    let mut rig = Rig::new();
+    let delegated = std::env::var("ORGANISM_TEST_CGROUP").as_deref() == Ok("1");
+    rig.ceiling = delegated.then_some(256);
+    // As much as a table may have whose index is built after its rows.
+    let mut rows = documents(16);
+    while json!(rows).to_string().len() > 16 << 20 {
+        rows.pop();
+    }
+    let schema = json!(documents_schema());
+    let file = made::file(&[Made::new("most", schema).rows("big", &["id", "body"], &rows)]);
+    let checked = check(&*file).unwrap();
+    assert!(checked.objects[0].large.is_empty());
+    assert_eq!(checked.memory_mb(), 256);
+
+    let copier = rig.writer(("Room", true), DATE).await;
+    let object = &checked.objects[0];
+    let mut steps = Steps::new(COPY, external(Some(256)));
+    for body in bodies(steps.write(object, Cursor::new(&file)).unwrap()) {
+        let answer = rig.post(&format!("/write/{}", object.id), body).await;
+        assert_eq!(answer, (StatusCode::OK, json!({})));
+    }
+    let status = fs::read_to_string(format!("/proc/{}/status", copier.pid().unwrap())).unwrap();
+    let peak = status.lines().find(|line| line.starts_with("VmHWM:"));
+    eprintln!("copier's peak memory: {}", peak.unwrap());
+    if let Some(cgroup) = copier.cgroup() {
+        let peak = fs::read_to_string(cgroup.path().join("memory.peak")).unwrap();
+        let mib = peak.trim().parse::<u64>().unwrap() >> 20;
+        eprintln!("its cgroup's: {mib} of 256 MiB");
+        assert!(!cgroup.oom_killed().unwrap());
+    }
+    assert!(copier.stop().await.unwrap().success());
 }
