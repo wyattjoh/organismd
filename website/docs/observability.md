@@ -29,7 +29,7 @@ organismctl status
 ```
 
 ```text
-APP   VERSION       STORAGE                    CONVERGED
+APP   VERSION       STORAGE                     CONVERGED
 shop  3f9c1b7a2e40  42MiB (measured 12m3s ago)  yes
 
 INSTANCE  PID   PUBLIC  STATE  UPTIME  RESTARTS  MEMORY  CEILING  CPU   OOM
