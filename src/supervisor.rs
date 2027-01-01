@@ -12,6 +12,7 @@ mod metrics;
 pub use commit::{CommitSecrets, CommitWorker, WorkerView};
 pub(crate) use commit::{WorkerRole, worker_views};
 pub use convert::Unsettled;
+pub(crate) use copy::{Destination, Staged, imports_dir};
 pub use metrics::Range as MetricsRange;
 pub(crate) mod d1;
 mod deploys;
@@ -538,6 +539,10 @@ impl Supervisor {
         self.d1_migration_timeout = migration_timeout;
         self.operator_max_body_bytes = max_body_bytes;
         self
+    }
+
+    pub(crate) fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
     }
 
     pub(crate) fn operator_max_body_bytes(&self) -> usize {

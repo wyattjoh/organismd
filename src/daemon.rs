@@ -102,6 +102,10 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         SandboxMode::None => None,
     };
     workerd::check_version()?;
+    ensure_private_dir(
+        "the directory of files to import",
+        &crate::supervisor::imports_dir(&config.data_dir),
+    )?;
     let sandbox_view = SandboxView {
         mode: config.sandbox.mode,
         abi: sandbox.as_ref().map(|(_, abi)| *abi),
@@ -432,9 +436,11 @@ async fn serve(
         // A shutdown request or fence stops both API listeners and the
         // operator commands already running through them.
         let stopping_api = stopping.clone();
-        let router = api::router(supervisor.clone(), stacks, tokens.clone())
-            .layer(Extension(api::Stopping(stopping.clone())));
-        let local = axum::serve(listener, api::local(router.clone()))
+        let router = api::router(supervisor.clone(), stacks, tokens.clone());
+        // Outermost, since each listener's own layers read it too.
+        let signal = Extension(api::Stopping(stopping.clone()));
+        let local = api::local(router.clone()).layer(signal.clone());
+        let local = axum::serve(listener, local)
             .with_graceful_shutdown(stopped(stopping.clone()))
             .into_future();
         let remote = async {
@@ -445,7 +451,7 @@ async fn serve(
                 "organismd: remote API listening on {}",
                 listener.local_addr()?
             );
-            axum::serve(listener, api::remote(router, tokens))
+            axum::serve(listener, api::remote(router, tokens).layer(signal))
                 .with_graceful_shutdown(stopped(stopping))
                 .await
         };

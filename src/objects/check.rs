@@ -139,6 +139,12 @@ fn check_with(mut file: impl BufRead, late: u64) -> Result<Checked, Failed> {
     ))
 }
 
+/// Reads a file's first line alone, to refuse one that can't be imported before the rest comes.
+pub fn header(line: &[u8]) -> Result<Header, Failed> {
+    // The limit is for objects, and none is read with it.
+    (Checker::new(line, 0).map(|checker| checker.header)).map_err(|reason| at(1, &reason))
+}
+
 fn at(line: u64, reason: &str) -> Failed {
     Failed::Refused(cut(&format!("line {line}: {reason}"), MAX_REASON))
 }
@@ -949,7 +955,7 @@ pub(super) fn unplaced(error: &serde_json::Error) -> String {
 }
 
 /// A name from the file, in quotes.
-pub(super) fn shown(name: &str) -> String {
+pub fn shown(name: &str) -> String {
     serde_json::Value::from(cut(name, MAX_NAME)).to_string()
 }
 

@@ -32,7 +32,6 @@ pub struct Options {
     pub names: bool,
     pub skip_unnamed: bool,
     pub replace: bool,
-    #[cfg_attr(test, expect(dead_code, reason = "the import route will read it"))]
     pub check: bool,
 }
 
