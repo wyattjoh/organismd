@@ -377,8 +377,11 @@ impl<O: Objects> Saver<O> {
                             && stored.at <= current + 1 =>
                     {
                         let metrics = &self.0.metrics;
-                        metrics.load_hour(now, name, created, stored.at, &stored.slices);
-                        if complete(stored.at, now) && !stored.slices.is_empty() {
+                        let whole =
+                            metrics.load_hour(now, name, created, stored.at, &stored.slices);
+                        // One loaded in part is never copied again, so what
+                        // is stored of it goes to its day from here.
+                        if (complete(stored.at, now) || !whole) && !stored.slices.is_empty() {
                             let rolled = ring::roll_up(&stored.slices);
                             state.folds.insert(stored.at, rolled);
                         }
@@ -977,6 +980,22 @@ mod tests {
         assert_eq!(second.in_days(HOUR, HOUR).await, 3);
         // A process that died between the two writes lost nothing.
         assert_eq!(memory.writes()[1..], ["day", "hour"]);
+    }
+
+    #[tokio::test]
+    async fn an_hour_too_large_to_load_still_reaches_its_day() {
+        let memory = Memory::default();
+        let first = Run::new(&memory);
+        first.count(NOW, 3);
+        assert!(first.save(NOW).await);
+
+        let metrics = Metrics::with_limit(0);
+        let saver = Saver::new(memory.clone(), metrics.clone(), INTERVAL);
+        let second = Run { metrics, saver };
+        second.saver.register("shop", 1);
+        assert!(second.save(NOW).await);
+        assert!(second.save(NOW + HOUR_SLOTS * HOUR_MS).await);
+        assert_eq!(second.in_days(HOUR, HOUR).await, 3);
     }
 
     #[tokio::test]
