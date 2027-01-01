@@ -106,6 +106,8 @@ export const MetricsInstance = Schema.Struct({
   id: Name,
   version: Name,
   ceilingMb: Schema.NullOr(Figure),
+  /** When it was last measured, finer than its bins. */
+  last: Time,
   cpu: Gauge,
   memory: Gauge,
 });
@@ -421,7 +423,8 @@ const instancesOf = (answer: Answer, window: Window) => {
       max: Math.max(before.max, value.max),
     };
   };
-  for (const entry of (answer.instances ?? []).slice(0, INSTANCE_ENTRIES_READ)) {
+  // organismd lists Instances by generation, so the newest are the last.
+  for (const entry of (answer.instances ?? []).slice(-INSTANCE_ENTRIES_READ)) {
     const { instance: id, version } = entry;
     if (id.length > NAME_KEPT || version.length > NAME_KEPT) continue;
     for (const point of entry.points.slice(-POINTS_READ)) {
@@ -452,10 +455,11 @@ const instancesOf = (answer: Answer, window: Window) => {
     .sort((a, b) => b.last - a.last)
     .slice(0, INSTANCES_KEPT)
     .sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }) || a.last - b.last)
-    .map(({ id, version, ceilingMb, cpu, memory }) => ({
+    .map(({ id, version, ceilingMb, last, cpu, memory }) => ({
       id,
       version,
       ceilingMb,
+      last,
       cpu: gauge(cpu),
       memory: gauge(memory),
     }));

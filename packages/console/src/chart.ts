@@ -1,7 +1,8 @@
 // The console's chart: stacked bars or lines over a time axis, read out bin by
 // bin under the pointer or with the arrow keys.
 import * as Schema from "effect/Schema";
-import { UiSchema } from "effect/ui";
+import * as Stream from "effect/Stream";
+import { Mount, UiSchema } from "effect/ui";
 import { Html } from "effect/ui/html";
 import {
   barsOf,
@@ -17,6 +18,7 @@ import {
   xOf,
   yOf,
 } from "./chart-geometry.ts";
+import { watchLayout } from "./ui/layout.ts";
 
 const Values = Schema.Array(Schema.NullOr(Schema.Number));
 
@@ -96,16 +98,18 @@ const marked = ({ markers, start, step, bins }: ChartSpec) => {
   return held;
 };
 
-// The least room between two deploy lines, as a share of the plot: a few
-// pixels on a phone. Nearer ones share the first's line.
-const LINE_GAP = 0.025;
+// In pixels, the least room between two deploy lines: nearer ones share the
+// first's. A plot not yet measured is taken to be a phone's.
+const LINE_GAP = 6;
+const NARROW = 250;
 
-// Where the deploy lines go, as shares of the way across the plot.
-const markerLines = (spec: ChartSpec) => {
+// Where the deploy lines go, as shares of the way across a plot `width` pixels
+// wide.
+const markerLines = (spec: ChartSpec, width: number) => {
   const lines: number[] = [];
   for (const { time } of [...marked(spec).values()].flat()) {
     const at = (time - spec.start) / (spec.bins * spec.step);
-    if (lines.length === 0 || at - lines.at(-1)! >= LINE_GAP) lines.push(at);
+    if (lines.length === 0 || (at - lines.at(-1)!) * width >= LINE_GAP) lines.push(at);
   }
   return lines;
 };
@@ -263,9 +267,12 @@ export const ChartView = <M>(
     /** The pointer came over a bin, or left with `null`. */
     onPoint: (bin: number | null) => M;
     onFocus: M;
+    /** The plot's, once measured, and what hears of it. */
+    width?: number;
+    onMeasure?: (width: number) => M;
   },
 ) => {
-  const { spec, onPoint, onFocus } = options;
+  const { spec, onPoint, onFocus, width = NARROW, onMeasure } = options;
   const { bins, compact, stacked, unit } = spec;
   const active = options.active === null ? null : Math.min(options.active, bins - 1);
   const values = spec.series.map((series) => series.values);
@@ -310,6 +317,14 @@ export const ChartView = <M>(
     .on("blur", onPoint(null))
     .on("pointerleave", onPoint(null))
     .children(
+      // Only deploy lines need the width.
+      onMeasure !== undefined &&
+        spec.markers.length > 0 &&
+        h.svg
+          .key("measure")
+          .attr("aria-hidden", "true")
+          .class("pointer-events-none absolute size-0")
+          .onMount(MeasurePlot({}).pipe(Mount.map(onMeasure))),
       h.svg
         .key("plot")
         .attrs({ viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": "true" })
@@ -370,7 +385,7 @@ export const ChartView = <M>(
           .style({ top: `${yOf(value, top)}%` })
           .children(`${label} ${formatValue(unit, value)}`),
       ),
-      markerLines(spec).map((at) =>
+      markerLines(spec, width).map((at) =>
         h.span
           .key(`marker-${at}`)
           .attr("aria-hidden", "true")
@@ -437,9 +452,20 @@ export const ChartView = <M>(
   );
 };
 
+// The plot is what holds the element measuring it.
+const MeasurePlot = Mount.makeStream(
+  "MeasurePlot",
+  { args: Schema.Struct({}) },
+  (svg: SVGSVGElement, _args, changes) =>
+    watchLayout(svg, "[data-none]", changes, (around) => around.clientWidth).pipe(
+      Stream.filter((width) => width > 0),
+    ),
+);
+
 const ChartMessage = UiSchema.TaggedEnum({
   Pointed: { bin: Schema.NullOr(Schema.Number) },
   Focused: {},
+  Measured: { width: Schema.Number },
 });
 
 /**
@@ -448,17 +474,21 @@ const ChartMessage = UiSchema.TaggedEnum({
 export const Chart = Html.component({
   name: "Chart",
   props: Schema.Struct({ spec: ChartSpec }),
-  model: Schema.Struct({ active: Schema.NullOr(Schema.Number) }),
+  model: Schema.Struct({ active: Schema.NullOr(Schema.Number), width: Schema.Number }),
   message: ChartMessage,
 }).make({
-  init: () => ({ active: null }),
+  init: () => ({ active: null, width: NARROW }),
   update: {
-    Pointed: (_, { bin }) => ({ active: bin }),
+    Pointed: ($, { bin }) => $.evolve({ active: () => bin }),
     // Keyboard focus reads the latest counted bin.
-    Focused: ($) => ({ active: $.model.active ?? counted($.props.spec).at(-1) ?? null }),
+    Focused: ($) =>
+      $.evolve({ active: (active) => active ?? counted($.props.spec).at(-1) ?? null }),
+    Measured: ($, { width }) => $.evolve({ width: () => width }),
   },
-  view: (h, { active }) =>
+  view: (h, { active, width }) =>
     ChartView(h, {
+      width,
+      onMeasure: (measured) => ChartMessage.Measured({ width: measured }),
       spec: h.props.spec,
       active,
       onPoint: (bin) => ChartMessage.Pointed({ bin }),
