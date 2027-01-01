@@ -38,7 +38,7 @@ organism: {
 
 Only an App with a machine of its own can declare destinations. A service must not trust identity headers on a port an App reaches with `connect()`.
 
-An App takes the setting up at its next deploy that changes something. Sockets opened with `connect()` can't use TLS then, so a database driver that needs TLS stops working.
+An App takes the setting up at its next deploy that changes something. On macOS, sockets opened with `connect()` can't use TLS then, so a database driver that needs TLS stops working there.
 
 That setting also gives each App a machine of its own, which serves its primary Worker at the same URL. An existing App moves to it at its next Commit, with an outage of a minute or two. Let `tag:organism` own `tag:organism-app` in the policy, and grant your members port 443 on it, before you turn it on.
 

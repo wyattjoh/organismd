@@ -435,7 +435,7 @@ impl Task {
             .arg(&socket)
             .env_clear()
             // Where to find CA certificates, and nothing else.
-            .envs(process::inherited_env().filter(|(key, _)| key.starts_with("SSL_CERT_")))
+            .envs(process::ca_env())
             .current_dir("/")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

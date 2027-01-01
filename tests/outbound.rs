@@ -253,6 +253,28 @@ const ops = {
     await writer.close();
     return { body: await new Response(socket.readable).text() };
   },
+  // Asks for /hello over TLS: at once ("on"), upgrading without waiting for
+  // the connection ("early"), or after a plaintext exchange ("starttls").
+  async tls({ address, mode, expected }) {
+    let socket = connect(address, { secureTransport: mode === "on" ? "on" : "starttls" });
+    if (mode === "early") socket = socket.startTls();
+    await socket.opened;
+    if (mode === "starttls") {
+      const writer = socket.writable.getWriter();
+      await writer.write(new TextEncoder().encode("STARTTLS\n"));
+      writer.releaseLock();
+      const reader = socket.readable.getReader();
+      const { value } = await reader.read();
+      reader.releaseLock();
+      if (text.decode(value) !== "go ahead\n") throw new Error("no upgrade");
+      socket = socket.startTls(expected ? { expectedServerHostname: expected } : undefined);
+      await socket.opened;
+    }
+    const writer = socket.writable.getWriter();
+    const request = "GET /hello HTTP/1.1\r\nhost: inside.test\r\nconnection: close\r\n\r\n";
+    await writer.write(new TextEncoder().encode(request));
+    return { body: await new Response(socket.readable).text() };
+  },
   async upload({ url, mib }) {
     let left = Number(mib);
     const chunk = new Uint8Array(1024 * 1024);
@@ -432,6 +454,101 @@ fn a_certificate_from_an_unknown_ca_fails_the_call() {
         &format!("https://localhost:{}/hello", other.https),
     );
     assert_eq!(answer["status"], 200, "{answer}");
+}
+
+/// A server that upgrades: it answers a line in plaintext, then hands the
+/// connection on to `https`.
+#[cfg(target_os = "linux")]
+fn upgrading(https: u16) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", free_port())).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            thread::spawn(move || {
+                let mut line = [0; 9];
+                stream.read_exact(&mut line).unwrap();
+                assert_eq!(&line, b"STARTTLS\n");
+                stream.write_all(b"go ahead\n").unwrap();
+                let origin = std::net::TcpStream::connect(("127.0.0.1", https)).unwrap();
+                let pump = |mut from: std::net::TcpStream, mut to: std::net::TcpStream| {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(Shutdown::Write);
+                };
+                let (back, there) = (origin.try_clone().unwrap(), stream.try_clone().unwrap());
+                thread::spawn(move || pump(back, there));
+                pump(stream, origin);
+            });
+        }
+    });
+    port
+}
+
+/// workerd starts TLS inside the filter's tunnel, so the filter never sees
+/// what it carries but still decides where it goes.
+#[cfg(target_os = "linux")]
+#[test]
+fn connect_uses_tls_through_the_apps_filter() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let tailnet = Tailnet::new();
+    let (origin, other) = (Origin::start(), Origin::start());
+    let daemon = harness.daemon_with(&bucket, origin.trusted(tailnet.config(true)));
+    deploy(&daemon, "shop");
+    let tls = |address: &str, mode: &str, expected: &str| {
+        let query = [("address", address), ("mode", mode), ("expected", expected)];
+        call(&daemon, "shop", "tls", &query)
+    };
+    // workerd reports a failed upgrade, unlike a failed connection, as an
+    // internal error.
+    let failed = |answer: &Value, connecting: bool| {
+        let error = answer["error"].as_str().unwrap_or_default();
+        error.contains(match connecting {
+            true => "cannot connect to the specified address",
+            false => "internal error",
+        })
+    };
+    let (at_once, later) = (origin.https, upgrading(origin.https));
+    let (untrusted, untrusted_later) = (other.https, upgrading(other.https));
+
+    for (address, mode, expected) in [
+        (format!("localhost:{at_once}"), "on", ""),
+        (format!("localhost:{at_once}"), "early", ""),
+        (format!("localhost:{later}"), "starttls", ""),
+        (format!("127.0.0.1:{later}"), "starttls", "localhost"),
+    ] {
+        let answer = tls(&address, mode, expected);
+        let body = answer["body"].as_str().unwrap_or_default();
+        assert!(body.contains(r#""scheme":"https:""#), "{mode}: {answer}");
+        assert!(body.contains(r#""host":"inside.test""#), "{mode}: {answer}");
+    }
+    for (address, mode, expected) in [
+        // The certificate names localhost alone.
+        (format!("127.0.0.1:{at_once}"), "on", ""),
+        (format!("127.0.0.1:{later}"), "starttls", ""),
+        (format!("localhost:{later}"), "starttls", "wrong.test"),
+        // And these come from a CA the host doesn't trust.
+        (format!("localhost:{untrusted}"), "on", ""),
+        (format!("localhost:{untrusted_later}"), "starttls", ""),
+    ] {
+        let answer = tls(&address, mode, expected);
+        assert!(failed(&answer, mode == "on"), "{address} {mode}: {answer}");
+    }
+    assert_eq!(app(&daemon, "shop")["outbound"]["refused"], json!({}));
+
+    for mode in ["on", "early", "starttls"] {
+        for address in ["100.64.0.1:5432", "db.fake-tailnet.ts.net:5432"] {
+            let answer = tls(address, mode, "");
+            assert!(
+                failed(&answer, mode != "early"),
+                "{address} {mode}: {answer}"
+            );
+        }
+    }
+    wait_until("the refusals to be counted", TIMEOUT, || {
+        let refused = &app(&daemon, "shop")["outbound"]["refused"];
+        (*refused == json!({ "tailnet": 6 })).then_some(())
+    });
 }
 
 #[test]

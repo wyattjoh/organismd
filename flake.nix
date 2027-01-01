@@ -1,5 +1,5 @@
 {
-  description = "Organism: organismctl and its matched stock workerd runtime";
+  description = "Organism: organismctl and its matched workerd runtime";
 
   # Distribution is independent of devenv and its private development inputs.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";

@@ -491,6 +491,7 @@ impl Supervisor {
                 bucket,
                 region: region.to_owned(),
                 credentials,
+                ca_env: filter.is_some(),
                 sockets,
                 socket_names,
                 sandbox,
