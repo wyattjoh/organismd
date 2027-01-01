@@ -90,7 +90,11 @@ test("vite fixtures speak the production snapshot and logs protocol over WebSock
       if (frame.type !== "metrics") throw new Error("expected metrics");
       return frame;
     };
-    expect((await metrics("sample")).metrics?.total.count).toBeGreaterThan(0);
+    const sample = await metrics("sample");
+    expect(sample.metrics?.total.count).toBeGreaterThan(0);
+    expect(sample.metrics?.errorTypes?.map(({ name }) => name)).toContain("TypeError");
+    expect(JSON.stringify(sample)).not.toContain("fixture-private-message");
+    expect((await metrics("shop-1c2d")).metrics?.errorTypes).toBeNull();
     expect((await metrics("sample", "30d")).metrics?.total.count).toBeGreaterThan(0);
     expect((await metrics("store-4b7e", "7d")).state).toBe("no-range");
     expect((await metrics("legacy-3310")).state).toBe("unsupported");

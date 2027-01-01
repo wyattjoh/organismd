@@ -422,9 +422,8 @@ test("error types are the App's, most first, whichever Worker is asked for", () 
 
 test("a type that isn't an error's name is other", () => {
   const kept = ["Error", "AbortError", "DOMException", "PaymentDeclinedError", "canceled", "other"];
-  for (const type of kept) expect(read(typed([named(type)])).errorTypes).toEqual([
-    { name: type, count: 1 },
-  ]);
+  for (const type of kept)
+    expect(read(typed([named(type)])).errorTypes).toEqual([{ name: type, count: 1 }]);
   const refused = [
     "paymentError",
     "Card4242Error",

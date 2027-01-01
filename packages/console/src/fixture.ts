@@ -4,7 +4,7 @@
 import type { CommittedWorkers } from "./config.ts";
 import type { WorkerRole } from "./status.ts";
 import type { LogLine } from "./messages.ts";
-import { NO_RANGE, OVERSIZED, type MetricsRange } from "./metrics.ts";
+import { BINS, NO_RANGE, OVERSIZED, type MetricsRange } from "./metrics.ts";
 
 const MiB = 1024 * 1024;
 
@@ -791,8 +791,28 @@ const fixtureTraffic = (name: string): Traffic[] => {
   if (name === "console-a41f" || name === "scratch-e2b9") return [];
   const workers = (fixtureWorkers[name] ?? []).filter(({ role }) => role !== "router");
   return workers.map(({ script }) =>
-    traffic(script, name === "docs-6b1f" ? ["v5a0e9b11", version] : [version]),
+    traffic(
+      script,
+      name === "docs-6b1f" ? ["v5a0e9b11", version] : [version],
+      name === "shop-8f3a" ? { errorShare: 0.05 } : {},
+    ),
   );
+};
+
+// How each App's errors split by type. The names past the 20 kept, and the ones
+// that are no error's name, reach viewers as `other`.
+const ERROR_SHARES: Record<string, readonly (readonly [string, number])[]> = {
+  sample: [
+    ["TypeError", 0.44],
+    ["HTTP 5xx", 0.23],
+    ["exceededCpu", 0.12],
+    ["PaymentDeclinedError", 0.08],
+    ["exceededMemory", 0.05],
+    ["canceled", 0.04],
+    ["RangeError", 0.02],
+    ["Token 4242 Error", 0.02],
+  ],
+  "shop-8f3a": [["HTTP 5xx", 1]],
 };
 
 /**
@@ -800,18 +820,19 @@ const fixtureTraffic = (name: string): Traffic[] => {
  * `now`, or `undefined` for the App standing in for an organismd without the
  * route. Each App stands for one state:
  *
- * - `sample`: busy, several Workers, Versions, triggers and errors.
+ * - `sample`: busy, several Workers, Versions, triggers and errors of many
+ *   types, with messages that viewers must not see.
  * - `docs-6b1f`: a Roll, with two Instances.
  * - `console-a41f`: quiet, nothing counted.
- * - `shop-1c2d`: new, counted since an hour ago.
+ * - `shop-1c2d`: new, counted since an hour ago, by an organismd without error
+ *   types.
  * - `docs-6b1f`, over 7 and 30 days: counted since three days ago.
  * - `sample`, over 7 and 30 days: a dozen Instances.
  * - `store-4b7e`, over 7 and 30 days: an organismd from before them.
  * - `blog-91be`: recording turned off eight hours ago, its CPU and memory still
  *   kept.
- * - `shop-8f3a`: batches and spans dropped.
- * - `jobs-2d9c`: no CPU or memory, as under `limits.mode none`.
- * - `legacy-3310`: an organismd without the route.
+ * - `shop-8f3a`: batches and spans dropped, its errors all of one type.
+ * - `jobs-2d9c`: no CPU or memory, as under `limits.mode none`, and no errors. * - `legacy-3310`: an organismd without the route.
  * - `metrics-55d0`: a read that fails, answering for another App.
  * - `chat-07aa`: an answer too long to read.
  */
@@ -909,6 +930,20 @@ export const fixtureMetrics = (name: string, range: MetricsRange, now: number) =
         const points = current!.points.slice(from, Math.floor((times.length * (i + 1)) / 12));
         return { ...current!, instance: `sample.${i}`, points };
       });
+  // The errors of the points the console draws: over a day, not those before
+  // its first bin.
+  const drawn =
+    range === "24h"
+      ? (Math.floor((now - 1) / BINS[range].step) - (BINS[range].bins - 1)) * BINS[range].step
+      : 0;
+  const failed = series
+    .filter(({ worker }) => worker !== "organism-router")
+    .flatMap(({ points }) => points)
+    .reduce((sum, { t, errors }) => sum + (t >= drawn ? errors : 0), 0);
+  const types = Object.entries(split(failed, ERROR_SHARES[name] ?? [])).map(([type, count]) => ({
+    type,
+    count,
+  }));
   return {
     app: name === "metrics-55d0" ? "another" : name,
     range,
@@ -922,5 +957,18 @@ export const fixtureMetrics = (name: string, range: MetricsRange, now: number) =
       name === "shop-8f3a" ? { batches: 17, exporter: true } : { batches: 0, exporter: false },
     series,
     instances,
+    ...(name === "shop-1c2d"
+      ? {}
+      : {
+          errors: {
+            types,
+            // As an admin's token would be answered; no viewer is.
+            messages: types.map(({ type, count }) => ({
+              type,
+              message: "fixture-private-message",
+              count,
+            })),
+          },
+        }),
   };
 };

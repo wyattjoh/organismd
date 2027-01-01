@@ -40,12 +40,16 @@ const regions = (markup: string) =>
   [...markup.matchAll(/<(?:section|dl)\b[^>]*aria-label="([^"]*)"/g)].map(([, label]) => label);
 
 const page = (metrics: MetricsState | null, recordRequests: boolean | null = true) =>
-  renderView((h) => MetricsView(h, { metrics, recordRequests, filtered: false, instances: [] }));
+  renderView((h) =>
+    MetricsView(h, { app: "sample", metrics, recordRequests, filtered: false, instances: [] }),
+  );
 
 const card = (metrics: MetricsState | null, recordRequests: boolean | null = true) =>
   renderView((h) =>
     CardView(h, { metrics, recordRequests, worker: "api", href: "/apps/sample/metrics" }),
   );
+
+const ERRORS = "Errors by type";
 
 const REQUESTS = [
   "Invocations by Version",
@@ -61,6 +65,7 @@ test("a busy App shows its totals and every chart", async () => {
   expect(regions(markup)).toEqual([
     "Totals, last 24 hours",
     ...REQUESTS,
+    ERRORS,
     "Memory",
     "CPU, of one core",
   ]);
@@ -98,7 +103,7 @@ test("loading, unsupported, oversized and failed each say so", async () => {
 test("nothing counted is never shown as zero, and CPU and memory still show", async () => {
   const markup = await page(ready("console-a41f"));
   expect(text(markup)).toContain("No requests counted in the last 24 hours.");
-  expect(regions(markup)).toEqual(["Memory", "CPU, of one core"]);
+  expect(regions(markup)).toEqual([ERRORS, "Memory", "CPU, of one core"]);
   const small = text(await card(ready("console-a41f")));
   expect(small).toContain("No requests counted in the last 24 hours.");
   expect(small).not.toContain("Invocations");
@@ -114,6 +119,7 @@ test("recording off says how to turn it on and keeps the figures from before", a
   expect(regions(markup)).toEqual([
     "Totals, last 24 hours",
     ...REQUESTS,
+    ERRORS,
     "Memory",
     "CPU, of one core",
   ]);
@@ -209,6 +215,7 @@ const history = (app: string) => Effect.runSync(publicDeploys(app, fixtureDeploy
 const long = (app: string, range: "7d" | "30d") =>
   renderView((h) =>
     MetricsView(h, {
+      app,
       metrics: over(app, range),
       recordRequests: true,
       filtered: false,
@@ -224,6 +231,7 @@ test("a longer range says so, marks its deploys and names the four busiest Versi
     "Deploys in range",
     "Totals, last 30 days",
     ...REQUESTS,
+    ERRORS,
     "Memory",
     "CPU, of one core",
   ]);
@@ -290,6 +298,7 @@ test("a young App says where its data begins, and that before it is not no traff
 test("an organismd from before the range says so, and the range picker keeps 24 hours", async () => {
   const markup = await renderView((h) =>
     MetricsView(h, {
+      app: "sample",
       metrics: { state: "no-range", metrics: null, readAt: null, stale: false },
       recordRequests: true,
       filtered: false,
@@ -299,5 +308,68 @@ test("an organismd from before the range says so, and the range picker keeps 24 
   );
   expect(text(markup)).toContain(
     "This organismd can't show 7 days of metrics. Upgrade it, or choose 24 hours.",
+  );
+});
+
+const panelOf = (markup: string) =>
+  /<section[^>]*aria-label="Errors by type"[\s\S]*?<\/section>/.exec(markup)![0];
+
+const byType = async (metrics: MetricsState, filtered = false) =>
+  panelOf(
+    await renderView((h) =>
+      MetricsView(h, { app: "sample", metrics, recordRequests: true, filtered, instances: [] }),
+    ),
+  );
+
+test("errors are listed by type, most first, with counts and shares that add up", async () => {
+  const held = figures("sample");
+  expect(held.errorTypes!.reduce((sum, { count }) => sum + count, 0)).toBe(held.total.errors!);
+  const markup = await byType(ready("sample"));
+  const rows = [...markup.matchAll(/<li\b[\s\S]*?<\/li>/g)].map(([row]) => text(row));
+  expect(rows.map((row) => row.split(/ [\d,]+ (?=[<\d])/)[0])).toEqual(
+    held.errorTypes!.map(({ name }) => name),
+  );
+  const first = held.errorTypes![0]!;
+  expect(rows[0]).toContain(`${first.name} ${first.count.toLocaleString("en-US")}`);
+  expect(rows[0]).toMatch(/\d+(\.\d+)?%/);
+  const words = text(markup);
+  for (const part of [
+    "The Worker answered with an error status, 500 to 599.",
+    "more CPU time",
+    "more memory",
+    "names that don't look like an error type",
+    "organismctl app errors sample",
+  ]) {
+    expect(words).toContain(part);
+  }
+  for (const part of ["fixture-private-message", "4242", "whole App", "can differ"]) {
+    expect(markup).not.toContain(part);
+  }
+});
+
+test("with one Worker picked, the types are said to be the whole App's", async () => {
+  expect(text(await byType(ready("sample"), true))).toContain("These are the whole App's errors");
+});
+
+test("a sum that the hours leave unlike Errors says why", async () => {
+  const errorTypes = [{ name: "TypeError", count: 1 }];
+  expect(text(await byType(ready("sample", { errorTypes })))).toContain("can differ a little");
+});
+
+test("one type is all the errors", async () => {
+  const words = text(await byType(ready("shop-8f3a")));
+  expect(words).toContain("HTTP 5xx");
+  expect(words).toContain("100%");
+});
+
+test("no errors, no types and an older organismd each say so", async () => {
+  const none = text(await byType(ready("jobs-2d9c")));
+  expect(none).toContain("No errors in the last 24 hours.");
+  expect(none).not.toContain("organismctl");
+  expect(text(await byType(ready("shop-1c2d")))).toContain(
+    "This organismd doesn't keep error types.",
+  );
+  expect(text(await byType(ready("sample", { errorTypes: [] })))).toContain(
+    "organismd has no types for these errors.",
   );
 });
