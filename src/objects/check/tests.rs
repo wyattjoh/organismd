@@ -496,6 +496,8 @@ fn a_page_that_no_table_can_hold_is_refused() {
     refused(&with(rows("t", json!({}))), "where a list should be");
     let spaced = of_columns("t", json!(["_rowid_", "x"]), "[ [null,null]]");
     refused(&with(spaced), "spaces between its elements");
+    let spaced = of_columns("t", json!(["_rowid_", "x"]), "[[null, null]]");
+    refused(&with(spaced), "spaces between its elements");
     let spaced = rows("t", json!([row(1)])).replace("\"_rowid_\",", "\"_rowid_\", ");
     refused(&with(spaced), "spaces between its elements");
     let damaged = rows("t", json!([row(1)])).replace("é", "è");

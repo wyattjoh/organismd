@@ -589,7 +589,7 @@ impl Open {
         let largest = &mut self.largest;
         let rows = check_page(page.rows, page.sha256, "rows", |row| {
             *largest = (*largest).max(row.get().len() as u64);
-            let cells = each(row, table.columns.len(), "values in a row", check_cell)?;
+            let cells = each_packed(row, table.columns.len(), "values in a row", check_cell)?;
             if cells != table.columns.len() {
                 return Err(format!(
                     "a row has {cells} values for {} columns",
