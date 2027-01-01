@@ -650,14 +650,180 @@ remove: errno {refused}
     assert_eq!(probe_from(&daemon, "shop", &url), "reached 200");
 }
 
+/// A daemon config that gives each App a machine, and so an Outbound filter.
+fn app_machines(api: &FakeTailscaleApi, path: String, runtime: &std::path::Path) -> DaemonConfig {
+    DaemonConfig {
+        tailscale: Some(json!({
+            "tags": ["tag:organism"], "apiUrl": api.url, "appMachines": true,
+        })),
+        env: vec![
+            ("PATH".into(), path),
+            ("XDG_RUNTIME_DIR".into(), runtime.display().to_string()),
+            (
+                "ORGANISM_TAILSCALE_CLIENT_SECRET".into(),
+                CLIENT_SECRET.into(),
+            ),
+        ],
+        ..DaemonConfig::default()
+    }
+}
+
+/// The port of the test store.
+fn store_port() -> u16 {
+    let endpoint = std::env::var("ORGANISM_TEST_S3_ENDPOINT").unwrap();
+    endpoint.rsplit_once(':').unwrap().1.parse().unwrap()
+}
+
+/// What an Instance's own process may connect to, one line per attempt. A port
+/// nobody listens on is open too: the connection got past the sandbox.
+const PORTS: &str = r#"
+use strict;
+use Errno qw(ECONNREFUSED);
+use Socket;
+my %port = @ARGV;
+sub report {
+    my ($name, $ok) = @_;
+    print "$name: ", $ok || $! == ECONNREFUSED ? "open" : "errno " . ($! + 0), "\n";
+}
+print "localhost: ", gethostbyname("localhost") ? "resolved" : "unknown", "\n";
+for my $name (sort keys %port) {
+    socket(my $tcp, PF_INET, SOCK_STREAM, 0) or die;
+    report($name, connect($tcp, sockaddr_in($port{$name}, INADDR_LOOPBACK)));
+}
+socket(my $udp, PF_INET, SOCK_DGRAM, 0) or die;
+report("outside over UDP", send($udp, "x", 0, sockaddr_in($port{outside}, INADDR_LOOPBACK)));
+"#;
+
+/// Native code in an Instance behind its App's Outbound filter connects only
+/// where workerd itself does, whoever starts the Instance; once the App drops
+/// the filter, wherever any other Instance may.
+#[test]
+fn an_instance_behind_its_filter_connects_only_where_workerd_does() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !sandbox_available("an_instance_behind_its_filter_connects_only_where_workerd_does") {
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let tailscale = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = tempfile::TempDir::new().unwrap();
+    let data = tempfile::TempDir::new().unwrap();
+    let bin = tempfile::TempDir::new().unwrap();
+    let (api, outside) = (free_port(), outside_listener());
+    let workerd = bin.path().join("workerd");
+    let real = on_path("workerd");
+    let write_workerd = |before: &str| {
+        let script = format!("#!/bin/sh\n{before}exec '{}' \"$@\"\n", real.display());
+        std::fs::write(&workerd, script).unwrap();
+        std::fs::set_permissions(&workerd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_workerd("");
+    let config = |machines: bool| {
+        let path = format!("{}:{}", bin.path().display(), fake.path());
+        let mut config = app_machines(&tailscale, path, runtime.path());
+        config.tailscale.as_mut().unwrap()["appMachines"] = json!(machines);
+        DaemonConfig {
+            api_token: Some("token".to_string()),
+            api_listen: Some(([127, 0, 0, 1], api).into()),
+            sandbox_api_apps: vec!["admin".to_string()],
+            data_dir: Some(data.path().to_path_buf()),
+            ..config
+        }
+    };
+    let instance = |daemon: &Daemon, app: &str| {
+        wait_until("the Instance to be ready", INSTANCE_TIMEOUT, || {
+            let (_, view) = daemon.request("GET", &format!("/apps/{app}"), None);
+            let instance = view["instances"].get(0)?.clone();
+            (instance["ready"] == true).then_some(instance)
+        })
+    };
+    // Has the next Instances try the ports as the App's one of `generation`,
+    // confined as they are, before they serve.
+    let try_ports = |daemon: &Daemon, app: &str, generation: u64| {
+        let serving = instance(daemon, app);
+        let slot = |generation: u64| 2 * (generation % 2);
+        let block =
+            serving["publicPort"].as_u64().unwrap() - slot(serving["generation"].as_u64().unwrap());
+        write_workerd(&format!(
+            "if [ \"$1\" = serve ]; then\n'{}' - api {api} outside {outside} own {} peer {} store {} >\"$HOME/tried\" 2>&1 <<'EOF'\n{PORTS}\nEOF\nfi\n",
+            on_path("perl").display(),
+            block + slot(generation),
+            block + slot(generation + 1) + 1,
+            store_port(),
+        ));
+    };
+    let tried = |daemon: &Daemon, app: &str, generation: u64| {
+        assert_eq!(instance(daemon, app)["generation"], generation);
+        let path = format!("apps/{app}/nodes/{generation}/tried");
+        std::fs::read_to_string(daemon.data_dir.join(path)).unwrap()
+    };
+    let refused = format!("errno {}", libc::EACCES);
+    let expected = |api: &str, outside: &str| {
+        format!(
+            "localhost: resolved
+api: {api}
+outside: {outside}
+own: {refused}
+peer: open
+store: open
+outside over UDP: open
+"
+        )
+    };
+
+    let mut daemon = sandboxed(&harness, &bucket, config(true));
+    for (app, api) in [("admin", "open"), ("shop", refused.as_str())] {
+        write_workerd("");
+        daemon.create_app(app);
+        daemon.commit_artifact(app, probe());
+        try_ports(&daemon, app, 1);
+        daemon.commit_artifact(app, probe());
+        assert_eq!(tried(&daemon, app, 1), expected(api, &refused), "{app}");
+    }
+    // The filter keeps the wider list.
+    let url = format!("http://127.0.0.1:{outside}/");
+    assert_eq!(probe_from(&daemon, "shop", &url), "reached 200");
+    daemon.stop();
+
+    // A restore goes by the record, whatever the setting says now.
+    let daemon = sandboxed(&harness, &bucket, config(false));
+    assert_eq!(tried(&daemon, "shop", 1), expected(&refused, &refused));
+    try_ports(&daemon, "shop", 2);
+    daemon.commit_artifact("shop", probe());
+    assert_eq!(tried(&daemon, "shop", 2), expected(&refused, "open"));
+}
+
 #[test]
 fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
     if !sandbox_available("a_sandboxed_app_rolls_and_restarts_with_its_durable_objects") {
         return;
     }
+    rolls_and_restarts(DaemonConfig::default());
+}
+
+/// The same with the few ports an Instance behind a filter may connect to, and
+/// the store named by a host workerd has to resolve.
+#[test]
+fn an_app_behind_its_filter_rolls_and_restarts_with_its_durable_objects() {
+    if !sandbox_available("an_app_behind_its_filter_rolls_and_restarts_with_its_durable_objects") {
+        return;
+    }
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = tempfile::TempDir::new().unwrap();
+    rolls_and_restarts(DaemonConfig {
+        endpoint: Some(format!("http://localhost:{}", store_port())),
+        ..app_machines(&api, fake.path(), runtime.path())
+    });
+}
+
+fn rolls_and_restarts(config: DaemonConfig) {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = sandboxed(&harness, &bucket, DaemonConfig::default());
+    let filtered = config.tailscale.is_some();
+    let daemon = sandboxed(&harness, &bucket, config);
     daemon.create_app("steady");
     daemon.commit_artifact("steady", counter());
     let count = |daemon: &Daemon| -> u64 {
@@ -677,6 +843,7 @@ fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
     let node = only_instance(&rolled);
     assert_eq!(node["generation"], 1, "{rolled}");
     assert_eq!(node["sandboxed"], true, "{rolled}");
+    assert_eq!(rolled.get("outbound").is_some(), filtered, "{rolled}");
     assert_eq!(count(&daemon), 3);
 
     // A crash restart starts the Instance again, confined, with its state.

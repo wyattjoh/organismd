@@ -576,10 +576,15 @@ impl Supervisor {
     /// were already, and a fresh
     /// base ruleset, which takes tens of thousands of syscalls (`None` when
     /// Instances run unconfined).
-    async fn instance_base(&self, app: &str, created: u64) -> anyhow::Result<Option<BaseRuleset>> {
+    async fn instance_base(
+        &self,
+        app: &str,
+        created: u64,
+        filtered: bool,
+    ) -> anyhow::Result<Option<BaseRuleset>> {
         self.storage.credentials().ensure(app, created).await?;
         match &self.sandbox {
-            Some(sandbox) => sandbox.prepare().await.map(Some),
+            Some(sandbox) => sandbox.prepare(filtered).await.map(Some),
             None => Ok(None),
         }
     }

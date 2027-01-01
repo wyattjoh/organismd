@@ -69,6 +69,7 @@ Measured on Linux 7.3.9 with stock `tailscaled` 1.104.6 and workerd 1.20261201.1
 - A grant to one Worker's address reaches only that Worker from outside. Workers of one App still call each other and share its data.
 - An App whose machine was offline long enough, 30 to 60 minutes by Tailscale's documentation, comes back under its name with new addresses.
 - **`connect()` loses TLS.** workerd starts TLS only on sockets it opens itself, so behind the filter `secureTransport` `on` and `starttls` fail, and with them database drivers that need TLS. `fetch` over https is unaffected: the filter makes that connection.
+- **An Instance behind the filter connects only where workerd does**: the bucket endpoint's port, its peer's, and the TCP API's for an App in `sandbox.apiApps`. That narrows what code that escaped workerd can do around the filter, and doesn't end it: Landlock limits ports, not addresses, and not UDP. With the bucket on 443 such code still reaches any address on 443; only a network namespace would close that.
 - Each machine is one more `tailscaled` to run and one more tagged device in the tailnet.
 
 ## Not proven
