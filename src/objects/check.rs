@@ -30,7 +30,7 @@ pub(super) const MAX_LINE: usize = 128 << 20;
 const MAX_HEADER: usize = 64 * 1024;
 /// The most rows or entries of a page.
 pub(super) const MAX_PAGE: usize = 10_000;
-const MAX_OBJECTS: u64 = 1_000_000;
+pub(super) const MAX_OBJECTS: u64 = 1_000_000;
 /// SQLite's limits as workerd sets them: the columns of a table, here with its rowid, and the bytes
 /// of a statement.
 const MAX_COLUMNS: usize = 101;
@@ -46,8 +46,8 @@ const MAX_ALARM: i64 = 8_640_000_000_000_000;
 const LATE: u64 = 16 << 20;
 
 /// The most characters that a refusal shows of a name, and has in all.
-const MAX_NAME: usize = 200;
-const MAX_REASON: usize = 1000;
+pub(super) const MAX_NAME: usize = 200;
+pub(super) const MAX_REASON: usize = 1000;
 
 /// Why a file can't be imported.
 #[derive(Debug)]
@@ -758,7 +758,7 @@ fn record<T: DeserializeOwned, const N: usize>(line: &[u8], names: [&str; N]) ->
 }
 
 /// The value of each field that `names` lists, all of which `object` must have.
-fn all_fields<'a, const N: usize>(
+pub(super) fn all_fields<'a, const N: usize>(
     object: &'a str,
     names: [&str; N],
 ) -> Result<[&'a RawValue; N], String> {
@@ -830,7 +830,7 @@ fn fields<'a, const N: usize>(
 
 /// Whether `json` is `what`, which its first character tells. To be asked before serde, whose
 /// error would hold all of a string that stands where something else should, and escape it.
-fn starts_with(first: char, json: &str, what: &str) -> Result<(), String> {
+pub(super) fn starts_with(first: char, json: &str, what: &str) -> Result<(), String> {
     if !json.starts_with(first) {
         return Err(format!("it has something else where {what} should be"));
     }
@@ -914,7 +914,10 @@ fn name(string: &RawValue) -> Result<String, String> {
 }
 
 /// Hands a string to `read`, without a copy where it can.
-fn text<T>(string: &RawValue, read: impl FnOnce(&str) -> Result<T, String>) -> Result<T, String> {
+pub(super) fn text<T>(
+    string: &RawValue,
+    read: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, String> {
     struct Text<F>(F);
     impl<T, F: FnOnce(&str) -> Result<T, String>> Visitor<'_> for Text<F> {
         type Value = T;
@@ -939,19 +942,19 @@ fn unreadable(error: serde_json::Error) -> String {
 }
 
 /// The error without its place, which is one within the part of the line that was read.
-fn unplaced(error: &serde_json::Error) -> String {
+pub(super) fn unplaced(error: &serde_json::Error) -> String {
     let text = error.to_string();
     let place = format!(" at line {} column {}", error.line(), error.column());
     text.strip_suffix(&place).unwrap_or(&text).to_owned()
 }
 
 /// A name from the file, in quotes.
-fn shown(name: &str) -> String {
+pub(super) fn shown(name: &str) -> String {
     serde_json::Value::from(cut(name, MAX_NAME)).to_string()
 }
 
 /// The first `max` characters of `text`, without what a terminal would act on.
-fn cut(text: &str, max: usize) -> String {
+pub(super) fn cut(text: &str, max: usize) -> String {
     let mut characters = text.chars();
     let mut start: String = (characters.by_ref().take(max))
         .map(|c| if is_unprintable(c) { '\u{fffd}' } else { c })

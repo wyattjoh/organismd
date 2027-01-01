@@ -2,16 +2,20 @@
 //!
 //! The second half of an ID is a keyed digest of the first, which ties it to one class's
 //! `uniqueKey`. The first half is random, or the same digest of the object's name.
+//!
+//! workerd takes a name of any length, the empty one too. It digests the name in WTF-8: UTF-8, in
+//! which an unpaired surrogate is the three bytes of its code point, and not U+FFFD.
 
 use std::fmt;
 
 use ring::hmac;
+use serde::{Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
 const HALF: usize = 16;
 
 /// The ID of an object, which needn't belong to any class known here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id([u8; 2 * HALF]);
 
 impl Id {
@@ -32,6 +36,16 @@ impl Id {
         }
         Some(Self(id))
     }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Serialize for Id {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 impl fmt::Display for Id {
@@ -49,9 +63,9 @@ impl Ids {
         Self(hmac::Key::new(hmac::HMAC_SHA256, &key))
     }
 
-    /// The ID that `idFromName(name)` answers.
-    pub fn of_name(&self, name: &str) -> Id {
-        let first = self.half(name.as_bytes());
+    /// The ID that `idFromName(name)` answers. `name` is in WTF-8, as any `str` is.
+    pub fn of_name(&self, name: impl AsRef<[u8]>) -> Id {
+        let first = self.half(name.as_ref());
         let mut id = [0; 2 * HALF];
         id[..HALF].copy_from_slice(&first);
         id[HALF..].copy_from_slice(&self.half(&first));
@@ -74,12 +88,15 @@ mod tests {
     use std::collections::BTreeMap;
 
     use serde::Deserialize;
+    use serde_json::value::RawValue;
 
     use super::*;
+    use crate::objects::plan::name_bytes;
 
     #[derive(Deserialize)]
     struct Made {
-        names: Vec<(String, String)>,
+        /// Each name as `JSON.stringify` writes it.
+        names: Vec<(Box<RawValue>, String)>,
         unique: Vec<String>,
     }
 
@@ -92,9 +109,10 @@ mod tests {
     fn rust_and_workerd_derive_the_same_ids() {
         for (key, made) in made_by_workerd() {
             let ids = Ids::new(&key);
-            assert!(made.names.len() >= 8);
+            assert!(made.names.len() >= 20);
             for (name, id) in made.names {
-                assert_eq!(ids.of_name(&name).to_string(), id, "{key}: {name:?}");
+                let bytes = name_bytes(&name).unwrap();
+                assert_eq!(ids.of_name(bytes).to_string(), id, "{key}: {name}");
             }
         }
     }

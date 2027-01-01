@@ -25,6 +25,7 @@ pub mod ids;
 pub mod made;
 pub mod memory;
 pub mod parts;
+pub mod plan;
 pub mod steps;
 
 use std::fmt;
