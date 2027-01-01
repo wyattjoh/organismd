@@ -40,7 +40,7 @@ A newer release can convert your apps' stored data to a layout that an earlier o
 
 1. If the earlier release has no [request recording](/docs/observability#request-metrics) setting, turn recording back on for every app that turned it off (`organismctl app update <app> --record-requests on`, and in its stack): the earlier daemon neither runs nor lists an app that has it off.
 2. Back up the bucket.
-3. Check that `organismctl status` shows no app stopped for an [export](/docs/cli#do), since an earlier daemon neither runs nor lists such an app. Then stop the daemon.
+3. Check that `organismctl status` shows no app stopped for an [export or import](/docs/cli#do), since an earlier daemon neither runs nor lists such an app. [Repeat or discard](/docs/cli#if-an-import-fails) an import that failed. Then stop the daemon.
 4. Run the **newer** `organismctl`, with the daemon's user and environment:
 
    ```sh

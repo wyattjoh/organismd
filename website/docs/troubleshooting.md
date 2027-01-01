@@ -140,6 +140,12 @@ Run `organismctl status` and read the daemon's log, `journalctl -u organism` on 
 
 **Fix:** wait. If it fails, `organismctl status` shows why.
 
+### `App … stays stopped: an import of its … objects ended after at least … of …`
+
+**Cause:** an import of Durable Objects failed while it was writing.
+
+**Fix:** run the same import again, or [discard it](/docs/cli#if-an-import-fails).
+
 ## Every app stopped
 
 ### `…; killing every Instance`

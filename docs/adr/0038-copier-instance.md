@@ -4,6 +4,8 @@ status: accepted
 
 # Copy Durable Objects through a copier Instance
 
+_Amended 2027-01-01: an import writes such a file into a class the same way (see [Amendment](#amendment-the-import))._
+
 `organismctl do <app> export <Class> --out <file>` writes every object of a class, with its tables, keys and alarm, to a file. Only workerd reads back all that it stored: a Durable Object's database is a snapshot and a log in the bucket, under ownership records that workerd keeps. The App's own code can't be asked to read it either, since a class exposes only what it was written to expose, and runs its constructor and alarms when it is opened.
 
 ## Decision
@@ -62,3 +64,46 @@ Exporting a class of 208 MiB took organismd to a peak of 43 MiB of memory and `o
 - Opening an object writes an ownership record to the Prefix. The App's data stays the same, the bucket's bytes don't.
 - The copier runs under the App's Ceiling, so a class with very large values can need more memory to be exported.
 - The file holds the App's data unencrypted. `organismctl` creates it with mode 0600, and its digests catch damage, not tampering.
+
+## Amendment: the import
+
+Added 2027-01-01. `organismctl do <app> import <Class> <file>` writes an exported file into a class. It uses the same copier, ports, sandbox and mark. What differs is that it changes the App's data, so it must never leave half of it to be served.
+
+### The file is checked before the App stops
+
+The file is staged on the host after all: organismd takes the whole upload into an unnamed file under `dataDir`, which the kernel frees however organismd ends. So a slow connection no longer makes the outage longer, a cut or damaged file never stops the App, and the file can be read twice. The file is untrusted, since any token with `operator` may send one. `organismctl` runs the same check before it sends anything.
+
+The check also finds the largest row or key-value value, and with it the memory the import needs: 160 MB and 19 MB for each MiB of that element, at least 256 MB, as measured with workerd 1.20261229.1. Under a smaller Ceiling the import is refused with that figure. Otherwise the kernel would kill the copier halfway, and the App would be held.
+
+### The rehearsal
+
+With the App stopped, the copier tries every schema and every key-value entry in an object of its own, and rolls each back. Then it looks whether the target objects are empty. So all of these refusals come before the first write, and after one the App starts as it was. The rehearsal's object has a namespace of its own in the Prefix, and its files are deleted once the copier is gone.
+
+**Rows are not rehearsed.** That would write the whole class twice, with the App down for both. An export's rows come from SQLite, and are written with foreign keys and CHECK constraints off and read back to compare, so mostly a file that was changed by hand fails there. Such a failure holds the App.
+
+### `writing`, and who may end an import
+
+Before the first object changes, the copy mark gets `writing`: a digest of what the import writes and where, the number of objects, and how many are whole. Nothing is written until the bucket has acknowledged it.
+
+- **Without `writing`** nothing has changed. A client that leaves, a refusal, a dead copier or a restart of organismd ends the import, and the App starts.
+- **With `writing`** organismd finishes the import and starts the App, whatever the client or its token does. Ending it there would hold the App although organismd has the whole file.
+
+Objects are written one after another. One that takes several requests carries the import's ID under a reserved key until its last, so at most one object is half written.
+
+### An App held after a failure
+
+If an import fails after `writing`, the App stays stopped, and `startError` says why. Starting it would serve some objects as missing, and the App would create them anew. There are three ways out:
+
+- **The same import again.** The digest tells that it is the same. It goes on after the objects known to be whole.
+- **A discard.** It empties the half-written object, keeps the whole ones, and starts the App. Emptying all of them could throw away hours of work.
+- **Deleting the App.**
+
+Nothing brings back what `--replace` overwrote. A held App takes one change, of `memoryMb`, because a lack of memory may be what failed. It is recorded without a Roll, and the next import uses it.
+
+### What can still fail after the first write
+
+- A full-text index over a view or over generated columns. Its size can't be told from the rows in the file.
+- An index over an expression, which can be larger than its table.
+- A row that only SQLite refuses.
+
+workerd cuts off a transaction that takes more than about 30 seconds or changes about 1 GiB, and an index built at the end is one transaction.

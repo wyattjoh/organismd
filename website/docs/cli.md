@@ -205,7 +205,13 @@ echo '{"keys":["a.jpg","b.jpg"]}' | organismctl r2 shop multi-delete photos
 
 ```sh
 organismctl do shop export Room --out rooms.ndjson
+organismctl do shop import Room rooms.ndjson
+organismctl do shop discard
 ```
+
+These copy the [Durable Objects](/docs/durable-objects) of a class to a file, and from a file into a class.
+
+### export
 
 Exports every [Durable Object](/docs/durable-objects) of a class to a new file, with its tables, key-value data and alarm.
 
@@ -230,8 +236,61 @@ An export never leaves data out. If it meets something it cannot copy, it stops,
 - Contentless FTS5 tables, and other virtual tables that cannot be read back. Other FTS5 tables and R-trees work.
 - Key-value data that holds a `Request`, `Response`, `Blob` or a stub.
 
-### If the daemon stops meanwhile
+### If the daemon stops during an export
 
 The export ends without a file. The app starts with the next daemon, which after a crash first waits until nothing of the export can still be running.
 
 An earlier release does not start or list an app whose export was cut short by a crash. Start a release with this command first.
+
+### import
+
+```sh
+organismctl do shop import Room rooms.ndjson --check
+organismctl do shop import Room rooms.ndjson
+```
+
+Writes the objects of an exported file into a class that the app already has.
+
+> **The app is down for the whole import**, and starts again when it ends. The command says so, but does not ask first.
+
+The whole file is uploaded and checked before the app stops, so a slow connection does not make the outage longer. With the app stopped, the daemon tries the tables and key-value data and looks for objects that hold data. Only then does it write.
+
+**Until writing begins, Ctrl-C or a lost connection cancels the import.** Nothing was written, and the app starts again. **After that, the daemon finishes the import without the command** and starts the app.
+
+| Flag | Effect |
+| --- | --- |
+| `--check` | Report what the import would do, and change nothing. The app keeps running. |
+| `--names <file>` | The objects' names, one on each line, for a class whose IDs differ. |
+| `--skip-unnamed` | Leave out objects that `--names` doesn't name. Without it, they are refused. |
+| `--replace` | Overwrite objects that hold data. **That data is gone for good.** |
+| `--worker <script>` | The worker, if several have a class of that name. |
+
+**`--check` can't tell everything**, because the app is running. It lists objects that may hold data, but not whether they do, and it doesn't try the file's SQL and values. The import does both before it writes.<!-- agents --> `--check` exits with `1` if the import would be refused, and also if objects may hold data and `--replace` isn't given.<!-- /agents -->
+
+**When you need `--names`:** an object keeps its ID only in a class with the same identity: the same worker name and class name as when the class was first deployed. In any other class, an object that your code opens by name gets a new ID, which only its name leads to. An object made with `newUniqueId()` has no name, so it can't be moved there.
+
+<!-- agents -->
+Empty lines in the names file are skipped. A line that starts with a double quote is read as a JSON string, for a name that holds a newline or starts with a quote. A name given twice, or one that no object in the file has, is refused. A name with an unpaired surrogate can't be given with this command.
+
+The daemon takes one upload at a time, and refuses a second with a `503`. An upload may take 10 minutes plus the file's size at 64 KiB/s. It needs twice the file's size and 1 GiB free on the disk of `dataDir`. Alarms that are overdue run when the app starts.
+<!-- /agents -->
+
+**Memory:** an import needs a [limit](/docs/resources#memory-for-an-import) of at least 256 MB, and more for large rows or values. If the app has less, the import is refused before the app stops, and the message names the figure.
+
+### If an import fails
+
+If it fails before it writes, nothing has changed and the app starts again.
+
+**If it fails while it writes, the app stays stopped**, so that it never serves half of the data. `organismctl app show shop` says why. This also happens if the daemon stops or crashes meanwhile. You have three ways out:
+
+- **Run the same import again**, with the same file and flags. It goes on where it stopped.
+- **Give it up** with `organismctl do shop discard`. This empties the object that was half written, keeps those that are whole, and starts the app. Data that `--replace` overwrote does not come back. To import again later, add `--replace`.
+- **Delete the app**, with all its data.
+
+Deploys and other changes are refused with a `409` until then, except a new memory limit: `organismctl app update shop --memory-mb 1024`. The next import uses it.
+
+<!-- agents -->
+A few things are found only while writing: a full-text index over a view or over generated columns that is too large to build, an index over an expression that is too large to build, and a row that only SQLite refuses. If the same import fails again for such a reason, discard it.
+
+An earlier release, without these commands, does not start or list an app that is stopped for an import. Finish or discard the import first.
+<!-- /agents -->

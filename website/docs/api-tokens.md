@@ -36,7 +36,7 @@ organismctl token revoke 0123456789abcdef
 
 The token is printed once. Tokens do not expire unless you add `--expires 2027-06-30`, which stops one from working at the start of that day in UTC.
 
-Revoking a token takes effect at once, and so does its expiry.<!-- agents --> Requests it already started end too: event and log streams, KV and R2 downloads, exports of Durable Objects, and changes that have not finished. A deploy that runs with it stops, and the lease it took on its stack and stage is released, so another deploy can start. A change that was already recorded stays, and a KV or R2 write already sent to the app still finishes.<!-- /agents -->
+Revoking a token takes effect at once, and so does its expiry.<!-- agents --> Requests it already started end too: event and log streams, KV and R2 downloads, exports of Durable Objects, imports that have not begun to write, and changes that have not finished. A deploy that runs with it stops, and the lease it took on its stack and stage is released, so another deploy can start. A change that was already recorded stays, and a KV or R2 write already sent to the app still finishes.<!-- /agents -->
 
 An observer cannot read encrypted [secrets](/docs/secrets), but it can read plain worker variables and an app's `env` settings. Do not put sensitive values there.
 
