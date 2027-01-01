@@ -257,3 +257,29 @@ fn a_protected_app_is_not_deleted_until_protection_is_turned_off() {
     let (code, answer) = daemon.request("DELETE", "/apps/vault", None);
     assert_eq!(code, 204, "{answer}");
 }
+
+#[test]
+fn protection_is_turned_off_though_the_apps_no_longer_fit_the_budget() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    daemon.create_app_with(json!({ "name": "shop", "memoryMb": 1024, "protect": true }));
+    assert!(daemon.stop().success());
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            budget_memory_mb: Some(512),
+            ..DaemonConfig::default()
+        },
+    );
+
+    let (code, answer) = daemon.request("PATCH", "/apps/shop", Some(json!({ "memoryMb": 2048 })));
+    assert_eq!(code, 409, "{answer}");
+    let updated = app_json(
+        &daemon,
+        &["app", "update", "shop", "--protect", "off", "--json"],
+    );
+    assert_eq!(updated.get("protect"), None, "{updated}");
+    let (code, answer) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(code, 204, "{answer}");
+}
