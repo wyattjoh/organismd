@@ -72,8 +72,8 @@ const DIAL_SELF: HeaderName = HeaderName::from_static("dial-self");
 
 /// Whether an interface of this host has `address` now: only such a one can be
 /// bound, unless the host allows others (`ip_nonlocal_bind`), where every
-/// address passes for one. Any doubt counts as yes. A UDP socket, since the Sandbox lets the
-/// filter bind no TCP port.
+/// address passes for one. Any doubt counts as yes. A UDP socket, since the
+/// Sandbox lets the filter bind no TCP port.
 fn on_this_host(address: IpAddr) -> bool {
     match UdpSocket::bind((address, 0)) {
         Ok(_) => true,
