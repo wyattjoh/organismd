@@ -1,0 +1,5 @@
+{"kind":"header","format":1,"class":"Plain","uniqueKey":"cells:v1:4:shop:Plain","sqlite":false,"compatibilityDate":"2026-09-01","compatibilityFlags":[],"workerd":"1.20261229.1","objects":1}
+{"kind":"object","id":"5ef9db073f72752158e99d257d69b9ad3243b8b3383ceb6f63731b31c69258a1","schema":[],"sequence":[]}
+{"kind":"kv","entries":[["a",{"v":1,"root":"first","nodes":[]}],["b",{"v":1,"root":["r",0],"nodes":[["M",[["k",["i","1"]]]]]}]],"sha256":"b2af63c55efb355644430ea2197983a3c8accef96ad4952f547f6c8519f50a3d"}
+{"kind":"objectEnd","id":"5ef9db073f72752158e99d257d69b9ad3243b8b3383ceb6f63731b31c69258a1","rows":0,"keys":2,"alarm":null}
+{"kind":"end","objects":1,"rows":0,"keys":2,"sha256":"fe585c1a4fbbb205ffa8c8d6ddfe6763d63695876ef403cdce35c3881c04bd8c"}
