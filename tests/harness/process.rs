@@ -171,6 +171,9 @@ pub fn child_pids(parent: u32) -> Vec<u32> {
 
 #[cfg(target_os = "linux")]
 fn nul_separated(bytes: &[u8]) -> Option<Vec<String>> {
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
     Some(
         bytes
             .strip_suffix(&[0])
