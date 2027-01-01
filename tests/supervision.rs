@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, Harness, child_pids, counter, free_blocks, only_worker, process_alive,
-    signal, try_http_get, wait_until, which,
+    Daemon, DaemonConfig, Harness, Ndjson, child_pids, counter, free_blocks, only_worker,
+    process_alive, signal, try_http_get, wait_until, which,
 };
 use serde_json::{Value, json};
 
@@ -210,6 +210,36 @@ fn a_hung_app_takes_a_settings_change_and_a_deploy() {
     let app = get(&daemon, "spinner");
     assert_ne!(app["version"], version, "{app}");
     assert_eq!(count(&daemon, app["port"].as_u64().unwrap()), 1);
+}
+
+#[test]
+fn a_hung_apps_objects_can_still_be_exported() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("spinner");
+    let mut artifact = counter();
+    let content = artifact["module"]["content"].as_str().unwrap();
+    let spins = format!(
+        "{}\nimport {{ WorkerEntrypoint }} from \"cloudflare:workers\";\nexport default class extends WorkerEntrypoint {{\n  fetch(request) {{\n    if (new URL(request.url).pathname === \"/spin\") for (;;) {{}}\n    return counter.fetch(request, this.env);\n  }}\n}}",
+        content.replace("export default", "const counter =")
+    );
+    artifact["module"]["content"] = json!(spins);
+    daemon.commit_artifact("spinner", artifact);
+    let port = get(&daemon, "spinner")["port"].as_u64().unwrap();
+    assert_eq!(count(&daemon, port), 1);
+    hang(port);
+
+    // Killed after its time to drain, it leaves leases that the export waits for.
+    let timeout = Duration::from_secs(90);
+    let path = "/apps/spinner/durable-objects/Counter/export";
+    let mut stream = Ndjson::post_local(&daemon.socket, path, Duration::from_secs(20));
+    let lines = stream.until(timeout, |line| line["control"] == "done");
+    assert_eq!(lines.last().unwrap()["started"], true, "{lines:?}");
+    let end = lines.iter().find(|line| line["kind"] == "end").unwrap();
+    assert_eq!(end["objects"], 1, "{end}");
+    let port = get(&daemon, "spinner")["port"].as_u64().unwrap();
+    assert_eq!(count(&daemon, port), 2);
 }
 
 #[test]

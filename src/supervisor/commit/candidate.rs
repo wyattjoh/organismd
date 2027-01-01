@@ -14,7 +14,7 @@ use crate::metrics::Source;
 use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
 use crate::supervisor::outbound::Filter;
-use crate::supervisor::{Placement, check_incarnation, not_found};
+use crate::supervisor::{Entry, Placement, check_incarnation, not_found};
 use crate::workerd::config::{
     AppConfigInput, ClassPlan, ClusterSettings, R2Store, ROUTER_SERVICE, SocketBindings,
     WorkerInput, encode_preflighted_app_config, restore_class_plan,
@@ -54,16 +54,16 @@ pub(in crate::supervisor) struct WorkerdCandidate<'a> {
 }
 
 /// What [`Supervisor::reserve_workerd_slot`] reserved.
-struct ReservedSlot<'a> {
-    public: SocketAddr,
-    cluster: SocketAddr,
-    address_blocks: Vec<u16>,
-    key: String,
-    ceiling: u64,
+pub(in crate::supervisor) struct ReservedSlot<'a> {
+    pub(in crate::supervisor) public: SocketAddr,
+    pub(in crate::supervisor) cluster: SocketAddr,
+    pub(in crate::supervisor) address_blocks: Vec<u16>,
+    pub(in crate::supervisor) key: String,
+    pub(in crate::supervisor) ceiling: u64,
     reservation: PortReservation<'a>,
 }
 
-struct PortReservation<'a> {
+pub(in crate::supervisor) struct PortReservation<'a> {
     supervisor: &'a Supervisor,
     app: String,
     created: u64,
@@ -89,6 +89,27 @@ impl Supervisor {
         same_block: bool,
         addresses: &[&str],
     ) -> Result<ReservedSlot<'_>, Error> {
+        self.reserve_slot(record, same_block, addresses, crate::supervisor::live_in)
+            .await
+    }
+
+    /// The App's own slot, for the Instance that copies its objects.
+    pub(in crate::supervisor) async fn reserve_copier_slot(
+        &self,
+        record: &Record,
+        addresses: &[&str],
+    ) -> Result<ReservedSlot<'_>, Error> {
+        self.reserve_slot(record, true, addresses, crate::supervisor::present_in)
+            .await
+    }
+
+    async fn reserve_slot(
+        &self,
+        record: &Record,
+        same_block: bool,
+        addresses: &[&str],
+        find: for<'a> fn(&'a BTreeMap<String, Entry>, &str) -> Result<&'a Entry, Error>,
+    ) -> Result<ReservedSlot<'_>, Error> {
         // A CREATE holds `app_settings` from slot selection until its Entry is
         // visible. Only the slot selection/reservation, not child I/O, needs
         // to wait on that lock; other allocations then see the pending slot.
@@ -102,7 +123,7 @@ impl Supervisor {
         let refused = 'reserving: {
             let mut apps = self.apps.lock().unwrap();
             self.refuse_while_closing()?;
-            let entry = crate::supervisor::live_in(&apps, app)?;
+            let entry = find(&apps, app)?;
             check_incarnation(app, record.created, entry.created)?;
             let placement = if same_block {
                 Placement::Stay(record.port)

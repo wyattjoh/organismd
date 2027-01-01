@@ -30,7 +30,24 @@ impl Ndjson {
             .set_write_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let headers = format!("Host: {address}\r\nAuthorization: Bearer {token}\r\n");
-        Self::request(Box::new(socket), path, &headers)
+        Self::request(Box::new(socket), "GET", path, &headers)
+    }
+
+    /// As [`Self::open_local`], for a `POST` with no body.
+    pub fn post_local(socket: &Path, path: &str, read_timeout: Duration) -> Self {
+        let socket = UnixStream::connect(socket).unwrap();
+        socket.set_read_timeout(Some(read_timeout)).unwrap();
+        let headers = "Host: organismd\r\nContent-Length: 0\r\n";
+        Self::request(Box::new(socket), "POST", path, headers)
+    }
+
+    /// As [`Self::open`], for a `POST` with no body.
+    pub fn post(address: SocketAddr, path: &str, token: &str, read_timeout: Duration) -> Self {
+        let socket = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap();
+        socket.set_read_timeout(Some(read_timeout)).unwrap();
+        let headers =
+            format!("Host: {address}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n");
+        Self::request(Box::new(socket), "POST", path, &headers)
     }
 
     /// As [`Self::open`], over the Unix socket at `socket`, with no token.
@@ -40,20 +57,25 @@ impl Ndjson {
         socket
             .set_write_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        Self::request(Box::new(socket), path, "Host: organismd\r\n")
+        Self::request(Box::new(socket), "GET", path, "Host: organismd\r\n")
     }
 
-    fn request(mut socket: Box<dyn Connection + Send>, path: &str, headers: &str) -> Self {
-        write!(socket, "GET {path} HTTP/1.1\r\n{headers}\r\n").unwrap();
+    fn request(
+        mut socket: Box<dyn Connection + Send>,
+        method: &str,
+        path: &str,
+        headers: &str,
+    ) -> Self {
+        write!(socket, "{method} {path} HTTP/1.1\r\n{headers}\r\n").unwrap();
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        assert!(line.contains("200"), "GET {path}: {line}");
+        assert!(line.contains("200"), "{method} {path}: {line}");
         loop {
             line.clear();
             assert!(
                 reader.read_line(&mut line).unwrap() > 0,
-                "GET {path} ended before its headers"
+                "{method} {path} ended before its headers"
             );
             if line == "\r\n" {
                 break;
@@ -78,12 +100,20 @@ impl Ndjson {
 
     /// The next value, or `None` once the stream ends.
     pub fn next_value(&mut self) -> Option<Value> {
+        let line = self.next_line()?;
+        Some(serde_json::from_slice(&line).unwrap())
+    }
+
+    /// The next line as it was sent, its newline included, or `None` once the
+    /// stream ends.
+    pub fn next_line(&mut self) -> Option<Vec<u8>> {
+        let mut searched = 0;
         loop {
-            if let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
-                let value = serde_json::from_slice(&self.pending[..end]).unwrap();
-                self.pending.drain(..=end);
-                return Some(value);
+            let end = (self.pending[searched..].iter()).position(|byte| *byte == b'\n');
+            if let Some(end) = end {
+                return Some(self.pending.drain(..=searched + end).collect());
             }
+            searched = self.pending.len();
             let chunk = self.chunk()?;
             self.pending.extend(chunk);
         }

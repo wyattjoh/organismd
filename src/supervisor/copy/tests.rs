@@ -86,6 +86,7 @@ async fn copied() -> (Supervisor, Shared) {
     let mut entry = Entry::new(record.unwrap());
     entry.copying = Some(CopyState {
         mark: mark(),
+        progress: None,
         held: None,
     });
     (supervisor.apps.lock().unwrap()).insert("shop".to_string(), entry);
@@ -191,4 +192,29 @@ async fn a_failed_clearing_write_is_repaired_without_the_mark() {
     assert!(supervisor.finish_repair("shop").await.is_ok());
     let record = stored(&store);
     assert!(record.get("copying").is_none(), "{record}");
+}
+
+/// A DELETE that waited for a copy, whose Instance may still run at its end.
+#[tokio::test]
+async fn a_delete_that_waited_for_a_held_app_is_refused() {
+    let (supervisor, _) = copied().await;
+    let deleting = |supervisor: &Supervisor| {
+        let mut apps = supervisor.apps.lock().unwrap();
+        let entry = apps.get_mut("shop").unwrap();
+        entry.deletion = Deletion::Active;
+        entry.operators.send_replace(true);
+    };
+    deleting(&supervisor);
+    assert!(supervisor.refuse_held_delete("shop").is_ok());
+    assert!(supervisor.apps.lock().unwrap()["shop"].deletion == Deletion::Active);
+
+    assert!(supervisor.hold_copy("shop", 1, "no exit was seen").is_ok());
+    assert!(matches!(
+        supervisor.refuse_held_delete("shop"),
+        Err(Error::Conflict(why)) if why.contains("no exit was seen")
+    ));
+    let apps = supervisor.apps.lock().unwrap();
+    assert!(apps["shop"].deletion == Deletion::Live);
+    assert!(!*apps["shop"].operators.borrow());
+    assert!(apps["shop"].copying.is_some());
 }

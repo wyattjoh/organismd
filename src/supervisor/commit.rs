@@ -234,7 +234,10 @@ fn commit_default_artifact(name: &str, commit: &Deployed) -> String {
 }
 
 /// Validate the native Commit's Worker layout and return the effective script names.
-fn workerd_worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec<&'a str>, Error> {
+pub(super) fn workerd_worker_scripts<'a>(
+    name: &'a str,
+    commit: &'a Deployed,
+) -> Result<Vec<&'a str>, Error> {
     let workers = &commit.workers;
     if workers.iter().any(|worker| worker.router) {
         return Err(Error::Invalid(
@@ -427,11 +430,11 @@ pub struct CommittedWorkers {
 
 /// The Artifacts one operation has read, by id, each with the bytes it is
 /// stored in, so each is read and held once however many Workers name it.
-type LoadedArtifacts = HashMap<String, (Arc<Artifact>, usize)>;
+pub(super) type LoadedArtifacts = HashMap<String, (Arc<Artifact>, usize)>;
 
 /// Whether a Commit's Artifacts are held to the size limit.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CommitOrigin {
+pub(super) enum CommitOrigin {
     /// Refused as soon as its Artifacts are over the limit.
     Requested,
     /// Deployed before, so never refused for its size.
@@ -534,7 +537,7 @@ impl Supervisor {
     /// Load the native Artifacts in Commit order, preflighting routing and
     /// refusing service bindings to Workers outside the Commit. An Artifact
     /// already in `loaded`, which gains the rest, isn't read again.
-    async fn load_workerd_workers(
+    pub(super) async fn load_workerd_workers(
         &self,
         name: &str,
         commit: &Deployed,

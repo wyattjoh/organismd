@@ -13,7 +13,7 @@ Exercise organismd via its API or bucket-visible outcomes, not its internals. Fo
 
 The ordinary harness uses `limits.mode = "none"` and the smoke test checks that status reports it.
 
-Run `cargo test --test workerd_activation` against the harness SeaweedFS service for the real App/Commit API: the greeter and Durable Object must serve before and after an empty-disk daemon restart. The same suite exercises crash restart, port/Version settlement, and failed restore. For Registry races, `Proxy::hold_first_response_matching` pauses acknowledgement after SeaweedFS has accepted the write; `forward_held_response()` then delivers that acknowledgement, unlike `drop_held_response()`.
+Run `cargo test --test workerd_activation` against the harness SeaweedFS service for the real App/Commit API: the greeter and Durable Object must serve before and after an empty-disk daemon restart. The same suite exercises crash restart, port/Version settlement, and failed restore. `Ndjson::post_local` and `Ndjson::post` open a streamed answer to a `POST`; `layouts::held_export` holds an export with its App stopped by not reading on. For Registry races, `Proxy::hold_first_response_matching` pauses acknowledgement after SeaweedFS has accepted the write; `forward_held_response()` then delivers that acknowledgement, unlike `drop_held_response()`.
 
 ```sh
 cargo test --test alchemy_stacks -- --nocapture # stream stack-test progress against a real organismd

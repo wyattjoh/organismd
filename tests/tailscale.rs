@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use harness::layouts;
 use harness::{
     CLIENT_SECRET, Daemon, DaemonConfig, FakePublic, FakeTailscaleApi, FakeTailscaled, Harness,
     TestBucket, pingap_routes, process_alive, signal, try_http_get, wait_until,
@@ -3908,6 +3909,81 @@ fn a_new_app_joins_as_its_own_machine_which_serves_its_primary_worker() {
     daemon.stop();
     assert!(!process_alive(tailscaled));
     assert_eq!(served_ports(data.path()), BTreeMap::new());
+}
+
+/// The App's address leads to the copier, which answers 503, and its machine
+/// stays the device it is, also when the copier dies.
+#[test]
+fn a_machine_stays_up_through_the_copy_of_a_class() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let artifact = daemon.stage(layouts::rooms());
+    let commit = json!({
+        "workers": [exposed(&artifact, "shop", json!({}))], "defaultScript": "shop",
+    });
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(commit));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let machine = wait_machine(&daemon, "shop", "serving");
+    let address = layouts::serving(&daemon, "shop");
+    layouts::ask(&address, "/fill?room=big&megabytes=20");
+    let (ports, blocks) = (served_ports(data.path()), address_blocks(&bucket, "shop"));
+    assert!(!blocks.is_empty());
+    let events = machine_events(&fake, data.path(), "shop").len();
+    let host = machine["dnsName"].as_str().unwrap_or("shop").to_owned();
+    let same = || {
+        assert_eq!(machine_view(&daemon, "shop"), machine);
+        assert_eq!(served_ports(data.path()), ports);
+        assert_eq!(address_blocks(&bucket, "shop"), blocks);
+        let since = machine_events(&fake, data.path(), "shop").split_off(events);
+        for event in &since {
+            let name = event["event"].as_str().unwrap();
+            assert!(
+                !["spawn", "start", "login-interactive", "logout"].contains(&name),
+                "{event}"
+            );
+        }
+    };
+
+    for killed in [false, true] {
+        let mut stream = layouts::held_export(&daemon, "shop");
+        let (status, body) = answer_on(ports["shop"], &host);
+        assert_eq!(status, 503, "{body}");
+        same();
+        if killed {
+            let copier = harness::child_pids(daemon.pid()).into_iter().find(|pid| {
+                harness::process_args(*pid)
+                    .is_some_and(|args| args.iter().any(|arg| arg == "serve"))
+            });
+            signal(copier.expect("the copier"), libc::SIGKILL);
+            // Its last line of the file is cut, and no JSON.
+            let lines: Vec<String> = std::iter::from_fn(|| stream.next_line())
+                .map(|line| String::from_utf8_lossy(&line).into_owned())
+                .filter(|line| line.starts_with("{\"control\":"))
+                .collect();
+            assert!(
+                lines.iter().any(|line| line.contains("SIGKILL")),
+                "{lines:?}"
+            );
+            assert!(
+                lines.last().unwrap().contains("\"started\":true"),
+                "{lines:?}"
+            );
+        } else {
+            layouts::finish_export(&daemon, &mut stream);
+        }
+        layouts::serving(&daemon, "shop");
+        // The Worker itself answers a path it doesn't know with a 500.
+        assert_eq!(answer_on(ports["shop"], &host).0, 500);
+        same();
+    }
 }
 
 #[test]
