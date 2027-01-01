@@ -39,7 +39,7 @@ in
 }
 ```
 
-`organismctl.workerd` is the runtime derivation. The workerd package version is pinned once in `src/workerd-version`; Nix packaging and organismd's startup check both read it. Since workerd's binary reports its release date (`2026-12-29`) rather than its npm semver (`1.20261229.1`), the check compares that date derived from the pin. Both flake and devenv reuse `nix/workerd.nix`, which packages Cloudflare's hash-pinned per-platform npm binary and applies autoPatchelf on Linux. The workerd package is available as `.#workerd`, and the NixOS service puts it on PATH.
+`organismctl.workerd` is the runtime derivation. The workerd package version is pinned once in `src/workerd-version`; Nix packaging and organismd's startup check both read it. Since workerd's binary reports its release date (`2026-12-29`) rather than its npm semver (`1.20261229.1`), the check compares that date derived from the pin. Both flake and devenv reuse `nix/workerd.nix`, which packages a hash-pinned binary for each platform: on macOS Cloudflare's own from npm, on Linux our build of the same release with one patch, from organismd's GitHub releases, with autoPatchelf applied. The workerd package is available as `.#workerd`, and the NixOS service puts it on PATH.
 
 For an interactive shell, make both packages available:
 
@@ -74,6 +74,6 @@ nix eval .#packages.x86_64-linux.organismctl.workerd.version --raw
 
 Retain the source archive hash or flake lock/revision along with the installed source-info record. The filtered source path identifies build content, not the entire release archive; optional revision metadata is a producer claim, not cryptographic verification of an archive. A dirty Git revision identifies a dirty checkout, not its exact edits. Nix's content-addressed source path and an archived-source hash distinguish such content.
 
-To update nixpkgs, run `nix flake update nixpkgs`, then run the sandboxed Linux checks. To update workerd, follow the pin procedure in [the workerd version rule](../.claude/rules/workerd-version.md). workerd is a fixed-hash repackaging of Cloudflare's unmodified per-platform npm **release binary**, with `binaryNativeCode` provenance; this is not a reproducible source build of workerd or V8.
+To update nixpkgs, run `nix flake update nixpkgs`, then run the sandboxed Linux checks. To update workerd, follow the pin procedure in [the workerd version rule](../.claude/rules/workerd-version.md). workerd is a fixed-hash repackaging of a **release binary**, with `binaryNativeCode` provenance: Cloudflare's unmodified one from npm on macOS, and on Linux the one that `nix/workerd-build.sh` makes from Cloudflare's source and `nix/workerd-connect-tls.patch`. Neither is a reproducible source build of workerd or V8.
 
 Source-release consumers can continue distributing a deterministic, hash-pinned archive. Its closure must include `Cargo.toml`, `Cargo.lock`, `build.rs`, `src/`, `nix/`, `flake.nix`, and `flake.lock`; keep any consumer archive allowlist and dirty-source guard in sync with future imports/fixtures. This work does not change any consumer's archive producer or activate its service.

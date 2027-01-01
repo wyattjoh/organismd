@@ -15,6 +15,12 @@ assert
   (package.override { sourceRevision = "0123456789abcdef"; }).sourceInfo.revision
   == "0123456789abcdef";
 assert package.workerd.version == "1.20261229.1";
+assert
+  package.workerd.src.url
+  == "https://github.com/wyattjoh/organismd/releases/download/workerd-v1.20261229.1-organism.1/workerd-linux-64";
+assert
+  (pkgs.callPackage ../workerd.nix { workerdRelease = import ../workerd-previous.nix; }).src.url
+  == "https://registry.npmjs.org/@cloudflare/workerd-linux-64/-/workerd-linux-64-1.20261201.1.tgz";
 assert package.workerd.meta.sourceProvenance == [ pkgs.lib.sourceTypes.binaryNativeCode ];
 assert
   package.workerd.meta.platforms == [

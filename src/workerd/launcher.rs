@@ -139,6 +139,9 @@ pub struct InstanceSpec {
     pub bucket: String,
     pub region: String,
     pub credentials: CredentialsFile,
+    /// Trust the CA certificates organismd's environment names, as the App's
+    /// Outbound filter does, for the TLS workerd starts in its tunnels.
+    pub ca_env: bool,
     pub sockets: InstanceSockets,
     pub socket_names: SocketNames,
     /// The per-Instance Landlock rules, or `None` only for sandbox.mode none.
@@ -377,6 +380,12 @@ impl Instance {
             .env("AWS_CREDENTIALS_FILE", spec.credentials.path())
             .env("HOME", &data_dir)
             .env("TMPDIR", data_dir.join("tmp"))
+            .envs(
+                spec.ca_env
+                    .then(crate::process::ca_env)
+                    .into_iter()
+                    .flatten(),
+            )
             .current_dir(&data_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -898,6 +907,7 @@ mod tests {
                 bucket: "s3://test/shop".into(),
                 region: "us-east-1".into(),
                 credentials,
+                ca_env: false,
                 sockets,
                 socket_names: SocketNames {
                     public: "public".into(),
@@ -1423,6 +1433,7 @@ export class MovedCounter {
             bucket: format!("s3://{bucket}/{app}"),
             region: region.clone(),
             credentials,
+            ca_env: false,
             sockets,
             socket_names: SocketNames {
                 public: "public".into(),
@@ -1531,6 +1542,7 @@ export class MovedCounter {
             bucket: format!("s3://{bucket}/{app}"),
             region,
             credentials: restarted_credentials,
+            ca_env: false,
             sockets: restarted_sockets,
             socket_names: SocketNames {
                 public: "public".into(),

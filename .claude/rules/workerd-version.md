@@ -4,6 +4,9 @@ paths:
   - "src/workerd.rs"
   - "nix/workerd.nix"
   - "nix/workerd-previous.nix"
+  - "nix/workerd-build.sh"
+  - "nix/workerd-build-env.nix"
+  - "nix/workerd-connect-tls.patch"
   - "nix/tests/package-eval.nix"
   - "nix/tests/versions.nix"
   - ".claude/references/workerd"
@@ -22,17 +25,28 @@ Bump workerd in one change, so `organismd` never refuses to start against its ow
 
 `layout_of` (`src/workerd.rs`) names the layout of stored data each release needs (ADR 0032), and organismd refuses to start on a pinned release it doesn't name. A release that lays data out differently gets a new number, and organismd then refuses every App recorded in an earlier one until a conversion exists.
 
+## Our Linux build
+
+On x86_64-linux `nix/workerd.nix` installs our own build of the pinned release with `nix/workerd-connect-tls.patch`, which adds `ExternalServer.connectTlsOptions`: TLS for `connect()` inside the Outbound filter's tunnel (ADR 0035). macOS and `nix/workerd-previous.nix` take Cloudflare's binary from npm. Both builds print the same `--version`, so organismd can't tell them apart; `connect_uses_tls_through_the_apps_filter` (`tests/outbound.rs`) fails on one without the patch.
+
+For each release, or a change to the patch:
+
+1. Rebase the patch on the release's tag in a clone of workerd. `src/rust/cxx/kj-hyper/client.rs` is the part likely to move. If upstream has added a field to `ExternalServer`, renumber ours and move it in `src/workerd/filter.capnp` too. If upstream can do this by itself, drop the patch, the script and `patched`.
+2. Set `commit` in `nix/workerd-build.sh` to the tag's commit and run `nix/workerd-build.sh <work directory>` on x86_64 Linux. It builds with Cloudflare's release config, runs the upstream tests that cover the patch, and prints the file and its hash. With 8 jobs it takes about 25 minutes, 3 hours of CPU time and 25 GB of disk. Don't expect a second build to be identical.
+3. In `nix/workerd.nix`, set `patched.x86_64-linux.hash`, and `build` to 1 for a new release or one more for another build of the same. Never replace a published asset.
+4. Publish only when the user asks: a GitHub release of `wyattjoh/organismd` tagged `workerd-v<version>-organism.<build>`, marked as a pre-release, with notes that name no host, with the file as `workerd-linux-64`, and the patch and workerd's `LICENSE` beside it. Until then only a machine that has the file in its store can build: `nix-store --add-fixed sha256 workerd-linux-64`. CI can't.
+
 ## Bump checklist
 
 - Before anything else, start the new release on a scratch bucket the pinned one wrote (Durable Object, D1, KV and a pending alarm), read it all back, write more, and start the pinned release on it again. Stop if either direction loses anything: a running Organism needs a way back.
 - Run the suites on a Landlock host with `ORGANISM_REQUIRE_SANDBOX=1`: a release may read a host path at start that `HOST_READ` in `src/sandbox.rs` doesn't grant, and nothing without the sandbox shows it.
 - `src/workerd.rs` `layout_of`: add the release, after comparing its storage format with the pinned one's. The same number as before only if stored data is read and written the same way both ways.
 - `src/workerd-version`: the single source. `src/workerd.rs` embeds it (read it through `version()`) and `nix/workerd.nix` reads it, so the daemon and the package cannot disagree. Keep the `1.<yyyymmdd>.<n>` shape: the release date is derived from it.
-- `nix/workerd.nix`: replace each platform's `sha512` with the npm registry's integrity value of the matching package (`dist.integrity` of `https://registry.npmjs.org/@cloudflare/workerd-linux-64/<version>` and `workerd-darwin-arm64`), without its `sha512-` prefix.
+- `nix/workerd.nix`: replace `sha512` with the npm registry's integrity value (`dist.integrity` of `https://registry.npmjs.org/@cloudflare/workerd-darwin-arm64/<version>`), without its `sha512-` prefix, and `patched` as above.
 - `nix/workerd-previous.nix`: the last release that reads layout 1, which tests run organismd on (`integration-tests.md`) and no package holds. Leave it while organismd converts from layout 1; a release with another layout needs one more.
-- `src/workerd/workerd.capnp`: replace it with the release's `src/workerd/server/workerd.capnp`, unchanged.
+- `src/workerd/workerd.capnp`: replace it with the release's `src/workerd/server/workerd.capnp` unchanged: without our patch's option, which is in `src/workerd/filter.capnp` instead. Check that file's layout against the release's `ExternalServer`.
 - Leave `packages/bun.lock` and `website/bun.lock` alone. `workerd` resolves there through `@alchemy.run/cloudflare-runtime`, which pins one exact version for `alchemy dev`; it may differ from `src/workerd-version`, and no override forces it.
-- `nix/tests/package-eval.nix` (`package.workerd.version`) and `nix/tests/versions.nix` (`workerd <yyyy-mm-dd>`): update both assertions.
+- `nix/tests/package-eval.nix` (`package.workerd.version` and its `src.url`) and `nix/tests/versions.nix` (`workerd <yyyy-mm-dd>`): update both assertions.
 - `src/workerd.rs` tests name the release (`1.20261229.1`, `requires release 2026-12-29`); update them.
 - The `AGENTS.md` Dependency References table, and the reference submodule: pin `.claude/references/workerd` to the release tag's exact commit in detached HEAD. Reserve `.gitmodules`' `branch` setting for actual branches, since a tag there breaks `git submodule update --remote`.
 - Leave `tools/organism-migrate` on 1.20261201.1 (`snapshot.capnp`, `tests/export.rs`, `src/workflow.cjs`, `README.md`): it writes layout 1, and its fixtures read that back with the previous release.

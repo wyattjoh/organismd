@@ -707,7 +707,7 @@ fn encode_config(
         let mut service = config_services.reborrow().get(infrastructure_index as u32);
         service.set_name(NETWORK_SERVICE);
         match &cluster.outbound {
-            Some(socket) => write_filter(service, socket, redact_secrets),
+            Some(socket) => write_filter(service, socket, redact_secrets)?,
             None => write_network(service),
         }
     }
@@ -719,16 +719,26 @@ fn encode_config(
 /// Sends every App Worker's outbound call to the App's Outbound filter. In
 /// `proxy` style the request line carries the whole URL, the only place
 /// workerd tells https from http: in `host` style both arrive alike.
-fn write_filter(service: crate::workerd_capnp::service::Builder<'_>, socket: &Path, redact: bool) {
-    let mut external = service.init_external();
+fn write_filter(
+    mut service: crate::workerd_capnp::service::Builder<'_>,
+    socket: &Path,
+    redact: bool,
+) -> Result<(), String> {
+    let mut message = Builder::new(HeapAllocator::new());
+    let mut server = message.init_root::<crate::filter_capnp::filter_server::Builder<'_>>();
     // The path differs from one filter to the next, so the Version leaves it out.
-    external.set_address(match redact {
+    server.set_address(match redact {
         true => "unix:<outbound-filter>".to_string(),
         false => format!("unix:{}", socket.display()),
     });
-    external
-        .init_http()
-        .set_style(crate::workerd_capnp::http_options::Style::Proxy);
+    (server.reborrow().init_http()).set_style(crate::workerd_capnp::http_options::Style::Proxy);
+    // Lets `connect()` start TLS inside the filter's tunnel. Only the patched
+    // workerd (nix/workerd.nix) knows the option; another ignores it, and
+    // such a `connect()` fails.
+    (server.init_connect_tls_options()).set_trust_browser_cas(true);
+    (message.get_root_as_reader())
+        .and_then(|server| service.set_external(server))
+        .map_err(|error| format!("encode the Outbound filter's server: {error}"))
 }
 
 /// Lets App Workers reach every network themselves but for link-local and
@@ -1968,6 +1978,13 @@ mod tests {
             http.get_style().unwrap(),
             crate::workerd_capnp::http_options::Style::Proxy
         );
+        // The option of our patch is one pointer past the released struct.
+        let pointers = capnp::raw::get_struct_pointer_section(external);
+        assert_eq!(pointers.len(), 5);
+        let tls = (pointers.get(4))
+            .get_as::<crate::workerd_capnp::tls_options::Reader<'_>>()
+            .unwrap();
+        assert!(tls.get_trust_browser_cas());
 
         assert_eq!(encoded.version, encode(Some("/run/out-2/s")).version);
         assert_ne!(encoded.version, encode(None).version);

@@ -8,6 +8,7 @@ mod client;
 mod config;
 mod daemon;
 mod deploys;
+mod filter_capnp;
 mod frames_capnp;
 mod http;
 mod layout;

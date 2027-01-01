@@ -135,3 +135,8 @@ pub(crate) fn inherited_env() -> impl Iterator<Item = (&'static str, OsString)> 
         .iter()
         .filter_map(|key| Some((*key, std::env::var_os(key)?)))
 }
+
+/// Those of [`inherited_env`] that say where the CA certificates are.
+pub(crate) fn ca_env() -> impl Iterator<Item = (&'static str, OsString)> {
+    inherited_env().filter(|(key, _)| key.starts_with("SSL_CERT_"))
+}

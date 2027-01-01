@@ -1,0 +1,583 @@
+diff --git a/src/rust/cxx/kj-hyper/client.rs b/src/rust/cxx/kj-hyper/client.rs
+index bc11964..3f9f83f 100644
+--- a/src/rust/cxx/kj-hyper/client.rs
++++ b/src/rust/cxx/kj-hyper/client.rs
+@@ -19,6 +19,7 @@
+ use std::error::Error;
+ use std::fmt::Display;
+ use std::future::Future;
++use std::future::pending;
+ use std::future::poll_fn;
+ use std::io;
+ use std::net::SocketAddr;
+@@ -199,6 +200,11 @@ pub struct ClientSettings {
+     /// Turns a WebSocket protocol error into the exception `receive()` fails with; kj's default
+     /// when `None`.
+     pub websocket_errors: Option<KjOwn<WebSocketErrorHandler>>,
++    /// The client side of TLS inside a CONNECT tunnel through the peer of a client of one peer
++    /// ([`ClientPool::new`]): what a connect that asks for TLS, from the start or through its
++    /// starter, is secured with. `None` when such a connect gets no TLS. A client of the internet
++    /// ([`ClientPool::internet`]) takes its own.
++    pub connect_tls: Option<Arc<rustls::ClientConfig>>,
+ }
+ 
+ impl Default for ClientSettings {
+@@ -207,6 +213,7 @@ impl Default for ClientSettings {
+             idle_timeout: Duration::from_secs(5),
+             websocket_compression: WebSocketCompression::NONE,
+             websocket_errors: None,
++            connect_tls: None,
+         }
+     }
+ }
+@@ -1100,15 +1107,19 @@ impl Service for Client<'_> {
+         // installed here rather than when the future first runs.
+         let use_tls = settings.use_tls;
+         let starter: Option<Pin<&mut TlsStarterCallback>> = settings.tls_starter.into();
+-        let upgrade = match (&self.pool.connector, starter) {
+-            (Connector::Internet(internet), Some(starter)) if !use_tls => {
+-                internet.tls.clone().and_then(|config| {
+-                    let (host, _) = host_port(from_utf8(host).ok()?).ok()?;
+-                    let io = StartTlsIo::new(config, host);
++        let tls = match &self.pool.connector {
++            Connector::Internet(internet) => &internet.tls,
++            Connector::Fixed(..) => &self.pool.settings.connect_tls,
++        };
++        let upgrade = match (tls, starter) {
++            (Some(config), Some(starter)) if !use_tls => from_utf8(host)
++                .ok()
++                .and_then(|host| host_port(host).ok())
++                .map(|(host, _)| {
++                    let io = StartTlsIo::new(Arc::clone(config), host);
+                     tls_starter_set(starter, Box::new(io.starter()));
+-                    Some(io)
+-                })
+-            }
++                    io
++                }),
+             _ => None,
+         };
+         let connection = self.connect_with(host, headers, connection, response, use_tls, upgrade);
+@@ -1155,14 +1166,20 @@ impl Client<'_> {
+                 response.accept(200, "OK", &Headers::new(self.table))?;
+                 Ok(pump_tunnel(connection.as_mut(), tunnel).await?)
+             }
+-            // As kj's client over one address: an HTTP CONNECT to the peer.
++            // As kj's client over one address: an HTTP CONNECT to the peer. With `connect_tls`,
++            // TLS to the host runs inside the tunnel, from the start or from when the starter
++            // says.
+             Connector::Fixed(..) => {
+-                if use_tls {
+-                    return Err(KjError::new(
+-                        KjExceptionType::Unimplemented,
+-                        "This HttpClient does not support TLS.".to_owned(),
+-                    ));
+-                }
++                let tls = match &self.pool.settings.connect_tls {
++                    _ if !use_tls => None,
++                    Some(config) => Some((Arc::clone(config), host_port(host_str)?.0)),
++                    None => {
++                        return Err(KjError::new(
++                            KjExceptionType::Unimplemented,
++                            "This HttpClient does not support TLS.".to_owned(),
++                        ));
++                    }
++                };
+                 let uri: http::Uri = host_str.parse().map_err(failed)?;
+                 let mut head = Head::new(headers.as_ffi());
+                 head.claim(Protocol::Message);
+@@ -1191,15 +1208,28 @@ impl Client<'_> {
+                 let hangup = parts.extensions.get::<Shared<Hangup>>().cloned();
+                 let headers =
+                     HeaderBlock::new(&parts.headers, &parts.extensions).to_kj(self.table)?;
+-                response.accept(
+-                    u32::from(parts.status.as_u16()),
+-                    &reason(&parts),
+-                    HeadersRef::from(&*headers),
+-                )?;
+-                let upgraded = upgrade::on(http::Response::from_parts(parts, ()))
+-                    .await
+-                    .map_err(|e| client_error(&e))?;
+-                let tunnel = into_kj_stream_with(TokioIo::new(upgraded), hangup);
++                let status = u32::from(parts.status.as_u16());
++                let reason = reason(&parts);
++                let upgrading = upgrade::on(http::Response::from_parts(parts, ()));
++                if let Some((config, host)) = tls {
++                    // As for a connection dialed with TLS, accepted only once it is secure.
++                    let upgraded = upgrading.await.map_err(|e| client_error(&e))?;
++                    let tunnel = tunneled(upgraded, hangup)
++                        .tls(config, &host)
++                        .await
++                        .map_err(|e| io_kj_error(&e))?;
++                    response.accept(status, &reason, HeadersRef::from(&*headers))?;
++                    return Ok(pump_tunnel(connection.as_mut(), tunnel.into_kj()).await?);
++                }
++                response.accept(status, &reason, HeadersRef::from(&*headers))?;
++                let upgraded = upgrading.await.map_err(|e| client_error(&e))?;
++                let tunnel = match upgrade {
++                    Some(upgradable) => {
++                        upgradable.dialed(tunneled(upgraded, hangup.clone()));
++                        into_kj_stream_with(upgradable, hangup)
++                    }
++                    None => into_kj_stream_with(TokioIo::new(upgraded), hangup),
++                };
+                 Ok(pump_tunnel(connection.as_mut(), tunnel).await?)
+             }
+         }
+@@ -1233,6 +1263,13 @@ impl Client<'_> {
+     }
+ }
+ 
++/// An accepted CONNECT's tunnel as a transport to run TLS over. Without a `hangup`, its peer going
++/// away goes unnoticed, as in [`into_kj_stream_with`].
++fn tunneled(upgraded: upgrade::Upgraded, hangup: Option<Shared<Hangup>>) -> Dialed {
++    let hangup = hangup.map_or_else(|| pending().boxed(), FutureExt::boxed);
++    Dialed::with_hangup(TokioIo::new(upgraded), hangup)
++}
++
+ /// The host and port a CONNECT names (`host:port`, brackets around an IPv6 host removed).
+ fn host_port(host: &str) -> Result<(String, u16)> {
+     let authority: Authority = host.parse().map_err(failed)?;
+diff --git a/src/rust/cxx/kj-hyper/starttls.rs b/src/rust/cxx/kj-hyper/starttls.rs
+index 7657e07..16863a6 100644
+--- a/src/rust/cxx/kj-hyper/starttls.rs
++++ b/src/rust/cxx/kj-hyper/starttls.rs
+@@ -232,6 +232,19 @@ impl StartTlsIo {
+     }
+ }
+ 
++/// A stream dropped before its dial finished (the connection failed, or the peer refused the
++/// CONNECT) never gets one, which a starter invoked early is told rather than left waiting for.
++impl Drop for StartTlsIo {
++    fn drop(&mut self) {
++        let mut transport = self.0.transport.borrow_mut();
++        if matches!(*transport, Transport::Dialing) {
++            *transport = Transport::Failed("TLS can't start: the connection was not made".into());
++            drop(transport);
++            self.0.wake_all();
++        }
++    }
++}
++
+ impl AsyncRead for StartTlsIo {
+     fn poll_read(
+         self: Pin<&mut Self>,
+diff --git a/src/workerd/api/tests/BUILD.bazel b/src/workerd/api/tests/BUILD.bazel
+index cd837f5..b33260f 100644
+--- a/src/workerd/api/tests/BUILD.bazel
++++ b/src/workerd/api/tests/BUILD.bazel
+@@ -351,6 +351,19 @@ wd_test(
+     data = ["connect-handler-starttls-close-test.js"],
+ )
+ 
++wd_test(
++    src = "external-connect-tls-test.wd-test",
++    # The autogate makes startTls() reject the expectedServerHostname that a case here passes.
++    all_autogates_variant_excludes = ["starttls-reject-expected-server-hostname"],
++    args = ["--experimental"],
++    data = [
++        "connect-handler-server.key",
++        "connect-handler-server.pem",
++        "external-connect-tls-test.js",
++        "external-connect-tls-test-proxy.js",
++    ],
++)
++
+ # Regression test for AUTOVULN-CLOUDFLARE-WORKERD-334: connect() handler must neuter the
+ # NeuterableIoStream when the handler promise resolves, preventing use-after-free.
+ wd_test(
+diff --git a/src/workerd/api/tests/external-connect-tls-test-proxy.js b/src/workerd/api/tests/external-connect-tls-test-proxy.js
+new file mode 100644
+index 0000000..f80315c
+--- /dev/null
++++ b/src/workerd/api/tests/external-connect-tls-test-proxy.js
+@@ -0,0 +1,60 @@
++// Copyright (c) 2026 Cloudflare, Inc.
++// Licensed under the Apache 2.0 license found in the LICENSE file or at:
++//     https://opensource.org/licenses/Apache-2.0
++//
++// The far side of external-connect-tls-test.js: the HTTP proxy its external services name, and the
++// servers behind the proxy.
++import { WorkerEntrypoint } from 'cloudflare:workers';
++import { ok, strictEqual } from 'assert';
++
++// Reads until a full CRLF-terminated line is available and returns it, line ending included.
++async function readLine(reader) {
++  const dec = new TextDecoder();
++  let line = '';
++  while (!line.endsWith('\r\n')) {
++    const { value, done } = await reader.read();
++    ok(!done, `peer closed mid-line: ${line}`);
++    line += dec.decode(value, { stream: true });
++  }
++  return line;
++}
++
++async function echoLine(socket) {
++  const line = await readLine(socket.readable.getReader());
++  const writer = socket.writable.getWriter();
++  await writer.write(new TextEncoder().encode(`echo:${line}`));
++  await writer.close();
++}
++
++// Answers a CONNECT by its port: 443 is the server speaking TLS from the start, 25 the one that
++// upgrades. Any other is refused.
++export default {
++  async connect(socket, env) {
++    const { localAddress } = await socket.opened;
++    const port = localAddress.slice(localAddress.lastIndexOf(':') + 1);
++    const upstreams = { 443: env.TLS_UPSTREAM, 25: env.STARTTLS_UPSTREAM };
++    const upstream = upstreams[port];
++    if (!upstream) throw new Error('refused');
++    socket.proxyTo(upstream.connect('upstream:1'));
++  },
++};
++
++export class Echo extends WorkerEntrypoint {
++  async connect(socket) {
++    await echoLine(socket);
++  }
++}
++
++export class StartTlsEcho extends WorkerEntrypoint {
++  async connect(socket) {
++    const reader = socket.readable.getReader();
++    const writer = socket.writable.getWriter();
++    strictEqual(await readLine(reader), 'STARTTLS\r\n');
++    await writer.write(new TextEncoder().encode('220 go ahead\r\n'));
++    reader.releaseLock();
++    writer.releaseLock();
++    const secure = socket.startTls();
++    await secure.opened;
++    await echoLine(secure);
++  }
++}
+diff --git a/src/workerd/api/tests/external-connect-tls-test.js b/src/workerd/api/tests/external-connect-tls-test.js
+new file mode 100644
+index 0000000..50db524
+--- /dev/null
++++ b/src/workerd/api/tests/external-connect-tls-test.js
+@@ -0,0 +1,152 @@
++// Copyright (c) 2026 Cloudflare, Inc.
++// Licensed under the Apache 2.0 license found in the LICENSE file or at:
++//     https://opensource.org/licenses/Apache-2.0
++//
++// TLS over connect() through an external HTTP server, which only sees a CONNECT and the encrypted
++// bytes: ExternalServer.connectTlsOptions.
++import { ok, rejects, strictEqual } from 'assert';
++
++async function readLine(reader) {
++  const dec = new TextDecoder();
++  let line = '';
++  while (!line.endsWith('\r\n')) {
++    const { value, done } = await reader.read();
++    ok(!done, `peer closed mid-line: ${line}`);
++    line += dec.decode(value, { stream: true });
++  }
++  return line;
++}
++
++async function exchange(socket) {
++  const writer = socket.writable.getWriter();
++  await writer.write(new TextEncoder().encode('hello\r\n'));
++  strictEqual(await readLine(socket.readable.getReader()), 'echo:hello\r\n');
++}
++
++// Opens a socket to the server that upgrades, and takes it to the point where both ends do.
++async function upToUpgrade(service, address) {
++  const socket = service.connect(address, { secureTransport: 'starttls' });
++  await socket.opened;
++  const writer = socket.writable.getWriter();
++  const reader = socket.readable.getReader();
++  await writer.write(new TextEncoder().encode('STARTTLS\r\n'));
++  strictEqual(await readLine(reader), '220 go ahead\r\n');
++  writer.releaseLock();
++  reader.releaseLock();
++  return socket;
++}
++
++// A failed handshake is an internal error to the Worker.
++async function upgradeFails(socket, options, message = /internal error/) {
++  const secure = socket.startTls(options);
++  const closed = rejects(secure.closed);
++  await rejects(secure.opened, { message });
++  await closed;
++}
++
++export const tlsFromTheStart = {
++  async test(ctrl, env) {
++    const socket = env.TRUSTING.connect('localhost:443', {
++      secureTransport: 'on',
++    });
++    await socket.opened;
++    await exchange(socket);
++  },
++};
++
++export const tlsFromTheStartChecksTheHost = {
++  async test(ctrl, env) {
++    const socket = env.TRUSTING.connect('other.example:443', {
++      secureTransport: 'on',
++    });
++    const closed = rejects(socket.closed);
++    await rejects(socket.opened);
++    await closed;
++  },
++};
++
++export const tlsFromTheStartChecksTheIssuer = {
++  async test(ctrl, env) {
++    const socket = env.UNTRUSTING.connect('localhost:443', {
++      secureTransport: 'on',
++    });
++    const closed = rejects(socket.closed);
++    await rejects(socket.opened);
++    await closed;
++  },
++};
++
++export const startTls = {
++  async test(ctrl, env) {
++    const socket = await upToUpgrade(env.TRUSTING, 'localhost:25');
++    const secure = socket.startTls();
++    await secure.opened;
++    await exchange(secure);
++  },
++};
++
++export const startTlsChecksTheHost = {
++  async test(ctrl, env) {
++    await upgradeFails(await upToUpgrade(env.TRUSTING, 'other.example:25'));
++  },
++};
++
++export const startTlsChecksTheExpectedHostname = {
++  async test(ctrl, env) {
++    const socket = await upToUpgrade(env.TRUSTING, 'other.example:25');
++    const secure = socket.startTls({ expectedServerHostname: 'localhost' });
++    await secure.opened;
++    await exchange(secure);
++
++    await upgradeFails(await upToUpgrade(env.TRUSTING, 'localhost:25'), {
++      expectedServerHostname: 'other.example',
++    });
++  },
++};
++
++export const startTlsChecksTheIssuer = {
++  async test(ctrl, env) {
++    await upgradeFails(await upToUpgrade(env.UNTRUSTING, 'localhost:25'));
++  },
++};
++
++export const refusedConnectNeverStartsTls = {
++  async test(ctrl, env) {
++    const socket = env.REFUSED.connect('localhost:443', {
++      secureTransport: 'on',
++    });
++    const closed = rejects(socket.closed);
++    await rejects(socket.opened);
++    await closed;
++  },
++};
++
++// startTls() need not wait for the connection, and learns that there will be none.
++export const startTlsOnARefusedConnect = {
++  async test(ctrl, env) {
++    const socket = env.REFUSED.connect('localhost:443', {
++      secureTransport: 'starttls',
++    });
++    const opened = rejects(socket.opened);
++    await upgradeFails(socket);
++    await opened;
++  },
++};
++
++// Without connectTlsOptions, a socket that asks for TLS fails rather than carrying plaintext.
++export const withoutTheOption = {
++  async test(ctrl, env) {
++    const socket = env.WITHOUT_TLS.connect('localhost:443', {
++      secureTransport: 'on',
++    });
++    const closed = rejects(socket.closed);
++    await rejects(socket.opened);
++    await closed;
++
++    await upgradeFails(
++      await upToUpgrade(env.WITHOUT_TLS, 'localhost:25'),
++      {},
++      /startTls\(\) is not supported on this connection/
++    );
++  },
++};
+diff --git a/src/workerd/api/tests/external-connect-tls-test.wd-test b/src/workerd/api/tests/external-connect-tls-test.wd-test
+new file mode 100644
+index 0000000..7e58549
+--- /dev/null
++++ b/src/workerd/api/tests/external-connect-tls-test.wd-test
+@@ -0,0 +1,85 @@
++using Workerd = import "/workerd/workerd.capnp";
++
++# TLS inside a CONNECT tunnel through an external HTTP server (ExternalServer.connectTlsOptions).
++# Every address is a loopback: one: the client's CONNECT goes to the proxy Worker, which relays the
++# tunnel to the echo Worker's TCP sockets, whose certificate names localhost.
++const unitTests :Workerd.Config = (
++  services = [
++    ( name = "external-connect-tls-test",
++      worker = (
++        modules = [(name = "worker", esModule = embed "external-connect-tls-test.js")],
++        compatibilityFlags = ["nodejs_compat_v2"],
++        bindings = [
++          (name = "TRUSTING", service = "trusting"),
++          (name = "UNTRUSTING", service = "untrusting"),
++          (name = "WITHOUT_TLS", service = "without-tls"),
++          (name = "REFUSED", service = "refused"),
++        ],
++      )
++    ),
++    ( name = "proxy",
++      worker = (
++        modules = [(name = "worker", esModule = embed "external-connect-tls-test-proxy.js")],
++        # proxyTo() is experimental.
++        compatibilityFlags = ["nodejs_compat_v2", "experimental"],
++        bindings = [
++          (name = "TLS_UPSTREAM", service = "tls-upstream"),
++          (name = "STARTTLS_UPSTREAM", service = "starttls-upstream"),
++        ],
++      )
++    ),
++    ( name = "echo",
++      worker = (
++        modules = [(name = "worker", esModule = embed "external-connect-tls-test-proxy.js")],
++        compatibilityFlags = ["nodejs_compat_v2", "connect_handler_starttls"],
++      )
++    ),
++    ( name = "trusting",
++      external = (
++        address = "loopback:proxy",
++        http = (style = proxy),
++        connectTlsOptions = (trustedCertificates = [embed "connect-handler-server.pem"]),
++      )
++    ),
++    ( name = "untrusting",
++      external = (
++        address = "loopback:proxy",
++        http = (style = proxy),
++        connectTlsOptions = (),
++      )
++    ),
++    ( name = "without-tls",
++      external = (address = "loopback:proxy", http = (style = proxy))
++    ),
++    # Its server answers a CONNECT with an error: the Worker there has no connect() handler.
++    ( name = "refused",
++      external = (
++        address = "loopback:refusing",
++        http = (style = proxy),
++        connectTlsOptions = (trustedCertificates = [embed "connect-handler-server.pem"]),
++      )
++    ),
++    ( name = "refusing",
++      worker = (
++        modules = [(name = "worker", esModule = "export default { fetch() {} };")],      )
++    ),
++    ( name = "tls-upstream", external = (address = "loopback:tls", tcp = ()) ),
++    ( name = "starttls-upstream", external = (address = "loopback:starttls", tcp = ()) ),
++  ],
++  sockets = [
++    (name = "proxy", address = "loopback:proxy", http = (style = proxy), service = "proxy"),
++    (name = "refusing", address = "loopback:refusing", http = (style = proxy), service = "refusing"),
++    (name = "tls", address = "loopback:tls", tcp = (tlsOptions = .serverTls),
++      service = (name = "echo", entrypoint = "Echo")),
++    (name = "starttls", address = "loopback:starttls",
++      tcp = (tlsOptions = .serverTls, tlsMode = startTls),
++      service = (name = "echo", entrypoint = "StartTlsEcho")),
++  ],
++);
++
++const serverTls :Workerd.TlsOptions = (
++  keypair = (
++    privateKey = embed "connect-handler-server.key",
++    certificateChain = embed "connect-handler-server.pem",
++  ),
++);
+diff --git a/src/workerd/server/server/services/mod.rs b/src/workerd/server/server/services/mod.rs
+index 6009640..09839c4 100644
+--- a/src/workerd/server/server/services/mod.rs
++++ b/src/workerd/server/server/services/mod.rs
+@@ -203,7 +203,12 @@ pub(crate) fn reborrow_settings<'s>(
+ }
+ 
+ /// A kj-hyper pool of the dialer's peer, asked for URLs in `style`.
+-fn fixed_pool(dialer: Dialer, style: Style) -> ClientPool {
++/// `connect_tls` secures the connects that ask for TLS, inside their tunnels.
++fn fixed_pool(
++    dialer: Dialer,
++    style: Style,
++    connect_tls: Option<Arc<rustls::ClientConfig>>,
++) -> ClientPool {
+     let dialer = Arc::new(dialer);
+     let dial = move || {
+         let dialer = Arc::clone(&dialer);
+@@ -213,7 +218,11 @@ fn fixed_pool(dialer: Dialer, style: Style) -> ClientPool {
+         Style::Host => Peer::Origin,
+         Style::Proxy => Peer::Proxy,
+     };
+-    ClientPool::new(client_settings(), peer, dial)
++    let settings = ClientSettings {
++        connect_tls,
++        ..client_settings()
++    };
++    ClientPool::new(settings, peer, dial)
+ }
+ 
+ // =======================================================================================
+@@ -604,10 +613,23 @@ pub fn make_external_service(
+             ));
+         }
+     };
++    let connect_tls = if conf.has_connect_tls_options() {
++        if matches!(conf.which(), Ok(external_server::Which::Tcp(_))) {
++            return Err(kj::failed!(
++                "External service \"{name}\" is a TCP server, which `connectTlsOptions` doesn't \
++                 apply to. Use `tcp.tlsOptions` instead."
++            ));
++        }
++        Some(tls_config(
++            conf.get_connect_tls_options().map_err(capnp_error)?,
++        )?)
++    } else {
++        None
++    };
+     let http = |rewriter: HttpRewriter, dialer: Dialer| -> Rc<dyn Channel> {
+         Rc::new(ExternalHttpService(Rc::new(ExternalHttp {
+             factory: Rc::clone(factory),
+-            pool: fixed_pool(dialer, rewriter.style()),
++            pool: fixed_pool(dialer, rewriter.style(), connect_tls.clone()),
+             rewriter,
+             rpc: RefCell::new(None),
+         })))
+diff --git a/src/workerd/server/workerd.capnp b/src/workerd/server/workerd.capnp
+index cd99e7b..3dadcb6 100644
+--- a/src/workerd/server/workerd.capnp
++++ b/src/workerd/server/workerd.capnp
+@@ -1502,6 +1502,19 @@ struct ExternalServer {
+ 
+     # TODO(someday): Cap'n Proto RPC
+   }
++
++  connectTlsOptions @7 :TlsOptions;
++  # If present, sockets opened with `connect()` through this service can use TLS: from the start
++  # with `secureTransport: "on"`, or later with `startTls()`. The server is sent an HTTP CONNECT
++  # for the host as usual, and once it accepts, workerd runs TLS with that host inside the tunnel.
++  # The server relays the encrypted bytes and is not the TLS peer. These options say which
++  # certificates to trust, and the certificate must match the host given to `connect()` (or
++  # `startTls()`'s `expectedServerHostname`).
++  #
++  # If absent, `secureTransport: "on"` fails, and `startTls()` is not supported.
++  #
++  # This does not affect `fetch()`, nor the connection to the server itself. It only applies to
++  # `http` and `https`.
+ }
+ 
+ struct Network {
