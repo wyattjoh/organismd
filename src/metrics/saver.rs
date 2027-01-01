@@ -147,8 +147,8 @@ fn warn_newer(state: &mut State, name: &str, path: &Path, format: u8) {
     }
 }
 
-/// Where in every `interval` App `name` is saved, so they don't all write at
-/// once: FNV-1a of the name.
+/// Where in every `interval` App `name` has its turn, so they don't all take it
+/// at once: FNV-1a of the name.
 pub(crate) fn phase(name: &str, interval: Duration) -> Duration {
     let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)

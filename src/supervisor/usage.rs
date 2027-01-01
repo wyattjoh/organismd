@@ -2,12 +2,13 @@
 //! Prefix, in the bucket the App lives in.
 //!
 //! One task measures one App at a time, each first within a twelfth of
-//! [`INTERVAL`] of the start (or of its creation) and then about every
-//! [`INTERVAL`], the Apps' turns spread over both. It takes the `apps` lock
-//! only to list the Apps and to record a figure, never while it lists a
-//! Prefix. A figure lives in the App's entry, so it goes with the incarnation
-//! it was measured of, and none is stored: after a restart each is unknown
-//! until its first turn.
+//! [`INTERVAL`] of the start (or of its creation, or of its first Commit when
+//! it has a bucket of its own) and then about every [`INTERVAL`], the Apps'
+//! turns spread over both; a failed first turn is repeated after a twelfth. It
+//! takes the `apps` lock only to list the Apps and to record a figure, never
+//! while it lists a Prefix. A figure lives in the App's entry, so it goes with
+//! the incarnation it was measured of, and none is stored: after a restart
+//! each is unknown until its first turn.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -73,11 +74,16 @@ impl Supervisor {
         // A first turn comes sooner, spread over a twelfth of the interval.
         let soon = interval / 12;
         let first = |name: &str| Instant::now() + phase(name, soon);
+        let credentials = self.storage.credentials();
         // Each live App incarnation's next turn.
         let mut due = BTreeMap::<(String, u64), Instant>::new();
         loop {
             let live: Vec<(String, u64)> = (self.apps.lock().unwrap().iter())
-                .filter(|(_, entry)| entry.deletion == Deletion::Live)
+                .filter(|(name, entry)| {
+                    // A bucket of the App's own is made at its first Commit.
+                    let stored = entry.deployed.is_some() || credentials.bucket(name).is_none();
+                    entry.deletion == Deletion::Live && stored
+                })
                 .map(|(name, entry)| (name.clone(), entry.created))
                 .collect();
             due = (live.into_iter())
@@ -96,30 +102,36 @@ impl Supervisor {
                 tokio::time::sleep(pause).await;
                 continue;
             };
-            self.measure(&app.0, app.1).await;
-            let at = next(&app.0);
+            // One that stays unknown is tried again sooner than one with a figure.
+            let known = self.measure(&app.0, app.1).await;
+            let at = if known {
+                next(&app.0)
+            } else {
+                Instant::now() + soon
+            };
             due.insert(app, at);
         }
     }
 
-    /// Records what App `name`, incarnation `created`, stores now. A failure
-    /// leaves the last figure.
-    async fn measure(&self, name: &str, created: u64) {
+    /// Records what App `name`, incarnation `created`, stores now, and
+    /// answers whether it has a figure. A failure leaves the last one.
+    async fn measure(&self, name: &str, created: u64) -> bool {
         let measured = async {
             let bucket = (self.storage.credentials()).prefix_bucket(name, &self.bucket)?;
             bucket.bytes_under(name, PAGE_TIMEOUT).await
         };
-        match measured.await {
-            Ok(bytes) => {
-                let mut apps = self.apps.lock().unwrap();
-                if let Some(entry) = apps.get_mut(name).filter(|entry| entry.created == created) {
-                    let measured_at = now_ms();
-                    entry.storage_use = Some(StorageUse { bytes, measured_at });
-                }
-            }
-            Err(error) => {
-                eprintln!("organismd: could not measure App {name}'s storage use: {error:#}");
-            }
+        let measured = measured.await;
+        if let Err(error) = &measured {
+            eprintln!("organismd: could not measure App {name}'s storage use: {error:#}");
         }
+        let mut apps = self.apps.lock().unwrap();
+        let Some(entry) = apps.get_mut(name).filter(|entry| entry.created == created) else {
+            return false;
+        };
+        if let Ok(bytes) = measured {
+            let measured_at = now_ms();
+            entry.storage_use = Some(StorageUse { bytes, measured_at });
+        }
+        entry.storage_use.is_some()
     }
 }
