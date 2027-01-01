@@ -302,9 +302,24 @@ fn the_names_are_limited_in_length_number_and_size() {
         (names.add_within(name_line(name).as_bytes(), max, max_text)).map_err(reason)
     };
     assert!(add("e", 2, 9).unwrap_err().ends_with("over 2 names"));
-    let reason = add("e", 3, 4).unwrap_err();
-    assert!(reason.ends_with("over 4 bytes together"), "{reason}");
+    let over = add("e", 3, 4).unwrap_err();
+    assert!(over.ends_with("over 4 bytes together"), "{over}");
     add("e", 3, 5).unwrap();
+
+    let mut full = Names {
+        text: Vec::new(),
+        ends: vec![0; MAX_OBJECTS as usize - 1],
+    };
+    full.add(name_line("a").as_bytes()).unwrap();
+    let over = reason(full.add(name_line("b").as_bytes()).unwrap_err());
+    assert!(over.ends_with("over 1000000 names"), "{over}");
+    let mut full = Names {
+        text: vec![0; MAX_TEXT - 1],
+        ends: Vec::new(),
+    };
+    full.add(name_line("a").as_bytes()).unwrap();
+    let over = reason(full.add(name_line("b").as_bytes()).unwrap_err());
+    assert!(over.ends_with("over 268435456 bytes together"), "{over}");
 }
 
 #[test]
