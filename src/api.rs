@@ -556,7 +556,7 @@ async fn app_metrics(
     uri: Uri,
 ) -> Response {
     // The Scope check comes before the query is read, as for the logs.
-    let metrics = match supervisor.metrics_for(&name, scope_of(&principal)) {
+    let metrics = match supervisor.metrics_for(&name, &principal) {
         Ok(metrics) => metrics,
         Err(failure) => return failure.into_response(),
     };

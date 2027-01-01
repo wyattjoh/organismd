@@ -18,6 +18,7 @@ use flate2::write::ZlibEncoder;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 
+use super::errors::{Errors, OTHER};
 use super::histogram::{Histogram, SCALE};
 use super::store::{Counts, InstanceKey, SeriesKey, Usage};
 
@@ -49,6 +50,9 @@ pub struct Slice {
     pub exporter: bool,
     /// What each Instance was sampled at.
     pub instances: BTreeMap<InstanceKey, Usage>,
+    /// What the errors were. Memory keeps them by hour, so one minute's
+    /// slice of an hour carries the whole hour's, and the rest none.
+    pub errors: Errors,
 }
 
 /// Slices by the minute or the hour since the Unix epoch.
@@ -64,6 +68,7 @@ impl Slice {
         for (key, usage) in &other.instances {
             self.instances.entry(key.clone()).or_default().merge(usage);
         }
+        self.errors.merge(&other.errors, &mut { usize::MAX });
     }
 
     /// How much was counted, to tell which of two copies of a period holds
@@ -154,6 +159,41 @@ struct Stored {
     exporter: bool,
     cells: Vec<Cell>,
     instances: Vec<Instance>,
+    #[serde(default, skip_serializing_if = "StoredErrors::is_empty")]
+    errors: StoredErrors,
+}
+
+/// A slice's [`Errors`]: each type, and each type and message, with how often,
+/// and what was counted past the bounds.
+#[derive(Default, Deserialize, Serialize)]
+struct StoredErrors {
+    types: Vec<(String, u32)>,
+    messages: Vec<(String, String, u32)>,
+    other_types: u32,
+    other_messages: u32,
+}
+
+impl StoredErrors {
+    fn of(errors: &Errors) -> Self {
+        let mut stored = Self {
+            other_messages: errors.other_messages(),
+            ..Self::default()
+        };
+        for (kind, count) in errors.types() {
+            match kind {
+                OTHER => stored.other_types = count,
+                _ => stored.types.push((kind.into(), count)),
+            }
+        }
+        stored.messages = (errors.messages())
+            .map(|(kind, message, count)| (kind.into(), message.into(), count))
+            .collect();
+        stored
+    }
+
+    fn is_empty(&self) -> bool {
+        self.types.is_empty() && self.other_types == 0
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -230,6 +270,7 @@ pub fn encode(unit: Unit, at: u64, created: u64, slices: &Slices) -> Vec<u8> {
                 exporter: slice.exporter,
                 cells,
                 instances,
+                errors: StoredErrors::of(&slice.errors),
             }
         })
         .collect();
@@ -291,6 +332,7 @@ fn document(unit: Unit, body: Body) -> Option<Document> {
             exporter,
             cells,
             instances,
+            errors,
         } = stored;
         if u64::from(offset) >= unit.slices() {
             return None;
@@ -298,6 +340,9 @@ fn document(unit: Unit, body: Body) -> Option<Document> {
         let slice = slices.entry(first + u64::from(offset)).or_default();
         slice.dropped = slice.dropped.saturating_add(dropped);
         slice.exporter |= exporter;
+        let others = (errors.other_types, errors.other_messages);
+        let errors = Errors::restored(errors.types, errors.messages, others);
+        slice.errors.merge(&errors, &mut { usize::MAX });
         for (worker, version, count, errors, triggers, statuses, zero, buckets) in cells {
             let name = |id: u16| body.names.get(usize::from(id)).cloned();
             let indexed = buckets.iter().all(|(index, _)| INDEXES.contains(index));
@@ -389,7 +434,12 @@ pub(super) mod tests {
                 (instance("v2", 128), usage(20)),
                 (instance("v2", 256), usage(30)),
             ]),
+            errors: Errors::default(),
         };
+        let mut slice = slice;
+        for (kind, message) in [("TypeError", "no <text>"), ("HTTP 5xx", ""), ("other", "x")] {
+            slice.errors.record(kind, message, &mut { usize::MAX });
+        }
         let drops = Slice {
             dropped: 1,
             ..Slice::default()
@@ -472,9 +522,11 @@ pub(super) mod tests {
     #[test]
     fn fields_added_later_are_no_reason_to_refuse_an_object() {
         let json = br#"{"at":1,"scale":3,"created":1,"names":[],"later":[1],"slices":[
-            {"offset":0,"dropped":2,"exporter":false,"cells":[],"instances":[],"errors":{}}]}"#;
+            {"offset":0,"dropped":2,"exporter":false,"cells":[],"instances":[],"newer":{}}]}"#;
         let read = decode(Unit::Hour, &object(json)).unwrap();
         assert_eq!(read.slices[&60].dropped, 2);
+        // One written before errors were kept.
+        assert_eq!(read.slices[&60].errors, Errors::default());
     }
 
     #[test]

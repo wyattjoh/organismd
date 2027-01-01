@@ -9,14 +9,19 @@ use anyhow::Context as _;
 use serde::{Serialize, Serializer};
 
 use super::{Error, Supervisor, not_found};
-use crate::access::{self, Scope};
+use crate::access::{self, Principal};
 use crate::log::AppLogs;
 use crate::metrics::saver::{Saver, take_the_fuller};
-use crate::metrics::{Counts, InstanceKey, Metrics, Read, SCALE, Slices, Usage, roll_up};
+use crate::metrics::{
+    Counts, Errors, InstanceKey, Metrics, OTHER, Read, SCALE, Slices, Usage, roll_up,
+};
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
 /// How long reading a long range's objects may take.
 const STORED_TIMEOUT: Wait = Wait::from_secs(20);
+/// How many types and messages one answer lists; the rest are summed as
+/// [`OTHER`]. An hour's are bounded already, but a month has many hours.
+const LISTED_ERRORS: usize = 100;
 
 /// One App's metrics, for a principal that may read them.
 pub struct AppMetrics {
@@ -29,6 +34,8 @@ pub struct AppMetrics {
     saver: Saver,
     /// Knows the App's Workers.
     logs: Arc<AppLogs>,
+    /// Whether the reader may have error messages.
+    messages: bool,
 }
 
 /// A range the metrics are read over: a day of minutes, or longer of hours.
@@ -71,6 +78,31 @@ pub struct Answer {
     series: Vec<Series>,
     /// CPU and memory per Instance; none without a cgroup to sample.
     instances: Vec<InstanceSeries>,
+    /// The whole App's, whichever Worker is asked for.
+    errors: ErrorList,
+}
+
+#[derive(Serialize)]
+struct ErrorList {
+    types: Vec<TypeCount>,
+    /// Left out, not empty, for all but an admin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    messages: Option<Vec<MessageCount>>,
+}
+
+#[derive(Serialize)]
+struct TypeCount {
+    #[serde(rename = "type")]
+    kind: Box<str>,
+    count: u64,
+}
+
+#[derive(Serialize)]
+struct MessageCount {
+    #[serde(rename = "type")]
+    kind: Box<str>,
+    message: Box<str>,
+    count: u64,
 }
 
 #[derive(Serialize)]
@@ -164,6 +196,65 @@ fn point((minute, counts): &(u64, Counts)) -> Point {
     }
 }
 
+/// The `most` counted of `counts`, the most first, with the rest and `others`
+/// summed into one more under `other`, sorted with them.
+fn most<K: Ord + Clone>(
+    counts: BTreeMap<K, u64>,
+    others: u64,
+    other: K,
+    most: usize,
+) -> Vec<(K, u64)> {
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    // Stable, so ties stay in name order.
+    counts.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    let rest = counts.split_off(counts.len().min(most));
+    let rest = others + rest.iter().map(|&(_, count)| count).sum::<u64>();
+    if rest > 0 {
+        let at = counts.partition_point(|&(_, count)| count >= rest);
+        counts.insert(at, (other, rest));
+    }
+    counts
+}
+
+/// `hours`' errors added up, with their messages when `messages`.
+fn error_list(hours: &[Errors], messages: bool) -> ErrorList {
+    let (mut types, mut other_types) = (BTreeMap::<&str, u64>::new(), 0);
+    let (mut said, mut other_said) = (BTreeMap::<(&str, &str), u64>::new(), 0);
+    for errors in hours {
+        for (kind, count) in errors.types() {
+            match kind {
+                OTHER => other_types += u64::from(count),
+                _ => *types.entry(kind).or_default() += u64::from(count),
+            }
+        }
+        if messages {
+            for (kind, message, count) in errors.messages() {
+                *said.entry((kind, message)).or_default() += u64::from(count);
+            }
+            other_said += u64::from(errors.other_messages());
+        }
+    }
+    let types = most(types, other_types, OTHER, LISTED_ERRORS);
+    let said = most(said, other_said, (OTHER, OTHER), LISTED_ERRORS);
+    ErrorList {
+        types: (types.into_iter())
+            .map(|(kind, count)| TypeCount {
+                kind: kind.into(),
+                count,
+            })
+            .collect(),
+        messages: messages.then(|| {
+            (said.into_iter())
+                .map(|((kind, message), count)| MessageCount {
+                    kind: kind.into(),
+                    message: message.into(),
+                    count,
+                })
+                .collect()
+        }),
+    }
+}
+
 fn instance_point((minute, usage): (u64, Usage)) -> InstancePoint {
     let samples = u64::from(usage.samples.max(1));
     let percent = |milli: f64| milli / 1000.0;
@@ -249,6 +340,7 @@ impl AppMetrics {
             dropped,
             exporter,
             instances,
+            errors,
             since,
         } = match stored {
             None => self
@@ -295,16 +387,18 @@ impl AppMetrics {
                 })
                 .collect(),
             instances,
+            errors: error_list(&errors, self.messages),
         }
     }
 }
 
 impl Supervisor {
-    /// App `name`'s metrics, refused to a deploy token whose `scope` doesn't
-    /// reach the App.
-    pub fn metrics_for(&self, name: &str, scope: Option<&Scope>) -> Result<AppMetrics, Error> {
+    /// App `name`'s metrics for `principal`, refused to a deploy token whose
+    /// Scope doesn't reach the App.
+    pub fn metrics_for(&self, name: &str, principal: &Principal) -> Result<AppMetrics, Error> {
         let apps = self.apps.lock().unwrap();
         let entry = apps.get(name).ok_or_else(|| not_found(name))?;
+        let scope = principal.scope().map(|scope| &**scope);
         access::reach_app(scope, name, entry.managed_by.as_ref())?;
         Ok(AppMetrics {
             app: name.to_owned(),
@@ -313,6 +407,7 @@ impl Supervisor {
             metrics: self.metrics.clone(),
             saver: self.saver.clone(),
             logs: entry.logs.clone(),
+            messages: principal.reads_error_messages(),
         })
     }
 }

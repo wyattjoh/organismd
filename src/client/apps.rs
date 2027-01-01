@@ -9,7 +9,10 @@ use bytes::Bytes;
 use clap::{Args, Subcommand};
 use hyper::{Method, StatusCode};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+use crate::metrics::is_unprintable;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -17,6 +20,16 @@ pub enum Command {
     Show {
         name: String,
         /// Print the API response as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List an App's errors by type, with their cleaned messages.
+    Errors {
+        name: String,
+        /// How far back to add them up.
+        #[arg(long, default_value = "24h", value_parser = ["24h", "7d", "30d"])]
+        range: String,
+        /// Print them as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -137,6 +150,18 @@ pub async fn run(socket: &Path, timeout: Duration, command: Command) -> anyhow::
             let body = request(socket, timeout, Method::GET, &path, None).await?;
             print_app(&body, json)
         }
+        Command::Errors { name, range, json } => {
+            let path = format!("{}/metrics?range={range}", app_path(&name));
+            let body = request(socket, timeout, Method::GET, &path, None).await?;
+            let errors = errors(&body)?;
+            if json {
+                let answer = json!({"app": name, "range": range, "errors": errors});
+                println!("{answer}");
+            } else {
+                print!("{}", error_tables(&errors, &range));
+            }
+            Ok(())
+        }
         Command::Config { name, json } => {
             let path = format!("{}/config", app_path(&name));
             let body = request(socket, timeout, Method::GET, &path, None).await?;
@@ -182,6 +207,66 @@ pub async fn run(socket: &Path, timeout: Duration, command: Command) -> anyhow::
         }
         Command::Delete { name, yes } => delete(socket, timeout, &name, yes).await,
     }
+}
+
+/// The errors of a metrics answer. A type and a message are the App's text,
+/// so what a terminal would act on is taken out of them again here.
+#[derive(Deserialize, Serialize)]
+struct Errors {
+    types: Vec<ErrorCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    messages: Option<Vec<ErrorCount>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ErrorCount {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    count: u64,
+}
+
+fn errors(body: &[u8]) -> anyhow::Result<Errors> {
+    #[derive(Deserialize)]
+    struct Answer {
+        errors: Errors,
+    }
+    let mut errors = serde_json::from_slice::<Answer>(body)
+        .context("decode the App's errors")?
+        .errors;
+    let printable = |text: &mut String| *text = text.replace(is_unprintable, "\u{fffd}");
+    for entry in errors
+        .types
+        .iter_mut()
+        .chain(errors.messages.iter_mut().flatten())
+    {
+        printable(&mut entry.kind);
+        if let Some(message) = &mut entry.message {
+            printable(message);
+        }
+    }
+    Ok(errors)
+}
+
+fn error_tables(errors: &Errors, range: &str) -> String {
+    if errors.types.is_empty() {
+        return format!("No errors in the last {range}.\n");
+    }
+    let mut types = vec![["COUNT".into(), "TYPE".into()]];
+    types.extend((errors.types.iter()).map(|entry| [entry.count.to_string(), entry.kind.clone()]));
+    let mut output = super::table(&types);
+    let messages = errors.messages.as_deref().unwrap_or_default();
+    if !messages.is_empty() {
+        let mut rows = vec![["COUNT".into(), "TYPE".into(), "MESSAGE".into()]];
+        rows.extend(messages.iter().map(|entry| {
+            let message = entry.message.clone().unwrap_or_default();
+            [entry.count.to_string(), entry.kind.clone(), message]
+        }));
+        output.push('\n');
+        output.push_str(&super::table(&rows));
+    }
+    output
 }
 
 pub(super) fn print_json(body: &[u8], compact: bool) -> anyhow::Result<()> {

@@ -1,5 +1,7 @@
 //! What a receiver learns about one finished Worker invocation.
 
+use super::errors::Failure;
+
 /// The Instance a batch came from. Its socket tells organismd this; the spans
 /// themselves name no Version and are not trusted to name an App.
 #[derive(Debug)]
@@ -22,7 +24,7 @@ pub enum Trigger {
     Other,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Invocation {
     /// An index into `Source::workers`.
     pub worker: usize,
@@ -34,4 +36,6 @@ pub struct Invocation {
     /// When it ended, in Unix milliseconds, as the Instance says.
     pub ended_ms: u64,
     pub duration_us: u64,
+    /// What it failed with, cleaned, when its outcome was not `ok`.
+    pub error: Option<Box<Failure>>,
 }

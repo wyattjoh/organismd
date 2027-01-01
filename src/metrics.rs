@@ -3,6 +3,7 @@
 //! limit, and stored in the bucket. An App and its Instance are untrusted: nothing they send may block,
 //! crash or grow organismd without a bound.
 
+mod errors;
 mod histogram;
 mod invocation;
 mod otlp;
@@ -11,6 +12,7 @@ mod ring;
 pub mod saver;
 mod store;
 
+pub use errors::{Errors, OTHER, is_unprintable};
 pub use histogram::SCALE;
 pub use invocation::{Invocation, Source, Trigger};
 pub use ring::{Slices, roll_up};

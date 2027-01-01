@@ -679,6 +679,7 @@ mod tests {
                     ok: true,
                     ended_ms: now,
                     duration_us: 1500,
+                    error: None,
                 })
                 .collect();
             self.metrics.record_at(now, &source, &invocations);

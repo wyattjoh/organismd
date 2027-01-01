@@ -1,10 +1,12 @@
 //! Reads the invocations out of an OTLP `ExportTraceServiceRequest`.
 //!
 //! Written by hand, so that only what is counted is ever looked at: URLs,
-//! headers, messages and stack traces are stepped over by their length and never
-//! copied. The descent has a fixed depth, so no nesting in the input can deepen
+//! headers and stack traces are stepped over by their length and never copied.
+//! Of an exception only its type and message are read, and both are cleaned
+//! here before anything keeps them ([`errors`]). The descent has a fixed depth, so no nesting in the input can deepen
 //! it, and every byte is visited at most twice.
 
+use super::errors::{self, Failure};
 use super::{Invocation, Trigger};
 
 /// The most spans one batch may hold.
@@ -136,18 +138,53 @@ fn service_name(resource_spans: &[u8]) -> Result<Option<&[u8]>, Malformed> {
     Ok(name)
 }
 
+/// An exception's type, when it names one, and its message.
+type Thrown<'a> = (Option<&'a [u8]>, &'a [u8]);
+
+/// What an `Event` says was thrown, if it is an exception.
+fn exception(event: &[u8]) -> Result<Option<Thrown<'_>>, Malformed> {
+    let (mut name, mut kind, mut message) = (&[][..], None, &[][..]);
+    fields(event, |number, field| {
+        match number {
+            2 => name = field.bytes()?,
+            3 => match attribute(field.bytes()?)? {
+                (b"exception.type", Value::String(value)) => kind = Some(value),
+                (b"exception.message", Value::String(value)) => message = value,
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok((name == b"exception").then_some((kind, message)))
+}
+
+/// What a failed invocation with `outcome` failed with: `thrown`'s type and
+/// message, else the outcome.
+fn failure(outcome: &[u8], thrown: Option<Thrown<'_>>) -> Box<Failure> {
+    let (kind, message) = thrown.unwrap_or((None, &[]));
+    let kind = kind.map_or_else(|| errors::outcome_name(outcome), errors::type_name);
+    Box::new(Failure {
+        kind: kind.into(),
+        message: errors::message(message).into(),
+    })
+}
+
 /// The invocation a `Span` describes, or `None` for any other span: only the
 /// span of a whole invocation has an outcome.
 fn invocation(span: &[u8], worker: usize) -> Result<Option<Invocation>, Malformed> {
     let (mut start, mut end, mut has_parent) = (0, 0, false);
-    let (mut ok, mut status, mut handler) = (None, None, &[][..]);
+    let (mut outcome, mut status, mut handler) = (None, None, &[][..]);
+    // workerd records exceptions in the order they were thrown and marks
+    // none as the one that ended the invocation: the last one is taken.
+    let mut thrown = None;
     fields(span, |number, field| {
         match number {
             4 => has_parent = field.bytes()?.iter().any(|&byte| byte != 0),
             7 => start = field.fixed64()?,
             8 => end = field.fixed64()?,
             9 => match attribute(field.bytes()?)? {
-                (b"cloudflare.outcome", Value::String(outcome)) => ok = Some(outcome == b"ok"),
+                (b"cloudflare.outcome", Value::String(value)) => outcome = Some(value),
                 (b"cloudflare.handler_type", Value::String(value)) => handler = value,
                 (b"http.response.status_code", Value::Int(code)) => {
                     status = u16::try_from(code)
@@ -156,13 +193,15 @@ fn invocation(span: &[u8], worker: usize) -> Result<Option<Invocation>, Malforme
                 }
                 _ => {}
             },
+            11 => thrown = exception(field.bytes()?)?.or(thrown),
             _ => {}
         }
         Ok(())
     })?;
-    let Some(ok) = ok else {
+    let Some(outcome) = outcome else {
         return Ok(None);
     };
+    let ok = outcome == b"ok";
     let trigger = match handler {
         // The router is not traced, so a request from outside has no parent
         // span, and one over a binding does.
@@ -179,6 +218,7 @@ fn invocation(span: &[u8], worker: usize) -> Result<Option<Invocation>, Malforme
         ok,
         ended_ms: end / 1_000_000,
         duration_us: end.saturating_sub(start) / 1_000,
+        error: (!ok).then(|| failure(outcome, thrown)),
     }))
 }
 
@@ -313,6 +353,7 @@ pub(super) mod tests {
                 ok: true,
                 ended_ms: 1002,
                 duration_us: 2500,
+                error: None,
             }]
         );
     }
@@ -340,6 +381,49 @@ pub(super) mod tests {
             assert_eq!(invocations[0].trigger, trigger, "{handler} {parent:?}");
             assert_eq!((invocations[0].ok, invocations[0].status), (false, None));
         }
+    }
+
+    fn exception_event(kind: &str, message: &str) -> Vec<u8> {
+        [
+            bytes(2, b"exception"),
+            bytes(3, &string("exception.type", kind)),
+            bytes(3, &string("exception.message", message)),
+            bytes(3, &string("exception.stacktrace", "    at secretFrame")),
+        ]
+        .concat()
+    }
+
+    fn failed(outcome: &str, events: &[Vec<u8>]) -> Option<(String, String)> {
+        let mut span = span(&[], &[string("cloudflare.outcome", outcome)]);
+        for event in events {
+            span.extend(bytes(11, event));
+        }
+        let invocation = decoded(&request("shop", &[span])).remove(0);
+        let error = invocation.error?;
+        Some((error.kind.into(), error.message.into()))
+    }
+
+    #[test]
+    fn a_failed_invocation_has_the_type_and_cleaned_message_of_its_last_exception() {
+        let pair = |kind: &str, message: &str| Some((kind.to_owned(), message.to_owned()));
+        let first = exception_event("RangeError", "first");
+        let last = exception_event("TypeError", "no user 'bob' in row 7");
+        let events = [first.clone(), last, bytes(2, b"something else")];
+        assert_eq!(
+            failed("exception", &events),
+            pair("TypeError", "no user <text> in row <number>")
+        );
+        // An exception of a caught rejection did not fail an `ok` invocation.
+        assert_eq!(failed("ok", std::slice::from_ref(&first)), None);
+        assert_eq!(
+            failed("exception", &[exception_event("Bob's token", "m")]),
+            pair("other", "m")
+        );
+        assert_eq!(failed("exceededCpu", &[]), pair("exceededCpu", ""));
+        assert_eq!(failed("exception", &[]), pair("exception", ""));
+        assert_eq!(failed("made up", &[]), pair("other", ""));
+        let untyped = bytes(2, b"exception");
+        assert_eq!(failed("canceled", &[untyped]), pair("canceled", ""));
     }
 
     #[test]
