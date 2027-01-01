@@ -1,5 +1,7 @@
 //! Copies of an App's Durable Objects, over organismd's socket or TCP API.
 
+mod import;
+
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufWriter, Write as _};
@@ -42,10 +44,30 @@ pub enum Command {
         #[arg(long)]
         worker: Option<String>,
     },
+    /// Write the objects of an exported file into a class.
+    ///
+    /// The file is checked first. Then organismd stops the App while it writes
+    /// the objects, and starts it again. Before the first write, whatever can't
+    /// be imported is refused, and stopping this command cancels the import.
+    /// From then on organismd finishes it even without this command.
+    ///
+    /// An import that fails after the first write leaves the App stopped, until
+    /// the same import is run again or `discard` is.
+    Import(import::Args),
+    /// Give up an import that failed halfway, so that its App starts again.
+    ///
+    /// Empties the object that was only partly written. The objects that were
+    /// written whole stay, and no replaced data comes back.
+    Discard,
 }
 
-pub async fn run(connection: Connection, app: &str, command: Command) -> anyhow::Result<()> {
-    let Command::Export { class, out, worker } = command;
+/// `socket` is `--socket`, which a command to run next has to name as well.
+pub async fn run(
+    connection: Connection,
+    socket: Option<&Path>,
+    app: &str,
+    command: Command,
+) -> anyhow::Result<()> {
     // Caught before there is a temporary file, so that it is always removed.
     let (interrupted, hung_up) = (crate::daemon::shutdown_requested(), hung_up());
     let interrupted = async {
@@ -54,9 +76,18 @@ pub async fn run(connection: Connection, app: &str, command: Command) -> anyhow:
             () = hung_up => {}
         }
     };
-    let result = tokio::select! {
-        result = export(&connection, app, &class, &out, worker.as_deref()) => result,
-        () = interrupted => Err(anyhow!("interrupted, so no file was written; {}", check(app))),
+    let target = import::Target {
+        connection: &connection,
+        socket,
+        app,
+    };
+    let result = match command {
+        Command::Export { class, out, worker } => tokio::select! {
+            result = export(&connection, app, &class, &out, worker.as_deref()) => result,
+            () = interrupted => Err(anyhow!("interrupted, so no file was written; {}", check(app))),
+        },
+        Command::Import(args) => import::import(target, &args, interrupted).await,
+        Command::Discard => import::discard(target, interrupted).await,
     };
     // organismd's words, and bytes of its answer, are in many of these.
     result.map_err(|error| anyhow!(printable(&format!("{error:#}"))))
@@ -81,7 +112,7 @@ async fn export(
     }
     eprintln!("organismd: {connection}");
     eprintln!("App {app} will be down while its {class} objects are copied.");
-    let mut reply = match connection.stream(Method::POST, &path).await {
+    let mut reply = match connection.stream(Method::POST, &path, None).await {
         Ok(reply) => reply,
         Err(error @ Failure::NotSent(_)) => return Err(error.into()),
         Err(error @ Failure::Unanswered(_)) => bail!("{error}; {}", check(app)),
@@ -183,6 +214,9 @@ struct Done {
     started: bool,
     #[serde(default)]
     start_error: Option<String>,
+    /// Why the App stays stopped after an import that began writing.
+    #[serde(default)]
+    held: Option<String>,
 }
 
 impl Done {
@@ -206,7 +240,7 @@ struct Received {
     header: Option<Header>,
     end: Option<End>,
     error: Option<String>,
-    shown: Option<(String, Instant)>,
+    shown: Shown,
 }
 
 impl Received {
@@ -218,7 +252,7 @@ impl Received {
             header: None,
             end: None,
             error: None,
-            shown: None,
+            shown: Shown::default(),
         }
     }
 
@@ -326,13 +360,26 @@ impl Received {
     }
 
     fn show(&mut self, phase: String, objects: u64, bytes: u64) {
-        let recent = |(shown, at): &(String, Instant)| *shown == phase && at.elapsed() < PROGRESS;
-        if self.shown.as_ref().is_some_and(recent) {
-            return;
+        if self.shown.is_due(&phase) {
+            let size = super::mebibytes(bytes);
+            eprintln!("{}: {objects} objects, {size}", printable(&phase));
         }
-        let size = super::mebibytes(bytes);
-        eprintln!("{}: {objects} objects, {size}", printable(&phase));
-        self.shown = Some((phase, Instant::now()));
+    }
+}
+
+/// The phase whose progress was last shown, and when.
+#[derive(Default)]
+struct Shown(Option<(String, Instant)>);
+
+impl Shown {
+    /// Whether to show progress now, which then counts as shown.
+    fn is_due(&mut self, phase: &str) -> bool {
+        let recent = |(shown, at): &(String, Instant)| shown == phase && at.elapsed() < PROGRESS;
+        let due = !self.0.as_ref().is_some_and(recent);
+        if due {
+            self.0 = Some((phase.to_owned(), Instant::now()));
+        }
+        due
     }
 }
 

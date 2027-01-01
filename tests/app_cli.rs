@@ -1690,13 +1690,9 @@ async fn d1_over_tcp_shows_refusals_and_keeps_the_token_to_itself() {
     assert_eq!(remote.paths().len(), 2);
 }
 
-// The platform verifier reads SSL_CERT_FILE on Linux alone.
+/// Writes `cert.pem` and `key.pem` for localhost.
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn d1_runs_over_https() {
-    use tokio::io::{AsyncBufReadExt as _, BufReader};
-
-    let dir = tempfile::tempdir().unwrap();
+async fn make_certificate(dir: &std::path::Path) {
     let made = Command::new("openssl")
         .args([
             "req",
@@ -1710,11 +1706,21 @@ async fn d1_runs_over_https() {
         .args(["-addext", "subjectAltName=DNS:localhost"])
         .args(["-addext", "basicConstraints=critical,CA:FALSE"])
         .args(["-keyout", "key.pem", "-out", "cert.pem"])
-        .current_dir(dir.path())
+        .current_dir(dir)
         .output()
         .await
         .expect("run openssl");
     assert!(made.status.success(), "{}", stderr(&made));
+}
+
+// The platform verifier reads SSL_CERT_FILE on Linux alone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn d1_runs_over_https() {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    make_certificate(dir.path()).await;
     // `s_server -HTTP` answers a GET with the file at its path, verbatim.
     let reply = dir.path().join("apps/shop/d1/db/migrations");
     std::fs::create_dir_all(reply.parent().unwrap()).unwrap();
@@ -2284,6 +2290,15 @@ async fn an_export_under_nohup_outlives_its_terminal() {
     }
 }
 
+/// The most bytes of memory that a process has held.
+#[cfg(target_os = "linux")]
+fn peak_memory(pid: u32) -> usize {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+    let kib = line.unwrap().trim().strip_suffix(" kB").unwrap();
+    kib.parse::<usize>().unwrap() * 1024
+}
+
 // The peak is read from /proc.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -2302,13 +2317,7 @@ async fn an_export_does_not_hold_a_long_line_in_memory() {
     let peak = Arc::new(Mutex::new(0));
     let reply = || {
         let (pid, peak) = (pid.clone(), peak.clone());
-        let look = move || {
-            let status = format!("/proc/{}/status", pid.lock().unwrap());
-            let status = std::fs::read_to_string(status).unwrap();
-            let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
-            let kib = line.unwrap().trim().strip_suffix(" kB").unwrap();
-            *peak.lock().unwrap() = kib.parse::<usize>().unwrap() * 1024;
-        };
+        let look = move || *peak.lock().unwrap() = peak_memory(*pid.lock().unwrap());
         let mut steps = vec![send(start.clone())];
         steps.extend((0..PIECES).map(|_| send(vec![b'x'; PIECE])));
         steps.extend([
@@ -2332,5 +2341,903 @@ async fn an_export_does_not_hold_a_long_line_in_memory() {
         assert_eq!(written, length as u64);
         let peak = std::mem::take(&mut *peak.lock().unwrap());
         assert!(peak > 0 && peak < PIECES * PIECE / 2, "{peak}");
+    }
+}
+
+/// A whole export of one object, which the copier wrote.
+const PLAIN: &str = include_str!("../src/objects/fixtures/plain.ndjson");
+const NOT_KNOWN: &str = "it isn't known whether objects were written";
+const AGAIN: &str = "run the same import again if the App is held";
+
+fn hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A whole export of an object with a key of 1 MiB for each of mebibytes.
+fn large(mebibytes: usize) -> Vec<u8> {
+    let lines: Vec<&str> = PLAIN.split_inclusive('\n').collect();
+    let mut file = [lines[0], lines[1]].concat().into_bytes();
+    let value = "x".repeat(1 << 20);
+    for key in 0..mebibytes {
+        let entries = format!(r#"[["{key:06}",{{"v":1,"root":"{value}","nodes":[]}}]]"#);
+        let sha256 = hex(entries.as_bytes());
+        let line = format!(r#"{{"kind":"kv","entries":{entries},"sha256":"{sha256}"}}"#);
+        file.extend(line.bytes());
+        file.push(b'\n');
+    }
+    file.extend((lines[3].replace(r#""keys":2"#, &format!(r#""keys":{mebibytes}"#))).bytes());
+    let sha256 = hex(&file);
+    let end =
+        format!(r#"{{"kind":"end","objects":1,"rows":0,"keys":{mebibytes},"sha256":"{sha256}"}}"#);
+    file.extend(end.bytes());
+    file.push(b'\n');
+    file
+}
+
+fn control(line: Value) -> String {
+    // `json!` sorts the fields, and `control` has to be the first.
+    let mut line = line;
+    let kind = line.as_object_mut().unwrap().remove("control").unwrap();
+    let rest = line.to_string();
+    let comma = if rest == "{}" { "" } else { "," };
+    format!("{{\"control\":{kind}{comma}{}\n", &rest[1..])
+}
+
+fn progress(phase: &str) -> Step {
+    let line = json!({
+        "control": "progress", "phase": phase, "objects": 40, "objectsDone": 12, "bytes": 1 << 20,
+    });
+    send(control(line))
+}
+
+fn error(message: &str) -> Step {
+    send(control(json!({ "control": "error", "message": message })))
+}
+
+fn imported() -> Step {
+    send(control(
+        json!({ "control": "imported", "objects": 40, "rows": 9, "keys": 3, "skipped": 0 }),
+    ))
+}
+
+fn held() -> Step {
+    send(control(
+        json!({ "control": "done", "started": false, "held": "an import ended after 12 of 40: no \u{9b}disk" }),
+    ))
+}
+
+/// An upload that the scripted API received.
+struct Taken {
+    path: String,
+    length: Option<String>,
+    bytes: u64,
+    sha256: String,
+    /// What the command had shown when its request came.
+    shown: String,
+}
+
+/// How the scripted API reads an upload.
+#[derive(Clone, Copy)]
+enum Pace {
+    Fast,
+    /// Waits this long after each MiB.
+    Slow(Duration),
+    Never,
+}
+
+/// The scripted API behind a socket or a TCP listener, and a directory with
+/// `rooms.ndjson` to import.
+struct Import {
+    env: Vec<(&'static str, String)>,
+    taken: Arc<Mutex<Vec<Taken>>>,
+    task: JoinHandle<()>,
+    dir: TempDir,
+}
+
+impl Drop for Import {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Import {
+    async fn both(reply: impl Fn() -> Reply) -> [Self; 2] {
+        Self::both_at(Pace::Fast, reply).await
+    }
+
+    /// One over each transport.
+    async fn both_at(pace: Pace, reply: impl Fn() -> Reply) -> [Self; 2] {
+        [
+            Self::new(false, pace, reply()).await,
+            Self::new(true, pace, reply()).await,
+        ]
+    }
+
+    async fn new(remote: bool, pace: Pace, reply: Reply) -> Self {
+        // macOS's default temp path can exceed the Unix-socket path limit.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::write(dir.path().join("rooms.ndjson"), PLAIN).unwrap();
+        let taken = Arc::default();
+        let reply = Arc::new(Mutex::new(Some(reply)));
+        let state = (reply, Arc::clone(&taken), dir.path().join("log"), pace);
+        let router = Router::new().fallback(take).with_state(state);
+        let (env, task) = if remote {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let serve = async move { axum::serve(listener, router).await.unwrap() };
+            (at_url(url), tokio::spawn(serve))
+        } else {
+            let socket = dir.path().join("api.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let serve = async move { axum::serve(listener, router).await.unwrap() };
+            (at_socket(&socket), tokio::spawn(serve))
+        };
+        Self {
+            env,
+            taken,
+            task,
+            dir,
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        do_command(self.dir.path(), &self.env, args)
+    }
+
+    /// Imports `rooms.ndjson`.
+    async fn run(&self, flags: &[&str]) -> Ran {
+        let args = [&["import", "Room", "rooms.ndjson"], flags].concat();
+        run(self.command(&args), self.dir.path()).await
+    }
+
+    fn requests(&self) -> Vec<String> {
+        let taken = self.taken.lock().unwrap();
+        taken.iter().map(|taken| taken.path.clone()).collect()
+    }
+}
+
+fn at_url(url: String) -> Vec<(&'static str, String)> {
+    vec![("ORGANISM_URL", url), ("ORGANISM_API_TOKEN", TOKEN.into())]
+}
+
+fn at_socket(socket: &std::path::Path) -> Vec<(&'static str, String)> {
+    vec![("ORGANISM_SOCKET", socket.to_str().unwrap().into())]
+}
+
+/// `organismctl do shop` in `dir`, which shows its errors in `log` there.
+fn do_command(dir: &std::path::Path, env: &[(&str, String)], args: &[&str]) -> Command {
+    let mut command = Command::new(ORGANISMCTL);
+    command
+        .args(["do", "shop"])
+        .args(args)
+        .current_dir(dir)
+        .env_remove("ORGANISM_SOCKET")
+        .env_remove("ORGANISM_URL")
+        .env_remove("ORGANISM_API_TOKEN")
+        .envs(env.iter().map(|(name, value)| (name, value)))
+        .env("http_proxy", "http://127.0.0.1:1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(File::create(dir.join("log")).unwrap())
+        .kill_on_drop(true);
+    command
+}
+
+struct Ran {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+async fn run(mut command: Command, dir: &std::path::Path) -> Ran {
+    let child = command.spawn().unwrap();
+    finish(child, dir).await
+}
+
+async fn finish(child: tokio::process::Child, dir: &std::path::Path) -> Ran {
+    let output = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output())
+        .await
+        .expect("organismctl finishes")
+        .unwrap();
+    let ran = Ran {
+        code: output.status.code(),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: std::fs::read_to_string(dir.join("log")).unwrap(),
+    };
+    for text in [&ran.stdout, &ran.stderr] {
+        let acted_on = |c: char| (c.is_control() && c != '\n') || c == '\u{202e}';
+        assert!(!text.contains(acted_on), "{text:?}");
+        assert!(!text.contains(TOKEN), "{text}");
+    }
+    ran
+}
+
+type Script = (
+    Arc<Mutex<Option<Reply>>>,
+    Arc<Mutex<Vec<Taken>>>,
+    PathBuf,
+    Pace,
+);
+
+async fn take(State((reply, taken, log, pace)): State<Script>, request: Request) -> Response {
+    use futures::StreamExt as _;
+    use sha2::{Digest as _, Sha256};
+
+    let shown = std::fs::read_to_string(log).unwrap();
+    let path = request.uri().to_string();
+    assert_eq!(request.method(), "POST");
+    let length = (request.headers().get("content-length"))
+        .map(|length| length.to_str().unwrap().to_string());
+    if let Pace::Never = pace {
+        std::future::pending::<()>().await;
+    }
+    let (mut bytes, mut digest) = (0, Sha256::new());
+    let mut body = request.into_body().into_data_stream();
+    while let Some(chunk) = body.next().await {
+        // The command left.
+        let Ok(chunk) = chunk else {
+            std::future::pending().await
+        };
+        digest.update(&chunk);
+        let before = bytes >> 20;
+        bytes += chunk.len() as u64;
+        if let Pace::Slow(wait) = pace
+            && bytes >> 20 > before
+        {
+            tokio::time::sleep(wait).await;
+        }
+    }
+    taken.lock().unwrap().push(Taken {
+        path,
+        length,
+        bytes,
+        sha256: (digest.finalize().iter())
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        shown,
+    });
+    let reply = reply.lock().unwrap().take().expect("one request");
+    tokio::time::sleep(reply.delay).await;
+    match reply.stream {
+        Some(body) => (reply.status, body).into_response(),
+        None => (reply.status, Json(reply.body)).into_response(),
+    }
+}
+
+#[tokio::test]
+async fn an_import_sends_the_names_and_then_the_file() {
+    let reply = || streamed(vec![imported(), send(STARTED)]);
+    for import in Import::both(reply).await {
+        let names = import.dir.path().join("names");
+        std::fs::write(&names, "lobby\n\n\"two\\nlines\"\n").unwrap();
+        let flags = ["--worker", "shop/a b", "--names", "names"];
+        let ran = import
+            .run(&[&flags[..], &["--skip-unnamed", "--replace"]].concat())
+            .await;
+        assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+        assert_eq!(ran.stdout, "Imported 40 Room objects into App shop\n");
+        let sent = [
+            "{\"control\":\"name\",\"name\":\"lobby\"}\n",
+            "{\"control\":\"name\",\"name\":\"two\\nlines\"}\n",
+            PLAIN,
+        ]
+        .concat();
+        let taken = import.taken.lock().unwrap();
+        let [taken] = &taken[..] else {
+            panic!("one request");
+        };
+        assert_eq!(
+            taken.path,
+            "/apps/shop/durable-objects/Room/import\
+             ?worker=shop%2Fa%20b&names=true&replace=true&skipUnnamed=true"
+        );
+        assert_eq!(taken.sha256, hex(sent.as_bytes()));
+        assert_eq!(taken.length, Some(sent.len().to_string()));
+        for notice in [
+            "App shop will be down while its Room objects are written.",
+            "can't be brought back",
+        ] {
+            assert!(taken.shown.contains(notice), "{}", taken.shown);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_import_without_options_asks_for_none() {
+    let reply = || streamed(vec![imported(), send(STARTED)]);
+    for import in Import::both(reply).await {
+        let ran = import.run(&[]).await;
+        assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+        assert!(!ran.stderr.contains("brought back"), "{}", ran.stderr);
+        assert_eq!(
+            import.requests(),
+            ["/apps/shop/durable-objects/Room/import"]
+        );
+        let taken = import.taken.lock().unwrap();
+        assert_eq!(taken[0].sha256, hex(PLAIN.as_bytes()));
+    }
+}
+
+#[tokio::test]
+async fn each_end_of_an_import_is_told_apart() {
+    const NOTHING: &str = "nothing was written; App shop starts again";
+    const FINISHES: &str = "organismd finishes the import without this command; \
+                            check `organismctl app show shop`";
+    let refusal = |id: &str, message: &str| {
+        send(control(json!({
+            "control": "refusal", "reason": "holdsData", "id": id, "name": "lobby", "message": message,
+        })))
+    };
+    type Case = (&'static str, Box<dyn Fn() -> Vec<Step>>, Vec<&'static str>);
+    let cases: Vec<Case> = vec![
+        (
+            "imported, but not started",
+            Box::new(|| {
+                let done =
+                    json!({ "control": "done", "started": false, "startError": "no memory" });
+                vec![imported(), send(control(done))]
+            }),
+            vec![
+                "all 40 Room objects were imported, but App shop is still being started (no memory)",
+            ],
+        ),
+        (
+            "refusals",
+            Box::new(move || {
+                vec![
+                    refusal("ab\u{202e}", "it holds data"),
+                    refusal("cd", "object cd (lobby) holds data"),
+                    send(STARTED),
+                ]
+            }),
+            vec![
+                "\"lobby\": object ab\u{fffd}: it holds data\nobject cd (lobby) holds data\n",
+                "refused for the 2 reasons above; nothing was written; App shop runs again",
+            ],
+        ),
+        (
+            "an error before the first write",
+            Box::new(|| {
+                vec![
+                    progress("inspecting"),
+                    error("the disk is full"),
+                    send(STARTED),
+                ]
+            }),
+            vec!["the disk is full; nothing was written; App shop runs again"],
+        ),
+        (
+            "an error after the first write",
+            Box::new(|| vec![progress("writing"), error("no disk"), held()]),
+            vec![
+                "writing: 12 of 40 objects, 1MiB",
+                "no disk; App shop stays stopped: an import ended after 12 of 40: no \u{fffd}disk",
+                "(`organismctl do shop import Room rooms.ndjson --worker 'a b' --replace`)",
+                "(`organismctl do shop discard`)",
+            ],
+        ),
+        (
+            "a cut before the first write",
+            Box::new(|| vec![progress("inspecting"), Step::Cut]),
+            vec!["the connection ended", NOTHING],
+        ),
+        (
+            "an end before the first write",
+            Box::new(|| vec![progress("inspecting")]),
+            vec!["the connection ended before the answer did", NOTHING],
+        ),
+        (
+            "a cut after the first write",
+            Box::new(|| vec![progress("writing"), progress("finishing"), Step::Cut]),
+            vec!["the connection ended", FINISHES, AGAIN],
+        ),
+        (
+            "a cut after an error that came after the first write",
+            Box::new(|| vec![progress("writing"), error("no disk"), Step::Cut]),
+            vec!["organismd reported: no disk; check `organismctl app show shop`"],
+        ),
+        (
+            "silence before the first write",
+            Box::new(|| vec![progress("inspecting"), Step::Hang]),
+            vec!["sent nothing for 1 seconds", NOT_KNOWN, AGAIN],
+        ),
+        (
+            "silence after the first write",
+            Box::new(|| vec![progress("writing"), Step::Hang]),
+            vec!["sent nothing for 1 seconds", FINISHES, AGAIN],
+        ),
+        (
+            "an unknown line",
+            Box::new(|| vec![send("{\"control\":\"\u{9b}2J\"}\n"), Step::Hang]),
+            vec!["organismd's answer can't be read", NOT_KNOWN],
+        ),
+        (
+            "a line of a file",
+            Box::new(|| vec![send(HEADER), Step::Hang]),
+            vec!["a line is no control line", NOT_KNOWN],
+        ),
+        (
+            "no word of an import",
+            Box::new(|| vec![send(STARTED)]),
+            vec![
+                "without saying that it imported anything",
+                "App shop runs again",
+            ],
+        ),
+    ];
+    for (name, steps, expected) in cases {
+        for import in Import::both(|| streamed(steps())).await {
+            let ran = import
+                .run(&["--timeout-seconds", "1", "--worker", "a b", "--replace"])
+                .await;
+            assert_eq!(ran.code, Some(1), "{name}: {}", ran.stderr);
+            assert_eq!(ran.stdout, "", "{name}");
+            for expected in &expected {
+                assert!(ran.stderr.contains(expected), "{name}: {}", ran.stderr);
+            }
+            assert_eq!(import.requests().len(), 1, "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_held_apps_commands_name_the_socket_that_was_given() {
+    let reply = streamed(vec![progress("writing"), held()]);
+    let import = Import::new(false, Pace::Fast, reply).await;
+    let args = ["import", "Room", "rooms.ndjson", "--socket", "api.sock"];
+    let mut command = import.command(&args);
+    command.env_remove("ORGANISM_SOCKET");
+    let ran = run(command, import.dir.path()).await;
+    for expected in [
+        "`organismctl do --socket api.sock shop import Room rooms.ndjson`",
+        "`organismctl do --socket api.sock shop discard`",
+    ] {
+        assert!(ran.stderr.contains(expected), "{}", ran.stderr);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_or_unanswered_import_says_why() {
+    for status in [400, 403, 404, 408, 409, 411, 500, 503, 507] {
+        let reply = || Reply::new(status, json!({ "error": "not now\u{9b}" }));
+        for import in Import::both(reply).await {
+            let ran = import.run(&[]).await;
+            assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+            let told = [&status.to_string(), "not now"];
+            assert!(
+                told.iter().all(|told| ran.stderr.contains(told)),
+                "{}",
+                ran.stderr
+            );
+        }
+    }
+    let late = || Reply {
+        delay: Duration::from_secs(5),
+        ..streamed(vec![])
+    };
+    for import in Import::both(late).await {
+        let ran = import.run(&["--timeout-seconds", "1"]).await;
+        assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+        for expected in ["timed out after 1 seconds", NOT_KNOWN, AGAIN] {
+            assert!(ran.stderr.contains(expected), "{}", ran.stderr);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_check_reports_and_says_what_it_left_out() {
+    let plan = |may_hold_data: u64| {
+        send(control(json!({
+            "control": "plan", "objects": 40, "rows": 9, "keys": 3, "bytes": 1, "overdueAlarms": 2,
+            "mayHoldData": may_hold_data, "notices": ["the date differs\u{9b}"],
+        })))
+    };
+    let refusal = || {
+        send(control(json!({
+            "control": "refusal", "reason": "unknownName", "name": "hall", "message": "no such object",
+        })))
+    };
+    type Case<'a> = (&'a [&'a str], Box<dyn Fn() -> Vec<Step> + 'a>, i32, &'a str);
+    let cases: Vec<Case> = vec![
+        (&[], Box::new(|| vec![plan(0), send(STARTED)]), 0, ""),
+        (
+            &[],
+            Box::new(|| vec![plan(3), send(STARTED)]),
+            1,
+            "the import is refused if any of those objects holds data",
+        ),
+        (
+            &["--replace"],
+            Box::new(|| vec![plan(3), send(STARTED)]),
+            0,
+            "",
+        ),
+        (
+            &["--replace"],
+            Box::new(|| vec![plan(0), refusal(), send(STARTED)]),
+            1,
+            "\"hall\": no such object\n",
+        ),
+        (
+            &[],
+            Box::new(|| vec![plan(0), refusal(), send(STARTED)]),
+            1,
+            "the import would fail: refused for the reason above",
+        ),
+        (
+            &[],
+            Box::new(|| vec![plan(0), error("2000 refusals"), send(STARTED)]),
+            1,
+            "the import would fail: 2000 refusals",
+        ),
+        (
+            &[],
+            Box::new(|| vec![plan(0), Step::Cut]),
+            1,
+            "nothing was written, and App shop was left as it is",
+        ),
+    ];
+    for (flags, steps, code, expected) in cases {
+        for import in Import::both(|| streamed(steps())).await {
+            let ran = import.run(&[flags, &["--check"]].concat()).await;
+            assert_eq!(ran.code, Some(code), "{}", ran.stderr);
+            assert!(ran.stderr.contains(expected), "{}", ran.stderr);
+            for silent in ["will be down", "brought back"] {
+                assert!(!ran.stderr.contains(silent), "{}", ran.stderr);
+            }
+            for expected in [
+                "To import: 40 objects with 9 rows and 3 keys, 1MiB\n",
+                "Alarms that are overdue, and run when the App starts: 2\n",
+                "Notice: the date differs\u{fffd}\n",
+                "Not checked without stopping App shop: whether those objects hold data, and \
+                 whether its SQL and values are accepted. The import checks both before it writes.\n",
+            ] {
+                assert!(ran.stdout.contains(expected), "{}", ran.stdout);
+            }
+            let path = &import.requests()[0];
+            assert!(path.ends_with("check=true"), "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_imported_is_refused_before_any_request() {
+    let import = Import::new(false, Pace::Fast, streamed(vec![])).await;
+    let write =
+        |name: &str, text: &[u8]| std::fs::write(import.dir.path().join(name), text).unwrap();
+    write("damaged", PLAIN.replace("first", "worst").as_bytes());
+    write("cut", &PLAIN.as_bytes()[..PLAIN.len() - 9]);
+    write(
+        "unknown",
+        PLAIN.replace("\"format\":1", "\"format\":2").as_bytes(),
+    );
+    write("escape", b"{\"kind\":\"\x1b[2J\"}\n");
+    write("empty", b"");
+    write("good", PLAIN.as_bytes());
+    write("twice", b"lobby\nhall\nlobby\n");
+    write("bad", b"lobby\n\"hall\n");
+    std::fs::create_dir(import.dir.path().join("directory")).unwrap();
+    let pipe = import.dir.path().join("pipe");
+    let made = Command::new("mkfifo").arg(&pipe).status().await.unwrap();
+    assert!(made.success());
+    for (args, expected) in [
+        (
+            &["damaged"][..],
+            "damaged: the file can't be imported: line 3",
+        ),
+        (&["cut"], "cut: the file can't be imported"),
+        (&["unknown"], "has format 2"),
+        (&["escape"], "the file can't be imported"),
+        (&["empty"], "it is empty"),
+        (&["missing"], "open missing: No such file"),
+        (&["directory"], "directory is no regular file"),
+        (&["pipe"], "pipe is no regular file"),
+        (
+            &["good", "--names", "twice"],
+            "names in twice: line 3 repeats a name",
+        ),
+        (
+            &["good", "--names", "bad"],
+            "names in bad: line 2 starts with a double quote",
+        ),
+        (
+            &["good", "--names", "missing"],
+            "open missing: No such file",
+        ),
+        (&["good", "--names", "pipe"], "pipe is no regular file"),
+        (
+            &["good", "--names", "directory"],
+            "directory is no regular file",
+        ),
+    ] {
+        let command = import.command(&[&["import", "Room"], args].concat());
+        let ran = run(command, import.dir.path()).await;
+        assert_eq!(ran.code, Some(1), "{args:?}: {}", ran.stderr);
+        assert!(ran.stderr.contains(expected), "{args:?}: {}", ran.stderr);
+        assert!(!ran.stderr.contains("will be down"), "{}", ran.stderr);
+    }
+    // Without names, every object keeps its ID.
+    let ran = import.run(&["--skip-unnamed"]).await;
+    assert_eq!(ran.code, Some(2), "{}", ran.stderr);
+    assert!(import.requests().is_empty());
+}
+
+/// Answers each connection after the first bytes of its request, and closes it.
+async fn refuse<S>(mut stream: S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    assert!(stream.read(&mut [0; 4096]).await.unwrap() > 0);
+    let body = r#"{"error":"App shop is busy"}"#;
+    let head = format!(
+        "HTTP/1.1 409 Conflict\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body.as_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refusal_is_shown_though_the_upload_was_cut() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::write(dir.path().join("rooms.ndjson"), large(2)).unwrap();
+    let socket = dir.path().join("api.sock");
+    let local = UnixListener::bind(&socket).unwrap();
+    let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", remote.local_addr().unwrap());
+    let servers = [
+        tokio::spawn(async move {
+            loop {
+                refuse(local.accept().await.unwrap().0).await;
+            }
+        }),
+        tokio::spawn(async move {
+            loop {
+                refuse(remote.accept().await.unwrap().0).await;
+            }
+        }),
+    ];
+    for env in [at_socket(&socket), at_url(url)] {
+        // The write may fail at any moment around the answer.
+        for _ in 0..20 {
+            let command = do_command(dir.path(), &env, &["import", "Room", "rooms.ndjson"]);
+            let ran = run(command, dir.path()).await;
+            assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+            assert!(
+                ran.stderr.contains("organismd answered 409 Conflict")
+                    && ran.stderr.contains("App shop is busy"),
+                "{}",
+                ran.stderr
+            );
+        }
+    }
+    servers.iter().for_each(JoinHandle::abort);
+}
+
+#[tokio::test]
+async fn a_slow_upload_outlasts_the_idle_limit_while_bytes_flow() {
+    let file = large(48);
+    let pace = Pace::Slow(Duration::from_millis(100));
+    for import in Import::both_at(pace, || streamed(vec![imported(), send(STARTED)])).await {
+        std::fs::write(import.dir.path().join("rooms.ndjson"), &file).unwrap();
+        let started = std::time::Instant::now();
+        let ran = import.run(&["--timeout-seconds", "2"]).await;
+        assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+        assert!(started.elapsed() > Duration::from_secs(4));
+        assert_eq!(import.taken.lock().unwrap()[0].bytes, file.len() as u64);
+    }
+    for import in Import::both_at(Pace::Never, || streamed(vec![])).await {
+        std::fs::write(import.dir.path().join("rooms.ndjson"), &file).unwrap();
+        let ran = import.run(&["--timeout-seconds", "1"]).await;
+        assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+        for expected in [
+            "timed out after 1 seconds",
+            "nothing was written, and App shop was left as it is",
+        ] {
+            assert!(ran.stderr.contains(expected), "{}", ran.stderr);
+        }
+    }
+}
+
+// The peak is read from /proc.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_import_does_not_hold_the_file_in_memory() {
+    let file = large(200);
+    let sha256 = hex(&file);
+    let pid = Arc::new(Mutex::new(0));
+    let peak = Arc::new(Mutex::new(0));
+    let reply = || {
+        let (pid, peak) = (pid.clone(), peak.clone());
+        let look = move || *peak.lock().unwrap() = peak_memory(*pid.lock().unwrap());
+        streamed(vec![imported(), Step::Do(Box::new(look)), send(STARTED)])
+    };
+    for import in Import::both(reply).await {
+        std::fs::write(import.dir.path().join("rooms.ndjson"), &file).unwrap();
+        let mut command = import.command(&["import", "Room", "rooms.ndjson"]);
+        let child = command.spawn().unwrap();
+        *pid.lock().unwrap() = child.id().unwrap();
+        let ran = finish(child, import.dir.path()).await;
+        assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+        assert_eq!(import.taken.lock().unwrap()[0].sha256, sha256);
+        let peak = std::mem::take(&mut *peak.lock().unwrap());
+        assert!(peak > 0 && peak < 64 << 20, "{peak}");
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_import_says_what_becomes_of_it() {
+    let nothing = "interrupted; nothing was written; App shop starts again";
+    let finishes = "interrupted; organismd finishes the import without this command; \
+                    check `organismctl app show shop`";
+    let left = "interrupted; nothing was written, and App shop was left as it is";
+    for (signal, pace, phase, expected) in [
+        (libc::SIGINT, Pace::Never, "uploading", left),
+        (libc::SIGINT, Pace::Fast, "inspecting", nothing),
+        (libc::SIGTERM, Pace::Fast, "inspecting", nothing),
+        (libc::SIGHUP, Pace::Fast, "inspecting", nothing),
+        (libc::SIGINT, Pace::Fast, "writing", finishes),
+        (libc::SIGTERM, Pace::Fast, "writing", finishes),
+        (libc::SIGHUP, Pace::Fast, "writing", finishes),
+    ] {
+        let reply = || streamed(vec![progress(phase), Step::Hang]);
+        for import in Import::both_at(pace, reply).await {
+            if let Pace::Never = pace {
+                std::fs::write(import.dir.path().join("rooms.ndjson"), large(48)).unwrap();
+            }
+            let mut command = import.command(&["import", "Room", "rooms.ndjson"]);
+            // A test run under nohup would have the child ignore SIGHUP.
+            // SAFETY: `signal` may be called between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+            let child = command.spawn().unwrap();
+            let pid = child.id().unwrap() as i32;
+            let log = import.dir.path().join("log");
+            let shown = async {
+                while !std::fs::read_to_string(&log)
+                    .unwrap()
+                    .contains(&format!("{phase}: "))
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            (tokio::time::timeout(Duration::from_secs(60), shown).await)
+                .expect("the phase is shown");
+            // SAFETY: the child is not reaped, so the pid is still its own.
+            assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+            let ran = finish(child, import.dir.path()).await;
+            assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+            assert!(ran.stderr.contains(expected), "{}", ran.stderr);
+        }
+    }
+}
+
+// The platform verifier reads SSL_CERT_FILE on Linux alone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_import_runs_over_https() {
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+
+    let reply = streamed(vec![imported(), send(STARTED)]);
+    let import = Import::new(true, Pace::Fast, reply).await;
+    let dir = import.dir.path();
+    make_certificate(dir).await;
+    let certificate = CertificateDer::from_pem_file(dir.join("cert.pem")).unwrap();
+    let key = PrivateKeyDer::from_pem_file(dir.join("key.pem")).unwrap();
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let plain = import.env[0].1.trim_start_matches("http://").to_string();
+    let proxy = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            // A client that doesn't trust the certificate hangs up.
+            let Ok(mut stream) = tls.accept(stream).await else {
+                continue;
+            };
+            let mut api = tokio::net::TcpStream::connect(&plain).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut api).await;
+        }
+    });
+    let args = ["import", "Room", "rooms.ndjson"];
+    let mut env = at_url(url);
+    let ran = run(do_command(dir, &env, &args), dir).await;
+    assert_eq!(ran.code, Some(1));
+    assert!(
+        ran.stderr.contains("connect to organismd at https://"),
+        "{}",
+        ran.stderr
+    );
+    env.push((
+        "SSL_CERT_FILE",
+        dir.join("cert.pem").to_str().unwrap().into(),
+    ));
+    let ran = run(do_command(dir, &env, &args), dir).await;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(
+        import.taken.lock().unwrap()[0].sha256,
+        hex(PLAIN.as_bytes())
+    );
+    proxy.abort();
+}
+
+#[tokio::test]
+async fn a_discard_says_what_stays() {
+    let discarded = || {
+        send(control(
+            json!({ "control": "discarded", "emptied": 1, "whole": 12 }),
+        ))
+    };
+    let stopped = || send(control(json!({ "control": "done", "started": false })));
+    const CHECK: &str = "check `organismctl app show shop`, and discard again if the App is held";
+    type Case<'a> = (Box<dyn Fn() -> Vec<Step> + 'a>, i32, &'a str);
+    let cases: Vec<Case> = vec![
+        (
+            Box::new(|| vec![discarded(), send(STARTED)]),
+            0,
+            "may be empty",
+        ),
+        (
+            Box::new(|| vec![discarded(), stopped()]),
+            1,
+            "the import was discarded, but App shop is still being started",
+        ),
+        (
+            Box::new(|| vec![error("no disk"), held()]),
+            1,
+            "Run `organismctl do shop discard` again",
+        ),
+        (
+            Box::new(|| vec![error("no import\u{9b}"), send(STARTED)]),
+            1,
+            "no import\u{fffd}; App shop runs again",
+        ),
+        (
+            Box::new(|| vec![send(STARTED)]),
+            1,
+            "without saying that it discarded anything",
+        ),
+        (Box::new(|| vec![progress("opening"), Step::Cut]), 1, CHECK),
+        (Box::new(|| vec![Step::Hang]), 1, CHECK),
+    ];
+    for (steps, code, expected) in cases {
+        for import in Import::both(|| streamed(steps())).await {
+            let command = import.command(&["discard", "--timeout-seconds", "1"]);
+            let ran = run(command, import.dir.path()).await;
+            assert_eq!(ran.code, Some(code), "{}", ran.stderr);
+            assert!(ran.stderr.contains(expected), "{}", ran.stderr);
+            let said = "Discarded the import into App shop: 1 half-written objects were emptied, \
+                        and 12 whole ones stay\n";
+            assert_eq!(ran.stdout, if code == 0 { said } else { "" });
+            assert_eq!(import.requests(), ["/apps/shop/durable-objects/discard"]);
+            assert_eq!(import.taken.lock().unwrap()[0].bytes, 0);
+        }
+    }
+    for import in Import::both(|| Reply::new(409, json!({ "error": "no import to discard" }))).await
+    {
+        let ran = run(import.command(&["discard"]), import.dir.path()).await;
+        assert_eq!(ran.code, Some(1));
+        assert!(
+            ran.stderr.contains("no import to discard"),
+            "{}",
+            ran.stderr
+        );
     }
 }
