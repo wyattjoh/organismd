@@ -306,7 +306,10 @@ export class Copier extends Exporter {
     for (const [key, document] of entries) {
       if (key === MARK) refuse(`key ${shown(key)}: organismd keeps this key for its imports`);
       try {
-        await this.storage.put(key, decode(document));
+        const value = decode(document);
+        // The other refuses `undefined`, which an App can store only through this one.
+        if (this.sqlite) this.storage.kv.put(key, value);
+        else await this.storage.put(key, value);
       } catch (error) {
         refuse(`key ${shown(String(key))}: ${reason(error)}`);
       }
