@@ -256,7 +256,7 @@ Writes the objects of an exported file into a class that the app already has.
 
 > **The app is down for the whole import**, and starts again when it ends. The command says so, but does not ask first.
 
-The whole file is uploaded and checked before the app stops, so a slow connection does not make the outage longer. With the app stopped, the daemon tries the tables and key-value data and looks for objects that hold data. Only then does it write.
+The whole file is uploaded and checked before the app stops, so a slow connection does not make the outage longer. With the app stopped, the daemon tries the tables and key-value data and looks for objects that hold data. It also refuses to import into an object that has facets, the child objects that your code makes with `ctx.facets`. Only then does it write.
 
 **Until writing begins, Ctrl-C or a lost connection cancels the import.** Nothing was written, and the app starts again. **After that, the daemon finishes the import without the command** and starts the app. If the command can't tell which of the two it is, it says so.
 

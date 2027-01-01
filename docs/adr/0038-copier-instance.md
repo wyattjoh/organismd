@@ -77,7 +77,7 @@ The check also finds the largest row or key-value value, and with it the memory 
 
 ### The rehearsal
 
-With the App stopped, the copier tries every schema and every key-value entry in an object of its own, and rolls each back. Then it looks whether the target objects are empty. So all of these refusals come before the first write, and after one the App starts as it was. The rehearsal's object has a namespace of its own in the Prefix, and its files are deleted once the copier is gone.
+With the App stopped, organismd first refuses a target object that has facets, as an export does. Then the copier tries every schema and every key-value entry in an object of its own, and rolls each back. Then it looks whether the target objects are empty. So all of these refusals come before the first write, and after one the App starts as it was. The rehearsal's object has a namespace of its own in the Prefix, and its files are deleted once the copier is gone.
 
 **Rows are not rehearsed.** That would write the whole class twice, with the App down for both. An export's rows come from SQLite, and are written with foreign keys and CHECK constraints off and read back to compare, so mostly a file that was changed by hand fails there. Such a failure holds the App.
 
