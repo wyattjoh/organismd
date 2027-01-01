@@ -1058,10 +1058,15 @@ fn a_declaration_nothing_would_enforce_is_refused() {
     ] {
         refused(&daemon, outbound, 400, why);
     }
-    if sandboxed {
-        refused(&daemon, destinations(), 409, "no machine of its own");
-    }
     assert_eq!(recorded_outbound(&bucket, "shop"), Value::Null);
+    // The Commit that declares one gives the App its machine.
+    if sandboxed {
+        let (status, body) = declare(&daemon, "shop", destinations());
+        assert_eq!(status, 200, "{body}");
+        wait_until("the App's machine to serve", TIMEOUT, || {
+            (app(&daemon, "shop")["machine"]["state"] == "serving").then_some(())
+        });
+    }
     daemon.stop();
 
     let daemon = harness.daemon_with(

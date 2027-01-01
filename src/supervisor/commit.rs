@@ -25,7 +25,7 @@ use super::{
 use crate::access::{self, Scope};
 use crate::app;
 use crate::artifact::{self, Artifact};
-use crate::registry::{Deployed, Machine};
+use crate::registry::Deployed;
 use crate::secrets::commit_sets::{SecretBindings, identity_required};
 use crate::state::Authority;
 use crate::tailscale::ServiceView;
@@ -605,12 +605,7 @@ impl Supervisor {
     /// Refuses a Commit that declares tailnet destinations nothing would
     /// hold its App to, or nothing could call. What a record already holds
     /// has no effect then instead (`outbound::declared_by`).
-    fn require_outbound(
-        &self,
-        name: &str,
-        commit: &Deployed,
-        machine: Option<&Machine>,
-    ) -> Result<(), Error> {
+    fn require_outbound(&self, commit: &Deployed) -> Result<(), Error> {
         let why = if commit.outbound.is_empty() {
             return Ok(());
         } else if self.sandbox.is_none() {
@@ -618,10 +613,6 @@ impl Supervisor {
         } else if !self.app_machines {
             "it needs `tailscale.appMachines`, since the calls leave from the App's own machine"
                 .to_string()
-        } else if machine.is_none() {
-            format!(
-                "App {name} has no machine of its own on the tailnet, which only an App first deployed with `tailscale.appMachines` on has"
-            )
         } else {
             return Ok(());
         };
