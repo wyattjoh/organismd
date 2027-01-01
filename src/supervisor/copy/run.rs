@@ -546,8 +546,8 @@ impl Copy {
         }
     }
 
-    /// Stops the App, starts a copier, and returns the IDs of the class's objects.
-    pub(super) async fn open(&mut self, class: &Class) -> Result<Vec<String>, Ended> {
+    /// Stops the App, starts a copier, and returns what [`list::objects`] found.
+    pub(super) async fn open(&mut self, class: &Class) -> Result<BTreeMap<String, u64>, Ended> {
         self.enter(Phase::Stopping);
         if let Some(instance) = self.last.clone() {
             instance.retired.cancel();
@@ -573,10 +573,10 @@ impl Copy {
     /// The client is told first, so that it never says that nothing was
     /// written once something may be.
     pub(super) async fn begin_writing(&mut self, writing: Writing) -> Result<(), Ended> {
-        self.progress.objects = writing.objects;
-        self.progress.objects_done = writing.done;
         let told = Progress {
             phase: Phase::Writing,
+            objects: writing.objects,
+            objects_done: writing.done,
             ..self.progress.clone()
         };
         self.send(progress_line(&told)).await?;
@@ -598,6 +598,8 @@ impl Copy {
         self.watched.writing = true;
         // From here on, why this import ends is what counts.
         self.hold = None;
+        self.progress.objects = told.objects;
+        self.progress.objects_done = told.objects_done;
         self.enter(Phase::Writing);
         Ok(())
     }
@@ -879,7 +881,8 @@ impl Copy {
     }
 
     /// Makes room on the disk for an object of `bytes`, if there is little and
-    /// the copier's files take some of it: those of every object it opened.
+    /// the copier's files take some of it: those of every object it opened. Call
+    /// it between two objects, before each that is opened.
     pub(super) async fn make_room(&mut self, class: &Class, bytes: u64) -> Result<(), Ended> {
         let free = free_space(&self.supervisor().data_dir)
             .map_err(|error| Ended::failed(format!("can't tell how full the disk is: {error}")))?;

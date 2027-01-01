@@ -1,7 +1,6 @@
 //! The import of a class: a copier tries what the file holds, looks whether its
 //! objects are free, and only then writes them, one after the other.
 
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
@@ -109,18 +108,20 @@ impl Work for Import {
         // What a repeat finds in an object is the import's own, or was to be
         // replaced: no code of the App has run since.
         if !self.staged.options.replace && copy.repeats.is_none() {
-            let listed: HashSet<String> = listed.into_iter().collect();
             let listed: Vec<_> = (targets.iter())
-                .map(|target| (target, target.id.to_string()))
-                .filter(|(_, id)| listed.contains(id))
+                .filter_map(|target| {
+                    let id = target.id.to_string();
+                    let bytes = *listed.get(&id)?;
+                    Some((target, id, bytes))
+                })
                 .collect();
             copy.progress.objects = listed.len() as u64;
             copy.progress.objects_done = 0;
             copy.enter(Phase::Inspecting);
-            for (target, id) in &listed {
+            for (target, id, bytes) in &listed {
                 copy.refresh(class).await?;
                 // The file's size says nothing of what these hold.
-                copy.make_room(class, 0).await?;
+                copy.make_room(class, *bytes).await?;
                 if !is_empty(copy, id).await? {
                     let message = "it holds data, which only an import with --replace overwrites";
                     refused
@@ -140,6 +141,11 @@ impl Work for Import {
         })
         .await?;
         for target in targets {
+            // What it holds is opened first.
+            let held = listed.get(&target.id.to_string());
+            let bytes = self.object(target).bytes.max(held.copied().unwrap_or(0));
+            copy.refresh(class).await?;
+            copy.make_room(class, bytes).await?;
             self.write(copy, class, target).await?;
             copy.wrote_object().await;
         }
@@ -208,8 +214,6 @@ impl Import {
     /// Writes the object, and once more from its start if the copier may have
     /// left a request half-way.
     async fn write(&self, copy: &mut Copy, class: &Class, target: &Target) -> Result<(), Ended> {
-        copy.refresh(class).await?;
-        copy.make_room(class, self.object(target).bytes).await?;
         match self.try_to_write(copy, class, target).await {
             Err(ended) if ended.asked() == Some(Asked::Unanswered) => {
                 eprintln!(

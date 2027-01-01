@@ -29,8 +29,10 @@ const HEADER_LIMIT: usize = 1 << 17;
 const FRAME_LIMIT: u64 = 1 << 20;
 
 /// The most that [`Lanes`] unpacks of one object's log: 64 GiB. workerd replaces
-/// a log that outgrows the database by a snapshot, of which only the header is
-/// read, so this is several times what a database of 10 GB needs.
+/// a log by a snapshot, of which only the header is read, once its files take
+/// more than the snapshot's, both compressed. So only a large object whose
+/// changes compress far better than the rest of it could need more, and it is
+/// refused.
 const LANES_LIMIT: u64 = 1 << 36;
 
 /// The most lanes an object may have, freed numbers included, as many as
