@@ -550,9 +550,16 @@ export default Alchemy.Stack(
       shop.write("alchemy.run.ts", source("organism: { protect: true },"));
       expectSuccess("alchemy deploy", await shop.deploy());
       expect((await api("GET", `/apps/${name}`)).body.protect).toBe(true);
+      const rows = async () =>
+        (await api("GET", `/state/stacks/OrganismTest/stages/${shop.stage}/resources`)).body;
+      const before = await rows();
+      expect(before).toContain("Greeter");
       const destroy = await shop.destroy();
       expect(destroy.exitCode).not.toBe(0);
       expect(destroy.output).toContain(`organismctl app update ${name} --protect off`);
+      // Every member records the App by now, and none may lose its row: a
+      // Worker created again gets another script name, and so other objects.
+      expect(await rows()).toEqual(before);
       expect((await api("GET", `/apps/${name}`)).body.deleting).toBe(false);
       shop.write("alchemy.run.ts", source(""));
       expectSuccess("alchemy deploy", await shop.deploy());
