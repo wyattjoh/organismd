@@ -16,6 +16,10 @@ class Alarmed extends DurableObject {
   async keys() {
     return (await this.ctx.storage.list()).size;
   }
+  // Both read back as "\ufffd\ufffd\ufffdx", and only one has that name.
+  async surrogate() {
+    await this.ctx.storage.put({ a: 1, "\ud800x": 1, "\ufffd\ufffd\ufffdx": 1 });
+  }
   async unreadable() {
     await this.ctx.storage.put({ fine: 1, "né\u{1f600}xt": new SharedArrayBuffer(8), zz: 1 });
   }
@@ -23,7 +27,7 @@ class Alarmed extends DurableObject {
 
 export class Plain extends Alarmed {
   async seed() {
-    await this.ctx.storage.put({ b: new Map([["k", 1n]]), a: "first" });
+    await this.ctx.storage.put({ b: new Map([["k", 1n]]), a: "first", "\ufffd": 1 });
   }
 }
 
@@ -111,10 +115,13 @@ export class Room extends Alarmed {
       map: new Map([["when", new Date(1767225600000)]]),
       loop,
       surrogate: String.fromCharCode(0xd800),
+      "\ufffd": "replaced",
+      "\ufffd\ufffd\ufffd": "thrice",
       bytes: new Uint8Array([1, 2]),
       "full fixed": new DataView(new ArrayBuffer(1, { maxByteLength: 1 }), 0, 1),
       "full tracking": new Uint8Array(new ArrayBuffer(1, { maxByteLength: 1 })),
     });
+    this.ctx.storage.kv.put("nothing", undefined);
   }
 
   // Keys at which a page ends, since each row fills one.
@@ -254,6 +261,27 @@ export class Room extends Alarmed {
 
   async contentless() {
     this.exec("CREATE VIRTUAL TABLE secret USING fts5(body, cont='')");
+  }
+  // Its index leaves out a row of its content.
+  async drifted() {
+    this.exec("CREATE TABLE posts(id INTEGER PRIMARY KEY, body, draft)");
+    this.exec("INSERT INTO posts VALUES (1, 'published', 0), (2, 'secret', 1)");
+    this.exec("CREATE VIRTUAL TABLE docs USING fts5(body, content='posts', content_rowid='id')");
+    this.exec("INSERT INTO docs(rowid, body) SELECT id, body FROM posts WHERE NOT draft");
+  }
+  async surrogateSql() {
+    this.exec("CREATE TABLE odd(x DEFAULT '\ud800')");
+  }
+  async surrogateName() {
+    this.exec('CREATE VIEW "odd\ud800" AS SELECT 1');
+  }
+  async surrogateCounter() {
+    this.exec("CREATE TABLE counted(id INTEGER PRIMARY KEY AUTOINCREMENT)");
+    this.exec("INSERT INTO sqlite_sequence(name, seq) VALUES ('\ud800', 1)");
+  }
+  async orphaned() {
+    await this.drifted();
+    this.exec("DROP TABLE posts");
   }
   async hidden() {
     this.exec("CREATE TABLE masks(rowid, oid, _ROWID_)");

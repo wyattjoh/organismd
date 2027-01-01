@@ -221,7 +221,7 @@ impl Rig {
     }
 
     /// Every file the Prefix keeps of an object, with what tells it from another.
-    async fn files(&self) -> BTreeMap<String, Option<String>> {
+    pub(super) async fn files(&self) -> BTreeMap<String, Option<String>> {
         let store = object_store::aws::AmazonS3Builder::new()
             .with_bucket_name(&self.bucket.name)
             .with_endpoint(&self.bucket.endpoint)

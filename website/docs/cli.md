@@ -234,6 +234,8 @@ The command exits with `0` once the file is complete and the app runs. If the fi
 An export never leaves data out. If it meets something it cannot copy, it stops, names the object and the table or key, and the app starts again:
 
 - Contentless FTS5 tables, and other virtual tables that cannot be read back. Other FTS5 tables and R-trees work.
+- An FTS5 table over another table (`content='posts'`) whose index differs from that table, for example because it leaves out drafts. An import builds the index from the table again, so the drafts would become searchable. If that is fine, run FTS5's `rebuild` command in the app and export again.
+- Keys, table names and SQL with an unpaired surrogate, which is half of a character such as an emoji.
 - Key-value data that holds a `Request`, `Response`, `Blob` or a stub.
 
 ### If the daemon stops during an export
@@ -255,7 +257,7 @@ Writes the objects of an exported file into a class that the app already has.
 
 The whole file is uploaded and checked before the app stops, so a slow connection does not make the outage longer. With the app stopped, the daemon tries the tables and key-value data and looks for objects that hold data. Only then does it write.
 
-**Until writing begins, Ctrl-C or a lost connection cancels the import.** Nothing was written, and the app starts again. **After that, the daemon finishes the import without the command** and starts the app.
+**Until writing begins, Ctrl-C or a lost connection cancels the import.** Nothing was written, and the app starts again. **After that, the daemon finishes the import without the command** and starts the app. If the command can't tell which of the two it is, it says so.
 
 | Flag | Effect |
 | --- | --- |
