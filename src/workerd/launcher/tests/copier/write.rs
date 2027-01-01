@@ -764,15 +764,30 @@ async fn an_import_stays_under_the_least_ceiling() {
         rows.pop();
     }
     let schema = json!(documents_schema());
-    let file = made::file(&[Made::new("most", schema).rows("big", &["id", "body"], &rows)]);
-    let checked = check(&*file).unwrap();
+    let rows = Made::new("most", schema).rows("big", &["id", "body"], &rows);
+    // About as many tables as it may have.
+    let tables: Vec<_> = (0..1400)
+        .map(|i| {
+            table(
+                &format!("t{i}"),
+                &format!("CREATE TABLE t{i}(a PRIMARY KEY)"),
+            )
+        })
+        .collect();
+    for object in [rows, Made::new("tables", json!(tables))] {
+        stays_under_the_least_ceiling(&mut rig, &made::file(&[object])).await;
+    }
+}
+
+async fn stays_under_the_least_ceiling(rig: &mut Rig, file: &[u8]) {
+    let checked = check(file).unwrap();
     assert!(checked.objects[0].large.is_empty());
     assert_eq!(checked.memory_mb(), 256);
 
     let copier = rig.writer(("Room", true), DATE).await;
     let object = &checked.objects[0];
     let mut steps = Steps::new(COPY, external(Some(256)));
-    for body in bodies(steps.write(object, Cursor::new(&file)).unwrap()) {
+    for body in bodies(steps.write(object, Cursor::new(file)).unwrap()) {
         let answer = rig.post(&format!("/write/{}", object.id), body).await;
         assert_eq!(answer, (StatusCode::OK, json!({})));
     }
