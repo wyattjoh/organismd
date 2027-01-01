@@ -364,14 +364,16 @@ async fn receive(request: Request<Incoming>, instance: &Instance) -> StatusCode 
         let Ok(data) = frame.into_data() else {
             continue;
         };
-        let Some(more) = Taken::new(instance, data.len()) else {
-            return StatusCode::SERVICE_UNAVAILABLE;
-        };
-        taken.add(more);
-        // Doubling, but never past what was declared.
+        // Doubling, but never past what was declared. What is set aside is
+        // taken before it is, so the share bounds the memory itself.
         let end = body.len() + data.len();
         if end > body.capacity() {
-            body.reserve_exact((2 * end).min(length as usize) - body.len());
+            let capacity = (2 * end).min(length as usize).max(end);
+            let Some(more) = Taken::new(instance, capacity - body.capacity()) else {
+                return StatusCode::SERVICE_UNAVAILABLE;
+            };
+            taken.add(more);
+            body.reserve_exact(capacity - body.len());
         }
         body.extend_from_slice(&data);
     }

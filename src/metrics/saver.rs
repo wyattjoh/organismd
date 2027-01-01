@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -92,6 +92,8 @@ struct AppSave {
     gone: AtomicBool,
     /// What is stored of its hours is in memory.
     loaded: AtomicBool,
+    /// The latest stored hour the limit let only part of into memory, or 0.
+    short: AtomicU64,
     /// When it is next saved; `None` while it is.
     due: Mutex<Option<Instant>>,
 }
@@ -208,17 +210,21 @@ impl<O: Objects> Saver<O> {
                 }),
                 gone: AtomicBool::new(false),
                 loaded: AtomicBool::new(unread == 0),
+                short: AtomicU64::new(0),
                 due: Mutex::new(Some(due)),
             })
         });
         Some(app.clone())
     }
 
-    /// Whether what was stored of the App before this start is in memory.
-    pub fn loaded(&self, name: &str, created: u64) -> bool {
+    /// Whether what was stored of the App before this start is in memory, as
+    /// far as it is of the hour `from` or later: the limit can refuse some.
+    pub fn loaded(&self, name: &str, created: u64, from: u64) -> bool {
         let apps = self.0.apps.lock().unwrap();
         let app = apps.saves.get(&(name.to_owned(), created));
-        app.is_none_or(|app| app.loaded.load(Ordering::SeqCst))
+        app.is_none_or(|app| {
+            app.loaded.load(Ordering::SeqCst) && app.short.load(Ordering::SeqCst) < from
+        })
     }
 
     /// The App's next place in the schedule after now.
@@ -395,6 +401,9 @@ impl<O: Objects> Saver<O> {
                         }
                         let whole =
                             metrics.load_hour(now, name, created, stored.at, &stored.slices);
+                        if !whole {
+                            app.short.fetch_max(stored.at, Ordering::SeqCst);
+                        }
                         // One loaded in part is never copied again, so what
                         // is stored of it goes to its day from here.
                         if (complete(stored.at, now) || !whole) && !stored.slices.is_empty() {
@@ -885,14 +894,29 @@ mod tests {
         let memory = Memory::default();
         memory.failing.store(true, Ordering::SeqCst);
         let run = Run::restarted(&memory);
-        assert!(!run.saver.loaded("shop", 1));
+        assert!(!run.saver.loaded("shop", 1, u64::MAX));
         assert!(!run.save(NOW).await);
-        assert!(!run.saver.loaded("shop", 1));
+        assert!(!run.saver.loaded("shop", 1, u64::MAX));
         memory.failing.store(false, Ordering::SeqCst);
         assert!(run.save(NOW).await);
-        assert!(run.saver.loaded("shop", 1));
+        assert!(run.saver.loaded("shop", 1, u64::MAX));
         // One created since the start has nothing to load.
-        assert!(run.saver.loaded("other", 2));
+        assert!(run.saver.loaded("other", 2, u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn hours_the_limit_kept_out_of_memory_are_not_loaded() {
+        let memory = Memory::default();
+        let before = Run::new(&memory);
+        before.count(NOW, 3);
+        assert!(before.save(NOW).await);
+
+        let metrics = Metrics::with_limit(0);
+        let saver = Saver::new(memory.clone(), metrics, INTERVAL);
+        saver.register("shop", 1);
+        assert!(saver.save("shop", 1, NOW, true).await.is_ok());
+        assert!(!saver.loaded("shop", 1, HOUR));
+        assert!(saver.loaded("shop", 1, HOUR + 1));
     }
 
     #[tokio::test]
