@@ -214,7 +214,7 @@ mod tests {
             api_port: Some(7000),
             pingap_port: Some(7001),
             store_port: Some(20500),
-            magic_dns_suffix: Some("tail1234.ts.net".into()),
+            magic_dns_suffix: Some("tailnet.ts.net".into()),
         }
     }
 
@@ -345,22 +345,22 @@ mod tests {
     fn names_under_the_magic_dns_suffix_are_refused() {
         let named = |policy: &Policy, host: &str| policy.refuse_name(host).map(Reason::name);
         for host in [
-            "peer.tail1234.ts.net",
-            "PEER.Tail1234.TS.net.",
-            "tail1234.ts.net",
-            "a.b.tail1234.ts.net",
+            "peer.tailnet.ts.net",
+            "PEER.Tailnet.TS.net.",
+            "tailnet.ts.net",
+            "a.b.tailnet.ts.net",
         ] {
             assert_eq!(named(&policy(), host), Some("tailnet"), "{host}");
         }
         // Another tailnet's Funnel is a public address.
-        for host in ["example.com", "nottail1234.ts.net", "site.other.ts.net"] {
+        for host in ["example.com", "fake-tailnet.ts.net", "site.example.ts.net"] {
             assert_eq!(named(&policy(), host), None, "{host}");
         }
         let unknown = Policy {
             magic_dns_suffix: None,
             ..policy()
         };
-        assert_eq!(named(&unknown, "peer.tail1234.ts.net"), Some("tailnet"));
+        assert_eq!(named(&unknown, "peer.tailnet.ts.net"), Some("tailnet"));
         assert_eq!(named(&unknown, "example.com"), None);
         assert_eq!(named(&unknown, "notts.net"), None);
     }

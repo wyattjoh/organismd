@@ -444,7 +444,11 @@ impl TailscaleConfig {
         check_tags("tailscale.tags", &self.tags).map_err(anyhow::Error::msg)?;
         check_tags("tailscale.serviceTags", &self.service_tags).map_err(anyhow::Error::msg)?;
         check_tags("tailscale.appTags", &self.app_tags).map_err(anyhow::Error::msg)?;
-        if let Some(tag) = self.own_tag(&self.app_tags) {
+        // Without the setting only a machine an App already has may use them,
+        // and that one never logs in with such a tag.
+        if self.app_machines
+            && let Some(tag) = self.own_tag(&self.app_tags)
+        {
             bail!(
                 "tailscale.appTags: {tag} is organismd's own, in tailscale.tags or tailscale.apiServiceTags; give the Apps' machines other tags"
             );
@@ -1146,6 +1150,8 @@ mod tests {
         assert_eq!(tailscale.service_tags, ["tag:organism-svc"]);
         assert_eq!(tailscale.app_tags, ["tag:organism-app"]);
         assert!(!tailscale.app_machines);
+        // Unused tags never keep organismd from starting.
+        Config::parse(&with(r#"{ "appTags": ["tag:organism"] }"#)).unwrap();
         assert_eq!(tailscale.api_url, "https://api.tailscale.com");
         assert_eq!(tailscale.api_service, None);
         assert_eq!(tailscale.api_service_tags, None);
@@ -1159,9 +1165,12 @@ mod tests {
             (r#"{ "serviceTags": ["svc"] }"#, "serviceTags"),
             (r#"{ "appTags": [] }"#, "appTags"),
             (r#"{ "appTags": ["app"] }"#, "appTags"),
-            (r#"{ "appTags": ["tag:app", "tag:organism"] }"#, "appTags"),
             (
-                r#"{ "apiService": "organism-api", "apiServiceTags": ["tag:api"], "appTags": ["tag:API"] }"#,
+                r#"{ "appMachines": true, "appTags": ["tag:app", "tag:organism"] }"#,
+                "appTags",
+            ),
+            (
+                r#"{ "apiService": "organism-api", "apiServiceTags": ["tag:api"], "appMachines": true, "appTags": ["tag:API"] }"#,
                 "appTags",
             ),
             (r#"{ "apiUrl": "api.tailscale.com" }"#, "apiUrl"),
