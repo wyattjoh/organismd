@@ -18,6 +18,7 @@ pub(crate) mod operator;
 pub(crate) mod outbound;
 mod resources;
 mod status;
+mod tailnet_policy;
 mod workerd_instance;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -153,6 +154,8 @@ pub struct Supervisor {
     /// Whether a Commit gives each address of its App a listener of its own,
     /// and a machine to an App that has none.
     app_machines: bool,
+    /// The tailnet settings, which the tailnet policy is printed from.
+    tailnet: Option<crate::config::TailscaleConfig>,
     /// Runs the Outbound filter of each App that has one.
     filters: outbound::Filters,
     /// Confines every Instance; `None` with `sandbox.mode` `none`.
@@ -474,6 +477,7 @@ impl Supervisor {
             created: AtomicU64::new(0),
             tailscale: None,
             app_machines: false,
+            tailnet: None,
             filters: outbound::Filters::default(),
             sandbox: None,
             sandbox_view: SandboxView {
@@ -596,6 +600,12 @@ impl Supervisor {
             tailscale.notify(self.changed.clone());
         }
         self.tailscale = tailscale;
+        self
+    }
+
+    /// Keeps the tailnet settings for [`Supervisor::tailnet_policy`].
+    pub fn with_tailnet(mut self, tailnet: Option<crate::config::TailscaleConfig>) -> Self {
+        self.tailnet = tailnet;
         self
     }
 

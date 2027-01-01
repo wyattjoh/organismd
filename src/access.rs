@@ -339,6 +339,7 @@ pub enum Reach {
 pub const ROUTES: &[(&str, &str, Reach)] = &[
     ("GET", "/version", Reach::Everyone),
     ("GET", "/status", Reach::Everyone),
+    ("GET", "/tailnet/policy", Reach::Admins),
     ("GET", "/events", Reach::Observers),
     ("POST", "/apps", Reach::Capable(Capability::Create)),
     ("GET", "/apps/{name}", Reach::Everyone),

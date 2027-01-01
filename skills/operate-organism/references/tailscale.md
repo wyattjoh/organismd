@@ -112,6 +112,16 @@ organismd edits neither the tailnet policy nor its devices; the operator sets bo
 
 3. **Config.** Add the `tailscale` section above, with `tags` and `serviceTags` matching the policy, and start organismd. `organismctl status` should show the node `Running` with its MagicDNS suffix.
 
+## Print the policy the Apps need
+
+Once Apps are committed, `organismctl tailnet policy` (`GET /tailnet/policy`, an admin's alone since it names every App; 409 without a `tailscale` section) prints HuJSON with `tagOwners`, `autoApprovers.services`, `grants` and `tests`. It sends nothing to Tailscale. Review it and merge it into your policy; the same Apps and settings print the same bytes.
+
+- **Grants** go from each App machine's tags to the destinations its last Commit declares: a primary Worker with a machine is that machine's tags, another Worker is `svc:<script>`. They name `tcp:443`, except the ports declared for a machine. Of a machine organismd itself runs, only 443 is granted, and an App's declaration of its own machine grants nothing. A machine with several tags is granted by the one the fewest others carry; a comment names whatever else that tag reaches.
+- **Comments grant nothing.** A line with `FILL-IN` is yours to finish: the tag of a machine organismd can't see, a Worker no committed App has or that has no address, who else may call each address, and the capability grants for [Worker Access](#gate-a-workers-tailnet-ingress). A capability grant's `dst` is the App's machine tags for its primary Worker and the node's tags for any other. It names only the claims the policy includes or requires, never emails.
+- **Tests** cover each machine tag: what is granted is accepted, and every other App address and the node's tags are refused, as is port 22. A broader rule of yours, such as an allow-all, fails them, and so does an outside-caller grant you fill in whose source is an App's tag. Machines organismd can't see are not tested.
+- **Shared tags.** Apps whose machines share a tag, as all do with the default `tailscale.appTags`, share its grants, and a comment says where. The Outbound filter still holds each App to its own declarations; give Apps their own `appTags` for the policy to do it too.
+- The policy covers the last recorded Commits. An App with no Commit or being deleted adds nothing, and an App still on Services alone declares nothing.
+
 ## Read a service's state
 
 `organismctl status` lists each App's service, state and URL (with its error, if any), `organismctl app show APP_NAME` adds them to the App's settings, and `GET /apps/{name}` reports them under `tailscale`. In a stack, `app.url` is the service's `https://<app>.<tailnet>.ts.net` URL, `app.port` is the Instance's public port the service proxies to, and the App's `tailscale` attribute holds the service's name, URL and state as organismd reported them at the end of the deploy. On an Organism without Tailscale, `app.url` is `http://127.0.0.1:<port>`, for an external ingress to front, and there is no `tailscale` attribute. `app.port` and `app.url` are as of the last deploy: a Roll, or a restart that finds the Instance's port taken, moves the Instance to a new port without one, so read the current port from `GET /apps/{name}` (`port`) or `organismctl app show APP_NAME`. A Replacement is a new App, so it gets a new service URL.

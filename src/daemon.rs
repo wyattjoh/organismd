@@ -300,6 +300,7 @@ async fn serve(
         )
         .with_max_request_body_bytes(config.limits.max_request_body_bytes)
         .with_tailscale(tailscaled.clone())
+        .with_tailnet(config.tailscale.clone())
         .with_app_machines(
             (config.tailscale.as_ref()).is_some_and(|tailscale| tailscale.app_machines),
         )

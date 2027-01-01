@@ -23,6 +23,7 @@ mod secrets;
 mod state;
 mod storage;
 mod supervisor;
+mod tailnet_policy;
 mod tailscale;
 mod token;
 mod way_back;
@@ -86,6 +87,14 @@ enum Command {
         #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_seconds: u64,
     },
+    /// What the tailnet needs from its operator.
+    Tailnet {
+        #[command(subcommand)]
+        command: client::tailnet::Command,
+        /// organismd's API socket.
+        #[arg(long, global = true, env = "ORGANISM_SOCKET", default_value_os_t = config::default_socket())]
+        socket: PathBuf,
+    },
     /// Make one App's outbound calls; only organismd runs this.
     #[command(hide = true)]
     OutboundFilter(outbound::Args),
@@ -141,6 +150,9 @@ async fn run(command: Command) -> ExitCode {
         Command::Daemon { config } => daemon::run(&config).await.map(|()| 0),
         Command::Layout { command } => way_back::run(command).await,
         Command::Status { json, socket } => client::status(&socket, json).await.map(|()| 0),
+        Command::Tailnet { command, socket } => {
+            client::tailnet::run(&socket, command).await.map(|()| 0)
+        }
         Command::D1 {
             app,
             command,

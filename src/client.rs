@@ -3,6 +3,7 @@
 pub mod apps;
 pub mod d1;
 pub mod operator;
+pub mod tailnet;
 pub mod tokens;
 
 use std::collections::BTreeMap;
