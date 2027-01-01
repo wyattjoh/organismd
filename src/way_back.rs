@@ -226,6 +226,13 @@ impl WayBack {
         if record.deleting {
             return Ok("skipped, because its delete has not finished".to_string());
         }
+        if let Some(copying) = &record.copying {
+            return Err(Error::Refused(format!(
+                "a copy of its {} objects was cut short; start this organismd, which finishes it and starts the App, stop it again, and then run this command",
+                copying.class.class_name
+            ))
+            .into());
+        }
         let run = match (record.layout.number, record.layout.converting_to) {
             (1, None) => return Ok("already in layout 1".to_string()),
             (2, None) => Run::First,

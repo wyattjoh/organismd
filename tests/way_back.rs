@@ -265,7 +265,7 @@ fn a_run_cut_at_any_write_either_way_is_taken_back_by_the_next() {
 
 fn one_that_cannot_go_back_holds_up_no_other(harness: &Harness) {
     let bucket = harness.bucket();
-    let names = ["dying", "gone", "good", "held", "newer", "odd"];
+    let names = ["copied", "dying", "gone", "good", "held", "newer", "odd"];
     counted(harness, &bucket, Workerd::Pinned, &names);
 
     let mut daemon = harness.daemon(&bucket);
@@ -299,8 +299,15 @@ fn one_that_cannot_go_back_holds_up_no_other(harness: &Harness) {
     edit_record(&bucket, "newer", |record| {
         record["layout"]["number"] = json!(3)
     });
+    edit_record(&bucket, "copied", |record| {
+        record["copying"] = json!({
+            "id": "0a",
+            "class": { "script": "copied", "className": "Counter" },
+            "operation": "export",
+        });
+    });
     bucket.put("_organism/apps/broken.json", "{}");
-    let kept = ["dying", "held", "newer", "odd"];
+    let kept = ["copied", "dying", "held", "newer", "odd"];
     let before = kept.map(|name| stored(&bucket, name));
 
     let (code, output) = way_back(harness, &bucket, &["--all"]);
@@ -308,6 +315,10 @@ fn one_that_cannot_go_back_holds_up_no_other(harness: &Harness) {
     let id = node.rsplit('/').next().unwrap().trim_end_matches(".json");
     for (name, expected) in [
         ("broken", "failed: decode App broken"),
+        (
+            "copied",
+            "failed: a copy of its Counter objects was cut short",
+        ),
         ("dying", "skipped, because its delete has not finished"),
         ("gone", "skipped, because it is deleted"),
         ("good", "back in layout 1: 1 objects and 0 alarms in "),

@@ -168,6 +168,9 @@ impl Supervisor {
                 () = tokio::time::sleep(backoff.delay(Duration::ZERO)) => {}
             }
         };
+        if record.copying.is_some() && !self.finish_interrupted_copy(&name, created).await {
+            return;
+        }
         if record.deployed.is_some() {
             self.restore_workerd(name.clone(), created).await;
         }
@@ -192,7 +195,7 @@ impl Supervisor {
     /// Runs `work`, or gives it up once organismd has lost the lease, or has
     /// been stopping for [`STOP_GRACE`]. `work` itself starts no request
     /// after a stop.
-    async fn until_stopped<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+    pub(super) async fn until_stopped<T>(&self, work: impl Future<Output = T>) -> Option<T> {
         tokio::select! {
             biased;
             () = self.bucket.fence().cancelled() => None,

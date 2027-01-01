@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use std::collections::BTreeMap;
 
 use crate::app::{App, ManagedBy};
+use crate::app_config::ClassId;
 use crate::bucket::Bucket;
 use crate::outbound::policy::Destination;
 use crate::supervisor::{CommitSecrets, CommitWorker};
@@ -191,6 +192,11 @@ pub struct Record {
     /// until its delete; absent for an App whose Workers all have Services.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<Machine>,
+    /// Set from before the App is stopped for a copy of a class's Durable
+    /// Objects until no Instance that copies can run any more; every rewrite
+    /// keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copying: Option<Copying>,
     /// A tombstone: the App's delete began, so a restarted daemon finishes
     /// it instead of starting the App's Instances against a half-deleted Prefix.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -217,6 +223,26 @@ pub struct Record {
 pub struct Machine {
     /// Its name on the tailnet.
     pub name: String,
+}
+
+/// The copy an App is stopped for.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Copying {
+    /// Random, so that a later writer knows its own mark.
+    pub id: String,
+    /// The class whose Durable Objects are copied.
+    pub class: ClassId,
+    pub operation: CopyOperation,
+}
+
+/// Which way the objects are copied, and so whether the App may start again
+/// after a copy that was cut short.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CopyOperation {
+    /// Only reads the App's data, which is whole whenever the copy ends.
+    Export,
 }
 
 /// What one Commit deployed: its Workers in deploy order, a router last,
@@ -448,6 +474,35 @@ mod layout_tests {
         assert_eq!(record.layout, Layout::of(1));
         let written: serde_json::Value = serde_json::from_slice(&record.encode()).unwrap();
         assert!(written.get("layout").is_none(), "{written}");
+    }
+
+    #[test]
+    fn a_record_without_a_copy_mark_loads_and_is_written_without_one() {
+        let record = record(None).unwrap();
+        assert_eq!(record.copying, None);
+        let written: serde_json::Value = serde_json::from_slice(&record.encode()).unwrap();
+        assert!(written.get("copying").is_none(), "{written}");
+    }
+
+    #[test]
+    fn a_copy_mark_survives_a_rewrite_as_it_was_read() {
+        let mark = serde_json::json!({
+            "id": "0a", "class": { "script": "shop", "className": "Room" }, "operation": "export",
+        });
+        let marked = |mark: &serde_json::Value| {
+            serde_json::from_value::<Record>(serde_json::json!({
+                "app": { "name": "shop" }, "generation": 0, "port": 1, "copying": mark,
+            }))
+        };
+        let record = marked(&mark).unwrap();
+        let written: serde_json::Value = serde_json::from_slice(&record.encode()).unwrap();
+        assert_eq!(written["copying"], mark);
+        // What a later organismd adds may say that the App must not start.
+        for (key, value) in [("operation", "import"), ("other", "1")] {
+            let mut unknown = mark.clone();
+            unknown[key] = value.into();
+            assert!(marked(&unknown).is_err(), "{unknown}");
+        }
     }
 
     #[test]

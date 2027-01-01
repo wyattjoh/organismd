@@ -97,6 +97,8 @@ struct App {
     cleanup_error: Option<String>,
     cleanup_retry_remaining_ms: Option<u64>,
     start_error: Option<String>,
+    #[serde(default)]
+    copying: Option<Copying>,
     rollback_error: Option<String>,
     #[serde(default)]
     migration_error: Option<String>,
@@ -112,6 +114,28 @@ struct App {
     storage_credentials: Option<AppStorage>,
     #[serde(default)]
     outbound: Option<Outbound>,
+}
+
+/// The copy an App is stopped for.
+#[derive(Deserialize)]
+struct Copying {
+    class: Class,
+    operation: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Class {
+    script: String,
+    class_name: String,
+}
+
+impl Copying {
+    /// Such as `export of Room in Worker shop`.
+    fn summary(&self) -> String {
+        let Class { script, class_name } = &self.class;
+        format!("{} of {class_name} in Worker {script}", self.operation)
+    }
 }
 
 /// An App's Outbound filter and what it refused.
@@ -409,6 +433,12 @@ fn render(status: &Status) -> String {
             Some(format!("{}: cleanup failed: {error}; {next}\n", app.name))
         })
         .collect();
+    let copying: String = (status.apps.iter())
+        .filter_map(|app| {
+            let copying = app.copying.as_ref()?.summary();
+            Some(format!("{}: stopped for the {copying}\n", app.name))
+        })
+        .collect();
     let outbound: String = (status.apps.iter())
         .filter_map(|app| {
             let outbound = app.outbound.as_ref()?;
@@ -424,6 +454,7 @@ fn render(status: &Status) -> String {
         instances,
         services(&status.apps),
         machines(&status.apps),
+        copying,
         errors,
         outbound,
         cleanup,
