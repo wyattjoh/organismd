@@ -229,25 +229,35 @@ export const chartsOf = (
   };
 };
 
-/**
- * The totals of the range, `—` where nothing was counted.
- */
-export const totalsOf = ({ total }: MetricsFigures) => {
+// Each total of the range in words, `—` where nothing is known.
+const formattedTotals = ({ total }: MetricsFigures) => {
   const count = (value: number | null) => (value === null ? "—" : value.toLocaleString("en-US"));
   const time = (value: number | null) => (value === null ? "—" : formatValue("duration", value));
+  return {
+    invocations: count(total.count),
+    errors: count(total.errors),
+    errorRate:
+      total.count === null || total.count === 0 || total.errors === null
+        ? "—"
+        : formatValue("percent", (total.errors / total.count) * 100),
+    p50: time(total.p50),
+    p90: time(total.p90),
+    p99: time(total.p99),
+  };
+};
+
+/**
+ * The totals of the range, as the page lists them.
+ */
+export const totalsOf = (figures: MetricsFigures) => {
+  const total = formattedTotals(figures);
   return [
-    { label: "Invocations", value: count(total.count) },
-    { label: "Errors", value: count(total.errors) },
-    {
-      label: "Error rate",
-      value:
-        total.count === null || total.count === 0 || total.errors === null
-          ? "—"
-          : formatValue("percent", (total.errors / total.count) * 100),
-    },
-    { label: "Duration, median", value: time(total.p50) },
-    { label: "Duration, 90%", value: time(total.p90) },
-    { label: "Duration, 99%", value: time(total.p99) },
+    { label: "Invocations", value: total.invocations },
+    { label: "Errors", value: total.errors },
+    { label: "Error rate", value: total.errorRate },
+    { label: "Duration, median", value: total.p50 },
+    { label: "Duration, 90%", value: total.p90 },
+    { label: "Duration, 99%", value: total.p99 },
   ];
 };
 
@@ -624,21 +634,21 @@ export const cardChartsOf = (figures: MetricsFigures) => {
     markers: [],
     compact: true,
   });
-  const [invocations, errors, , half] = totalsOf(figures);
+  const total = formattedTotals(figures);
   return [
     {
       label: "Invocations",
-      value: invocations!.value,
+      value: total.invocations,
       spec: chart("Invocations", "count", true, series("Invocations", HUES[0]!, figures.count)),
     },
     {
       label: "Duration, median",
-      value: half!.value,
+      value: total.p50,
       spec: chart("Duration, median", "duration", false, series("Median", RANKS[0]!, figures.p50)),
     },
     {
       label: "Errors",
-      value: errors!.value,
+      value: total.errors,
       spec: chart("Errors", "count", true, series("Errors", ERROR, figures.errors)),
     },
   ];

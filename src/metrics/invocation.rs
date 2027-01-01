@@ -4,7 +4,7 @@ use super::errors::Failure;
 
 /// The Instance a batch came from. Its socket tells organismd this; the spans
 /// themselves name no Version and are not trusted to name an App.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Source {
     pub app: String,
     /// The App's incarnation: `Record::created`.
@@ -22,6 +22,16 @@ pub enum Trigger {
     Queue,
     Cron,
     Other,
+}
+
+impl Trigger {
+    /// Each one's name in the API, at its [`Trigger::index`].
+    pub const NAMES: [&'static str; 5] = ["http", "service", "queue", "cron", "other"];
+
+    /// Where [`Counts::triggers`](super::Counts::triggers) counts it.
+    pub fn index(self) -> usize {
+        self as usize
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

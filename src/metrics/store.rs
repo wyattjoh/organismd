@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::errors::{Errors, HTTP_5XX, OTHER};
 use super::histogram::{BUCKET_BYTES, Histogram};
 use super::ring::{Slice, Slices};
-use super::{Invocation, Source, Trigger};
+use super::{HOUR_MS, Invocation, Source};
 use crate::lease::now_ms;
 
 /// The memory every App's metrics may take together, by the estimate below.
@@ -41,7 +41,6 @@ const PIECE_INVOCATIONS: usize = 1000;
 const MAX_DURATION_US: u64 = 24 * 60 * 60 * 1_000_000;
 const MAX_AGE_MS: u64 = 5 * 60 * 1000;
 const MAX_AHEAD_MS: u64 = 5 * 1000;
-const HOUR_MS: u64 = 60 * 60 * 1000;
 /// How long workerd's warning of dropped spans stands for: it says so at most
 /// once an hour.
 const EXPORTER_MINUTES: u64 = 60;
@@ -96,17 +95,11 @@ impl Counts {
             Some(status @ 100..=599) => usize::from(status / 100) - 1,
             _ => 5,
         };
-        let trigger = match invocation.trigger {
-            Trigger::Http => 0,
-            Trigger::Service => 1,
-            Trigger::Queue => 2,
-            Trigger::Cron => 3,
-            Trigger::Other => 4,
-        };
         let failed = failed(invocation);
         self.count = self.count.saturating_add(1);
         self.errors = self.errors.saturating_add(u32::from(failed));
-        self.triggers[trigger] = self.triggers[trigger].saturating_add(1);
+        let trigger = &mut self.triggers[invocation.trigger.index()];
+        *trigger = trigger.saturating_add(1);
         self.statuses[class] = self.statuses[class].saturating_add(1);
         self.duration.record(duration(invocation));
     }
@@ -1193,6 +1186,7 @@ fn copy_hour(app: &App, hour: u64) -> Slices {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Trigger;
     use super::super::errors::Failure;
     use super::*;
 

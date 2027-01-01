@@ -391,16 +391,16 @@ impl Supervisor {
             })
             .transpose()
             .map_err(Error::Internal)?;
+        // What its batches and samples are kept as.
+        let source = Source {
+            app: app.clone(),
+            created: record.created,
+            generation,
+            version: encoded.version.clone(),
+            workers: scripts,
+        };
         // Served before workerd starts, and until the Instance is reaped.
-        let metrics = metrics.map(|socket| {
-            socket.serve(Source {
-                app: app.clone(),
-                created: record.created,
-                generation,
-                version: encoded.version.clone(),
-                workers: scripts,
-            })
-        });
+        let metrics = metrics.map(|socket| socket.serve(source.clone()));
         let mut instance = Instance::launch_until(
             InstanceSpec {
                 program,
@@ -443,13 +443,7 @@ impl Supervisor {
             instance,
             port: public.port(),
             ceiling_mb: ceiling,
-            sampled_as: Source {
-                app: app.clone(),
-                created: record.created,
-                generation,
-                version: encoded.version.clone(),
-                workers: Vec::new(),
-            },
+            sampled_as: source,
             version: encoded.version,
             class_keys: encoded.class_keys,
             sqlite_class_keys,

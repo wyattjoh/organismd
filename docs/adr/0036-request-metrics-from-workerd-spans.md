@@ -54,17 +54,18 @@ The App setting `recordRequests` (default true) is taken by a create, a PATCH, a
 
 ## Cost
 
-Measured with recording on at a batch delay of 1 s, on Linux in the sandbox with a receiver that only counted spans. CPU and latency at the 100 ms delay were not measured.
+Recording on against off, at the shipped batch delay of 100 ms, the medians of 6 runs on x86-64 Linux:
 
-| Measure | Added by recording |
-| --- | --- |
-| CPU per request, small request | about 0.06 ms |
-| CPU per binding call | about 0.025 ms |
-| Median latency, steady load | none measurable; 1.4 ms with 50 binding calls a request |
-| Throughput, flat out | 5 to 36% less |
-| Memory after 20 s of steady load | 9 to 32 MiB |
+| Added by recording | Small request | 50 binding calls a request |
+| --- | --- | --- |
+| CPU per request, steady rate | 0.04 ms | 1.4 ms |
+| Median latency, steady rate | 0.02 ms | 1.5 ms |
+| Throughput, flat out | 19% less | 35% less |
+| Memory, flat out | 8 MiB | 15 MiB |
 
-**Counts are exact only below saturation.** workerd's export queue has a fixed size, and it drops spans when the queue is full. Flat out, as few as 12% of the spans of requests with large URLs or many binding calls arrived. organismd can't count what never arrived; it can only say that workerd reported dropping.
+Under a 256 MB memory limit over 5 minutes, small requests at 500 a second peaked at 221 to 225 MiB against 219 to 220 without recording, and requests with 50 binding calls and an 8 KB URL at 100 a second at 251 to 253 MiB against 241 to 242. No Instance was killed either way, but the second leaves little room: **an App that makes many binding calls and runs near its memory limit should get more memory, or turn recording off.**
+
+**Counts are exact only below saturation.** workerd's export queue has a fixed size, and it drops spans when the queue is full. Flat out, measured at a batch delay of 1 s, as few as 12% of the spans of requests with large URLs or many binding calls arrived. organismd can't count what never arrived; it can only say that workerd reported dropping.
 
 ### Storage
 

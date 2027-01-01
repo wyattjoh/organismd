@@ -104,7 +104,16 @@ There is no unauthenticated health endpoint and no Prometheus endpoint.
 
 What is stored is these numbers and each error's type and cleaned message (see [Errors by type](#errors-by-type)), never a URL, header, body, stack trace or address. organismd saves them to its bucket about every 5 minutes and when it stops, so they survive a restart, and a crash loses at most the last few minutes. Deleting an app removes its own. They are exact only while the app keeps up: a saturated app drops records before they are counted.
 
-Recording is on for every app and costs it something: about 0.1 ms more CPU for a small request, 0.5 ms more median latency at a steady load (2 ms with 50 binding calls a request), up to 40% less throughput flat out, and up to 40 MiB more memory in 20 seconds of heavy load. An app near its [memory limit](/docs/resources), or serving very many small requests, may want it off. Set `organism: { recordRequests: false }` on one of its workers, or run `organismctl app update shop --record-requests off` on the host; either starts a new process. A later deploy puts back the value the stack declares, on when it declares none, so after the command set it in the stack too. The reply above then says `"recording": false`, and still holds what was counted before.
+Recording is on for every app and costs it something. Measured on x86-64:
+
+| Cost of recording | Small requests | 50 binding calls a request |
+| --- | --- | --- |
+| CPU per request, steady load | +0.04 ms | +1.4 ms |
+| Median latency, steady load | +0.02 ms | +1.5 ms |
+| Throughput, flat out | 19% less | 35% less |
+| Memory, flat out | +8 MiB | +15 MiB |
+
+An app that makes many binding calls and runs near its [memory limit](/docs/resources) should get more memory, or turn recording off. Set `organism: { recordRequests: false }` on one of its workers, or run `organismctl app update shop --record-requests off` on the host; either starts a new process. A later deploy puts back the value the stack declares, on when it declares none, so after the command set it in the stack too. The reply above then says `"recording": false`, and still holds what was counted before.
 
 The same reply has each Instance's CPU and memory, the mean and maximum of each minute, whether or not requests are recorded. It needs cgroup limits: under `limits.mode` `none` there is none.
 
@@ -118,7 +127,7 @@ Admins also get the messages:
 organismctl app errors shop --range 7d
 ```
 
-**Cleaning messages is best effort.** organismd replaces quoted text, URLs, emails, paths, numbers and identifiers before it stores a message, but it can't know that a bare word is private: `no such user bob` is kept as it is, and so are a host name without `https://`, the middle words of a path with spaces and a password made of one ordinary word. That is why only the Unix socket and admin tokens can read messages; observer tokens, the console and deploy tokens see types and counts. Don't put secrets in error messages. Messages are kept as long as the counts, up to 30 days, and go when the app is deleted. Stack traces are never stored.
+**Cleaning messages is best effort.** organismd replaces quoted text, URLs, emails, paths, numbers and identifiers before it stores a message, but it can't know that a bare word is private: `no such user bob` is kept as it is, and so are a host name without `https://`, the middle words of a path with spaces and a password made of one ordinary word. That is why only the Unix socket and admin tokens can read messages; observer tokens, the console and deploy tokens see types and counts. Don't put secrets in error messages. Messages are kept as long as the counts: in daily objects for up to 31 days, longer for an app that is no longer written to. They go when the app is deleted. Stack traces are never stored.
 
 <!-- agents -->
 Admin and observer tokens read any App; a deploy token only one its Scope reaches (403). `range` is `24h` (the default), `7d` or `30d`; any other value or parameter is 400, and an unknown App or `worker` 404. Two reads are answered at once, one for each API token (the Unix socket's callers count as one); a read waits up to 10 s for its turn and is then refused with 503 and `Retry-After`. A reply has 30 s to be read, after which it is cut short of its `Content-Length`.

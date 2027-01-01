@@ -43,6 +43,10 @@ export class AppConflictError extends Data.TaggedError("AppConflictError")<{
   readonly message: string;
 }> {}
 
+// Anything but true and unset counts, so that organismd refuses what isn't a
+// boolean instead of it being dropped here.
+const turnsRecordingOff = ({ recordRequests }: AppSettings) => (recordRequests ?? true) !== true;
+
 /**
  * The body of the `POST /apps` that creates the App `name` with its
  * members' App-wide `settings`. organismd refuses fields it doesn't know, so
@@ -53,9 +57,7 @@ export const createBody = (name: string, owner: string, settings: AppSettings) =
   owner,
   ...(settings.memoryMb === undefined ? {} : { memoryMb: settings.memoryMb }),
   ...(Object.keys(settings.nodeEnv).length === 0 ? {} : { env: settings.nodeEnv }),
-  ...((settings.recordRequests ?? true) === true
-    ? {}
-    : { recordRequests: settings.recordRequests }),
+  ...(turnsRecordingOff(settings) ? { recordRequests: settings.recordRequests } : {}),
 });
 
 /**
@@ -299,10 +301,7 @@ export const refuseRecordRequests = Effect.fn(function* (
   app: string,
   settings: AppSettings,
 ) {
-  if (
-    (settings.recordRequests ?? true) !== true &&
-    (yield* client.status()).workerdRecordRequests !== true
-  ) {
+  if (turnsRecordingOff(settings) && (yield* client.status()).workerdRecordRequests !== true) {
     return yield* new UnsupportedWorkerError({
       message: `Organism: App ${app} sets \`organism.recordRequests: false\`, which this organismd is too old for; upgrade it, or remove the setting`,
     });
