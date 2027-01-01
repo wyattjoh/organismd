@@ -64,7 +64,8 @@ impl Lines {
             let rest = page.strip_prefix(r#"{"kind":"kv","#).unwrap();
             steps.push(format!(r#"{{"step":"kv","after":{after},{rest}"#));
             let page: Page<'_> = serde_json::from_str(page).unwrap();
-            let entries: Vec<(&RawValue, &RawValue)> = serde_json::from_str(page.rows.get()).unwrap();
+            let entries: Vec<(&RawValue, &RawValue)> =
+                serde_json::from_str(page.rows.get()).unwrap();
             after = entries.last().unwrap().0.get().into();
         }
         steps
@@ -199,7 +200,12 @@ async fn the_copier_writes_what_it_read_into_another_prefix() {
         let (id, lines) = (&ids[name], &read[name]);
         // Without its rows, as they aren't rehearsed.
         let rehearsed: Vec<_> = std::iter::once(lines.begin(&[]))
-            .chain(lines.pages().into_iter().filter(|step| step.contains(r#""step":"kv""#)))
+            .chain(
+                lines
+                    .pages()
+                    .into_iter()
+                    .filter(|step| step.contains(r#""step":"kv""#)),
+            )
             .chain([lines.finish(0, None)])
             .collect();
         let answer = rig.steps("/rehearse", &rehearsed).await;
@@ -231,13 +237,18 @@ async fn the_copier_writes_what_it_read_into_another_prefix() {
 
     let now = crate::lease::now_ms() as i64;
     let (future, soon) = (now + 3_600_000, now + 3_000);
-    for (name, alarm) in [("future", future), ("soon", soon), ("overdue", now - 600_000)] {
+    for (name, alarm) in [
+        ("future", future),
+        ("soon", soon),
+        ("overdue", now - 600_000),
+    ] {
         let mut steps = bare(&json!([]));
         steps[1] = steps[1].replace(r#""alarm":null"#, &format!(r#""alarm":{alarm}"#));
         rig.write(&ids[name], &steps).await;
     }
     check_pages(&rig, &ids["cut"], &read["many"]).await;
-    rig.write(&ids["begun"], &[read["indexed"].begin(&["big"])]).await;
+    rig.write(&ids["begun"], &[read["indexed"].begin(&["big"])])
+        .await;
     while (crate::lease::now_ms() as i64) < soon + 2_000 {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -255,8 +266,14 @@ async fn the_copier_writes_what_it_read_into_another_prefix() {
         assert_eq!(rig.call("ROOM", name, "dump").await.1, *dump, "{name}");
     }
     let (_, search) = rig.call("ROOM", "related", "search").await;
-    assert_eq!(search, json!({"before": 0, "after": ["cased"], "found": [1]}));
-    assert_eq!(rig.call("ROOM", "tables", "matches").await.1, json!([1, 1, 3]));
+    assert_eq!(
+        search,
+        json!({"before": 0, "after": ["cased"], "found": [1]})
+    );
+    assert_eq!(
+        rig.call("ROOM", "tables", "matches").await.1,
+        json!([1, 1, 3])
+    );
     // Only the large table has its index before its rows.
     let (_, made) = rig.call("ROOM", "begun", "made").await;
     assert_eq!(made, json!(["big", "small", "big_a"]));
@@ -294,7 +311,8 @@ async fn check_pages(rig: &Rig, id: &str, lines: &Lines) {
     rig.write(id, &pages[..1]).await;
     rig.refused(&path, &pages[..1], r#"table "many""#).await;
     let short = lines.finish(lines.end.rows, None);
-    rig.refused(&path, &[short], "it has 10000 rows, not 37500").await;
+    rig.refused(&path, &[short], "it has 10000 rows, not 37500")
+        .await;
     let marked = json!({"empty": false, "import": COPY});
     assert_eq!(rig.inspect(id).await.1, marked);
     let (status, _) = rig.ask(Method::POST, &format!("/export/{id}")).await;
@@ -314,7 +332,8 @@ async fn check_plain(rig: &Rig, id: &str, lines: &Lines) {
     let wrong = entry("zz", r#"{"v":1,"nodes":[],"root":1}"#);
     let mut cut = steps.clone();
     cut.insert(2, wrong);
-    rig.refused(&format!("/write/{id}"), &cut, r#"key "zz""#).await;
+    rig.refused(&format!("/write/{id}"), &cut, r#"key "zz""#)
+        .await;
     assert_eq!(rig.inspect(id).await.1, json!({"empty": true}));
     rig.write(id, &steps).await;
     assert_eq!(rig.lines(id).await.pages, lines.pages);
@@ -333,27 +352,89 @@ async fn a_refused_import_changes_nothing_in_the_bucket() {
     let other = "SQLite keeps other SQL for it than the file";
     for (kind, name, sql, reason) in [
         ("table", "t", "CREATE TABLE t(x); CREATE TABLE u(x)", other),
-        ("table", "t", "CREATE TABLE t(x); PRAGMA reverse_unordered_selects=ON", other),
+        (
+            "table",
+            "t",
+            "CREATE TABLE t(x); PRAGMA reverse_unordered_selects=ON",
+            other,
+        ),
         ("table", "t", "CREATE TABLE t AS SELECT 1 AS x", other),
         ("table", "t", "CREATE TABLE t(x) -- kept?", other),
         ("table", "t", "CREATE TABLE IF NOT EXISTS t(x)", other),
         ("table", "t", "CREATE TABLE u(x)", other),
-        ("table", "t", "CREATE TEMP TABLE t(x)", "doesn't begin as SQLite writes it"),
-        ("table", "t", "DROP TABLE t", "doesn't begin as SQLite writes it"),
-        ("view", "t", "CREATE TABLE t(x)", "doesn't begin as SQLite writes it"),
-        ("pragma", "t", "PRAGMA foreign_keys=ON", "reads back differently"),
-        ("table", "_cf_KV", "CREATE TABLE _cf_KV(x)", r#"table "_cf_KV": "#),
-        ("table", "_CF_x", "CREATE TABLE _CF_x(x)", r#"table "_CF_x": "#),
-        ("table", "sqlite_x", "CREATE TABLE sqlite_x(x)", r#"table "sqlite_x": "#),
-        ("table", "t", "CREATE VIRTUAL TABLE t USING csv(x)", r#"a virtual table of "csv" can't be read"#),
-        ("table", "t", "CREATE VIRTUAL TABLE t USING fts5(x, content='')", "contentless FTS5"),
-        ("table", "t", "CREATE TABLE t(x AS (load_extension('x')))", r#"table "t": "#),
+        (
+            "table",
+            "t",
+            "CREATE TEMP TABLE t(x)",
+            "doesn't begin as SQLite writes it",
+        ),
+        (
+            "table",
+            "t",
+            "DROP TABLE t",
+            "doesn't begin as SQLite writes it",
+        ),
+        (
+            "view",
+            "t",
+            "CREATE TABLE t(x)",
+            "doesn't begin as SQLite writes it",
+        ),
+        (
+            "pragma",
+            "t",
+            "PRAGMA foreign_keys=ON",
+            "reads back differently",
+        ),
+        (
+            "table",
+            "_cf_KV",
+            "CREATE TABLE _cf_KV(x)",
+            r#"table "_cf_KV": "#,
+        ),
+        (
+            "table",
+            "_CF_x",
+            "CREATE TABLE _CF_x(x)",
+            r#"table "_CF_x": "#,
+        ),
+        (
+            "table",
+            "sqlite_x",
+            "CREATE TABLE sqlite_x(x)",
+            r#"table "sqlite_x": "#,
+        ),
+        (
+            "table",
+            "t",
+            "CREATE VIRTUAL TABLE t USING csv(x)",
+            r#"a virtual table of "csv" can't be read"#,
+        ),
+        (
+            "table",
+            "t",
+            "CREATE VIRTUAL TABLE t USING fts5(x, content='')",
+            "contentless FTS5",
+        ),
+        (
+            "table",
+            "t",
+            "CREATE TABLE t(x AS (load_extension('x')))",
+            r#"table "t": "#,
+        ),
     ] {
         let steps = bare(&json!([{"type": kind, "name": name, "sql": sql}]));
         rig.refused("/rehearse", &steps, reason).await;
     }
     let notes = "CREATE VIRTUAL TABLE notes USING fts5(body)";
-    for setting in ["delete-all", "rebuild", "merge", "optimize", "integrity-check", "flush"] {
+    for setting in [
+        "delete-all",
+        "rebuild",
+        "merge",
+        "optimize",
+        "integrity-check",
+        "flush",
+    ] {
         let mut schema = json!([table("notes", notes)]);
         schema[0]["settings"] = json!([[setting, ["integer", "1"]]]);
         let reason = format!("setting \"{setting}\" is unknown");
@@ -368,7 +449,10 @@ async fn a_refused_import_changes_nothing_in_the_bucket() {
         .await;
     let external = json!([
         table("big", "CREATE TABLE big(x)"),
-        table("docs", "CREATE VIRTUAL TABLE docs USING fts5(x, content='big')"),
+        table(
+            "docs",
+            "CREATE VIRTUAL TABLE docs USING fts5(x, content='big')"
+        ),
     ]);
     let answer = rig.steps("/rehearse", &bare(&external)).await;
     assert_eq!(answer, (StatusCode::OK, json!({})));
@@ -376,16 +460,41 @@ async fn a_refused_import_changes_nothing_in_the_bucket() {
     steps[0] = steps[0].replace(r#""early":[]"#, r#""early":["big"]"#);
     rig.refused("/rehearse", &steps, "external content").await;
     for (key, document, reason) in [
-        ("__organismd_import", r#"{"v":1,"root":1,"nodes":[]}"#, "keeps this key"),
+        (
+            "__organismd_import",
+            r#"{"v":1,"root":1,"nodes":[]}"#,
+            "keeps this key",
+        ),
         ("k", r#"{"v":2,"root":1,"nodes":[]}"#, "an unknown version"),
-        ("k", r#"{"v":1,"root":["r",1],"nodes":[["O",[]]]}"#, "a bad length"),
-        ("k", r#"{"v":1,"root":["r",0],"nodes":[["Q"]]}"#, "unknown kind of object"),
-        ("k", r#"{"v":1,"root":["r",0],"nodes":[["B","!",null]]}"#, "damaged value"),
+        (
+            "k",
+            r#"{"v":1,"root":["r",1],"nodes":[["O",[]]]}"#,
+            "a bad length",
+        ),
+        (
+            "k",
+            r#"{"v":1,"root":["r",0],"nodes":[["Q"]]}"#,
+            "unknown kind of object",
+        ),
+        (
+            "k",
+            r#"{"v":1,"root":["r",0],"nodes":[["B","!",null]]}"#,
+            "damaged value",
+        ),
         // Stored, but not as the file has it.
-        ("k", r#"{"v":1,"root":1.0,"nodes":[]}"#, "read back differently"),
-        ("k", r#"{"v":1,"root":1,"nodes":[["O",[]]]}"#, "reads back differently"),
+        (
+            "k",
+            r#"{"v":1,"root":1.0,"nodes":[]}"#,
+            "read back differently",
+        ),
+        (
+            "k",
+            r#"{"v":1,"root":1,"nodes":[["O",[]]]}"#,
+            "reads back differently",
+        ),
     ] {
-        rig.refused("/rehearse", &[entry(key, document)], reason).await;
+        rig.refused("/rehearse", &[entry(key, document)], reason)
+            .await;
     }
     rig.refused("/rehearse", &["{".into()], "no JSON").await;
     rig.refused("/rehearse", &[r#"{"step":"drop"}"#.into()], "unknown step")
@@ -418,7 +527,8 @@ async fn a_cleared_object_keeps_nothing_and_its_alarm_never_runs() {
         let (id, _) = rig.call("ROOM", "held", "tables").await;
         let (cut, _) = rig.call("ROOM", "cut", "id").await;
         let due = crate::lease::now_ms() as i64 + 4_000;
-        rig.call("ROOM", "held", &format!("setAlarm?time={due}")).await;
+        rig.call("ROOM", "held", &format!("setAlarm?time={due}"))
+            .await;
         assert!(app.stop().await.unwrap().success());
 
         let copier = rig.writer(("Room", true), date).await;
