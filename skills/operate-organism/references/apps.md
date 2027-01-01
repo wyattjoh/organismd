@@ -182,7 +182,7 @@ What happens, in order:
 4. organismd records in the App's record that the import writes, and then writes the objects one after another, each read back and compared.
 5. The App starts.
 
-**Who can end it.** Until step 4, Ctrl-C, a lost connection, or a token that ends cancels the import: nothing was written and the App starts again. **From step 4 on organismd finishes the import and starts the App without the command.** The command says which of the two it is, or that it can't tell; then check `app show`. Only a failure of the import, a stop, crash or lost Bucket lease of organismd, or a DELETE of the App ends it then.
+**Who can end it.** Until step 4, Ctrl-C, a lost connection, or a token that ends cancels the import: nothing was written and the App starts again. (A repeat of a failed import that ends before it writes leaves the App stopped, as it was.) **From step 4 on organismd finishes the import and starts the App without the command.** The command says which of the two it is, or that it can't tell; then check `app show`. Only a failure of the import, a stop, crash or lost Bucket lease of organismd, or a DELETE of the App ends it then.
 
 | Option | Effect |
 | --- | --- |
@@ -199,7 +199,7 @@ What happens, in order:
 
 **The upload.** organismd takes one at a time (else 503 with `Retry-After`). It may take 10 minutes plus the file's size at 64 KiB/s, and may not pause for 30 seconds. The disk of `dataDir` needs twice the file's size and 1 GiB free (else 507).
 
-Other refusals before the App stops: a damaged, cut or unknown file, over 1,000,000 objects, a file with tables for a class without SQLite storage, an object that has the key `__organismd_import` (organismd's own mark), and an App that is being Rolled, changed or copied (409).
+Other refusals before the App stops: a damaged, cut or unknown file, over 1,000,000 objects, a file from a class with SQLite storage for a class without it, an object that has the key `__organismd_import` (organismd's own mark), and an App that is being Rolled, changed or copied (409).
 
 An alarm keeps its time. One that is overdue, or falls due meanwhile, runs once the App has started. Triggers don't run during the import, but the file's triggers and views are then the App's: import only files you trust.
 
@@ -221,6 +221,7 @@ What can fail only in step 4, and will again: the index of a full-text table ove
 | `1`, "objects were imported, but" | All objects are whole, but the App isn't running yet. Check `app show`. |
 | `1`, "nothing was written" | The import was refused or cancelled. |
 | `1`, "organismd finishes the import without this command" | It goes on. Check `app show`. |
+| `1`, "it isn't known whether objects were written" | Check `app show`, and run the same import again if the App is held. |
 | `1`, "stays stopped" | The App is held. The message has both commands in full. |
 
 **An older organismd**, one without these commands, doesn't start or list an App with such a mark, and its name can't be created. Its data is safe. `layout back` refuses it. Finish or discard the import before going back.

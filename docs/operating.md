@@ -57,7 +57,7 @@ organismd [counts each App's requests](https://organismd.dev/docs/observability#
 
 **`import` [writes such a file into a class](https://organismd.dev/docs/cli#import), and the App is down for the whole import.** organismd checks the whole file before it stops the App. Until it begins to write, Ctrl-C cancels. After that organismd finishes the import without you, and starts the App.
 
-**If an import fails while it writes, the App stays stopped,** and `organismctl app show shop` says why. Run the same import again, or give it up with `organismctl do shop discard`. If it needs more memory, raise `--memory-mb` first.
+**If an import fails while it writes, the App stays stopped,** also when a repeat is cancelled, and `organismctl app show shop` says why. Run the same import again, or give it up with `organismctl do shop discard`. If it needs more memory, raise `--memory-mb` first.
 
 Before you go back to an older organismd, finish any import or export: a release without these commands skips an App that is marked for one, and neither starts nor lists it.
 
