@@ -1,0 +1,194 @@
+import { DurableObject } from "cloudflare:workers";
+
+// THE-APPS-OWN-CODE: no copier's Config may hold this.
+class Alarmed extends DurableObject {
+  async alarm(info) {
+    const fired = (await this.ctx.storage.get("fired")) ?? [];
+    await this.ctx.storage.put("fired", [...fired, info.scheduledTime]);
+  }
+  async setAlarm(time) {
+    await this.ctx.storage.setAlarm(time);
+  }
+  async alarms() {
+    const fired = (await this.ctx.storage.get("fired")) ?? [];
+    return { pending: await this.ctx.storage.getAlarm(), fired };
+  }
+  async keys() {
+    return (await this.ctx.storage.list()).size;
+  }
+  async unreadable() {
+    await this.ctx.storage.put({ fine: 1, "né\u{1f600}xt": new SharedArrayBuffer(8), zz: 1 });
+  }
+}
+
+export class Plain extends Alarmed {
+  async seed() {
+    await this.ctx.storage.put({ b: new Map([["k", 1n]]), a: "first" });
+  }
+}
+
+export class Room extends Alarmed {
+  exec(sql, ...values) {
+    return this.ctx.storage.sql.exec(sql, ...values).toArray();
+  }
+
+  async values() {
+    this.exec("CREATE TABLE vals(id INTEGER PRIMARY KEY, v)");
+    for (const sql of [
+      "9007199254740993",
+      "-9223372036854775808",
+      "9e999",
+      "-9e999",
+      "0.1",
+      "3.0",
+      "'a' || char(0) || 'b'",
+      "CAST(x'ff41' AS TEXT)",
+      "char(65279) || 'bom'",
+      "''",
+      "x'00ff'",
+      "x''",
+      "NULL",
+      "'5'",
+    ]) {
+      this.exec("INSERT INTO vals(v) VALUES (" + sql + ")");
+    }
+    this.exec("INSERT INTO vals(v) VALUES (?)", -0);
+  }
+
+  async tables() {
+    const columns = Array.from({ length: 100 }, (_, i) => "c" + i);
+    this.exec("CREATE TABLE wide(" + columns.join(",") + ")");
+    for (const base of [0, 1000, 2000]) {
+      this.exec("INSERT INTO wide VALUES (" + columns.map((_, i) => base + i).join(",") + ")");
+    }
+    this.exec("DELETE FROM wide WHERE c0 = 1000");
+    this.exec(
+      "CREATE TABLE pairs(a TEXT COLLATE NOCASE, b INTEGER, " +
+        "PRIMARY KEY(a COLLATE BINARY, b DESC)) WITHOUT ROWID",
+    );
+    this.exec("INSERT INTO pairs VALUES ('a', 1), ('A', 1), ('a', 2), ('b', 1)");
+    this.exec("CREATE TABLE plain(x)");
+    this.exec("INSERT INTO plain(rowid, x) VALUES (7, 'seven'), (-3, 'minus three')");
+    this.exec('CREATE TABLE named(rowid TEXT, "quo""te")');
+    this.exec("INSERT INTO named VALUES ('not the rowid', 1)");
+    this.exec("CREATE TABLE owned(RowId INTEGER PRIMARY KEY, oid, _rowid_)");
+    this.exec("INSERT INTO owned VALUES (4, 5, 6)");
+    this.exec("CREATE TABLE backwards(id INTEGER PRIMARY KEY DESC, x)");
+    this.exec("INSERT INTO backwards(rowid, id, x) VALUES (9, 1, 'nine')");
+    this.exec("CREATE TABLE made(a, b AS (a * 2) STORED, c AS (a + 1))");
+    this.exec("INSERT INTO made(a) VALUES (21)");
+    this.exec("CREATE TABLE counted(id INTEGER PRIMARY KEY AUTOINCREMENT, v)");
+    this.exec("INSERT INTO counted(v) VALUES ('one'), ('two'), ('three')");
+    this.exec("DELETE FROM counted WHERE id = 3");
+    this.exec("CREATE INDEX by_v ON counted(v) WHERE v <> 'two'");
+    this.exec("CREATE VIEW seen AS SELECT v FROM counted");
+    this.exec("CREATE TRIGGER bump AFTER DELETE ON counted BEGIN SELECT 1; END");
+    this.exec("CREATE TABLE empty(x)");
+    this.exec("CREATE VIRTUAL TABLE notes USING fts5(title, body)");
+    this.exec("INSERT INTO notes(rowid, title, body) VALUES (3, 'hello', 'a world')");
+    this.exec("CREATE VIRTUAL TABLE words USING fts5vocab(notes, 'row')");
+    // SQLite takes this table for a part of docs, since its name ends so.
+    this.exec("CREATE TABLE docs_content(id INTEGER PRIMARY KEY, body)");
+    this.exec("INSERT INTO docs_content VALUES (1, 'outside')");
+    this.exec(
+      "CREATE VIRTUAL TABLE docs /* USING fts5(content='') */ " +
+        "USING fts5(body, content = [docs_content], content_rowid='id')",
+    );
+    this.exec("INSERT INTO docs(docs) VALUES ('rebuild')");
+    this.exec("CREATE VIRTUAL TABLE boxes USING rtree(id, low, high, +label)");
+    this.exec("INSERT INTO boxes VALUES (2, 0.5, 1.5, 'box')");
+  }
+
+  async entries() {
+    const loop = { self: null };
+    loop.self = loop;
+    await this.ctx.storage.put({
+      map: new Map([["when", new Date(1767225600000)]]),
+      loop,
+      surrogate: String.fromCharCode(0xd800),
+      bytes: new Uint8Array([1, 2]),
+    });
+  }
+
+  // Keys at which a page ends, since each row fills one.
+  async large() {
+    this.exec("CREATE TABLE large(k, j, v, PRIMARY KEY(k, j)) WITHOUT ROWID");
+    for (const key of [
+      "x'35'",
+      "x''",
+      "'5'",
+      "'a' || char(0)",
+      "'a'",
+      "CAST(x'ff' AS TEXT)",
+      "''",
+      "7.5",
+      "5",
+      "-9e999",
+      "9007199254740993",
+    ]) {
+      for (const j of [0, 1]) {
+        this.exec("INSERT INTO large VALUES (" + key + "," + j + ", zeroblob(8388600))");
+      }
+    }
+  }
+
+  async many() {
+    this.exec(
+      "CREATE TABLE many(a TEXT COLLATE NOCASE, b, " +
+        "PRIMARY KEY(a COLLATE BINARY, b)) WITHOUT ROWID",
+    );
+    this.exec(
+      "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25000) " +
+        "INSERT INTO many SELECT CASE i % 3 WHEN 0 THEN 'x' WHEN 1 THEN 'X' ELSE 'y' END, " +
+        "CASE i % 2 WHEN 0 THEN i ELSE CAST(i AS TEXT) END FROM n",
+    );
+    this.exec("CREATE TABLE gaps(x)");
+    this.exec("INSERT INTO gaps(rowid, x) SELECT b * 3, b FROM many WHERE typeof(b) = 'integer'");
+    for (let i = 0; i < 10001; i++) this.ctx.storage.kv.put("key " + i, i);
+  }
+
+  async contentless() {
+    this.exec("CREATE VIRTUAL TABLE secret USING fts5(body, cont='')");
+  }
+  async hidden() {
+    this.exec("CREATE TABLE masks(rowid, oid, _ROWID_)");
+  }
+  async request() {
+    await this.ctx.storage.put({ fine: 1, request: new Request("http://a/") });
+  }
+  async deleted() {
+    await this.values();
+    await this.ctx.storage.put("k", 1);
+    await this.ctx.storage.sync();
+    await this.ctx.storage.deleteAll();
+  }
+  async cleared() {
+    await this.ctx.storage.put("k", 1);
+    await this.ctx.storage.delete("k");
+  }
+
+  async dump() {
+    return this.exec("PRAGMA table_list")
+      .filter(({ name }) => !/^(_cf_|sqlite_schema|sqlite_temp)/.test(name))
+      .map(({ name }) => [
+        name,
+        this.exec('SELECT * FROM "' + name + '"').map((row) => Object.values(row).map(String)),
+      ]);
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const [, binding, name, method] = url.pathname.split("/");
+    const id = env[binding].idFromName(name);
+    const time = url.searchParams.get("time");
+    try {
+      const object = env[binding].get(id);
+      const result = method === "id" ? null : await object[method](...(time ? [Number(time)] : []));
+      return Response.json({ id: id.toString(), result: result ?? null });
+    } catch (error) {
+      return new Response(String(error), { status: 500 });
+    }
+  },
+};

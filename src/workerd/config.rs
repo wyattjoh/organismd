@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 mod classes;
+pub(crate) mod copier;
 pub(crate) mod operator;
 mod r2;
 mod router;

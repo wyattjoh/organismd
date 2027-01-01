@@ -869,6 +869,9 @@ pub(crate) async fn ready(addr: SocketAddr) -> anyhow::Result<bool> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    mod copier;
+
     #[test]
     fn a_rotation_replaces_a_stale_temp_file_instead_of_failing() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1243,6 +1246,67 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn fixture_bucket() -> FixtureBucket {
+        let access_key = std::env::var("ORGANISM_TEST_S3_ACCESS_KEY_ID")
+            .expect("ORGANISM_TEST_S3_ACCESS_KEY_ID in the devenv test shell");
+        let secret_key = std::env::var("ORGANISM_TEST_S3_SECRET_ACCESS_KEY")
+            .expect("ORGANISM_TEST_S3_SECRET_ACCESS_KEY in the devenv test shell");
+        let endpoint = std::env::var("ORGANISM_TEST_S3_ENDPOINT")
+            .expect("ORGANISM_TEST_S3_ENDPOINT in the devenv test shell");
+        let region = std::env::var("ORGANISM_TEST_S3_REGION")
+            .expect("ORGANISM_TEST_S3_REGION in the devenv test shell");
+        let master = std::env::var("ORGANISM_TEST_STORE_MASTER")
+            .expect("ORGANISM_TEST_STORE_MASTER in the devenv test shell");
+        let fixture_bucket = FixtureBucket {
+            name: format!(
+                "organism-workerd-{}-{}",
+                std::process::id(),
+                crate::lease::now_ms()
+            ),
+            endpoint,
+            region,
+            access_key,
+            secret_key,
+            weed: std::env::var("ORGANISM_TEST_WEED").unwrap_or_else(|_| "weed".into()),
+            master,
+        };
+        fixture_bucket
+            .shell(&format!("s3.bucket.create -name {}", fixture_bucket.name))
+            .unwrap();
+        fixture_bucket
+    }
+
+    /// Adjacent free ports, for an Instance's public and cluster listeners.
+    #[cfg(target_os = "linux")]
+    fn fixture_ports() -> (SocketAddr, SocketAddr) {
+        let (first_port, last_port) = std::env::var("ORGANISM_TEST_PORT_RANGE")
+            .map(|range| {
+                let (first, last) = range
+                    .split_once('-')
+                    .expect("ORGANISM_TEST_PORT_RANGE must be <first>-<last>");
+                (
+                    first.parse::<u16>().expect("port range start is a u16"),
+                    last.parse::<u16>().expect("port range end is a u16"),
+                )
+            })
+            .unwrap_or((30_000, 32_767));
+        assert!(
+            first_port < last_port,
+            "fixture port range needs at least two ports"
+        );
+        (first_port..last_port)
+            .find_map(|port| {
+                let public_addr = SocketAddr::from(([127, 0, 0, 1], port));
+                let cluster_addr = SocketAddr::from(([127, 0, 0, 1], port + 1));
+                let public = std::net::TcpListener::bind(public_addr).ok()?;
+                let cluster = std::net::TcpListener::bind(cluster_addr).ok()?;
+                drop((public, cluster));
+                Some((public_addr, cluster_addr))
+            })
+            .expect("no adjacent public/cluster ports are free in the fixture port range")
+    }
+
+    #[cfg(target_os = "linux")]
     fn app_config_fixture(
         bucket: &str,
         app: &str,
@@ -1450,32 +1514,14 @@ export class MovedCounter {
     async fn generated_app_config_runs_worker_durable_objects_and_bundled_services() {
         use std::io::{Read as _, Write as _};
         use std::os::unix::net::UnixStream as StdUnixStream;
-        let access_key = std::env::var("ORGANISM_TEST_S3_ACCESS_KEY_ID")
-            .expect("ORGANISM_TEST_S3_ACCESS_KEY_ID in the devenv test shell");
-        let secret_key = std::env::var("ORGANISM_TEST_S3_SECRET_ACCESS_KEY")
-            .expect("ORGANISM_TEST_S3_SECRET_ACCESS_KEY in the devenv test shell");
-        let endpoint = std::env::var("ORGANISM_TEST_S3_ENDPOINT")
-            .expect("ORGANISM_TEST_S3_ENDPOINT in the devenv test shell");
-        let region = std::env::var("ORGANISM_TEST_S3_REGION")
-            .expect("ORGANISM_TEST_S3_REGION in the devenv test shell");
-        let master = std::env::var("ORGANISM_TEST_STORE_MASTER")
-            .expect("ORGANISM_TEST_STORE_MASTER in the devenv test shell");
-        let fixture_bucket = FixtureBucket {
-            name: format!(
-                "organism-workerd-{}-{}",
-                std::process::id(),
-                crate::lease::now_ms()
-            ),
-            endpoint: endpoint.clone(),
-            region: region.clone(),
-            access_key: access_key.clone(),
-            secret_key: secret_key.clone(),
-            weed: std::env::var("ORGANISM_TEST_WEED").unwrap_or_else(|_| "weed".into()),
-            master,
-        };
-        fixture_bucket
-            .shell(&format!("s3.bucket.create -name {}", fixture_bucket.name))
-            .unwrap();
+        let fixture_bucket = fixture_bucket();
+        let FixtureBucketCleanup {
+            access_key,
+            secret_key,
+            endpoint,
+            region,
+            ..
+        } = fixture_bucket.cleanup_data();
         let bucket = &fixture_bucket.name;
         let dir = tempfile::tempdir().unwrap();
         let app = format!("app-{}", std::process::id());
@@ -1500,31 +1546,7 @@ export class MovedCounter {
         let generated_version = compiled.version.clone();
         eprintln!("generated App Config Version: {generated_version}");
 
-        let (first_port, last_port) = std::env::var("ORGANISM_TEST_PORT_RANGE")
-            .map(|range| {
-                let (first, last) = range
-                    .split_once('-')
-                    .expect("ORGANISM_TEST_PORT_RANGE must be <first>-<last>");
-                (
-                    first.parse::<u16>().expect("port range start is a u16"),
-                    last.parse::<u16>().expect("port range end is a u16"),
-                )
-            })
-            .unwrap_or((30_000, 32_767));
-        assert!(
-            first_port < last_port,
-            "fixture port range needs at least two ports"
-        );
-        let (public_addr, cluster_addr) = (first_port..last_port)
-            .find_map(|port| {
-                let public_addr = SocketAddr::from(([127, 0, 0, 1], port));
-                let cluster_addr = SocketAddr::from(([127, 0, 0, 1], port + 1));
-                let public = std::net::TcpListener::bind(public_addr).ok()?;
-                let cluster = std::net::TcpListener::bind(cluster_addr).ok()?;
-                drop((public, cluster));
-                Some((public_addr, cluster_addr))
-            })
-            .expect("no adjacent public/cluster ports are free in the fixture port range");
+        let (public_addr, cluster_addr) = fixture_ports();
         let sockets = InstanceSockets::bind(
             public_addr,
             &dir.path().join("operator"),
