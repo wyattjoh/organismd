@@ -4,13 +4,17 @@
 
 mod harness;
 
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
 use harness::layouts::*;
 use harness::{
     Daemon, DaemonConfig, Harness, Ndjson, Proxy, TestBucket, Workerd, child_pids, counter,
-    http_get, now_ms, only_worker, process_alive, process_args, signal, wait_until,
+    http_get, now_ms, only_worker, process_alive, process_args, process_peak_memory, signal,
+    wait_until,
 };
 use serde_json::{Value, json};
 
@@ -336,8 +340,13 @@ fn sql(address: &str, name: &str, sql: &str) -> Value {
 
 /// Gives room `name` so much that an export of it waits for its reader.
 fn fill(address: &str, name: &str) {
+    grow(address, name, 48);
+}
+
+/// Gives room `name` a table `big` of `mib` rows of 1 MiB, in steps of 8.
+fn grow(address: &str, name: &str, mib: usize) {
     sql(address, name, "CREATE TABLE big (body)");
-    for _ in 0..6 {
+    for _ in 0..mib / 8 {
         sql(
             address,
             name,
@@ -948,4 +957,183 @@ fn a_copier_replaced_between_objects_gives_the_same_file() {
     assert!(lines == file, "the files differ");
     let address = serving(&daemon, "shop");
     assert_eq!(ask(&address, "/armed?name=b"), at);
+}
+
+const TOKEN: &str = "a-test-token-that-is-long-enough";
+
+/// The arguments that export shop's rooms to `out`.
+fn to(out: &Path) -> [&str; 6] {
+    [
+        "do",
+        "shop",
+        "export",
+        "Room",
+        "--out",
+        out.to_str().unwrap(),
+    ]
+}
+
+/// The values of a file that `organismctl` wrote, which only its user can read.
+fn written(out: &Path) -> Vec<Value> {
+    let mode = out.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    let file = std::fs::read(out).unwrap();
+    let lines: Vec<_> = (file.split_inclusive(|byte| *byte == b'\n'))
+        .map(<[u8]>::to_vec)
+        .collect();
+    checked(&lines)
+}
+
+fn texts(output: &Output) -> (String, String) {
+    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+    (text(&output.stdout), text(&output.stderr))
+}
+
+/// Over the socket, and over TCP with a deploy token that allows `operator`.
+#[test]
+fn the_command_exports_a_class_over_the_socket_and_tcp() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let config = DaemonConfig {
+        api_token: Some(TOKEN.into()),
+        ..DaemonConfig::default()
+    };
+    let daemon = harness.daemon_with(&bucket, config);
+    // A deploy token reaches only what its stack manages.
+    let (status, lease) = daemon.remote_request(
+        "POST",
+        "/state/stacks/Shop/stages/prod/lease",
+        Some(TOKEN),
+        Some(json!({ "holder": "a test deploy" })),
+    );
+    assert_eq!(status, 201, "{lease}");
+    let (status, body) = daemon.remote_request_with(
+        "POST",
+        "/apps",
+        Some(TOKEN),
+        &[
+            ("Organism-Stack-Lease", lease["token"].as_str().unwrap()),
+            ("Organism-Stack", "Shop"),
+            ("Organism-Stage", "prod"),
+        ],
+        Some(json!({ "name": "shop" })),
+    );
+    assert_eq!(status, 201, "{body}");
+    daemon.commit_artifact("shop", stores());
+    let address = serving(&daemon, "shop");
+    sql(&address, "a", "CREATE TABLE notes (body)");
+    sql(&address, "a", "INSERT INTO notes VALUES ('red lamp')");
+    ask(&address, "/put?name=b&key=k&value=v");
+    let operator = daemon.mint(json!({
+        "name": "export",
+        "role": "deploy",
+        "scope": { "stack": "Shop", "stages": ["prod"], "allow": ["operator"] },
+    }));
+
+    let directory = tempfile::tempdir().unwrap();
+    let local = directory.path().join("local.ndjson");
+    let remote = directory.path().join("remote.ndjson");
+    let exports = [
+        (&local, format!("socket {}", daemon.socket.display())),
+        (&remote, format!("http://{}", daemon.remote.unwrap())),
+    ];
+    for (out, target) in exports {
+        let output = match out == &local {
+            true => daemon.organismctl(&to(out)),
+            false => daemon.organismctl_remote(&operator.value, &to(out)),
+        };
+        let (stdout, stderr) = texts(&output);
+        assert_eq!(output.status.code(), Some(0), "{stderr}\n{}", daemon.logs());
+        let expected = format!("Exported 2 Room objects of App shop to {}\n", out.display());
+        assert_eq!(stdout, expected);
+        assert!(stderr.contains(&format!("organismd: {target}")), "{stderr}");
+        let notice = "App shop will be down while its Room objects are copied.";
+        assert!(stderr.contains(notice), "{stderr}");
+        let values = written(out);
+        assert_eq!(values[0]["objects"], 2);
+        let notes = object_with(&values, "notes");
+        assert_eq!(notes[1]["rows"][0][1], json!(["text", "red lamp"]));
+        // The command returns only once the App serves.
+        assert_eq!(ask(&address_of(&daemon), "/get?name=b&key=k"), "v");
+        assert_unmarked(&bucket);
+    }
+    assert!(std::fs::read(&local).unwrap() == std::fs::read(&remote).unwrap());
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+}
+
+/// Shop's address, which has to lead to a ready Instance already.
+fn address_of(daemon: &Daemon) -> String {
+    let view = app(daemon, "shop");
+    assert!(view.get("copying").is_none(), "{view}");
+    assert_eq!(view["instances"][0]["ready"], true, "{view}");
+    format!("127.0.0.1:{}", view["port"])
+}
+
+#[test]
+fn a_failed_export_leaves_the_command_no_file_and_the_app_running() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let address = store_app(&daemon);
+    ask(&address, "/put?name=a&key=k&value=v");
+    let contentless = "CREATE VIRTUAL TABLE boxes USING fts5(a, content='')";
+    sql(&address, "b", contentless);
+    let directory = tempfile::tempdir().unwrap();
+    let output = daemon.organismctl(&to(&directory.path().join("rooms.ndjson")));
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(stdout, "");
+    let error = stderr.lines().last().unwrap();
+    for part in [
+        "table \"boxes\": a contentless FTS5 table can't be read back",
+        "App shop runs again",
+    ] {
+        assert!(error.contains(part), "{stderr}");
+    }
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    assert_eq!(ask(&address_of(&daemon), "/get?name=a&key=k"), "v");
+    assert_unmarked(&bucket);
+}
+
+/// Neither organismd nor the command may hold an object, or much of one.
+#[test]
+fn a_large_export_streams_with_bounded_memory() {
+    const MIB: u64 = 1024 * 1024;
+    const SIZE: usize = 208;
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let address = store_app(&daemon);
+    grow(&address, "big", SIZE);
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("rooms.ndjson");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_organismctl"))
+        .args(to(&out))
+        .env("ORGANISM_SOCKET", &daemon.socket)
+        .env_remove("ORGANISM_URL")
+        .env_remove("ORGANISM_API_TOKEN")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut peak = 0;
+    let status = wait_until("the export", Duration::from_secs(300), || {
+        // None once it has exited.
+        peak = process_peak_memory(command.id()).unwrap_or(0).max(peak);
+        command.try_wait().unwrap()
+    });
+    assert!(status.success(), "{}", daemon.logs());
+    // In base64, which takes a third more.
+    let size = out.metadata().unwrap().len();
+    assert!(size > SIZE as u64 * MIB * 4 / 3, "{size}");
+    for (what, peak) in [
+        ("organismctl", peak),
+        ("organismd", process_peak_memory(daemon.pid()).unwrap()),
+    ] {
+        assert!(peak > 0 && peak < 100 * MIB, "{what}: {} MiB", peak / MIB);
+    }
+    assert_eq!(
+        sql(&address_of(&daemon), "big", "SELECT count(*) AS n FROM big"),
+        json!([{ "n": SIZE }])
+    );
 }
