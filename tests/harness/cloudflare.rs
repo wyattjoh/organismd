@@ -21,6 +21,10 @@ struct Account {
     /// Each token's name by its id.
     tokens: BTreeMap<String, String>,
     created: usize,
+    /// How many more creates answer that the bucket exists though it is gone.
+    stale_creates: usize,
+    /// Whether deleting a token fails.
+    keeps_tokens: bool,
 }
 
 type Shared = State<Arc<Mutex<Account>>>;
@@ -67,6 +71,24 @@ impl FakeCloudflare {
     pub fn buckets(&self) -> Vec<String> {
         self.account.lock().unwrap().buckets.clone()
     }
+
+    /// Answers the next `count` creates of a bucket as if it still existed,
+    /// as Cloudflare can just after deleting it.
+    pub fn stale_creates(&self, count: usize) {
+        self.account.lock().unwrap().stale_creates = count;
+    }
+
+    /// Makes each delete of a token fail, or work again.
+    pub fn keep_tokens(&self, keep: bool) {
+        self.account.lock().unwrap().keeps_tokens = keep;
+    }
+
+    /// Deletes the bucket `name` behind organismd's back.
+    pub fn lose_bucket(&self, name: &str) {
+        let mut account = self.account.lock().unwrap();
+        store::remove_bucket(name);
+        account.buckets.retain(|bucket| bucket != name);
+    }
 }
 
 fn ok(result: Value) -> Response {
@@ -76,7 +98,9 @@ fn ok(result: Value) -> Response {
 async fn create_bucket(State(account): Shared, axum::Json(body): axum::Json<Value>) -> Response {
     let name = body["name"].as_str().unwrap().to_string();
     let mut account = account.lock().unwrap();
-    if account.buckets.contains(&name) {
+    let stale = account.stale_creates > 0;
+    account.stale_creates = account.stale_creates.saturating_sub(1);
+    if stale || account.buckets.contains(&name) {
         return (StatusCode::CONFLICT, "the bucket already exists").into_response();
     }
     store::create_bucket(&name);
@@ -118,6 +142,9 @@ async fn create_token(State(account): Shared, axum::Json(body): axum::Json<Value
 
 async fn delete_token(State(account): Shared, UrlPath(id): UrlPath<String>) -> Response {
     let mut account = account.lock().unwrap();
+    if account.keeps_tokens {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "try again").into_response();
+    }
     if account.tokens.remove(&id).is_none() {
         return (StatusCode::NOT_FOUND, "no such token").into_response();
     }

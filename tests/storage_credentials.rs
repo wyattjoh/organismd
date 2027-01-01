@@ -1437,6 +1437,88 @@ fn bucket_per_app_is_refused_at_startup_while_apps_keep_their_data_in_prefixes()
     assert!(refused, "{stderr}");
 }
 
+/// `bucketPerApp` against `cloudflare`, its API token kept in `dir`.
+fn bucket_per_app(cloudflare: &FakeCloudflare, dir: &tempfile::TempDir) -> DaemonConfig {
+    DaemonConfig {
+        storage_credentials: Some(json!({
+            "mode": "bucketPerApp",
+            "backend": "r2",
+            "accountId": "acct",
+            "apiTokenFile": private_file(dir, "cloudflare-token", "api-token"),
+            "apiUrl": cloudflare.url,
+        })),
+        secrets_identity: Some(identity()),
+        ..DaemonConfig::default()
+    }
+}
+
+#[test]
+fn bucket_per_app_recreates_an_app_whose_deleted_bucket_still_seems_to_exist() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let cloudflare = FakeCloudflare::start();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = harness.daemon_with(&bucket, bucket_per_app(&cloudflare, &dir));
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", counter());
+    assert_eq!(daemon.app_get("shop", "/?name=kept"), (200, "1".into()));
+    let buckets = cloudflare.buckets();
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}");
+    assert_eq!(cloudflare.buckets(), Vec::<String>::new());
+
+    cloudflare.stale_creates(2);
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", counter());
+    assert_eq!(daemon.app_get("shop", "/?name=kept"), (200, "1".into()));
+    assert_eq!(cloudflare.buckets(), buckets);
+}
+
+#[test]
+fn bucket_per_app_finishes_deleting_an_app_whose_bucket_is_gone() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let cloudflare = FakeCloudflare::start();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = harness.daemon_with(&bucket, bucket_per_app(&cloudflare, &dir));
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", counter());
+    assert_eq!(daemon.app_get("shop", "/?name=kept"), (200, "1".into()));
+    cloudflare.lose_bucket(&cloudflare.buckets()[0]);
+
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}");
+    assert_eq!(daemon.request("GET", "/apps/shop", None).0, 404);
+}
+
+#[test]
+fn bucket_per_app_finishes_a_stuck_delete_whose_bucket_is_gone_after_a_restart() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let cloudflare = FakeCloudflare::start();
+    let dir = tempfile::tempdir().unwrap();
+    let identity = identity();
+    let config = || DaemonConfig {
+        secrets_identity: Some(identity.clone()),
+        ..bucket_per_app(&cloudflare, &dir)
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", counter());
+    assert_eq!(daemon.app_get("shop", "/?name=kept"), (200, "1".into()));
+    cloudflare.keep_tokens(true);
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{body}");
+    daemon.stop();
+    cloudflare.lose_bucket(&cloudflare.buckets()[0]);
+    cloudflare.keep_tokens(false);
+
+    let daemon = harness.daemon_with(&bucket, config());
+    wait_until("the stuck delete to finish", INSTANCE_TIMEOUT, || {
+        (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(())
+    });
+}
+
 #[test]
 fn bucket_per_app_restarts_with_an_app_in_a_bucket_of_its_own() {
     let harness = Harness::start();
