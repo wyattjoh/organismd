@@ -7,7 +7,9 @@ use axum::Extension;
 use axum::extract::{Path, Query, State};
 use axum::http::Uri;
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use serde::Deserialize;
+use tokio::sync::mpsc;
 
 use super::{Stopping, ndjson, scope_of};
 use crate::access::{Principal, Validity};
@@ -55,6 +57,28 @@ pub(super) async fn export(
         Ok(body) => body,
         Err(refused) => return refused.into_response(),
     };
+    control_lines(body, validity)
+}
+
+/// Empties what a failed import left half written, and starts the App.
+pub(super) async fn discard(
+    State(supervisor): State<Arc<Supervisor>>,
+    Extension(Stopping(stopping)): Extension<Stopping>,
+    Extension(principal): Extension<Principal>,
+    Extension(validity): Extension<Validity>,
+    Path(name): Path<String>,
+) -> Response {
+    let discarded = (supervisor)
+        .discard_import(&name, scope_of(&principal), validity.clone(), stopping)
+        .await;
+    match discarded {
+        Ok(body) => control_lines(body, validity),
+        Err(refused) => refused.into_response(),
+    }
+}
+
+/// What a copy sends its client.
+fn control_lines(body: mpsc::Receiver<Bytes>, validity: Validity) -> Response {
     let lines = futures::stream::unfold(body, |mut body| async {
         body.recv()
             .await

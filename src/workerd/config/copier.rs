@@ -13,7 +13,7 @@ use crate::workerd_capnp::service;
 
 const SERVICE: &str = "__organism-copier";
 /// The namespace in which an import tries what it will write. No App's class has such a key.
-const REHEARSAL_KEY: &str = "organism-rehearsal";
+pub(crate) const REHEARSAL_KEY: &str = "organism-rehearsal";
 /// Answers 503 to everyone who calls the App, and is the only way out of the copier.
 const UNAVAILABLE_SERVICE: &str = "__organism-unavailable";
 

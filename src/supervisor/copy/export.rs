@@ -15,7 +15,8 @@ use super::super::operator::OperatorError;
 use super::Phase;
 use super::class::Class;
 use super::run::{
-    COPIER_IDLE, Copy, Ended, PROGRESS_INTERVAL, Work, answer, gone, malformed, refused, silent,
+    Admission, COPIER_IDLE, Copy, Ended, PROGRESS_INTERVAL, Work, answer, gone, malformed, refused,
+    silent,
 };
 use crate::access::{Scope, Validity};
 use crate::app_config::ClassId;
@@ -38,8 +39,8 @@ impl Supervisor {
     ) -> Result<mpsc::Receiver<Bytes>, OperatorError> {
         // Until the Artifacts say which Worker has it.
         let id = ClassId::new(worker.unwrap_or(name), class);
-        let (copy, sent) =
-            self.admit_copy(name, id, CopyOperation::Export, scope, validity, stopping)?;
+        let export = Admission::New(id, CopyOperation::Export);
+        let (copy, sent) = self.admit_copy(name, export, scope, validity, stopping)?;
         copy.start(class, worker, Export::default()).await?;
         Ok(sent)
     }
@@ -52,6 +53,8 @@ struct Export {
 }
 
 impl Work for Export {
+    const NAME: &str = "export";
+
     async fn run(&mut self, copy: &mut Copy, class: &Class) -> Result<(), Ended> {
         let mut ids = copy.open(class).await?;
 
@@ -60,7 +63,7 @@ impl Work for Export {
         let mut kept = Vec::with_capacity(ids.len());
         for id in ids.drain(..) {
             copy.refresh(class).await?;
-            if !inspect(copy, &id).await? {
+            if !inspect(copy, &id).await?.empty {
                 kept.push(id);
             }
             copy.progress.objects_done += 1;
@@ -181,12 +184,16 @@ impl Export {
     }
 }
 
-/// Whether the object holds nothing.
-async fn inspect(copy: &mut Copy, id: &str) -> Result<bool, Ended> {
-    #[derive(Deserialize)]
-    struct Inspected {
-        empty: bool,
-    }
+#[derive(Deserialize)]
+pub(super) struct Inspected {
+    /// Whether the object holds nothing.
+    pub empty: bool,
+    /// The ID of the import that began to write it and didn't finish. Only a
+    /// copier that writes tells.
+    pub import: Option<String>,
+}
+
+pub(super) async fn inspect(copy: &mut Copy, id: &str) -> Result<Inspected, Ended> {
     let (status, body) = copy.ask("inspect", id, Bytes::new(), COPIER_IDLE).await?;
     if status != StatusCode::OK {
         return Err(Ended::failed(format!(
@@ -194,7 +201,5 @@ async fn inspect(copy: &mut Copy, id: &str) -> Result<bool, Ended> {
         )));
     }
     let answer = copy.until(answer(id, body)).await??;
-    let Inspected { empty } =
-        serde_json::from_slice(&answer).map_err(|error| malformed(id, &error.to_string()))?;
-    Ok(empty)
+    serde_json::from_slice(&answer).map_err(|error| malformed(id, &error.to_string()))
 }

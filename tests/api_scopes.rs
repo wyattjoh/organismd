@@ -1235,14 +1235,22 @@ fn an_export_requires_capability_and_scope() {
     let before = pid();
 
     let path = "/apps/shop/durable-objects/Counter/export";
+    let discard = "/apps/shop/durable-objects/discard";
     for token in [&plain, &other, &observer] {
         // Refused before its query is read.
-        for path in [path.to_owned(), format!("{path}?unknown=1")] {
+        for path in [
+            path.to_owned(),
+            format!("{path}?unknown=1"),
+            discard.to_owned(),
+        ] {
             let (status, body) = daemon.remote_request("POST", &path, Some(token), None);
             assert_eq!(status, 403, "{path}: {body}");
         }
     }
     assert_eq!(daemon.remote_request("POST", path, None, None).0, 401);
+    // No import of this App failed.
+    let (status, body) = daemon.remote_request("POST", discard, Some(&shop), None);
+    assert_eq!(status, 409, "{body}");
     assert_eq!(pid(), before);
 
     let timeout = Duration::from_secs(50);

@@ -78,7 +78,6 @@ export default {
 export class Copier extends Exporter {
   constructor(ctx, env) {
     super(ctx, env);
-    this.writes = true;
     this.rehearses = false;
   }
 
@@ -87,6 +86,7 @@ export class Copier extends Exporter {
     try {
       if (pathname.startsWith("/clear/")) await this.clear();
       else if (this.rehearses || pathname.startsWith("/write/")) await this.steps(request);
+      else if (pathname.startsWith("/inspect/")) return Response.json(await this.inspect());
       else return super.fetch(request);
       // An answer says that the bucket has it.
       await this.storage.sync();
@@ -94,6 +94,22 @@ export class Copier extends Exporter {
     } catch (error) {
       await drain(request);
       return failed(this.ctx.id, error);
+    }
+  }
+
+  /**
+   * Whether the object is empty, and the ID of the import that marked it. What can't be read isn't
+   * empty: an object of the App's that no export takes must not keep a failed import from ending.
+   */
+  async inspect() {
+    const [copy] = await this.mark();
+    // An App may have used the key for a value of its own.
+    if (typeof copy === "string") return { empty: false, import: copy };
+    try {
+      return { empty: (await this.contents()).empty };
+    } catch (error) {
+      if (error instanceof Refused) return { empty: false };
+      throw error;
     }
   }
 

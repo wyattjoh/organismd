@@ -68,8 +68,6 @@ export class Copier {
     this.storage = ctx.storage;
     this.sqlite = env.SQLITE;
     this.held = null;
-    // An import asks about the objects it marked; an export has no use for one.
-    this.writes = false;
   }
 
   // Keeps an alarm that falls due for the App: to return, throw or set it again would lose it or
@@ -118,21 +116,18 @@ export class Copier {
 
   /** Answers `{"empty":…}`, or streams the object's lines; an empty object has none (204). */
   async fetch(request) {
-    const inspecting = new URL(request.url).pathname.startsWith("/inspect/");
     let schema;
     let mark;
     let empty;
     try {
       ({ schema, mark, empty } = await this.contents());
-      if (mark.length && !(inspecting && this.writes)) {
+      if (mark.length) {
         throw new Refused(`key ${shown(MARK)}: organismd keeps this key for its imports`);
       }
     } catch (error) {
       return failed(this.ctx.id, error);
     }
-    // An App may have used the key for a value of its own.
-    const copy = typeof mark[0] === "string" ? mark[0] : undefined;
-    if (inspecting) return Response.json({ empty, import: copy });
+    if (new URL(request.url).pathname.startsWith("/inspect/")) return Response.json({ empty });
     if (empty) return new Response(null, { status: 204 });
     // A write waits until the reader took the one before.
     const { readable, writable } = new IdentityTransformStream();

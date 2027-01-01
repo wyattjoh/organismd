@@ -114,6 +114,10 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
             post(objects::export),
         )
         .route(
+            "/apps/{name}/durable-objects/discard",
+            post(objects::discard),
+        )
+        .route(
             "/apps/{name}/storage-credentials/rotate",
             post(rotate_storage_credentials),
         )
