@@ -195,7 +195,7 @@ fn a_cut_file_is_refused() {
             borders += 1;
         }
         let reason = refusal(&ROOM.as_bytes()[..at]);
-        assert!(reason.contains("its last line is cut"), "{reason}");
+        assert!(reason.contains("the file's last line is cut"), "{reason}");
     }
     assert!(borders > 15, "{borders}");
 }
@@ -579,6 +579,10 @@ fn each_limit_holds_to_the_last() {
     let reason = schema_refusal(sql(100_001)).unwrap();
     assert!(reason.contains("its SQL is over 100000 bytes"), "{reason}");
 
+    let long = table(&"t".repeat(100_001));
+    let reason = schema_refusal(json!([long])).unwrap();
+    assert!(reason.contains("its name is over 100000 bytes"), "{reason}");
+
     // Rows and keys in a page.
     let of_rows = |count: u32| {
         let page = rows("t", (1..=count).map(row).collect());
@@ -865,7 +869,7 @@ fn a_line_of_tiny_elements_doesnt_fill_memory() {
             format!("{page}[\"x\"],\"rows\":"),
             "[]",
             &digested,
-            "a line is over 134217728 bytes",
+            &format!("line 3: object {id}: a line is over 134217728 bytes"),
             129,
         ),
     ] {

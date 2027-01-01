@@ -24,8 +24,8 @@ use crate::token::sha256_hex;
 /// The key under which the copier marks an object that it is still writing.
 pub const RESERVED_KEY: &str = "__organismd_import";
 
-/// The most bytes of a line, newline included. An export's largest is a page of 16 MiB of text, each
-/// character of which can take six bytes.
+/// The most bytes of a line, newline included. That is room for an export's largest page of values,
+/// 16 MiB of text with six bytes for each character. The exporter must keep keys within it too.
 pub(super) const MAX_LINE: usize = 128 << 20;
 const MAX_HEADER: usize = 64 * 1024;
 /// The most rows or entries of a page.
@@ -113,7 +113,11 @@ fn check_with(mut file: impl BufRead, large: u64) -> Result<Checked, Failed> {
     }
     let mut checker = Checker::new(&line, large).map_err(|reason| at(1, &reason))?;
     for number in 2_u64.. {
-        if !read_line(&mut file, &mut line, MAX_LINE)? {
+        let more = read_line(&mut file, &mut line, MAX_LINE).map_err(|failed| match failed {
+            Failed::Refused(reason) => at(number, &checker.within(&reason)),
+            failed => failed,
+        })?;
+        if !more {
             break;
         }
         if kind(&line) == Some(Kind::End) {
@@ -146,7 +150,7 @@ pub(super) fn read_line(
         return Err(Failed::Refused(format!("a line is over {max} bytes")));
     }
     if !line.is_empty() && !line.ends_with(b"\n") {
-        let reason = "its last line is cut, so it isn't the whole export";
+        let reason = "the file's last line is cut, so it isn't the whole export";
         return Err(Failed::Refused(reason.into()));
     }
     Ok(!line.is_empty())
@@ -296,6 +300,14 @@ impl Checker {
         })
     }
 
+    /// `reason` with the object whose lines are being read, if any.
+    fn within(&self, reason: &str) -> String {
+        match &self.open {
+            Some(open) => format!("object {}: {reason}", open.object.id),
+            None => reason.into(),
+        }
+    }
+
     /// Checks any line but the first and the last.
     fn line(&mut self, line: &[u8]) -> Result<(), String> {
         let kind = match kind(line) {
@@ -435,6 +447,10 @@ impl Open {
             let refuse = |reason: &str| Err(format!("{kind} {}: {reason}", shown(&entry.name)));
             if reserved(&entry.name) {
                 return refuse("its name is reserved");
+            }
+            // No name is longer than the statement that gives it.
+            if entry.name.len() > MAX_SQL {
+                return refuse(&format!("its name is over {MAX_SQL} bytes"));
             }
             if entry.sql.len() > MAX_SQL {
                 return refuse(&format!("its SQL is over {MAX_SQL} bytes"));
