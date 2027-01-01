@@ -45,6 +45,7 @@ impl Supervisor {
     /// `record`, which `previous`, its last Instance, has left: the caller
     /// saw it reaped. It may reach the store's port and no other, whether or
     /// not the App has an Outbound filter, and its requests aren't recorded.
+    /// Only one that `writes` has the code to change an object.
     /// Await it to completion, with the App's Roll lock held.
     pub(super) async fn launch_copier(
         self: &Arc<Self>,
@@ -52,6 +53,7 @@ impl Supervisor {
         deployed: &Deployed,
         class: &Class,
         previous: Option<&WorkerdInstance>,
+        writes: bool,
         tracked: watch::Receiver<()>,
     ) -> Result<Arc<WorkerdInstance>, NotStarted> {
         let (app, generation) = (&record.app.name, record.generation);
@@ -106,7 +108,7 @@ impl Supervisor {
                 compatibility_date: &class.compatibility_date,
                 compatibility_flags: &flags,
                 addresses: &scripts,
-                writes: false,
+                writes,
             },
             &ClusterSettings {
                 bucket: bucket.clone(),

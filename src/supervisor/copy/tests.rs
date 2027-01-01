@@ -1,4 +1,5 @@
 use axum::http::{Method, StatusCode};
+use axum::response::IntoResponse;
 use serde_json::{Value, json};
 
 use super::*;
@@ -11,34 +12,31 @@ use std::sync::Mutex;
 
 /// A bucket that holds App shop's record alone, and may refuse to be written.
 #[derive(Default)]
-struct Store {
+pub(super) struct Store {
     record: Option<String>,
     writes: usize,
-    refuses: bool,
+    pub refuses: bool,
+    /// How many writes are stored though their answer says they were refused.
+    misreports: usize,
+    /// Whoever locks it holds the answers to writes back.
+    answers: Arc<tokio::sync::Mutex<()>>,
 }
 
-type Shared = Arc<Mutex<Store>>;
+pub(super) type Shared = Arc<Mutex<Store>>;
 
 async fn store() -> (String, Shared) {
     let store = Shared::default();
     let shared = store.clone();
     let answer = move |method: Method, body: String| async move {
-        let mut store = shared.lock().unwrap();
-        let (status, body) = match (method, store.refuses) {
-            (Method::PUT, true) => (StatusCode::FORBIDDEN, String::new()),
-            (Method::PUT, false) => {
-                store.record = Some(body);
-                store.writes += 1;
-                (StatusCode::OK, String::new())
-            }
-            _ => match &store.record {
-                Some(record) => (StatusCode::OK, record.clone()),
-                None => (StatusCode::NOT_FOUND, String::new()),
-            },
+        let put = method == Method::PUT;
+        let (answer, answers) = {
+            let mut store = shared.lock().unwrap();
+            (respond(&mut store, method, body), store.answers.clone())
         };
-        let etag = format!("\"{}\"", store.writes);
-        let modified = "Fri, 01 Jan 2027 00:00:00 GMT".to_string();
-        (status, [("etag", etag), ("last-modified", modified)], body)
+        if put {
+            drop(answers.lock().await);
+        }
+        answer
     };
     let router = axum::Router::new().fallback(answer);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -47,16 +45,58 @@ async fn store() -> (String, Shared) {
     (endpoint, store)
 }
 
+fn respond(store: &mut Store, method: Method, body: String) -> impl IntoResponse + use<> {
+    let (status, body) = match (method, store.refuses) {
+        (Method::PUT, true) => (StatusCode::FORBIDDEN, String::new()),
+        (Method::PUT, false) => {
+            store.record = Some(body);
+            store.writes += 1;
+            match store.misreports.checked_sub(1) {
+                Some(left) => {
+                    store.misreports = left;
+                    (StatusCode::FORBIDDEN, String::new())
+                }
+                None => (StatusCode::OK, String::new()),
+            }
+        }
+        _ => match &store.record {
+            Some(record) => (StatusCode::OK, record.clone()),
+            None => (StatusCode::NOT_FOUND, String::new()),
+        },
+    };
+    let etag = format!("\"{}\"", store.writes);
+    let modified = "Fri, 01 Jan 2027 00:00:00 GMT".to_string();
+    (status, [("etag", etag), ("last-modified", modified)], body)
+}
+
 fn mark() -> Copying {
     Copying {
         id: "0a".into(),
         class: ClassId::new("shop", "Room"),
         operation: CopyOperation::Export,
+        writing: None,
+    }
+}
+
+pub(super) fn writing(done: u64) -> Writing {
+    Writing {
+        plan: "0b".into(),
+        objects: 3,
+        done,
+    }
+}
+
+/// The mark of an import, which has written `done` objects if it has begun to.
+fn import(done: Option<u64>) -> Copying {
+    Copying {
+        operation: CopyOperation::Import,
+        writing: done.map(writing),
+        ..mark()
     }
 }
 
 /// App shop, whose entry says that it is being copied, and its bucket.
-async fn copied() -> (Supervisor, Shared) {
+pub(super) async fn copied() -> (Supervisor, Shared) {
     let (endpoint, store) = store().await;
     let config = Config::parse(&format!(
         r#"{{"bucket":"own","endpoint":"{endpoint}","budget":{{"memoryMb":2048}}}}"#
@@ -88,17 +128,18 @@ async fn copied() -> (Supervisor, Shared) {
         mark: mark(),
         progress: None,
         held: None,
+        failed: None,
     });
     (supervisor.apps.lock().unwrap()).insert("shop".to_string(), entry);
     (supervisor, store)
 }
 
-fn stored(store: &Shared) -> Value {
+pub(super) fn stored(store: &Shared) -> Value {
     let store = store.lock().unwrap();
     serde_json::from_str(store.record.as_ref().expect("a stored record")).unwrap()
 }
 
-fn copying(supervisor: &Supervisor) -> bool {
+pub(super) fn copying(supervisor: &Supervisor) -> bool {
     supervisor.apps.lock().unwrap()["shop"].copying.is_some()
 }
 
@@ -217,4 +258,95 @@ async fn a_delete_that_waited_for_a_held_app_is_refused() {
     assert!(apps["shop"].deletion == Deletion::Live);
     assert!(!*apps["shop"].operators.borrow());
     assert!(apps["shop"].copying.is_some());
+}
+
+/// App shop under the mark of an import, and its bucket.
+async fn importing(done: Option<u64>) -> (Supervisor, Shared) {
+    let (supervisor, store) = copied().await;
+    let marked = |entry: &mut Entry| {
+        entry.layout = Layout::of(crate::workerd::layout());
+        entry.copying.as_mut().unwrap().mark = import(done);
+    };
+    assert!(supervisor.copied_entry("shop", 1, marked).is_ok());
+    (supervisor, store)
+}
+
+fn mark_of(supervisor: &Supervisor) -> Copying {
+    let apps = supervisor.apps.lock().unwrap();
+    apps["shop"].copying.as_ref().unwrap().mark.clone()
+}
+
+#[tokio::test]
+async fn writing_is_acknowledged_before_it_counts() {
+    let (supervisor, store) = importing(None).await;
+    let answers = store.lock().unwrap().answers.clone();
+    let holding = answers.lock().await;
+    let authority = Authority::default();
+    let mut recording =
+        std::pin::pin!(supervisor.record_writing("shop", 1, writing(0), &authority));
+    let waited = tokio::time::timeout(Duration::from_millis(300), &mut recording);
+    assert!(waited.await.is_err());
+    assert_eq!(stored(&store)["copying"], json!(import(Some(0))));
+    assert_eq!(mark_of(&supervisor), import(None));
+    drop(holding);
+    assert!(recording.await.is_ok());
+    assert_eq!(mark_of(&supervisor), import(Some(0)));
+}
+
+#[tokio::test]
+async fn writing_that_was_not_acknowledged_leaves_a_mark_without_it() {
+    let (supervisor, store) = importing(None).await;
+    let authority = Authority::default();
+    let record = || supervisor.record_writing("shop", 1, writing(0), &authority);
+    // Stored, though nobody was told.
+    store.lock().unwrap().misreports = 1;
+    assert!(record().await.is_err());
+    assert_eq!(mark_of(&supervisor), import(None));
+    assert_eq!(stored(&store)["copying"], json!(import(None)));
+
+    store.lock().unwrap().refuses = true;
+    assert!(record().await.is_err());
+    assert_eq!(mark_of(&supervisor), import(None));
+    store.lock().unwrap().refuses = false;
+    assert!(supervisor.finish_repair("shop").await.is_ok());
+    assert_eq!(stored(&store)["copying"], json!(import(None)));
+    // So the App starts, as after any import that wrote nothing.
+    assert!(supervisor.clear_copy_mark("shop", 1).await.is_ok());
+    assert!(!copying(&supervisor));
+}
+
+#[tokio::test]
+async fn a_repeated_import_whose_writing_is_refused_stays_held() {
+    let (supervisor, store) = importing(Some(1)).await;
+    store.lock().unwrap().misreports = 1;
+    let authority = Authority::default();
+    let recording = supervisor.record_writing("shop", 1, writing(2), &authority);
+    assert!(recording.await.is_err());
+    assert_eq!(mark_of(&supervisor), import(Some(1)));
+    assert_eq!(stored(&store)["copying"], json!(import(Some(1))));
+}
+
+#[tokio::test]
+async fn a_failed_import_says_why_and_refuses_changes_but_not_a_delete() {
+    let (supervisor, _) = importing(Some(1)).await;
+    assert!(supervisor.hold_copy("shop", 1, "no exit was seen").is_ok());
+    let refusal = || match live_in(&supervisor.apps.lock().unwrap(), "shop") {
+        Err(Error::Conflict(why)) => why,
+        _ => panic!("no conflict"),
+    };
+    assert!(refusal().contains("another exclusive operation"));
+    assert!(supervisor.fail_copy("shop", 1, "the disk is full").is_ok());
+    // The first reason is the one that tells.
+    assert!(supervisor.fail_copy("shop", 1, "organismd stopped").is_ok());
+    let reason = "App shop stays stopped: an import of its Room objects ended after at least 1 of 3: the disk is full. Run the same import again, or `organismctl do shop discard`.";
+    assert_eq!(refusal(), reason);
+    let view = serde_json::to_value(supervisor.apps.lock().unwrap()["shop"].view()).unwrap();
+    assert_eq!(view["startError"], reason);
+    let class = json!({ "script": "shop", "className": "Room" });
+    let failed = json!({
+        "class": class, "operation": "import",
+        "failed": "the disk is full", "objects": 3, "objectsDone": 1,
+    });
+    assert_eq!(view["copying"], failed);
+    assert!(supervisor.refuse_held_delete("shop").is_ok());
 }

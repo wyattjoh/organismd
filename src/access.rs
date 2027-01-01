@@ -226,6 +226,21 @@ pub struct TokenRef {
 }
 
 impl Validity {
+    /// The access of token `id`, and what revokes it.
+    #[cfg(test)]
+    pub(crate) fn revocable(id: &str) -> (Self, CancellationToken) {
+        let revoked = CancellationToken::new();
+        let token = TokenRef {
+            id: id.to_string(),
+            expires_at: None,
+        };
+        let stored = StoredToken {
+            token,
+            revoked: revoked.clone(),
+        };
+        (Self(Some(stored)), revoked)
+    }
+
     /// The stored API token behind the access, if one is.
     pub fn token(&self) -> Option<TokenRef> {
         self.0.as_ref().map(|stored| stored.token.clone())

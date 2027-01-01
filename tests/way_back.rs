@@ -265,7 +265,9 @@ fn a_run_cut_at_any_write_either_way_is_taken_back_by_the_next() {
 
 fn one_that_cannot_go_back_holds_up_no_other(harness: &Harness) {
     let bucket = harness.bucket();
-    let names = ["copied", "dying", "gone", "good", "held", "newer", "odd"];
+    let names = [
+        "copied", "dying", "gone", "good", "held", "imported", "newer", "odd",
+    ];
     counted(harness, &bucket, Workerd::Pinned, &names);
 
     let mut daemon = harness.daemon(&bucket);
@@ -307,7 +309,15 @@ fn one_that_cannot_go_back_holds_up_no_other(harness: &Harness) {
         });
     });
     bucket.put("_organism/apps/broken.json", "{}");
-    let kept = ["copied", "dying", "held", "newer", "odd"];
+    edit_record(&bucket, "imported", |record| {
+        record["copying"] = json!({
+            "id": "0a",
+            "class": { "script": "imported", "className": "Counter" },
+            "operation": "import",
+            "writing": { "plan": "0b", "objects": 3, "done": 1 },
+        });
+    });
+    let kept = ["copied", "dying", "held", "imported", "newer", "odd"];
     let before = kept.map(|name| stored(&bucket, name));
 
     let (code, output) = way_back(harness, &bucket, &["--all"]);
@@ -323,6 +333,10 @@ fn one_that_cannot_go_back_holds_up_no_other(harness: &Harness) {
         ("gone", "skipped, because it is deleted"),
         ("good", "back in layout 1: 1 objects and 0 alarms in "),
         ("held", id),
+        (
+            "imported",
+            "run the same import again or `organismctl do imported discard`",
+        ),
         ("newer", "layout 3"),
         ("odd", "leader.json is no leader record"),
     ] {

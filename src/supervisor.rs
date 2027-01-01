@@ -1220,6 +1220,7 @@ impl Supervisor {
         // restarts rather than restoring the App against a partial Prefix.
         let tombstone = Record {
             deleting: true,
+            copying: None,
             ..record.clone()
         };
         // A retry already has a durable tombstone: never write a live
@@ -1269,6 +1270,10 @@ impl Supervisor {
             self.changed.notify_one();
             self.publish_services();
             return Err(error);
+        }
+        // The tombstone carries no mark, and the delete ends what it held.
+        if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
+            entry.copying = None;
         }
         // The Instance goes and the Prefix with it, so there is no one to hand
         // ownership to. Its service stays advertised and keeps proxying to
@@ -1940,8 +1945,10 @@ fn busy(name: &str) -> Error {
 /// stopped for a copy, or is stored in a layout this organismd can't serve.
 fn live_in<'a>(apps: &'a BTreeMap<String, Entry>, name: &str) -> Result<&'a Entry, Error> {
     let entry = present_in(apps, name)?;
-    if entry.copying.is_some() {
-        return Err(busy(name));
+    if let Some(copy) = &entry.copying {
+        return Err(copy
+            .refusal(name)
+            .map_or_else(|| busy(name), Error::Conflict));
     }
     Ok(entry)
 }
@@ -2251,6 +2258,7 @@ impl Entry {
             start_error: self
                 .refusal()
                 .or_else(|| self.copying.as_ref()?.held.clone())
+                .or_else(|| self.copying.as_ref()?.refusal(&self.app.name))
                 .or_else(|| self.start_error.clone()),
             copying: self.copying.as_ref().map(copy::CopyState::view),
             rollback_error: None,
