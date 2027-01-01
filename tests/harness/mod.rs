@@ -216,6 +216,12 @@ impl TestBucket {
         store::put(self, key, body);
     }
 
+    /// [`TestBucket::put`] for a key holding `%` or another character that
+    /// `put` would encode, as an App's R2 binding writes it.
+    pub fn put_exact(&self, key: &str, body: &str) {
+        store::put_exact(self, key, body);
+    }
+
     /// Deletes the object at `key`.
     pub fn delete(&self, key: &str) {
         store::delete(self, key);

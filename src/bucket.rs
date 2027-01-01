@@ -176,7 +176,14 @@ impl Bucket {
 
     /// The size of the object at `key`, or `None` when there is none.
     pub async fn size(&self, key: &str) -> anyhow::Result<Option<u64>> {
-        match self.store.head(&Path::from(key)).await {
+        self.size_path(&Path::from(key)).await
+    }
+
+    /// The size of the object at `path`, or `None` when there is none. Pass a
+    /// listed location here as it is: [`Bucket::size`] would encode a `%` in
+    /// it again, and so name another object.
+    async fn size_path(&self, path: &Path) -> anyhow::Result<Option<u64>> {
+        match self.store.head(path).await {
             Ok(meta) => Ok(Some(meta.size)),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(error) => Err(error.into()),
@@ -242,7 +249,7 @@ impl Bucket {
             // no history of the entire Prefix needs to be retained.
             let progress = locations[0].clone();
             anyhow::ensure!(
-                self.size(progress.as_ref()).await?.is_some(),
+                self.size_path(&progress).await?.is_some(),
                 "listing {what} did not advance after deletion: listed key {progress} is absent; retry cleanup"
             );
             let count = locations.len();
@@ -253,7 +260,7 @@ impl Bucket {
                     .try_collect::<Vec<_>>()
                     .await?;
                 anyhow::ensure!(
-                    self.size(progress.as_ref()).await?.is_none(),
+                    self.size_path(&progress).await?.is_none(),
                     "deleting {what} did not remove key {progress}; retry cleanup"
                 );
                 Ok(())

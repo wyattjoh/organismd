@@ -337,6 +337,38 @@ fn deleting_a_large_prefix_removes_only_that_apps_objects() {
 }
 
 #[test]
+fn deleting_a_prefix_removes_keys_that_need_escaping() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    // One key at a time, so that each is the key whose removal proves progress.
+    for name in [
+        "%7E%252Fhistory.jsonl",
+        "a%2Fb",
+        "a%25b",
+        "100%",
+        "with space",
+        "a+b",
+        "a#b",
+        "a?b=c&d",
+        "~tilde",
+        "[a]{b}|^`*",
+        "<a>\"b\"",
+        "雪/é",
+    ] {
+        let key = format!("shop/buckets/photos/{name}");
+        daemon.create_app("shop");
+        bucket.put_exact(&key, "data");
+        assert_eq!(bucket.keys("shop"), [key]);
+
+        let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+        assert_eq!(status, 204, "{name}: {response}\n{}", daemon.logs());
+        assert!(bucket.keys("shop").is_empty(), "{name}");
+        assert_deleted(&bucket, "shop");
+    }
+}
+
+#[test]
 fn deleting_a_prefix_accepts_directory_ordered_keys() {
     let harness = Harness::start();
     let bucket = harness.bucket();

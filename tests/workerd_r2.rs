@@ -237,6 +237,15 @@ fn r2_operator_streams_objects_and_confines_deletes_to_bound_buckets() {
         (daemon.request("HEAD", &detached, None).0 == 200).then_some(())
     });
     assert_eq!(cli(&["r2", "shop", "get", "photos", "detached"]), b"kept");
+
+    // The App's only object has a key that needs escaping.
+    assert_eq!(
+        store.keys("second/buckets"),
+        ["second/buckets/photos/raw/雪 ?#%+name"]
+    );
+    let (status, body) = daemon.request("DELETE", "/apps/second", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    assert!(store.keys("second").is_empty());
 }
 
 #[test]
