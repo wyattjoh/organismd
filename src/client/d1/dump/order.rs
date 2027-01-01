@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use anyhow::bail;
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::source::Source;
@@ -22,6 +21,7 @@ pub(super) fn plan(
     connection: &Connection,
     tables: &[Table],
     sources: &[Source],
+    problems: &mut Vec<String>,
 ) -> anyhow::Result<Vec<Step>> {
     connection.execute_batch(
         "BEGIN;
@@ -35,7 +35,7 @@ pub(super) fn plan(
         .into_iter()
         .map(|group| match group[..] {
             [table] if !references_any(&sources[table], &group) => Ok(Step::Table(table)),
-            _ => place(connection, tables, sources, &group),
+            _ => place(connection, tables, sources, &group, problems),
         })
         .collect::<anyhow::Result<_>>()?;
     connection.execute_batch("COMMIT")?;
@@ -96,6 +96,7 @@ fn place(
     tables: &[Table],
     sources: &[Source],
     group: &[usize],
+    problems: &mut Vec<String>,
 ) -> anyhow::Result<Step> {
     connection.execute_batch(
         "CREATE TABLE work.edge (
@@ -178,10 +179,10 @@ fn place(
         )
         .optional()?
     {
-        bail!(
+        problems.push(format!(
             "rows of {} reference each other in a loop, so none of them can go first",
             loop_tables(connection, tables, stuck)?
-        );
+        ));
     }
     connection.execute_batch("DROP TABLE work.edge; DROP TABLE work.waiting;")?;
     Ok(Step::Placed {

@@ -26,6 +26,12 @@ const WRANGLER: [[&str; 3]; 2] = [
     ["id INTEGER!", "name TEXT", "applied_at DATETIME"],
 ];
 
+/// Whether a table other than the App's own holds migrations, by its name.
+pub(super) fn is_migrations(table: &str) -> bool {
+    let mut tables = [ALCHEMY_TABLE, WRANGLER_TABLE].into_iter();
+    tables.any(|name| name.eq_ignore_ascii_case(table))
+}
+
 fn is_history(layout: &[String]) -> bool {
     let is = |known: &[&str]| {
         let mut pairs = layout.iter().zip(known);

@@ -1,14 +1,17 @@
 //! `organismctl d1 <app> import`: loads a dump beside an App's live tables in
 //! small transactions, then puts it in their place with one.
 
+mod findings;
 mod history;
 
 use std::collections::HashSet;
+use std::fmt::Display;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
 use bytes::Bytes;
+use clap::Args;
 use hyper::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -16,12 +19,16 @@ use serde_json::{Map, Value};
 use super::super::apps::app_path;
 use super::super::connection::{Connection, Failure};
 use super::dump::{Dump, Param, Row, Stage, Statement, is_reserved, quote};
+use crate::layout::printable;
 use crate::token;
-use history::{Recorded, Tracking, lacking};
+use findings::{Known, Verdict, findings};
+use history::Tracking;
 
 /// The table that holds the id of the import that owns the database. Every
 /// temporary table's name starts with its name and `_`.
 const MARKER: &str = "_organism_import";
+/// What D1's error says of a delete that cascades through too many rows.
+const TOO_DEEP: &str = "triggers nested too deep";
 /// What D1's error says once another import has taken the marker.
 const TAKEN_OVER: &str = "another import has taken over";
 /// What D1's error says once a deploy has migrated the database.
@@ -32,16 +39,63 @@ const MIGRATED: &str = "a deploy has changed the migration history of the App si
 /// count a text twice.
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
 const PROGRESS_EVERY: Duration = Duration::from_secs(2);
+/// What no import can keep.
+const LOST: &str = "whatever the App writes before the import ends is lost";
 /// How long a request waits for a Roll to end or an Instance to start, which is
 /// longer than organismd's default timeout for a Roll.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// What an operator lets an import do.
+#[derive(Args)]
+pub struct Options {
+    /// Replace the rows that the database holds.
+    #[arg(long)]
+    replace: bool,
+    /// Drop the tables that the dump lacks, with their rows.
+    #[arg(long)]
+    drop_missing: bool,
+    /// Take a dump without a migration history, and keep the App's as it
+    /// is: the dump's schema must include every migration applied here.
+    #[arg(long)]
+    assume_migrated: bool,
+    /// Import a dump that seems too large for the App's memory Ceiling. This
+    /// passes no other check.
+    #[arg(long)]
+    force: bool,
+    /// Write nothing to the database, and print what an import with the same
+    /// flags would find. Fails if that import would be refused.
+    #[arg(long)]
+    check: bool,
+}
+
+/// Names and errors come from the dump, the App and D1, and may hold what a
+/// terminal acts on: so all that an import prints goes through one of these
+/// two, and its error through [`printable`] as well.
+fn say(line: impl Display) {
+    println!("{}", printable(&line.to_string()));
+}
+
+fn progress(line: impl Display) {
+    eprintln!("organismd: {}", printable(&line.to_string()));
+}
 
 pub async fn run(
     connection: &Connection,
     app: &str,
     database: &str,
     path: &Path,
-    assume_migrated: bool,
+    options: &Options,
+) -> anyhow::Result<()> {
+    let imported = import(connection, app, database, path, options).await;
+    imported.map_err(|error| anyhow!(printable(&format!("{error:#}"))))
+}
+
+async fn import(
+    connection: &Connection,
+    app: &str,
+    database: &str,
+    path: &Path,
+    options: &Options,
 ) -> anyhow::Result<()> {
     let target = Target {
         connection,
@@ -50,33 +104,42 @@ pub async fn run(
         query: super::route(app, database, "query"),
     };
     let tracking = target.tracking(&target.tracking_tables().await?).await?;
-    eprintln!("organismd: checking {}", path.display());
+    progress(format!("checking {}", path.display()));
     let dump = Dump::open(path, &[&tracking.table])?;
-    for table in dump.tables() {
-        ensure!(
-            !is_temporary(&table.name),
-            "the dump holds table {:?}, a name that imports use for themselves",
-            table.name
-        );
-    }
     let recorded = history::recorded(&dump, &tracking.table)?;
     let live = target.live(&tracking.table).await?;
-    let filled = target.filled(&live.tables).await?;
-    let found = findings(&dump, &live, &filled, &recorded, &tracking, assume_migrated);
-    let (refusals, warnings): (Vec<_>, Vec<_>) = found.iter().partition(|found| found.refuses());
-    if !refusals.is_empty() {
-        let refusals: Vec<_> = refusals.iter().map(ToString::to_string).collect();
-        bail!(refusals.join("; "));
+    let rows = target.counts(&live.tables).await?;
+    let rows: Option<Vec<_>> = rows.into_iter().collect();
+    let known = Known {
+        app,
+        dump: &dump,
+        live: &live,
+        rows: &rows.context("D1 did not count the rows of every table")?,
+        recorded: &recorded,
+        tracking: &tracking,
+        ceiling_mb: target.ceiling_mb().await?,
+    };
+    let verdicts = findings(&known)?
+        .iter()
+        .map(|finding| finding.verdict(options))
+        .collect();
+    if options.check {
+        return report(&known, verdicts);
     }
-    for warning in warnings {
-        eprintln!("organismd: {warning}");
+    let mut refusals = Vec::new();
+    for verdict in verdicts {
+        match verdict {
+            Verdict::Refuse(why) => refusals.push(why),
+            Verdict::Warn(of) => progress(of),
+        }
     }
+    ensure!(refusals.is_empty(), refusals.join("; "));
     let names = &recorded.names;
     let names = (!names.is_empty() && *names != tracking.names)
         .then(|| serde_json::to_string(names).map(Param::Text))
         .transpose()?;
 
-    eprintln!("organismd: whatever the App writes before the import ends is lost");
+    progress(LOST);
 
     let run = token::hex(&token::random::<8>()?);
     let stage = dump.stage(&format!("{MARKER}_{run}_"))?;
@@ -84,11 +147,13 @@ pub async fn run(
         let discarded = discard(&target, &tracking.table, &run).await;
         bail!("{fault}; {}", unchanged(discarded));
     }
-    eprintln!("organismd: putting the imported tables in place");
-    let mut history = tracking.unchanged();
-    history.extend(names.iter().flat_map(|names| tracking.replace(names)));
-    let swap = swap(&dump, &stage, &live, &run, history);
-    if let Err(fault) = target.query(&swap).await {
+    progress("putting the imported tables in place");
+    let swap = |links: &[Link]| {
+        let mut history = tracking.unchanged();
+        history.extend(names.iter().flat_map(|names| tracking.replace(names)));
+        swap(&dump, &stage, &live, links, &run, history)
+    };
+    if let Err(fault) = target.query_dropping(&live.links, swap).await {
         let unclear =
             "it is not clear whether the import took effect: check the data before importing again";
         if let Fault::Unknown(_) = fault {
@@ -107,110 +172,37 @@ pub async fn run(
 
     let counted = target.compare(&dump).await;
     counted.context("the import has taken effect, but checking it failed")?;
-    println!(
+    say(format!(
         "imported {} rows into {} tables of {database}",
         total(&dump),
         dump.tables().len()
-    );
+    ));
     Ok(())
 }
 
-/// What an operator should know of an import before it writes anything.
-enum Finding {
-    /// Live tables that hold rows.
-    Filled(Vec<String>),
-    /// Migrations that the App applied and the dump's history lacks.
-    Missing(Vec<String>),
-    /// The App's migrations, when the dump has no history at all.
-    NoHistory(Vec<String>),
-    /// The App's tracking table, which the dump holds in no known form.
-    Unrecognized(String),
-    /// Migrations that only the dump's history has.
-    Unknown(Vec<String>),
-    /// Live tables that the dump doesn't hold.
-    Dropped(Vec<String>),
-}
-
-impl Finding {
-    /// Whether the import may not go on, rather than only warn.
-    fn refuses(&self) -> bool {
-        matches!(
-            self,
-            Self::Filled(_) | Self::Missing(_) | Self::NoHistory(_)
-        )
-    }
-}
-
-impl std::fmt::Display for Finding {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            Self::Filled(tables) => write!(
-                f,
-                "the database holds rows already, in {}; an import takes only an empty one",
-                named(tables)
-            ),
-            Self::Missing(names) => write!(
-                f,
-                "the dump lacks migrations that the App has applied: {}; migrate the Cloudflare database and export it again",
-                names.join(", ")
-            ),
-            Self::NoHistory(names) => write!(
-                f,
-                "the dump holds no known migration history, and the App has applied {}; if the dump's schema includes these, import it with --assume-migrated",
-                names.join(", ")
-            ),
-            Self::Unrecognized(table) => write!(
-                f,
-                "the dump's table {table:?} is no known migration history, and is not imported, since the App tracks its migrations under that name"
-            ),
-            Self::Unknown(names) => write!(
-                f,
-                "the dump has migrations that the App has not applied, which later deploys skip: {}",
-                names.join(", ")
-            ),
-            Self::Dropped(tables) => write!(
-                f,
-                "the dump lacks {}, which the import drops",
-                named(tables)
-            ),
+/// Prints what an import would find, and fails if it would be refused.
+fn report(known: &Known<'_>, verdicts: Vec<Verdict>) -> anyhow::Result<()> {
+    known.table().lines().for_each(say);
+    say("");
+    let mut goes = true;
+    for verdict in verdicts {
+        match verdict {
+            Verdict::Refuse(why) => {
+                goes = false;
+                say(format!("refused: {why}"));
+            }
+            Verdict::Warn(of) => say(format!("warning: {of}")),
         }
     }
-}
-
-/// All there is to say of what was read.
-fn findings(
-    dump: &Dump,
-    live: &Live,
-    filled: &[String],
-    recorded: &Recorded,
-    tracking: &Tracking,
-    assume_migrated: bool,
-) -> Vec<Finding> {
-    let dropped = live.tables.iter().filter(|live| {
-        let mut tables = dump.tables().iter();
-        !tables.any(|table| table.name.eq_ignore_ascii_case(live))
-    });
-    let (missing, no_history) = match recorded.names.is_empty() {
-        true if assume_migrated => (Vec::new(), Vec::new()),
-        true => (Vec::new(), tracking.names.clone()),
-        false => (lacking(&recorded.names, &tracking.names), Vec::new()),
-    };
-    let unrecognized = recorded.unrecognized.then(|| tracking.table.clone());
-    let unknown = lacking(&tracking.names, &recorded.names);
-    let some = |names: Vec<String>, finding: fn(Vec<String>) -> Finding| {
-        (!names.is_empty()).then(|| finding(names))
-    };
-    [
-        some(filled.to_vec(), Finding::Filled),
-        some(missing, Finding::Missing),
-        some(no_history, Finding::NoHistory),
-        unrecognized.map(Finding::Unrecognized),
-        some(unknown, Finding::Unknown),
-        some(dropped.cloned().collect(), Finding::Dropped),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    say(format!("warning: {LOST}"));
+    say("");
+    if !goes {
+        let refused = "an import with these flags would be refused";
+        say(refused);
+        bail!(refused);
+    }
+    say("an import with these flags would go ahead");
+    Ok(())
 }
 
 /// What is left after an import that didn't take effect.
@@ -250,7 +242,7 @@ async fn load(
     live: &Live,
     run: &str,
 ) -> Result<(), Fault> {
-    target.query(&claim(live, run)).await?;
+    (target.query_dropping(&live.links, |links| claim(live, links, run))).await?;
     target.query(&create(stage, run)).await?;
 
     let total = total(dump);
@@ -260,7 +252,7 @@ async fn load(
     let mut pace = Pace::default();
     let mut loaded = 0;
     let mut reported = Instant::now();
-    eprintln!("organismd: loading {total} rows");
+    progress(format!("loading {total} rows"));
     loop {
         while waiting.len() < pace.rows && bytes < BATCH_BYTES {
             let Some(row) = rows.next() else { break };
@@ -282,12 +274,14 @@ async fn load(
             }
             Err(Fault::Internal(error)) if count > 1 => {
                 pace.failed(count);
-                eprintln!("organismd: D1 failed on {count} rows at once ({error}); trying fewer");
+                progress(format!(
+                    "D1 failed on {count} rows at once ({error}); trying fewer"
+                ));
             }
             Err(fault) => return Err(fault),
         }
         if loaded == total || reported.elapsed() >= PROGRESS_EVERY {
-            eprintln!("organismd: loaded {loaded} of {total} rows");
+            progress(format!("loaded {loaded} of {total} rows"));
             reported = Instant::now();
         }
     }
@@ -367,13 +361,21 @@ fn defer_foreign_keys() -> Statement<'static> {
     sql("PRAGMA defer_foreign_keys = on")
 }
 
-fn drop_tables<'a>(tables: &[String]) -> impl Iterator<Item = Statement<'a>> {
-    (tables.iter()).map(|table| sql(format!("DROP TABLE {}", quote(table))))
+/// Drops the tables, once the rows of `links` have let go of their parents, but
+/// for those that a constraint keeps from it.
+fn drop_tables<'a>(tables: &[String], links: &[Link]) -> Vec<Statement<'a>> {
+    let links = links.iter().filter(|(table, _)| tables.contains(table));
+    let cut = links.map(|(table, column)| {
+        let (table, column) = (quote(table), quote(column));
+        format!("UPDATE OR IGNORE {table} SET {column} = NULL WHERE {column} IS NOT NULL")
+    });
+    let drop = (tables.iter()).map(|table| format!("DROP TABLE {}", quote(table)));
+    cut.chain(drop).map(sql).collect()
 }
 
-fn claim(live: &Live, run: &str) -> Vec<Statement<'static>> {
+fn claim(live: &Live, links: &[Link], run: &str) -> Vec<Statement<'static>> {
     let mut batch = vec![defer_foreign_keys()];
-    batch.extend(drop_tables(&live.temporary));
+    batch.extend(drop_tables(&live.temporary, links));
     batch.push(sql(format!("CREATE TABLE {MARKER} (run TEXT NOT NULL)")));
     batch.push(sql(format!("INSERT INTO {MARKER} VALUES ({})", text(run))));
     batch
@@ -394,6 +396,7 @@ fn swap<'a>(
     dump: &Dump,
     stage: &Stage<'_>,
     live: &Live,
+    links: &[Link],
     run: &str,
     history: Vec<Statement<'a>>,
 ) -> Vec<Statement<'a>> {
@@ -403,7 +406,7 @@ fn swap<'a>(
     batch.extend(live.views.iter().map(|view| drop("VIEW", view)));
     // A view takes its own triggers with it.
     batch.extend((live.triggers.iter()).map(|trigger| drop("TRIGGER IF EXISTS", trigger)));
-    batch.extend(drop_tables(&live.tables));
+    batch.extend(drop_tables(&live.tables, links));
     batch.extend((stage.key_indexes.iter()).map(|index| drop("INDEX", &index.name)));
     batch.extend(stage.tables.iter().zip(dump.tables()).map(|(from, to)| {
         let (from, to) = (quote(&from.name), quote(&to.name));
@@ -433,10 +436,17 @@ fn swap<'a>(
 /// database.
 async fn discard(target: &Target<'_>, tracking_table: &str, run: &str) -> Result<(), Fault> {
     let live = target.live(tracking_table).await?;
-    let mut batch = vec![defer_foreign_keys(), owned(run)];
-    batch.extend(drop_tables(&live.temporary));
-    target.query(&batch).await.map(|_| ())
+    let batch = |links: &[Link]| {
+        let mut batch = vec![defer_foreign_keys(), owned(run)];
+        batch.extend(drop_tables(&live.temporary, links));
+        batch
+    };
+    let dropped = target.query_dropping(&live.links, batch).await;
+    dropped.map(|_| ())
 }
+
+/// A table, and a column of its that references another.
+type Link = (String, String);
 
 /// What the database holds before the import, its migration history and the
 /// tables of SQLite and workerd aside.
@@ -447,6 +457,12 @@ struct Live {
     tables: Vec<String>,
     views: Vec<String>,
     triggers: Vec<String>,
+    /// The tables, and the columns in them, whose rows a delete would cascade to
+    /// when a table that they reference is dropped.
+    links: Vec<Link>,
+    /// The indexes and triggers of the tracking table, which stay.
+    kept_indexes: Vec<String>,
+    kept_triggers: Vec<String>,
 }
 
 /// Puts each table before those that it references, as far as loops allow.
@@ -622,14 +638,31 @@ impl Target<'_> {
                 return Err(fault(status, &answer));
             }
             if !told {
-                eprintln!(
-                    "organismd: {}; waiting up to {} seconds",
+                progress(format!(
+                    "{}; waiting up to {} seconds",
                     super::super::answered(status, &answer),
                     BUSY_TIMEOUT.as_secs()
-                );
+                ));
                 told = true;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Runs a batch that drops tables. Dropping one deletes its rows, and D1
+    /// refuses a delete that cascades through more than 10 of them. Only then is
+    /// the batch sent again, made to cut `links` first: a write can fail where a
+    /// drop doesn't.
+    async fn query_dropping<'s>(
+        &self,
+        links: &[Link],
+        batch: impl Fn(&[Link]) -> Vec<Statement<'s>>,
+    ) -> Result<Reply, Fault> {
+        match self.query(&batch(&[])).await {
+            Err(Fault::Refused(error)) if error.to_string().contains(TOO_DEEP) => {
+                self.query(&batch(links)).await
+            }
+            answer => answer,
         }
     }
 
@@ -685,66 +718,131 @@ impl Target<'_> {
     }
 
     async fn live(&self, tracking_table: &str) -> Result<Live, Fault> {
+        // They would answer in place of what the import asks SQLite for.
+        let shadows = "SELECT name FROM sqlite_schema WHERE type IN ('table', 'view')
+             AND (lower(substr(name, 1, 7)) = 'pragma_' OR lower(name) = 'json_each')";
+        let shadows = self.query(&[sql(shadows)]).await?;
+        let shadows = shadows.results.first();
+        if let Some(name) = shadows.and_then(|found| found.texts("name").pop()) {
+            return Err(Fault::Refused(anyhow!(
+                "the database holds {name:?}, a name that SQLite uses for itself, so an import can't read its schema: rename it or drop it first"
+            )));
+        }
         // A virtual table takes its shadow tables with it.
         let queries = [
             "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type IN ('table', 'virtual')",
             "SELECT name FROM sqlite_schema WHERE type = 'view'",
             "SELECT name, tbl_name FROM sqlite_schema WHERE type = 'trigger'",
-            "SELECT s.name AS child, f.\"table\" AS parent
+            "SELECT name, tbl_name FROM sqlite_schema WHERE type = 'index'",
+            // No link if it can't be set to NULL.
+            "SELECT s.name AS child, f.\"table\" AS parent, ifnull(f.\"to\", '') AS key, iif(
+                 f.on_delete = 'CASCADE' AND EXISTS (
+                     SELECT 1 FROM pragma_table_info(s.name) AS c WHERE c.name = f.\"from\" AND NOT c.pk),
+                 f.\"from\", '') AS link
              FROM sqlite_schema AS s, pragma_foreign_key_list(s.name) AS f WHERE s.type = 'table'",
         ];
         let reply = self.query(&queries.map(sql)).await?;
-        let [tables, views, triggers, references] = &reply.results[..] else {
-            let error = anyhow!("D1 answered {} of 4 statements", reply.results.len());
+        let [tables, views, triggers, indexes, references] = &reply.results[..] else {
+            let error = anyhow!("D1 answered {} of 5 statements", reply.results.len());
             return Err(Fault::Refused(error));
         };
         let taken =
             |table: &String| !is_reserved(table) && !tracking_table.eq_ignore_ascii_case(table);
         let tables = tables.texts("name").into_iter().filter(taken);
         let (temporary, tables) = tables.partition(|table| is_temporary(table));
+        let (keys, links) = (references.texts("key"), references.texts("link"));
         let references: Vec<_> = (references.texts("child").into_iter())
             .zip(references.texts("parent"))
             .collect();
-        let triggers = (triggers.texts("name").into_iter()).zip(triggers.texts("tbl_name"));
-        Ok(Live {
-            temporary: children_first(temporary, &references),
-            tables: children_first(tables, &references),
-            views: views.texts("name"),
-            triggers: triggers
-                .filter(|(_, table)| taken(table))
+        // The names on tables that `of` takes.
+        let names = |objects: &Results, of: &dyn Fn(&String) -> bool| -> Vec<String> {
+            (objects.texts("name").into_iter())
+                .zip(objects.texts("tbl_name"))
+                .filter(|(_, table)| of(table))
                 .map(|(name, _)| name)
-                .collect(),
+                .collect()
+        };
+        let kept = |table: &String| tracking_table.eq_ignore_ascii_case(table);
+        let temporary = children_first(temporary, &references);
+        let tables = children_first(tables, &references);
+        // Only loops leave a child to be dropped with its parent or after it.
+        let place = |name: &String| {
+            let mut ordered = temporary.iter().chain(&tables);
+            ordered.position(|table| table.eq_ignore_ascii_case(name))
+        };
+        // A change of a column that is referenced itself would cascade too.
+        let is_key = |table: &str, column: &str| {
+            let mut referenced = references.iter().zip(&keys);
+            referenced.any(|((_, parent), key)| {
+                parent.eq_ignore_ascii_case(table) && key.eq_ignore_ascii_case(column)
+            })
+        };
+        let links = (references.iter().zip(links))
+            .filter(|((child, parent), link)| {
+                let outlives = place(parent).is_some_and(|at| Some(at) <= place(child));
+                outlives && !link.is_empty() && !is_key(child, link)
+            })
+            .map(|((child, _), link)| (child.clone(), link))
+            .collect();
+        Ok(Live {
+            links,
+            temporary,
+            tables,
+            views: views.texts("name"),
+            triggers: names(triggers, &taken),
+            kept_indexes: names(indexes, &kept),
+            kept_triggers: names(triggers, &kept),
         })
     }
 
-    /// Those of `tables` that hold rows.
-    async fn filled(&self, tables: &[String]) -> anyhow::Result<Vec<String>> {
-        let queries: Vec<_> = (tables.iter())
-            .map(|table| sql(format!("SELECT 1 FROM {} LIMIT 1", quote(table))))
+    /// How many rows each of `tables` holds, where D1 says.
+    async fn counts(
+        &self,
+        tables: impl IntoIterator<Item = &String>,
+    ) -> Result<Vec<Option<u64>>, Fault> {
+        let queries: Vec<_> = (tables.into_iter())
+            .map(|table| sql(format!("SELECT count(*) AS n FROM {}", quote(table))))
             .collect();
         let reply = self.query(&queries).await?;
-        let found = tables.iter().zip(&reply.results);
-        Ok(found
-            .filter(|(_, rows)| !rows.results.is_empty())
-            .map(|(table, _)| table.clone())
-            .collect())
+        let counted = reply.results.iter().map(|counted| counted.results.first());
+        let mut counted = counted.map(|row| row?.get("n")?.as_u64());
+        Ok((queries.iter()).map(|_| counted.next().flatten()).collect())
+    }
+
+    /// The Ceiling of the App's Instance, in MB, if it has one.
+    async fn ceiling_mb(&self) -> anyhow::Result<Option<u64>> {
+        #[derive(Deserialize)]
+        struct App {
+            instances: Vec<Instance>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Instance {
+            running: bool,
+            memory_mb: Option<u64>,
+        }
+
+        let path = app_path(self.app);
+        let answer = self.connection.request(Method::GET, &path, None).await?;
+        let App { instances } =
+            serde_json::from_slice(&super::super::success(answer)?).context("decode the App")?;
+        // A Roll lists the one that it starts last.
+        let running = instances.into_iter().find(|instance| instance.running);
+        let running = running
+            .with_context(|| format!("App {} has no running Instance; try again", self.app))?;
+        Ok(running.memory_mb)
     }
 
     /// Checks that every table holds as many rows as the dump's.
     async fn compare(&self, dump: &Dump) -> anyhow::Result<()> {
-        let queries: Vec<_> = (dump.tables().iter())
-            .map(|table| sql(format!("SELECT count(*) AS n FROM {}", quote(&table.name))))
-            .collect();
-        let reply = self.query(&queries).await?;
-        let mut counts =
-            (reply.results.iter()).map(|counted| counted.results.first()?.get("n")?.as_u64());
-        let different: Vec<_> = (dump.tables().iter())
-            .filter_map(|table| {
-                let count = counts.next().flatten();
-                (count != Some(table.rows)).then(|| {
-                    let count = count.map_or("an unknown number of".into(), |n| n.to_string());
-                    format!("{:?} holds {count} rows, not {}", table.name, table.rows)
-                })
+        let names = dump.tables().iter().map(|table| &table.name);
+        let counts = self.counts(names).await?;
+        let different: Vec<_> = (dump.tables().iter().zip(counts))
+            .filter(|(table, count)| *count != Some(table.rows))
+            .map(|(table, count)| {
+                let count = count.map_or("an unknown number of".into(), |n| n.to_string());
+                format!("{:?} holds {count} rows, not {}", table.name, table.rows)
             })
             .collect();
         ensure!(

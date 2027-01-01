@@ -7,7 +7,6 @@ mod source;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
@@ -38,7 +37,11 @@ const MAX_HEX_BLOB_BYTES: usize = MAX_ROW_BYTES as usize / 2;
 /// room for 100 values of any kind.
 const MAX_COLUMN_NAMES_BYTES: usize = 40_000;
 
-/// A loaded and validated export. Its private files go when it is dropped.
+/// What [`Dump::stage`] gives the names of when a dump is checked: as long as
+/// an import's own, so that a statement too long is found here.
+const TRIAL_PREFIX: &str = "_organism_import_0123456789abcdef_";
+
+/// A loaded and checked export. Its private files go when it is dropped.
 pub struct Dump {
     // Declared before the directory, so that SQLite closes its files first.
     connection: Connection,
@@ -48,6 +51,7 @@ pub struct Dump {
     views: Vec<Object>,
     triggers: Vec<Object>,
     indexes: Vec<Object>,
+    problems: Vec<String>,
     _dir: tempfile::TempDir,
 }
 
@@ -105,7 +109,7 @@ pub struct StagedIndex {
 }
 
 impl Dump {
-    /// Loads and validates the export at `path`. Its SQL is not trusted: it can
+    /// Loads and checks the export at `path`. Its SQL is not trusted: it can
     /// reach nothing outside a temporary database. The tables `left_out`, with
     /// their indexes and triggers, are no part of what the dump recreates, but
     /// [`Dump::read`] still reads them.
@@ -143,18 +147,19 @@ impl Dump {
         connection.set_limit(Limit::SQLITE_LIMIT_ATTACHED, attached);
 
         check_integrity(&connection)?;
+        check_names(&connection)?;
         let skips = |table: &str| {
             let mut left_out = left_out.iter();
             is_reserved(table) || left_out.any(|name| name.eq_ignore_ascii_case(table))
         };
-        let (mut tables, sources) = source::read(&connection, &skips)?;
-        check_foreign_keys(&connection, &tables)?;
+        let mut problems = Vec::new();
+        let (mut tables, sources) = source::read(&connection, &skips, &mut problems)?;
+        let keys_match = check_foreign_keys(&connection, &tables, &mut problems);
         for (table, source) in tables.iter_mut().zip(&sources) {
-            table.rows = check_rows(&connection, table, source)?;
+            table.rows = check_rows(&connection, table, source, &mut problems)?;
         }
-        let [views, triggers, indexes] =
-            ["view", "trigger", "index"].map(|kind| objects(&connection, kind, &skips));
-        let (views, triggers, indexes) = (views?, triggers?, indexes?);
+        let mut objects = |kind| objects(&connection, kind, &skips, &mut problems);
+        let (views, triggers, indexes) = (objects("view")?, objects("trigger")?, objects("index")?);
 
         let work = private_file(dir.path(), "work.sqlite")?;
         let work = work.to_str().context("the temporary directory's path")?;
@@ -162,8 +167,12 @@ impl Dump {
         connection
             .execute_batch("PRAGMA work.journal_mode = MEMORY; PRAGMA work.synchronous = OFF;")?;
         connection.set_prepared_statement_cache_capacity(tables.len() + 16);
-        let steps = order::plan(&connection, &tables, &sources)?;
-        let dump = Self {
+        // Without a unique key on the parent, each row would scan that table.
+        let steps = match keys_match {
+            true => order::plan(&connection, &tables, &sources, &mut problems)?,
+            false => Vec::new(),
+        };
+        let mut dump = Self {
             connection,
             tables,
             sources,
@@ -171,11 +180,32 @@ impl Dump {
             views,
             triggers,
             indexes,
+            problems,
             _dir: dir,
         };
-        // Whatever refuses a temporary name does so before anything is sent.
-        dump.stage("organism_import_check_")?;
+        // Whatever refuses a temporary name does so before anything is sent. It
+        // would only repeat what is wrong with the foreign keys.
+        let refused = (keys_match.then(|| dump.stage(TRIAL_PREFIX)))
+            .and_then(|stage| Some(format!("{:#}", stage.err()?)));
+        dump.problems.extend(refused);
         Ok(dump)
+    }
+
+    /// Why D1 can't take the dump. Unless there is nothing, it has no rows to
+    /// stage and can only be reported on.
+    pub fn problems(&self) -> &[String] {
+        &self.problems
+    }
+
+    /// The size of the dump as a SQLite database.
+    pub fn bytes(&self) -> anyhow::Result<u64> {
+        let bytes: i64 = self.connection.query_row(
+            "SELECT (page_count - freelist_count) * page_size
+             FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+            (),
+            |row| row.get(0),
+        )?;
+        Ok(bytes.try_into()?)
     }
 
     /// The tables, in the order that the dump creates them.
@@ -247,18 +277,20 @@ impl Dump {
         }
 
         let mut tables = Vec::with_capacity(names.len());
+        let mut long = Vec::new();
         for (table, name) in self.tables.iter().zip(&names) {
             let sql: String = model.query_row(
                 "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
                 [name],
                 |row| row.get(0),
             )?;
-            check_length(&sql, "table", &table.name)?;
+            long.extend(too_long(&sql, "table", &table.name));
             tables.push(StagedTable {
                 name: name.clone(),
                 sql,
             });
         }
+        ensure!(long.is_empty(), long.join("; "));
 
         let mut key_indexes = Vec::new();
         for (parent, columns) in source::keys_by_index(&self.sources) {
@@ -457,6 +489,25 @@ fn execute_each(connection: &Connection, sql: &CStr) -> Result<(), (usize, Strin
     Ok(())
 }
 
+/// A table or a view named like one of SQLite's table-valued pragmas would
+/// answer in its place, so this goes before any query that uses one.
+fn check_names(connection: &Connection) -> anyhow::Result<()> {
+    let found: Option<String> = connection
+        .query_row(
+            "SELECT name FROM main.sqlite_schema
+             WHERE type IN ('table', 'view') AND lower(substr(name, 1, 7)) = 'pragma_'",
+            (),
+            |row| row.get(0),
+        )
+        .optional()?;
+    match found {
+        Some(name) => bail!(
+            "the dump holds {name:?}, a name that SQLite uses for itself: rename it, and export the database again"
+        ),
+        None => Ok(()),
+    }
+}
+
 fn check_integrity(connection: &Connection) -> anyhow::Result<()> {
     let found: Vec<String> = connection
         .prepare("PRAGMA main.integrity_check(5)")?
@@ -470,44 +521,78 @@ fn check_integrity(connection: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn check_foreign_keys(connection: &Connection, tables: &[Table]) -> anyhow::Result<()> {
-    let mut broken: HashMap<(String, String), u64> = HashMap::new();
-    let mut statement = connection.prepare("PRAGMA main.foreign_key_check")?;
-    let mut rows = statement.query(()).context("check foreign keys")?;
-    while let Some(row) = rows.next().context("check foreign keys")? {
-        *broken.entry((row.get(0)?, row.get(2)?)).or_default() += 1;
+/// Checks each table's foreign keys, and answers whether all of them have a
+/// unique key to match.
+fn check_foreign_keys(
+    connection: &Connection,
+    tables: &[Table],
+    problems: &mut Vec<String>,
+) -> bool {
+    let mut keys_match = true;
+    for table in tables {
+        match broken_foreign_keys(connection, &table.name) {
+            Ok(broken) => problems.extend(
+                (broken.iter())
+                    // That another table is missing is known by now.
+                    .filter(|(parent, _)| {
+                        let mut tables = tables.iter();
+                        tables.any(|table| table.name.eq_ignore_ascii_case(parent))
+                    })
+                    .map(|(parent, references)| {
+                        format!(
+                            "foreign keys are broken: table {:?} references rows that {parent:?} does not have, {references} times",
+                            table.name
+                        )
+                    }),
+            ),
+            Err(error) => {
+                keys_match = false;
+                problems.push(format!("check foreign keys: {error}"));
+            }
+        }
     }
-    let mut broken: Vec<_> = broken
-        .into_iter()
-        .filter(|((child, _), _)| tables.iter().any(|table| table.name == *child))
-        .map(|((child, parent), rows)| {
-            format!("{rows} of table {child:?} reference rows that {parent:?} does not have")
-        })
-        .collect();
-    broken.sort();
-    ensure!(
-        broken.is_empty(),
-        "foreign keys are broken, in rows: {}",
-        broken.join("; ")
-    );
-    Ok(())
+    keys_match
+}
+
+/// The tables that rows of `table` reference in vain, and how often.
+fn broken_foreign_keys(
+    connection: &Connection,
+    table: &str,
+) -> rusqlite::Result<Vec<(String, u64)>> {
+    connection
+        .prepare(
+            "SELECT parent, count(*) FROM pragma_foreign_key_check(?1, 'main')
+             GROUP BY parent ORDER BY parent",
+        )?
+        .query_map([table], |row| {
+            Ok((row.get(0)?, row.get::<_, i64>(1)?.unsigned_abs()))
+        })?
+        .collect()
 }
 
 /// Checks a table against D1's limits and counts its rows.
-fn check_rows(connection: &Connection, table: &Table, source: &Source) -> anyhow::Result<u64> {
+fn check_rows(
+    connection: &Connection,
+    table: &Table,
+    source: &Source,
+    problems: &mut Vec<String>,
+) -> anyhow::Result<u64> {
     let name = &table.name;
     let columns = table.columns.len();
-    ensure!(
-        columns <= MAX_COLUMNS,
-        "table {name:?} has {columns} columns; D1 takes at most {MAX_COLUMNS}"
-    );
+    if columns > MAX_COLUMNS {
+        problems.push(format!(
+            "table {name:?} has {columns} columns; D1 takes at most {MAX_COLUMNS}"
+        ));
+    }
     let names = quoted_list(table.columns.iter().map(|column| column.name.as_str()));
-    ensure!(
-        names.len() <= MAX_COLUMN_NAMES_BYTES,
-        "table {name:?}: its column names are too long for a D1 statement"
-    );
-    // A value takes its own bytes and, at most, 9 more in SQLite's record.
-    let sizes: Vec<_> = (source.stored.iter())
+    if names.len() > MAX_COLUMN_NAMES_BYTES {
+        problems.push(format!(
+            "table {name:?}: its column names are too long for a D1 statement"
+        ));
+    }
+    // A value takes its own bytes and, at most, 9 more in SQLite's record. One
+    // sum of too many columns is more than SQLite takes.
+    let sizes: Vec<_> = (source.stored.iter().take(MAX_COLUMNS))
         .map(|column| format!("ifnull(octet_length({}), 0) + 9", quote(column)))
         .collect();
     let (rows, largest): (i64, i64) = connection.query_row(
@@ -519,26 +604,28 @@ fn check_rows(connection: &Connection, table: &Table, source: &Source) -> anyhow
         (),
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    ensure!(
-        largest <= MAX_ROW_BYTES,
-        "table {name:?} has a row of {largest} bytes; D1 takes at most {MAX_ROW_BYTES}"
-    );
+    if largest > MAX_ROW_BYTES {
+        problems.push(format!(
+            "table {name:?} has a row of {largest} bytes; D1 takes at most {MAX_ROW_BYTES}"
+        ));
+    }
     Ok(rows.try_into()?)
 }
 
-fn check_length(sql: &str, kind: &str, name: &str) -> anyhow::Result<()> {
-    ensure!(
-        sql.len() < MAX_STATEMENT_BYTES,
-        "{kind} {name:?} takes {} bytes of SQL; D1 takes less than {MAX_STATEMENT_BYTES}",
-        sql.len()
-    );
-    Ok(())
+fn too_long(sql: &str, kind: &str, name: &str) -> Option<String> {
+    (sql.len() >= MAX_STATEMENT_BYTES).then(|| {
+        format!(
+            "{kind} {name:?} takes {} bytes of SQL; D1 takes less than {MAX_STATEMENT_BYTES}",
+            sql.len()
+        )
+    })
 }
 
 fn objects(
     connection: &Connection,
     kind: &str,
     skips: &impl Fn(&str) -> bool,
+    problems: &mut Vec<String>,
 ) -> anyhow::Result<Vec<Object>> {
     let objects: Vec<Object> = connection
         .prepare(
@@ -554,9 +641,8 @@ fn objects(
         })?
         .filter(|object| !matches!(object, Ok(object) if skips(&object.table)))
         .collect::<rusqlite::Result<_>>()?;
-    for object in &objects {
-        check_length(&object.sql, kind, &object.name)?;
-    }
+    problems
+        .extend((objects.iter()).filter_map(|object| too_long(&object.sql, kind, &object.name)));
     Ok(objects)
 }
 

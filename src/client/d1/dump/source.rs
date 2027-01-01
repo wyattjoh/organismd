@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use rusqlite::{Connection, params};
 
 use super::{Column, Table, autoincrement, quote};
@@ -37,6 +37,7 @@ pub(super) struct ForeignKey {
 pub(super) fn read(
     connection: &Connection,
     skips: &impl Fn(&str) -> bool,
+    problems: &mut Vec<String>,
 ) -> anyhow::Result<(Vec<Table>, Vec<Source>)> {
     let found: Vec<(String, String)> = connection
         .prepare("SELECT name, sql FROM main.sqlite_schema WHERE type = 'table' ORDER BY rowid")?
@@ -63,7 +64,7 @@ pub(super) fn read(
         });
     }
     for (table, source) in tables.iter().zip(&mut sources) {
-        source.foreign_keys = foreign_keys(connection, table, &tables, skips)?;
+        source.foreign_keys = foreign_keys(connection, table, &tables, skips, problems)?;
     }
     Ok((tables, sources))
 }
@@ -156,6 +157,7 @@ fn foreign_keys(
     table: &Table,
     tables: &[Table],
     skips: &impl Fn(&str) -> bool,
+    problems: &mut Vec<String>,
 ) -> anyhow::Result<Vec<ForeignKey>> {
     let found: Vec<(i64, String, String, Option<String>)> = connection
         .prepare(
@@ -167,22 +169,31 @@ fn foreign_keys(
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut keys = Vec::new();
+    // Several keys may reference the same parent.
+    let mut note = |problem: String| {
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    };
     for columns in found.chunk_by(|a, b| a.0 == b.0) {
         let parent = &columns[0].1;
-        ensure!(
-            !skips(parent),
-            "table {:?} references {parent:?}, which an import leaves out",
-            table.name
-        );
+        if skips(parent) {
+            note(format!(
+                "table {:?} references {parent:?}, which an import leaves out",
+                table.name
+            ));
+            continue;
+        }
         let position = (tables.iter()).position(|table| table.name.eq_ignore_ascii_case(parent));
         let Some(position) = position else {
             // D1 takes no row of such a table, not even one without a key.
             let rows = format!("SELECT 1 FROM main.{}", quote(&table.name));
-            ensure!(
-                !connection.prepare(&rows)?.exists(())?,
-                "table {:?} has rows and references {parent:?}, which the dump does not hold",
-                table.name
-            );
+            if connection.prepare(&rows)?.exists(())? {
+                note(format!(
+                    "table {:?} has rows and references {parent:?}, which the dump does not hold",
+                    table.name
+                ));
+            }
             continue;
         };
         let to = match columns[0].3 {

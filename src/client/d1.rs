@@ -28,7 +28,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Load a Cloudflare D1 export into a database without rows.
+    /// Load a Cloudflare D1 export into a database.
     ///
     /// The dump is a file that `wrangler d1 export <name> --remote --output
     /// <file>` wrote. It is checked in a private temporary database first,
@@ -39,9 +39,15 @@ pub enum Command {
     ///
     /// The import replaces the whole schema: afterwards the database holds the
     /// dump's tables, indexes, triggers and views, and no others. Anything that
-    /// the App writes in the meantime is lost. A database whose tables hold rows
-    /// is refused, and so is a dump with virtual tables or with rows that
-    /// reference each other in a loop.
+    /// the App writes in the meantime is lost.
+    ///
+    /// An import is refused, with all the reasons at once, if the database
+    /// holds rows (unless --replace), if it has tables that the dump lacks
+    /// (unless --drop-missing), if the dump seems too large for the App's
+    /// memory Ceiling (unless --force), if the dump holds no rows, and if it
+    /// holds what D1 can't take, virtual tables, or rows that reference each
+    /// other in a loop. Migration histories don't count as rows. --check
+    /// reports all of this, and the rows of each table, without writing.
     ///
     /// The App's migration history becomes the dump's, so the next deploy
     /// applies only the migrations that the imported data lacks. The dump's is
@@ -57,10 +63,8 @@ pub enum Command {
         database: String,
         /// The SQL file to import.
         dump: PathBuf,
-        /// Take a dump without a migration history, and keep the App's as it
-        /// is: the dump's schema must include every migration applied here.
-        #[arg(long)]
-        assume_migrated: bool,
+        #[command(flatten)]
+        options: import::Options,
     },
     /// Inspect the database's migration history.
     Migrations {
@@ -105,9 +109,9 @@ pub async fn run(connection: Connection, app: &str, command: Command) -> anyhow:
         Command::Import {
             database,
             dump,
-            assume_migrated,
+            options,
         } => {
-            return import::run(&connection, app, &database, &dump, assume_migrated).await;
+            return import::run(&connection, app, &database, &dump, &options).await;
         }
         Command::Execute {
             database,

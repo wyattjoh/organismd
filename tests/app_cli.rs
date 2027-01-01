@@ -975,6 +975,90 @@ async fn d1_runs_over_the_tcp_api_named_by_the_environment() {
     );
 }
 
+/// What organismd answers an import until it writes: the App's Workers, no
+/// tracking table, one table with `rows` rows, and the App with a Ceiling.
+fn before_an_import(rows: u64, ceiling_mb: u64) -> Vec<Reply> {
+    let none = json!({ "results": [] });
+    let config = json!({ "d1_databases": [{ "binding": "DB", "database_name": "db" }] });
+    let mut app = shop();
+    app["instances"][0]["memoryMb"] = json!(ceiling_mb);
+    vec![
+        Reply::new(200, json!({ "workers": [{ "config": config }] })),
+        Reply::new(200, json!([none])),
+        Reply::new(200, json!([none])),
+        Reply::new(
+            200,
+            json!([{ "results": [{ "name": "files" }] }, none, none, none, none]),
+        ),
+        Reply::new(200, json!([{ "results": [{ "n": rows }] }])),
+        Reply::new(200, app),
+    ]
+}
+
+#[tokio::test]
+async fn d1_import_refuses_a_dump_too_large_for_the_ceiling_unless_forced() {
+    let dir = TempDir::new().unwrap();
+    let dump = |name: &str, rows: &str| {
+        let path = dir.path().join(name);
+        let sql = format!("CREATE TABLE files (body); INSERT INTO files VALUES {rows};");
+        std::fs::write(&path, sql).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let small = dump("small.sql", "('a few bytes')");
+    let large = dump("large.sql", &["(zeroblob(5000000))"; 20].join(","));
+    let import = async |path: &str, rows, ceiling_mb, flags: &[&str]| {
+        let server = Server::new(before_an_import(rows, ceiling_mb));
+        let args = [&["d1", "shop", "import", "db", path], flags].concat();
+        let output = server.run(&args).await;
+        let wrote = server.requests().iter().any(|(_, _, body)| {
+            let sql = body.to_string();
+            sql.contains("CREATE TABLE") || sql.contains("INSERT INTO")
+        });
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        (output.status.code(), stdout, stderr(&output), wrote)
+    };
+
+    let (code, stdout, error, wrote) = import(&large, 0, 128, &[]).await;
+    assert_eq!(code, Some(1), "{error}");
+    assert!(stdout.is_empty() && !wrote, "{stdout}");
+    for part in ["128 MB", "automatic share", "--force"] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    let (_, command) = (error.split_once("`organismctl app update shop --memory-mb ")).unwrap();
+    let suggested: u64 = command.split_once('`').unwrap().0.parse().unwrap();
+    assert!((129..1024).contains(&suggested), "{error}");
+
+    let (code, report, _, wrote) = import(&large, 0, 128, &["--check"]).await;
+    assert_eq!(code, Some(1), "{report}");
+    assert!(report.contains(command.split_once('`').unwrap().0));
+    assert!(report.contains("would be refused") && !wrote, "{report}");
+    // It compares with the need itself, which the suggestion rounds up.
+    let (_, needed) = report.split_once("needs about ").unwrap();
+    let needed: u64 = needed.split_once(" MB").unwrap().0.parse().unwrap();
+    assert!(needed < suggested, "{report}");
+    let (code, ..) = import(&large, 0, needed - 1, &["--check"]).await;
+    assert_eq!(code, Some(1));
+    for enough in [needed, suggested] {
+        let (code, report, _, wrote) = import(&large, 0, enough, &["--check"]).await;
+        assert_eq!(code, Some(0), "{report}");
+        assert!(!report.contains("memory") && !wrote, "{report}");
+    }
+
+    // The estimate is all that --force passes, and it says what may happen.
+    let (code, report, _, wrote) = import(&large, 0, 128, &["--check", "--force"]).await;
+    assert_eq!(code, Some(0), "{report}");
+    assert!(report.contains("128 MB") && !wrote, "{report}");
+    let (code, report, ..) = import(&large, 3, 128, &["--check", "--force"]).await;
+    assert_eq!(code, Some(1), "{report}");
+    assert!(report.contains("--replace"), "{report}");
+    let (_, _, progress, wrote) = import(&large, 0, 128, &["--force"]).await;
+    assert!(progress.contains("128 MB") && wrote, "{progress}");
+
+    // The least that an App can have.
+    let (code, report, ..) = import(&small, 0, 1, &["--check"]).await;
+    assert_eq!(code, Some(0), "{report}");
+}
+
 #[tokio::test]
 async fn d1_takes_the_socket_flag_then_the_url_then_the_socket_variable() {
     let local = Server::new(vec![Reply::new(200, json!([])), Reply::new(200, json!([]))]);
