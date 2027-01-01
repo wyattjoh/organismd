@@ -649,7 +649,8 @@ pub fn cut_conversion(
         }
         let finished =
             app["instances"][0]["ready"] == true && bucket.keys("shop/v1/alarms").is_empty();
-        finished.then_some(false)
+        // The store may have done the write to cut before its answer is dropped.
+        (finished && proxy.writes() < at).then_some(false)
     });
     if !reached {
         return Some(daemon);
