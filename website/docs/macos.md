@@ -22,4 +22,4 @@ The config must turn off both Linux features:
 }
 ```
 
-If the daemon is killed outright on macOS, look for `workerd` processes it left running.
+If the daemon is killed outright on macOS, look for `workerd` and `tailscaled` processes it left running, and stop them before you start it again.

@@ -30,6 +30,8 @@ struct Recorded {
     keys: Vec<Value>,
     /// How many key requests still fail with a 500.
     failing_keys: usize,
+    /// How long a minted key's answer takes.
+    key_delay: std::time::Duration,
     /// Every service definition by name.
     services: BTreeMap<String, Value>,
     /// Every definition written, with its wall-clock time in milliseconds.
@@ -44,6 +46,8 @@ struct Recorded {
     addressed: usize,
     /// How many definitions failed so.
     failed_defines: usize,
+    /// The devices of the tailnet, as `fake-tailscaled.ts` keeps them.
+    devices: Option<PathBuf>,
     /// How many definitions still take effect but answer a 500.
     failing_define_answers: usize,
 }
@@ -89,9 +93,20 @@ impl FakeTailscaleApi {
         }
     }
 
+    /// Has it know the devices of `fake`'s tailnet, whose names aren't a
+    /// service's.
+    pub fn share_tailnet(&self, fake: &FakeTailscaled) {
+        self.recorded.lock().unwrap().devices = Some(fake.dir.path().join("devices.json"));
+    }
+
     /// Fails the next `count` key requests with a 500.
     pub fn fail_keys(&self, count: usize) {
         self.recorded.lock().unwrap().failing_keys = count;
+    }
+
+    /// Has each key's answer take `delay` from now on, once it is recorded.
+    pub fn delay_keys(&self, delay: std::time::Duration) {
+        self.recorded.lock().unwrap().key_delay = delay;
     }
 
     pub fn token_requests(&self) -> Vec<String> {
@@ -181,19 +196,22 @@ async fn keys(
     if !authorized(&headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    let mut recorded = recorded.lock().unwrap();
-    if recorded.failing_keys > 0 {
-        recorded.failing_keys -= 1;
-        return (StatusCode::INTERNAL_SERVER_ERROR, "fake outage").into_response();
-    }
-    let request: Value = serde_json::from_str(&body).expect("a JSON key request");
-    recorded.keys.push(request);
-    let n = recorded.keys.len();
-    // The kind of key is in its name, for the fake `tailscaled`.
-    let kind = match recorded.keys[n - 1]["capabilities"]["devices"]["create"]["ephemeral"] {
-        Value::Bool(true) => "ephemeral",
-        _ => "secret",
+    let (n, kind, delay) = {
+        let mut recorded = recorded.lock().unwrap();
+        if recorded.failing_keys > 0 {
+            recorded.failing_keys -= 1;
+            return (StatusCode::INTERNAL_SERVER_ERROR, "fake outage").into_response();
+        }
+        let request: Value = serde_json::from_str(&body).expect("a JSON key request");
+        // The kind of key is in its name, for the fake `tailscaled`.
+        let kind = match request["capabilities"]["devices"]["create"]["ephemeral"] {
+            Value::Bool(true) => "ephemeral",
+            _ => "secret",
+        };
+        recorded.keys.push(request);
+        (recorded.keys.len(), kind, recorded.key_delay)
     };
+    tokio::time::sleep(delay).await;
     axum::Json(json!({ "id": format!("k{n}"), "key": format!("tskey-auth-fake{n}-{kind}") }))
         .into_response()
 }
@@ -205,6 +223,23 @@ fn authorized(headers: &HeaderMap) -> bool {
         == Some(&format!("Bearer {ACCESS_TOKEN}"))
 }
 
+/// What the real API answers about the service `name` when there is none: a
+/// 400 when a device has the name.
+fn no_service(recorded: &Recorded, name: &str) -> Response {
+    let held = (recorded.devices.as_ref())
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|devices| serde_json::from_slice::<Value>(&devices).ok())
+        .is_some_and(|devices| devices.get(name.trim_start_matches("svc:")).is_some());
+    match held {
+        true => (
+            StatusCode::BAD_REQUEST,
+            r#"{"message":"name exists but is not a service"}"#,
+        ),
+        false => (StatusCode::NOT_FOUND, r#"{"message":"not found"}"#),
+    }
+    .into_response()
+}
+
 async fn read_service(
     State(recorded): State<Arc<Mutex<Recorded>>>,
     UrlPath(name): UrlPath<String>,
@@ -213,9 +248,10 @@ async fn read_service(
     if !authorized(&headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    match recorded.lock().unwrap().services.get(&name) {
+    let recorded = recorded.lock().unwrap();
+    match recorded.services.get(&name) {
         Some(service) => axum::Json(service.clone()).into_response(),
-        None => (StatusCode::NOT_FOUND, r#"{"message":"not found"}"#).into_response(),
+        None => no_service(&recorded, &name),
     }
 }
 
@@ -269,7 +305,7 @@ async fn delete_service(
         return (StatusCode::INTERNAL_SERVER_ERROR, "fake deletion outage").into_response();
     }
     if recorded.services.remove(&name).is_none() {
-        return (StatusCode::NOT_FOUND, r#"{"message":"not found"}"#).into_response();
+        return no_service(&recorded, &name);
     }
     recorded.deletes.push(name);
     StatusCode::OK.into_response()
@@ -325,6 +361,13 @@ impl FakeTailscaled {
         std::fs::write(&path, devices.to_string()).unwrap();
     }
 
+    /// The names of the devices on the tailnet.
+    pub fn devices(&self) -> Vec<String> {
+        let devices = std::fs::read(self.dir.path().join("devices.json")).unwrap();
+        let devices: Value = serde_json::from_slice(&devices).unwrap();
+        devices.as_object().unwrap().keys().cloned().collect()
+    }
+
     /// What every machine sees of the tailnet beside itself from now on; see
     /// `fake-tailscaled.ts`.
     pub fn set_tailnet(&self, tailnet: &Value) {
@@ -340,6 +383,11 @@ impl FakeTailscaled {
     pub fn delay_logins(&self, delay: std::time::Duration) {
         let path = self.dir.path().join("devices.json-login-delay");
         std::fs::write(path, delay.as_millis().to_string()).unwrap();
+    }
+
+    /// Has logins take no longer than they must again.
+    pub fn stop_delaying_logins(&self) {
+        std::fs::remove_file(self.dir.path().join("devices.json-login-delay")).unwrap();
     }
 
     /// Every spawn and LocalAPI call so far, oldest first.

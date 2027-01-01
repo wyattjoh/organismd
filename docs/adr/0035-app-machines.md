@@ -84,4 +84,4 @@ Measured on Linux 7.3.9 with stock `tailscaled` 1.104.6 and workerd 1.20261201.1
 
 ## Not proven
 
-On a real tailnet: `dial`, `dial` to an approved Service, and how its address appears in status, which the filter needs to recognize it. Tailscale's own certificates and policy, a tag change that keeps the identity, logout, and restoring an identity on another host. The stand-in has no Services, so the second address was a second port of one machine, and a Roll that switches both a machine and the shared node was not tried. The filter's check is tested against a stand-in for the LocalAPI only.
+On a real tailnet: `dial`, `dial` to an approved Service, and how its address appears in status, which the filter needs to recognize it. Tailscale's own certificates and policy, and restoring an identity on another host. The stand-in has no Services, so the second address was a second port of one machine, and a Roll that switches both a machine and the shared node was not tried. The filter's check is tested against a stand-in for the LocalAPI only.

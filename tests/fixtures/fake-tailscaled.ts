@@ -21,23 +21,23 @@
 // and while it holds `fake-serve-config-delay-ms`, every serve-config write
 // waits that many milliseconds before it applies and answers. While it holds
 // `fake-serve-config-outage`, every serve-config write fails with 500.
-// A node that has joined and logs in again keeps its device and takes the new
-// tags, as with `tailscale up --force-reauth`. It reports tags in lowercase,
-// since Tailscale ignores their case.
+// It reports tags in lowercase, since Tailscale ignores their case.
 // Every fake of one FakeTailscaled shares a tailnet: FAKE_TAILNET_DEVICES
-// maps each device's name to its state directory, and a node that joins under
-// a name another holds gets it with a `-1` suffix, as the real one does.
+// maps each device's name to its id, and a node that joins under a name
+// another holds gets it with a `-1` suffix, as the real one does. Each login
+// with a key is another device, also of a node that has one, whose old device
+// keeps its name. `start` with other tags alone leaves a node NeedsLogin, with
+// its key. Logging out removes a device that joined with an ephemeral key (one
+// ending in `-ephemeral`) at once, and no other.
 // What its machines see of the tailnet beside themselves is in `tailnet.json`
 // next to that file: `peers` (status's `Peer`), `dns` (the addresses
 // `dns-query` gives a name) and `listeners`, the loopback port a `dial` to
 // `<address> <port>` reaches. Any other `dial` is answered with `Dial-Self`, and
 // each is logged.
-// maps each device's name to its id, and a node that joins under a name
-// another holds gets it with a `-1` suffix, as the real one does. A node that
-// lost its state is another device. Logging out removes a device that joined
-// with an ephemeral key (one ending in `-ephemeral`) at once, and no other.
 // While `--statedir` holds `fake-logout-outage`, a logout fails with 500, and
 // so does each later one of that process, as the real daemon's do.
+// While it holds `fake-logout-delay-ms`, a logout waits that many milliseconds
+// before it applies and answers.
 // While a file named as FAKE_TAILNET_DEVICES plus `-login-delay` exists, a
 // login holds its name at once but reads `NeedsLogin` for that many
 // milliseconds more, as while the real one waits for the tailnet's answer.
@@ -58,22 +58,23 @@ import { dirname, join } from "node:path";
  * The node identity the fake persists in its state directory.
  */
 type Node = {
-  /**
-   * The device on the tailnet, which a login of a node that has one keeps.
-   */
-  id: string;
   hostname: string;
   tags: string[];
   authKey: string;
   name: string;
   /**
-   * Stands for its node key: a login without it is another device.
+   * The device on the tailnet, and its node key: each login makes another.
    */
   id: string;
   /**
-   * A logout failed, which leaves it off the tailnet with its key.
+   * A logout failed, or its tags changed without a login, which leaves it off
+   * the tailnet with its key.
    */
   loggedOut?: boolean;
+  /**
+   * It was taken down, as by `tailscale down`, until the next `start`.
+   */
+  stopped?: boolean;
 };
 
 /**
@@ -123,10 +124,10 @@ const tailnet = (): Tailnet => {
   return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Tailnet) : {};
 };
 /**
- * The address of the device called `name`.
+ * The address of the device `id`.
  */
-const addressOf = (name: string): string => {
-  const [a = 0, b = 0] = new Bun.CryptoHasher("sha256").update(name).digest();
+const addressOf = (id: string): string => {
+  const [a = 0, b = 0] = new Bun.CryptoHasher("sha256").update(id).digest();
   return `100.80.${a}.${b}`;
 };
 /**
@@ -238,7 +239,7 @@ const now = (): number => performance.timeOrigin + performance.now();
 log({ event: "spawn", args, home: process.env.HOME, env: Object.keys(process.env) });
 
 const status = (node = loggedIn()): Record<string, unknown> => ({
-  BackendState: node === undefined ? "NeedsLogin" : "Running",
+  BackendState: node === undefined ? "NeedsLogin" : node.stopped ? "Stopped" : "Running",
   MagicDNSSuffix: node === undefined ? "" : SUFFIX,
   Self:
     node === undefined
@@ -246,7 +247,7 @@ const status = (node = loggedIn()): Record<string, unknown> => ({
       : {
           DNSName: `${node.name}.${SUFFIX}.`,
           HostName: node.hostname,
-          TailscaleIPs: [addressOf(node.name)],
+          TailscaleIPs: [addressOf(node.id)],
           Tags: node.tags.map((tag) => tag.toLowerCase()),
           CapMap:
             approved.length === 0
@@ -336,6 +337,12 @@ Bun.serve({
       }
       serving.shieldsUp = body.UpdatePrefs.ShieldsUp ?? false;
       saveServing();
+      const tags = [...body.UpdatePrefs.AdvertiseTags].sort().join();
+      if (node !== undefined) {
+        node.stopped = false;
+        node.loggedOut ||= tags !== [...node.tags].sort().join();
+        writeFileSync(stateFile, JSON.stringify(node));
+      }
       pending = {
         authKey,
         hostname: body.UpdatePrefs.Hostname,
@@ -344,11 +351,14 @@ Bun.serve({
       return new Response(null, { status: 204 });
     }
     if (request.method === "POST" && path === "/localapi/v0/login-interactive") {
+      let joining: Node | undefined;
       if (pending?.authKey.startsWith("tskey-auth-")) {
-        const id = node?.id ?? crypto.randomUUID();
+        const id = crypto.randomUUID();
         const joined = { ...pending, id, name: register(pending.hostname, id) };
+        joining = joined;
         const finish = (): void => {
           node = joined;
+          keyDropped = false;
           writeFileSync(stateFile, JSON.stringify(node));
         };
         if (existsSync(loginDelayFile)) {
@@ -357,7 +367,7 @@ Bun.serve({
           finish();
         }
       }
-      log({ event: "login-interactive", id: node?.id, tags: node?.tags });
+      log({ event: "login-interactive", id: joining?.id, tags: joining?.tags });
       return new Response(null, { status: 204 });
     }
     if (request.method === "POST" && path === "/localapi/v0/logout") {
@@ -373,6 +383,10 @@ Bun.serve({
         node.loggedOut = true;
         writeFileSync(stateFile, JSON.stringify(node));
         return new Response("fake logout outage", { status: 500 });
+      }
+      const delay = join(flag("statedir"), "fake-logout-delay-ms");
+      if (existsSync(delay)) {
+        await Bun.sleep(Number(readFileSync(delay, "utf8")));
       }
       if (node.authKey.endsWith("-ephemeral")) {
         const { [node.name]: _, ...rest } = devices();
