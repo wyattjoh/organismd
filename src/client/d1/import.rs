@@ -1,6 +1,8 @@
 //! `organismctl d1 <app> import`: loads a dump beside an App's live tables in
 //! small transactions, then puts it in their place with one.
 
+mod history;
+
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -13,14 +15,18 @@ use serde_json::{Map, Value};
 
 use super::super::apps::app_path;
 use super::super::connection::{Connection, Failure};
-use super::dump::{Dump, Row, Stage, Statement, is_reserved, quote};
+use super::dump::{Dump, Param, Row, Stage, Statement, is_reserved, quote};
 use crate::token;
+use history::{Recorded, Tracking, lacking};
 
 /// The table that holds the id of the import that owns the database. Every
 /// temporary table's name starts with its name and `_`.
 const MARKER: &str = "_organism_import";
 /// What D1's error says once another import has taken the marker.
 const TAKEN_OVER: &str = "another import has taken over";
+/// What D1's error says once a deploy has migrated the database.
+const MIGRATED: &str = "a deploy has changed the migration history of the App since the import \
+     began; the migrations it applied stay, so run the import again";
 
 /// About the most bytes of rows in one request. workerd takes 32 MiB, and may
 /// count a text twice.
@@ -35,6 +41,7 @@ pub async fn run(
     app: &str,
     database: &str,
     path: &Path,
+    assume_migrated: bool,
 ) -> anyhow::Result<()> {
     let target = Target {
         connection,
@@ -42,10 +49,9 @@ pub async fn run(
         database,
         query: super::route(app, database, "query"),
     };
-    let history = target.tracking_tables().await?;
+    let tracking = target.tracking(&target.tracking_tables().await?).await?;
     eprintln!("organismd: checking {}", path.display());
-    let left_out: Vec<&str> = history.iter().map(String::as_str).collect();
-    let dump = Dump::open(path, &left_out)?;
+    let dump = Dump::open(path, &[&tracking.table])?;
     for table in dump.tables() {
         ensure!(
             !is_temporary(&table.name),
@@ -53,43 +59,42 @@ pub async fn run(
             table.name
         );
     }
-    let live = target.live(&history).await?;
+    let recorded = history::recorded(&dump, &tracking.table)?;
+    let live = target.live(&tracking.table).await?;
     let filled = target.filled(&live.tables).await?;
-    ensure!(
-        filled.is_empty(),
-        "database {database:?} holds rows already, in {}; an import takes only an empty one",
-        named(&filled)
-    );
-    let dropped: Vec<&str> = (live.tables.iter())
-        .filter(|live| {
-            let mut tables = dump.tables().iter();
-            !tables.any(|table| table.name.eq_ignore_ascii_case(live))
-        })
-        .map(String::as_str)
-        .collect();
-    if !dropped.is_empty() {
-        eprintln!(
-            "organismd: the dump lacks {}, which the import drops",
-            named(&dropped)
-        );
+    let found = findings(&dump, &live, &filled, &recorded, &tracking, assume_migrated);
+    let (refusals, warnings): (Vec<_>, Vec<_>) = found.iter().partition(|found| found.refuses());
+    if !refusals.is_empty() {
+        let refusals: Vec<_> = refusals.iter().map(ToString::to_string).collect();
+        bail!(refusals.join("; "));
     }
+    for warning in warnings {
+        eprintln!("organismd: {warning}");
+    }
+    let names = &recorded.names;
+    let names = (!names.is_empty() && *names != tracking.names)
+        .then(|| serde_json::to_string(names).map(Param::Text))
+        .transpose()?;
 
     eprintln!("organismd: whatever the App writes before the import ends is lost");
 
     let run = token::hex(&token::random::<8>()?);
     let stage = dump.stage(&format!("{MARKER}_{run}_"))?;
     if let Err(fault) = load(&target, &dump, &stage, &live, &run).await {
-        let discarded = discard(&target, &history, &run).await;
+        let discarded = discard(&target, &tracking.table, &run).await;
         bail!("{fault}; {}", unchanged(discarded));
     }
     eprintln!("organismd: putting the imported tables in place");
-    if let Err(fault) = target.query(&swap(&dump, &stage, &live, &run)).await {
+    let mut history = tracking.unchanged();
+    history.extend(names.iter().flat_map(|names| tracking.replace(names)));
+    let swap = swap(&dump, &stage, &live, &run, history);
+    if let Err(fault) = target.query(&swap).await {
         let unclear =
             "it is not clear whether the import took effect: check the data before importing again";
         if let Fault::Unknown(_) = fault {
             bail!("{fault}; {unclear}");
         }
-        let discarded = discard(&target, &history, &run).await;
+        let discarded = discard(&target, &tracking.table, &run).await;
         // The swap removes the marker, so without it the swap may have taken
         // effect after all, unless another import had it before.
         match (&fault, &discarded) {
@@ -108,6 +113,104 @@ pub async fn run(
         dump.tables().len()
     );
     Ok(())
+}
+
+/// What an operator should know of an import before it writes anything.
+enum Finding {
+    /// Live tables that hold rows.
+    Filled(Vec<String>),
+    /// Migrations that the App applied and the dump's history lacks.
+    Missing(Vec<String>),
+    /// The App's migrations, when the dump has no history at all.
+    NoHistory(Vec<String>),
+    /// The App's tracking table, which the dump holds in no known form.
+    Unrecognized(String),
+    /// Migrations that only the dump's history has.
+    Unknown(Vec<String>),
+    /// Live tables that the dump doesn't hold.
+    Dropped(Vec<String>),
+}
+
+impl Finding {
+    /// Whether the import may not go on, rather than only warn.
+    fn refuses(&self) -> bool {
+        matches!(
+            self,
+            Self::Filled(_) | Self::Missing(_) | Self::NoHistory(_)
+        )
+    }
+}
+
+impl std::fmt::Display for Finding {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Filled(tables) => write!(
+                f,
+                "the database holds rows already, in {}; an import takes only an empty one",
+                named(tables)
+            ),
+            Self::Missing(names) => write!(
+                f,
+                "the dump lacks migrations that the App has applied: {}; migrate the Cloudflare database and export it again",
+                names.join(", ")
+            ),
+            Self::NoHistory(names) => write!(
+                f,
+                "the dump holds no known migration history, and the App has applied {}; if the dump's schema includes these, import it with --assume-migrated",
+                names.join(", ")
+            ),
+            Self::Unrecognized(table) => write!(
+                f,
+                "the dump's table {table:?} is no known migration history, and is not imported, since the App tracks its migrations under that name"
+            ),
+            Self::Unknown(names) => write!(
+                f,
+                "the dump has migrations that the App has not applied, which later deploys skip: {}",
+                names.join(", ")
+            ),
+            Self::Dropped(tables) => write!(
+                f,
+                "the dump lacks {}, which the import drops",
+                named(tables)
+            ),
+        }
+    }
+}
+
+/// All there is to say of what was read.
+fn findings(
+    dump: &Dump,
+    live: &Live,
+    filled: &[String],
+    recorded: &Recorded,
+    tracking: &Tracking,
+    assume_migrated: bool,
+) -> Vec<Finding> {
+    let dropped = live.tables.iter().filter(|live| {
+        let mut tables = dump.tables().iter();
+        !tables.any(|table| table.name.eq_ignore_ascii_case(live))
+    });
+    let (missing, no_history) = match recorded.names.is_empty() {
+        true if assume_migrated => (Vec::new(), Vec::new()),
+        true => (Vec::new(), tracking.names.clone()),
+        false => (lacking(&recorded.names, &tracking.names), Vec::new()),
+    };
+    let unrecognized = recorded.unrecognized.then(|| tracking.table.clone());
+    let unknown = lacking(&tracking.names, &recorded.names);
+    let some = |names: Vec<String>, finding: fn(Vec<String>) -> Finding| {
+        (!names.is_empty()).then(|| finding(names))
+    };
+    [
+        some(filled.to_vec(), Finding::Filled),
+        some(missing, Finding::Missing),
+        some(no_history, Finding::NoHistory),
+        unrecognized.map(Finding::Unrecognized),
+        some(unknown, Finding::Unknown),
+        some(dropped.cloned().collect(), Finding::Dropped),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// What is left after an import that didn't take effect.
@@ -264,9 +367,8 @@ fn defer_foreign_keys() -> Statement<'static> {
     sql("PRAGMA defer_foreign_keys = on")
 }
 
-fn drop_tables(tables: &[String]) -> impl Iterator<Item = Statement<'static>> {
-    let drop = |table: &String| sql(format!("DROP TABLE {}", quote(table)));
-    tables.iter().map(drop)
+fn drop_tables<'a>(tables: &[String]) -> impl Iterator<Item = Statement<'a>> {
+    (tables.iter()).map(|table| sql(format!("DROP TABLE {}", quote(table))))
 }
 
 fn claim(live: &Live, run: &str) -> Vec<Statement<'static>> {
@@ -285,10 +387,18 @@ fn create(stage: &Stage<'_>, run: &str) -> Vec<Statement<'static>> {
     batch
 }
 
-/// The one transaction that changes live data. It moves no row: a copy of many
-/// fails in workerd's cluster mode.
-fn swap(dump: &Dump, stage: &Stage<'_>, live: &Live, run: &str) -> Vec<Statement<'static>> {
+/// The one transaction that changes live data, `history` being its part for
+/// the tracking table. It moves no row: a copy of many fails in workerd's
+/// cluster mode.
+fn swap<'a>(
+    dump: &Dump,
+    stage: &Stage<'_>,
+    live: &Live,
+    run: &str,
+    history: Vec<Statement<'a>>,
+) -> Vec<Statement<'a>> {
     let mut batch = vec![defer_foreign_keys(), owned(run)];
+    batch.extend(history);
     let drop = |kind: &str, name: &String| sql(format!("DROP {kind} {}", quote(name)));
     batch.extend(live.views.iter().map(|view| drop("VIEW", view)));
     // A view takes its own triggers with it.
@@ -321,8 +431,8 @@ fn swap(dump: &Dump, stage: &Stage<'_>, live: &Live, run: &str) -> Vec<Statement
 
 /// Removes the temporary tables of an import that failed, if it still owns the
 /// database.
-async fn discard(target: &Target<'_>, history: &[String], run: &str) -> Result<(), Fault> {
-    let live = target.live(history).await?;
+async fn discard(target: &Target<'_>, tracking_table: &str, run: &str) -> Result<(), Fault> {
+    let live = target.live(tracking_table).await?;
     let mut batch = vec![defer_foreign_keys(), owned(run)];
     batch.extend(drop_tables(&live.temporary));
     target.query(&batch).await.map(|_| ())
@@ -456,6 +566,8 @@ fn fault(status: StatusCode, body: &[u8]) -> Fault {
     let says = |text: &str| message.contains(text);
     if says(TAKEN_OVER) || says(&format!("no such table: {MARKER}:")) {
         Fault::TakenOver
+    } else if says(MIGRATED) {
+        Fault::Refused(anyhow!(MIGRATED))
     } else if says("Network connection lost") || says("its SQL may have run") {
         Fault::Unknown(error)
     } else if says("internal error; reference") {
@@ -543,10 +655,36 @@ impl Target<'_> {
             self.database,
             self.app
         );
+        tables.sort_unstable_by_key(|table| table.to_ascii_lowercase());
+        tables.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         Ok(tables)
     }
 
-    async fn live(&self, history: &[String]) -> Result<Live, Fault> {
+    /// The one of `tables` that is the App's, and the migrations it records.
+    async fn tracking(&self, tables: &[String]) -> anyhow::Result<Tracking> {
+        let found = self.query(&[sql(history::existing(tables))]).await?;
+        let found = (found.results.first()).map_or_else(Vec::new, |found| found.texts("name"));
+        let table = match (&found[..], tables) {
+            ([table], _) => table,
+            ([], [table]) => return Ok(Tracking::missing(table.clone())),
+            (found, _) => bail!(
+                "the App's Workers name different migrations tables for database {:?}, and {} of them exist, so it is not clear which one counts: {}; give each Worker the same migrations_table",
+                self.database,
+                if found.is_empty() { "none" } else { "several" },
+                named(tables)
+            ),
+        };
+        let missing = (tables.iter()).filter(|name| !name.eq_ignore_ascii_case(table));
+        let missing = missing.cloned().collect();
+        let listed = self.query(&[sql(history::list(table))]).await?;
+        let listed = listed.results.first().map(|listed| listed.texts("names"));
+        let listed = listed.and_then(|mut names| names.pop());
+        listed
+            .and_then(|listed| Tracking::listed(table.clone(), listed, missing).ok())
+            .with_context(|| format!("D1 did not list the migrations in {table:?}"))
+    }
+
+    async fn live(&self, tracking_table: &str) -> Result<Live, Fault> {
         // A virtual table takes its shadow tables with it.
         let queries = [
             "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type IN ('table', 'virtual')",
@@ -560,10 +698,8 @@ impl Target<'_> {
             let error = anyhow!("D1 answered {} of 4 statements", reply.results.len());
             return Err(Fault::Refused(error));
         };
-        let taken = |table: &String| {
-            let mut history = history.iter();
-            !is_reserved(table) && !history.any(|name| name.eq_ignore_ascii_case(table))
-        };
+        let taken =
+            |table: &String| !is_reserved(table) && !tracking_table.eq_ignore_ascii_case(table);
         let tables = tables.texts("name").into_iter().filter(taken);
         let (temporary, tables) = tables.partition(|table| is_temporary(table));
         let references: Vec<_> = (references.texts("child").into_iter())
@@ -582,7 +718,7 @@ impl Target<'_> {
     }
 
     /// Those of `tables` that hold rows.
-    async fn filled<'t>(&self, tables: &'t [String]) -> anyhow::Result<Vec<&'t str>> {
+    async fn filled(&self, tables: &[String]) -> anyhow::Result<Vec<String>> {
         let queries: Vec<_> = (tables.iter())
             .map(|table| sql(format!("SELECT 1 FROM {} LIMIT 1", quote(table))))
             .collect();
@@ -590,7 +726,7 @@ impl Target<'_> {
         let found = tables.iter().zip(&reply.results);
         Ok(found
             .filter(|(_, rows)| !rows.results.is_empty())
-            .map(|(table, _)| table.as_str())
+            .map(|(table, _)| table.clone())
             .collect())
     }
 

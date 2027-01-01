@@ -21,7 +21,7 @@ use rusqlite::limits::Limit;
 use rusqlite::{Connection, OptionalExtension as _, ffi};
 
 use order::Step;
-pub use rows::{Row, Statement};
+pub use rows::{Param, Row, Statement};
 use source::Source;
 
 /// D1's limits: a statement is shorter than this,
@@ -198,10 +198,6 @@ impl Dump {
     }
 
     /// Calls `each` with every row of a table, generated columns included.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reading the migration history will use it")
-    )]
     pub fn read(
         &self,
         table: &str,
@@ -214,6 +210,20 @@ impl Dump {
             each(row)?;
         }
         Ok(())
+    }
+
+    /// The columns of a table, left out or not, as `<name> <declared type>`,
+    /// with `!` after those of the primary key. None if it doesn't exist.
+    pub fn layout(&self, table: &str) -> anyhow::Result<Vec<String>> {
+        let layout = self
+            .connection
+            .prepare(
+                "SELECT name || ' ' || type || iif(pk, '!', '')
+                 FROM pragma_table_xinfo(?1, 'main') ORDER BY cid",
+            )?
+            .query_map([table], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(layout)
     }
 
     /// Names the dump's tables `<prefix><n>`.
