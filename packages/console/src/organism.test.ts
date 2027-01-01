@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import { OVERSIZED } from "./metrics.ts";
 import { MAX_METRICS_BYTES, Organism } from "./organism.ts";
 
 test("the private API does not redirect or fall back to the configured URL", async () => {
@@ -90,7 +91,7 @@ test("metrics are read up to a size, and a 404 is an organismd without them", as
   try {
     expect(await metrics("shop")).toEqual({ app: "shop" });
     expect(await metrics("old")).toBeUndefined();
-    await expect(metrics("huge")).rejects.toThrow();
+    expect(await metrics("huge")).toBe(OVERSIZED);
     expect(visited[0]).toBe("/apps/shop/metrics?range=24h");
   } finally {
     server.stop(true);

@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 import * as Schema from "effect/Schema";
-import { createFeed, MAX_LOG_FOLLOWS, MAX_METRICS_FOLLOWS, type Viewer } from "./feed.ts";
+import {
+  createFeed,
+  MAX_LOG_FOLLOWS,
+  MAX_METRICS_FOLLOWS,
+  MAX_METRICS_READS,
+  type Viewer,
+} from "./feed.ts";
+import { OVERSIZED } from "./metrics.ts";
 import { fixtureCommittedWorkers, fixtureStatus } from "./fixture.ts";
 import { LOG_BYTES_KEPT, ServerMessage, type LogLine } from "./messages.ts";
 
@@ -1021,11 +1028,17 @@ test("figures are read again while watched, and a failed read keeps the last", a
     expect(h.measures).toHaveLength(2);
     h.measures[1]!.fail(new Error("http://10.0.0.4:7777 refused"));
     await Bun.sleep(1_100);
-    expect(metricsFrames(h.messages)).toHaveLength(1);
+    // The last figures are sent once more, marked with when they were read.
+    const [fresh, stale] = metricsFrames(h.messages);
+    expect(metricsFrames(h.messages)).toHaveLength(2);
+    expect(fresh).toMatchObject({ state: "ready", stale: false });
+    expect(stale).toEqual({ ...fresh!, stale: true });
+    expect(h.messages.join()).not.toContain("10.0.0.4");
     expect(h.measures).toHaveLength(3);
     h.measures[2]!.answer(measured("store-4b7e", 5));
     await Bun.sleep(10);
     expect(metricsFrames(h.messages).at(-1)?.metrics?.total.count).toBe(10);
+    expect(metricsFrames(h.messages).at(-1)?.stale).toBe(false);
     h.feed.watchMetrics(h.viewer, null);
     const reads = h.measures.length;
     await Bun.sleep(60);
@@ -1043,7 +1056,7 @@ test("a first read that fails says only that, and an older organismd is unsuppor
     h.measures[0]!.fail(new Error("http://10.0.0.4:7777 refused"));
     await Bun.sleep(10);
     expect(metricsFrames(h.messages)).toEqual([
-      { type: "metrics", ...all, state: "failed", metrics: null },
+      { type: "metrics", ...all, state: "failed", metrics: null, readAt: null, stale: false },
     ]);
     expect(h.messages.join()).not.toContain("10.0.0.4");
     h.feed.watchMetrics(h.viewer, { ...all, app: "blog-91be" });
@@ -1081,27 +1094,78 @@ test("figures wait for a snapshot, name one of its Apps, and stop when no one wa
   expect(h.measures[2]!.signal.aborted).toBe(true);
 });
 
-test("at most MAX_METRICS_FOLLOWS Apps and ranges are read at once", async () => {
+test("at most MAX_METRICS_READS answers are read at once, and the rest wait their turn", async () => {
   const h = harness();
   await h.emit(fixtureStatus);
-  const viewers = fixtureStatus.apps.slice(0, MAX_METRICS_FOLLOWS + 1).map((app) => {
+  const apps = fixtureStatus.apps.slice(0, MAX_METRICS_READS + 2).map(({ name }) => name);
+  const viewers = apps.map((app) => {
     const viewer = recorder();
     h.feed.add(viewer);
-    h.feed.watchMetrics(viewer, { ...all, app: app.name });
+    h.feed.watchMetrics(viewer, { ...all, app });
     return viewer;
   });
   try {
-    expect(h.measures).toHaveLength(MAX_METRICS_FOLLOWS);
-    const refused = viewers.at(-1)!;
-    expect(metricsFrames(refused.messages)[0]?.state).toBe("failed");
-    // A read that ends makes room for it.
-    h.feed.remove(viewers[0]!);
-    expect(h.measures).toHaveLength(MAX_METRICS_FOLLOWS + 1);
-    h.measures.at(-1)!.answer(measured(fixtureStatus.apps[MAX_METRICS_FOLLOWS]!.name));
+    expect(h.measures.map(({ app }) => app)).toEqual(apps.slice(0, MAX_METRICS_READS));
+    // One that leaves while it waits is never read.
+    h.feed.remove(viewers[MAX_METRICS_READS]!);
+    h.measures[0]!.answer(measured(apps[0]!));
     await Bun.sleep(10);
-    expect(metricsFrames(refused.messages).at(-1)?.state).toBe("ready");
+    expect(h.measures.map(({ app }) => app)).toEqual([
+      ...apps.slice(0, MAX_METRICS_READS),
+      apps[MAX_METRICS_READS + 1]!,
+    ]);
+    // A failed read makes room too.
+    h.measures[1]!.fail(new Error("refused"));
+    await Bun.sleep(10);
+    expect(metricsFrames(viewers.at(-1)!.messages)).toEqual([]);
   } finally {
     for (const viewer of viewers) h.feed.remove(viewer);
+    await h.stop();
+  }
+});
+
+test("past MAX_METRICS_FOLLOWS a viewer waits, told nothing, until another read ends", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  const apps = fixtureStatus.apps.slice(0, MAX_METRICS_FOLLOWS + 1).map(({ name }) => name);
+  const viewers = apps.map((app) => {
+    const viewer = recorder();
+    h.feed.add(viewer);
+    h.feed.watchMetrics(viewer, { ...all, app });
+    return viewer;
+  });
+  const answerAll = async () => {
+    for (let i = 0; i < h.measures.length; i++) {
+      h.measures[i]!.answer(measured(h.measures[i]!.app));
+      await Bun.sleep(5);
+    }
+  };
+  try {
+    await answerAll();
+    expect(h.measures).toHaveLength(MAX_METRICS_FOLLOWS);
+    const waiting = viewers.at(-1)!;
+    expect(metricsFrames(waiting.messages)).toEqual([]);
+    h.feed.remove(viewers[0]!);
+    await answerAll();
+    expect(h.measures).toHaveLength(MAX_METRICS_FOLLOWS + 1);
+    expect(metricsFrames(waiting.messages).map(({ state }) => state)).toEqual(["ready"]);
+  } finally {
+    for (const viewer of viewers) h.feed.remove(viewer);
+    await h.stop();
+  }
+});
+
+test("an answer too long to read is said to be, and figures from before are dropped", async () => {
+  const h = harness(20);
+  await h.emit(fixtureStatus);
+  try {
+    h.feed.watchMetrics(h.viewer, all);
+    h.measures[0]!.answer(measured("store-4b7e"));
+    await Bun.sleep(60);
+    h.measures[1]!.answer(OVERSIZED);
+    await Bun.sleep(10);
+    expect(metricsFrames(h.messages).map(({ state }) => state)).toEqual(["ready", "oversized"]);
+  } finally {
     await h.stop();
   }
 });

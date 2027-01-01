@@ -13,12 +13,13 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { CommittedWorkers } from "./config.ts";
 import type { LogTarget } from "./feed.ts";
-import type { MetricsRange } from "./metrics.ts";
+import { OVERSIZED, type MetricsRange } from "./metrics.ts";
 
 /**
- * The most of a metrics answer that is read.
+ * The most of a metrics answer that is read. Decoding takes many times an
+ * answer's size, and the Durable Object's memory is small.
  */
-export const MAX_METRICS_BYTES = 16 * 1024 * 1024;
+export const MAX_METRICS_BYTES = 8 * 1024 * 1024;
 
 /**
  * A client for organismd's `GET /events`, and `GET /apps/{name}/workers`,
@@ -124,7 +125,8 @@ export const Organism = Effect.gen(function* () {
     /**
      * An App's metrics over `range` as organismd sends them, or `undefined`
      * for a 404, as an organismd from before the route answers. An answer over
-     * {@link MAX_METRICS_BYTES} fails as soon as it is.
+     * {@link MAX_METRICS_BYTES} is dropped as soon as it is, giving
+     * {@link OVERSIZED}.
      */
     metrics: (name: string, range: MetricsRange) =>
       Effect.gen(function* () {
@@ -138,7 +140,7 @@ export const Organism = Effect.gen(function* () {
         yield* ok.stream.pipe(
           Stream.runForEach((chunk) => {
             size += chunk.byteLength;
-            if (size > MAX_METRICS_BYTES) return Effect.fail(new Error("Metrics answer too long"));
+            if (size > MAX_METRICS_BYTES) return Effect.fail(OVERSIZED);
             chunks.push(chunk);
             return Effect.void;
           }),
@@ -150,7 +152,14 @@ export const Organism = Effect.gen(function* () {
           offset += chunk.byteLength;
         }
         return yield* Effect.try(() => JSON.parse(new TextDecoder().decode(body)) as unknown);
-      }).pipe(Effect.scoped, Effect.timeout("20 seconds")),
+      }).pipe(
+        Effect.catchIf(
+          (error) => error === OVERSIZED,
+          () => Effect.succeed(OVERSIZED),
+        ),
+        Effect.scoped,
+        Effect.timeout("20 seconds"),
+      ),
     /**
      * Every Worker of an App's last Commit with its config, or `undefined`
      * when no such App exists.

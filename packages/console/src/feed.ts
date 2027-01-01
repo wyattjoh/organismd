@@ -5,6 +5,7 @@ import { publicAppWorkers, publicStatus, snapshotFrame } from "./api.ts";
 import type { CommittedWorkers } from "./config.ts";
 import { publicDeploys, type Deploys } from "./deploys.ts";
 import {
+  OVERSIZED,
   publicMetrics,
   readMetrics,
   type Metrics,
@@ -59,10 +60,16 @@ export type FeedSource = {
 export const MAX_LOG_FOLLOWS = 8;
 
 /**
- * The most Apps and ranges whose figures the feed reads at once, across every
- * viewer; each read may be large.
+ * The most Apps and ranges whose figures the feed keeps read, across every
+ * viewer; a viewer asking for another waits for one of them to end.
  */
 export const MAX_METRICS_FOLLOWS = 8;
+
+/**
+ * The most answers the feed reads and reduces at once, since each takes many
+ * times its size in memory; further reads wait their turn.
+ */
+export const MAX_METRICS_READS = 2;
 
 /**
  * How often figures are read again while a viewer watches them.
@@ -112,8 +119,9 @@ export const deploysFrame = (
 
 // What a read of an App's figures over a range last showed.
 type MetricsRead =
-  | { state: "ready"; reading: MetricsReading }
+  | { state: "ready"; reading: MetricsReading; readAt: number; stale?: boolean }
   | { state: "unsupported" }
+  | { state: "oversized" }
   | { state: "failed" };
 
 // An App's figures over a range, read while any viewer wants them.
@@ -139,6 +147,8 @@ export const metricsFrame = ({ app, worker, range }: MetricsTarget, read: Metric
     range,
     state: read.state,
     metrics: read.state === "ready" ? publicMetrics(read.reading, worker) : null,
+    readAt: read.state === "ready" ? read.readAt : null,
+    stale: read.state === "ready" && read.stale === true,
   } satisfies Metrics);
 
 // The one status figure no viewer sees, read only to know when to read a
@@ -255,7 +265,7 @@ export const createFeed = (
   const measuring = new Map<Viewer, MetricsTarget>();
   // Figures asked for before the first snapshot.
   const pendingMetrics = new Map<Viewer, MetricsTarget>();
-  // Figures refused at MAX_METRICS_FOLLOWS, followed once there is room.
+  // Figures past MAX_METRICS_FOLLOWS, followed once there is room.
   const refused = new Map<Viewer, MetricsTarget>();
 
   const unmeasure = (viewer: Viewer) => {
@@ -510,6 +520,47 @@ export const createFeed = (
     }
   };
 
+  // Reads in turn, at most MAX_METRICS_READS at once, in the order asked for.
+  // A read that ends passes its slot to the next in line.
+  let reading = 0;
+  const waiting = new Set<() => void>();
+  const release = () => {
+    const [next] = waiting;
+    if (next === undefined) return void reading--;
+    waiting.delete(next);
+    next();
+  };
+  // Resolves `true` with a slot to release, or `false` once `signal` aborts.
+  const slot = (signal: AbortSignal) => {
+    // A free slot is taken at once, so the read starts with its request.
+    if (reading < MAX_METRICS_READS) {
+      reading++;
+      return true;
+    }
+    return new Promise<boolean>((resolve) => {
+      if (signal.aborted) return resolve(false);
+      const leave = () => {
+        waiting.delete(take);
+        resolve(false);
+      };
+      const take = () => {
+        signal.removeEventListener("abort", leave);
+        resolve(true);
+      };
+      signal.addEventListener("abort", leave, { once: true });
+      waiting.add(take);
+    });
+  };
+  const turn = async <A>(signal: AbortSignal, read: () => Promise<A>): Promise<A | undefined> => {
+    const free = slot(signal);
+    if (free !== true && !(await free)) return undefined;
+    try {
+      return signal.aborted ? undefined : await read();
+    } finally {
+      release();
+    }
+  };
+
   const sendMetrics = (follow: MetricsFollow, read: MetricsRead) => {
     // Viewers of one Worker share a frame.
     const frames = new Map<string | null, string>();
@@ -523,25 +574,23 @@ export const createFeed = (
   };
 
   // Reads an App's figures until no viewer wants them. A read that fails, or
-  // is too slow, leaves the last figures; until one has been read, it says
-  // only that it failed.
+  // is too slow, leaves the last figures, marked stale; until one has been
+  // read, it says only that it failed.
   const runMetrics = async (follow: MetricsFollow) => {
     const { signal } = follow.controller;
     const retry = backoff();
     while (!signal.aborted) {
       try {
-        const raw = await source.metrics(follow.app, follow.range, signal);
-        if (signal.aborted) return;
-        const read: MetricsRead =
-          raw === undefined
-            ? { state: "unsupported" }
-            : {
-                state: "ready",
-                reading: await Effect.runPromise(readMetrics(follow.app, follow.range, raw), {
-                  signal,
-                }),
-              };
-        if (signal.aborted) return;
+        const read = await turn(signal, async (): Promise<MetricsRead> => {
+          const raw = await source.metrics(follow.app, follow.range, signal);
+          if (raw === undefined) return { state: "unsupported" };
+          if (raw === OVERSIZED) return { state: "oversized" };
+          const reading = await Effect.runPromise(readMetrics(follow.app, follow.range, raw), {
+            signal,
+          });
+          return { state: "ready", reading, readAt: Date.now() };
+        });
+        if (read === undefined || signal.aborted) return;
         follow.read = read;
         sendMetrics(follow, read);
         retry.reset();
@@ -549,8 +598,13 @@ export const createFeed = (
       } catch (error) {
         if (signal.aborted) return;
         logError(error);
-        if (follow.read === undefined) {
+        // Said once, not at every retry.
+        const last = follow.read;
+        if (last === undefined) {
           follow.read = { state: "failed" };
+          sendMetrics(follow, follow.read);
+        } else if (last.state === "ready" && !last.stale) {
+          follow.read = { ...last, stale: true };
           sendMetrics(follow, follow.read);
         }
         await retry.wait(signal);
@@ -560,8 +614,8 @@ export const createFeed = (
 
   // Has a connected viewer receive the figures of `target`, in place of any
   // before, or none with `null`. As with logs it waits for the first snapshot,
-  // which must hold the App. Past MAX_METRICS_FOLLOWS it is told the read
-  // failed, until another read ends.
+  // which must hold the App. Past MAX_METRICS_FOLLOWS it waits, told nothing,
+  // until another read ends.
   const watchMetrics = (viewer: Viewer, target: MetricsTarget | null) => {
     if (!viewers.has(viewer)) return;
     pendingMetrics.delete(viewer);
@@ -575,10 +629,7 @@ export const createFeed = (
       if (known === undefined) pendingMetrics.set(viewer, target);
       else if (!known.has(target.app)) unmeasure(viewer);
       else if (hasRoom(target)) measure(viewer, target);
-      else {
-        refused.set(viewer, target);
-        send(viewer, metricsFrame(target, { state: "failed" }));
-      }
+      else refused.set(viewer, target);
     }
     admitRefused();
   };

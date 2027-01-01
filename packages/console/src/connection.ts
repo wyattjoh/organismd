@@ -122,8 +122,14 @@ export const createConnection = (open: () => WebSocket) => {
     state = next;
     for (const listener of listeners) listener();
   };
+  // Figures shown are refreshed no more until a frame says otherwise.
   const failed = (message: string) =>
-    update({ ...state, connected: false, error: new Error(message) });
+    update({
+      ...state,
+      connected: false,
+      error: new Error(message),
+      metrics: state.metrics?.state === "ready" ? { ...state.metrics, stale: true } : state.metrics,
+    });
   const schedule = () => {
     if (listeners.size === 0 || retryTimer !== undefined) return;
     retryTimer = setTimeout(() => {
@@ -174,11 +180,14 @@ export const createConnection = (open: () => WebSocket) => {
           return;
         }
         if (message.type === "metrics") {
-          const { app, worker, range, state: read, metrics } = message;
-          if (!isMeasured({ app, worker, range })) return;
+          const { type: _, ...frame } = message;
+          if (!isMeasured(frame)) return;
           // Figures already shown outlast a failed read, as after a reconnect.
-          if (read === "failed" && state.metrics?.state === "ready") return;
-          update({ ...state, metrics: { app, worker, range, state: read, metrics } });
+          if (frame.state === "failed" && state.metrics?.state === "ready") {
+            update({ ...state, metrics: { ...state.metrics, stale: true } });
+            return;
+          }
+          update({ ...state, metrics: frame });
           return;
         }
         if (message.type === "logs") {
