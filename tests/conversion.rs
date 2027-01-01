@@ -201,8 +201,9 @@ fn an_app_a_newer_workerd_already_ran_on_is_refused_and_left_untouched() {
     let before = ["shop", "blog"].map(|name| (name, stored(&bucket, name)));
 
     let proxy = harness.proxy();
-    let paths = ["/shop/", "/blog/", "/_organism/apps/"];
-    proxy.cut_writes(&paths, 0, Cut::BeforeStore);
+    // Under the bucket's root, so not the Apps' metrics, which are organismd's.
+    let [shop, blog] = ["shop", "blog"].map(|name| format!("/{}/{name}/", bucket.name));
+    proxy.cut_writes(&[&shop, &blog, "/_organism/apps/"], 0, Cut::BeforeStore);
     let mut daemon = harness.daemon_with(
         &bucket,
         DaemonConfig {
@@ -254,8 +255,9 @@ fn an_app_whose_old_instance_may_still_run_is_left_untouched_until_its_lease_end
     let before = stored(&bucket, "shop");
 
     let proxy = harness.proxy();
-    let paths = ["/shop/", "/_organism/apps/"];
-    proxy.cut_writes(&paths, 0, Cut::BeforeStore);
+    // Under the bucket's root, so not the App's metrics, which are organismd's.
+    let shop = format!("/{}/shop/", bucket.name);
+    proxy.cut_writes(&[&shop, "/_organism/apps/"], 0, Cut::BeforeStore);
     let daemon = harness.daemon_with(
         &bucket,
         DaemonConfig {
@@ -284,6 +286,10 @@ fn an_app_whose_old_instance_may_still_run_is_left_untouched_until_its_lease_end
     let address = serving(&daemon, "shop");
     assert_eq!(http_get(&address, "/?name=a"), (200, "2".into()));
     assert_converted(&bucket, "shop");
+    assert!(
+        proxy.writes() > 0,
+        "the conversion's writes were not counted"
+    );
 }
 
 #[test]
