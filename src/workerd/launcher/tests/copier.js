@@ -165,6 +165,76 @@ export class Room extends Alarmed {
     for (let i = 0; i < 10001; i++) this.ctx.storage.kv.put("key " + i, i);
   }
 
+  // What an import must write in another order than the App did, or without its constraints.
+  async related() {
+    this.exec("CREATE TABLE audit(id INTEGER PRIMARY KEY AUTOINCREMENT, what)");
+    this.ctx.storage.transactionSync(() => {
+      this.exec("PRAGMA defer_foreign_keys=ON");
+      this.exec(
+        "CREATE TABLE people(id INTEGER PRIMARY KEY, friend INTEGER NOT NULL REFERENCES people(id), " +
+          "home REFERENCES houses(id) ON DELETE CASCADE)",
+      );
+      this.exec("CREATE TABLE houses(id INTEGER PRIMARY KEY, owner REFERENCES people(id))");
+      this.exec("INSERT INTO people VALUES (1, 2, 10), (2, 1, 11), (9007199254740993, 1, 10)");
+      this.exec("INSERT INTO houses VALUES (10, 2), (11, 1)");
+    });
+    this.exec("create table if not exists  cased (x,  y) -- after it");
+    this.exec("CREATE TABLE before(a, b, c /* kept */)");
+    this.exec("ALTER TABLE before RENAME TO \"it's after\"");
+    this.exec("ALTER TABLE \"it's after\" ADD COLUMN d TEXT DEFAULT 'later'");
+    this.exec("ALTER TABLE \"it's after\" RENAME COLUMN b TO bee");
+    this.exec("ALTER TABLE \"it's after\" DROP COLUMN c");
+    this.exec("INSERT INTO \"it's after\"(a) VALUES (1)");
+    this.exec("CREATE UNIQUE INDEX  one_bee ON \"it's after\"(bee, lower(a) COLLATE NOCASE)");
+    this.exec("CREATE TABLE strict(i INT, a ANY, t TEXT CHECK (length(t) < 3)) STRICT");
+    this.exec("PRAGMA ignore_check_constraints=ON");
+    this.exec("INSERT INTO strict VALUES (1, 2.0, 'too long')");
+    this.exec("PRAGMA ignore_check_constraints=OFF");
+    this.exec("CREATE VIRTUAL TABLE cells USING rtree_i32(id, low, high)");
+    this.exec("INSERT INTO cells VALUES (5, -2, 3)");
+    this.exec("CREATE VIEW texts AS SELECT i AS id, t AS body FROM strict");
+    this.exec("CREATE VIRTUAL TABLE found USING fts5(body, content='texts', content_rowid='id')");
+    this.exec("INSERT INTO found(found) VALUES ('rebuild')");
+    for (const table of ["people", "houses", "cased", "audit"]) {
+      const body = table === "audit" ? "SELECT 1" : "INSERT INTO audit(what) VALUES ('" + table + "')";
+      this.exec("CREATE TRIGGER on_" + table + " AFTER INSERT ON " + table + " BEGIN " + body + "; END");
+    }
+  }
+  // What the App's own class finds, and that its triggers run again.
+  async search() {
+    const before = this.exec("SELECT count(*) AS n FROM audit")[0].n;
+    this.exec("INSERT INTO cased VALUES (1, 2)");
+    return {
+      before,
+      after: this.exec("SELECT what FROM audit").map(({ what }) => what),
+      found: this.exec("SELECT rowid AS id FROM found WHERE found MATCH 'long'").map(({ id }) => id),
+    };
+  }
+  async matches() {
+    const of = (table, word) =>
+      this.exec("SELECT rowid AS id FROM " + table + " WHERE " + table + " MATCH '" + word + "'").length;
+    return [of("notes", "hello"), of("docs", "outside"), this.exec("SELECT * FROM words").length];
+  }
+  async made() {
+    return this.exec("SELECT name FROM sqlite_master WHERE sql IS NOT NULL")
+      .map(({ name }) => name)
+      .filter((name) => !name.startsWith("_cf_"));
+  }
+  async indexed() {
+    this.exec("CREATE TABLE big(id INTEGER PRIMARY KEY, a, b)");
+    this.exec("CREATE TABLE small(a)");
+    this.exec(
+      "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25000) " +
+        "INSERT INTO big SELECT i, i * 7919 % 25000, 'b' || i FROM n",
+    );
+    this.exec("INSERT INTO small VALUES (1)");
+    this.exec("CREATE INDEX big_a ON BIG(a)");
+    this.exec("CREATE INDEX small_a ON small(a)");
+  }
+  async reserved() {
+    await this.ctx.storage.put("__organismd_import", 1);
+  }
+
   async contentless() {
     this.exec("CREATE VIRTUAL TABLE secret USING fts5(body, cont='')");
   }
@@ -188,9 +258,15 @@ export class Room extends Alarmed {
   async dump() {
     return this.exec("PRAGMA table_list")
       .filter(({ name }) => !/^(_cf_|sqlite_schema|sqlite_temp)/.test(name))
+      .sort((a, b) => (a.name < b.name ? -1 : 1))
+      // FTS5 may lay out the same index in another way.
+      .filter(({ name }) => !/_(?:data|idx|docsize|config)$/.test(name))
       .map(({ name }) => [
         name,
-        this.exec('SELECT * FROM "' + name + '"').map((row) => Object.values(row).map(String)),
+        // An R-tree's rows come as they went in.
+        this.exec('SELECT * FROM "' + name + '"')
+          .map((row) => Object.values(row).map(String))
+          .sort(),
       ]);
   }
 }
