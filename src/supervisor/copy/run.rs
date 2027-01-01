@@ -1343,6 +1343,26 @@ mod tests {
         };
         assert!(admit(1, "0c").is_err());
         assert!(admit(2, "0b").is_err());
+        // The App may have left the token's Scope during the upload.
+        let scope: Scope =
+            serde_json::from_value(json!({ "stack": "Shop", "stages": ["*"] })).unwrap();
+        let same = Admission::Import {
+            created: 1,
+            class: ClassId::new("shop", "Room"),
+            plan: "0b".into(),
+        };
+        let out_of_scope = import.supervisor.admit_copy(
+            "shop",
+            same,
+            Some(&scope),
+            Validity::revocable("t").0,
+            import.stopping.subscribe(),
+        );
+        let Err(refused) = out_of_scope else {
+            panic!("admitted");
+        };
+        let status = axum::response::IntoResponse::into_response(refused).status();
+        assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(failed().as_deref(), Some("the disk is full"));
         let Ok((copy, _client)) = admit(1, "0b") else {
             panic!("refused");
