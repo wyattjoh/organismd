@@ -180,8 +180,13 @@ fn assert_nothing_staged(daemon: &Daemon) {
 
 /// An upload of [`ROOM`] that organismd reads, and waits for the rest of.
 fn begin(daemon: &Daemon, token: Option<&str>) -> Box<dyn Connection> {
+    begin_of(daemon, token, ROOM.len())
+}
+
+/// The same, which says that it has `length` bytes.
+fn begin_of(daemon: &Daemon, token: Option<&str>, length: usize) -> Box<dyn Connection> {
     let expect = "Expect: 100-continue\r\n";
-    let mut stream = open_with(daemon, token, IMPORT, ROOM.len(), expect);
+    let mut stream = open_with(daemon, token, IMPORT, length, expect);
     const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
     let mut asked = [0; CONTINUE.len()];
     stream.read_exact(&mut asked).unwrap();
@@ -474,14 +479,20 @@ fn an_upload_that_takes_too_long_loses_its_place() {
     };
     let daemon = harness.daemon_with(&bucket, config);
     shop(&daemon);
-    let mut stream = begin(&daemon, None);
-    for byte in &ROOM.as_bytes()[1000..1025] {
-        // organismd may have hung up already.
-        let _ = stream.write_all(&[*byte]);
-        std::thread::sleep(Duration::from_millis(100));
+    // The second is given 17 minutes, had it the bytes that it declares.
+    for length in [ROOM.len(), 64 << 20] {
+        let began = Instant::now();
+        let mut stream = begin_of(&daemon, None, length);
+        for byte in &ROOM.as_bytes()[1000..1025] {
+            // organismd may have hung up already.
+            let _ = stream.write_all(&[*byte]);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(answer(stream).status, 408, "{length}");
+        // Long before the 30 seconds that it may pause for.
+        assert!(began.elapsed() < Duration::from_secs(15), "{length}");
+        assert_nothing_staged(&daemon);
     }
-    assert_eq!(answer(stream).status, 408);
-    assert_nothing_staged(&daemon);
 }
 
 #[test]

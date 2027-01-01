@@ -16,7 +16,7 @@ use http_body_util::BodyExt as _;
 use serde::Serialize;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::body::IDLE;
 use crate::access::{Principal, Scope, Validity};
@@ -36,7 +36,7 @@ const CONTROL: &[u8] = b"{\"control\":";
 const RETRY_AFTER: HeaderValue = HeaderValue::from_static("30");
 /// How long any upload may take, whatever its length.
 const UPLOAD_BASE: Duration = Duration::from_secs(600);
-/// The bytes a second that it has to keep up beside that.
+/// The bytes a second that it has to have brought in since then.
 const UPLOAD_RATE: u64 = 64 * 1024;
 /// How often the client hears from a check.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
@@ -160,17 +160,15 @@ impl Uploads {
     }
 }
 
-/// How long an upload of `length` bytes may have the only place. A debug build
-/// takes `ORGANISM_TEST_UPLOAD_MS` instead, for tests that can't wait that long.
-fn allowance(length: u64) -> Duration {
+/// How long an upload may have the only place that has brought in `bytes`, and
+/// so one of that length in all. A debug build takes `ORGANISM_TEST_UPLOAD_MS`
+/// for [`UPLOAD_BASE`], for tests that can't wait that long.
+fn allowance(bytes: u64) -> Duration {
     let test = cfg!(debug_assertions)
         .then(|| std::env::var("ORGANISM_TEST_UPLOAD_MS").ok())
         .flatten();
     let test = test.and_then(|millis| millis.parse().ok());
-    test.map_or_else(
-        || UPLOAD_BASE + Duration::from_secs(length / UPLOAD_RATE),
-        Duration::from_millis,
-    )
+    test.map_or(UPLOAD_BASE, Duration::from_millis) + Duration::from_secs(bytes / UPLOAD_RATE)
 }
 
 /// The copier keeps each open object's database on the same disk.
@@ -197,15 +195,19 @@ async fn stage(
     let mut file = tokio::fs::File::from_std(tempfile::tempfile_in(dir)?);
     let mut start = Start::new(named);
     let mut started = false;
+    let (began, mut received) = (Instant::now(), 0);
     loop {
-        // The socket's requests have no such limit of their own.
-        let frame = (timeout(IDLE, body.frame()).await).map_err(|_| Refused::Late)?;
+        // The socket's requests have no such limit of their own. Nor may the
+        // client keep the place by declaring a length that it never sends.
+        let late = (Instant::now() + IDLE).min(began + allowance(received));
+        let frame = (timeout_at(late, body.frame()).await).map_err(|_| Refused::Late)?;
         let Some(frame) = frame else {
             break;
         };
         let Ok(chunk) = frame.map_err(|_| Refused::Incomplete)?.into_data() else {
             continue;
         };
+        received += chunk.len() as u64;
         if started {
             file.write_all(&chunk).await?;
         } else if let Some((line, rest)) = start.take(&chunk).map_err(invalid)? {
