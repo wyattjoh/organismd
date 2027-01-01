@@ -7,6 +7,7 @@ mod class;
 mod export;
 mod launch;
 mod list;
+mod run;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::watch;
 
-use super::{Entry, Error, Supervisor, check_incarnation, not_found};
+use super::{Deletion, Entry, Error, Supervisor, check_incarnation, not_found};
 use crate::app_config::ClassId;
 use crate::layout;
 use crate::registry::{CopyOperation, Copying, Record};
@@ -200,6 +201,24 @@ impl Supervisor {
             self.changed.notify_one();
         }
         Ok(())
+    }
+
+    /// Refuses a DELETE that waited for the App's copy, once the Instance it
+    /// left may still run and write the Prefix. The caller holds the Roll lock.
+    pub(super) fn refuse_held_delete(&self, name: &str) -> Result<(), Error> {
+        let mut apps = self.apps.lock().unwrap();
+        let Some(entry) = apps.get_mut(name) else {
+            return Ok(());
+        };
+        let Some(reason) = entry.copying.as_ref().and_then(|copy| copy.held.clone()) else {
+            return Ok(());
+        };
+        entry.deletion = Deletion::Live;
+        entry.operators.send_replace(false);
+        drop(apps);
+        self.changed.notify_one();
+        self.publish_services();
+        Err(Error::Conflict(reason))
     }
 
     /// Records the mark of the copy its entry already names, before the App
