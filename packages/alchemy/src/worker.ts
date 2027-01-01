@@ -75,6 +75,7 @@ import {
   refuseForeignApp,
   refuseUnbound,
   type Root,
+  AppConflictError,
 } from "./component.ts";
 import { workerMigrations } from "./d1.ts";
 import { movedFrom, moveSteps, planClassMoves } from "./do-moves.ts";
@@ -1228,6 +1229,17 @@ export const WorkerLive = () =>
           const remaining = recorded.filter(
             (worker) => appOf(worker.fqn) === app && !deleting.has(worker.fqn),
           );
+          // A member that records no App yet is named only by the row this
+          // delete drops, so were the App's delete refused at that member,
+          // nothing would name the App again. Refuse it here instead.
+          if (
+            remaining.some((worker) => worker.app === undefined) &&
+            (yield* client.getApp(app))?.protect === true
+          ) {
+            return yield* new AppConflictError({
+              message: `Organism: App ${app} is protected from deletion; turn protection off with \`organismctl app update ${app} --protect off\``,
+            });
+          }
           if (remaining.length > 0 || deletedApps.has(app)) {
             return;
           }
