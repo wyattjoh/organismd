@@ -43,6 +43,7 @@ Shows every app and the state of the host. [Observability](/docs/observability) 
 
 ```sh
 organismctl app show shop [--json]
+organismctl app errors shop [--range 24h|7d|30d] [--json]
 organismctl app config shop [--json]
 organismctl app update shop --memory-mb 512 [--json]
 organismctl app update shop --record-requests off
@@ -62,6 +63,8 @@ organismctl app delete shop [--yes]
 | `--record-requests on\|off` | Record the app's [request counts](/docs/observability#request-metrics), on by default, and start a new process. |
 | `--env KEY=VALUE` | Replace all stored entries. Repeat it for every entry to keep. |
 | `--clear-env` | Remove all entries. Cannot be combined with `--env`. |
+
+**`errors`** lists the app's [errors by type](/docs/observability#errors-by-type), with cleaned messages.
 
 **To restart an app**, set its memory limit to a different value. That starts a new process with the same version, even if the old one hangs. Set it back afterwards if you like, which restarts the app once more. Changing only `--env` does not restart it.
 
