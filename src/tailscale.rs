@@ -40,7 +40,8 @@
 //! deletes their definitions ([`Tailscaled::remove_services`]); a Worker
 //! Service a live App drops is deleted by the next pass. A clean stop
 //! drains every service but keeps the definitions, so each service keeps its
-//! address when organismd starts again.
+//! address when organismd starts again. A deleted App's machine is logged out,
+//! which frees its name ([`Tailscaled::remove_machine`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -643,11 +644,14 @@ impl Tailscaled {
         services && machine
     }
 
-    /// Every port Serve proxies to, or may, on the shared node or a machine.
+    /// Every port Serve proxies to, or may, on the shared node or a machine,
+    /// with the one each machine is yet to serve: a deleted App's keeps it
+    /// until it is logged out.
     pub fn proxied(&self) -> BTreeSet<u16> {
         let mut proxied = self.node.proxied();
         for machine in self.machines.lock().unwrap().running.values() {
             proxied.extend(machine.node.proxied());
+            proxied.extend(machine.target_port());
         }
         proxied
     }
@@ -1378,6 +1382,7 @@ impl Keeper for Tailscaled {
 trait Keeper: Send + Sync {
     /// Readies what an earlier organismd left on the node, as soon as its
     /// `tailscaled` answers, whatever its state, before it joins the tailnet.
+    /// A `tailscaled` it fails for is stopped and started again with backoff.
     fn prepare(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
     /// Readies the node once it is on the tailnet, which is part of joining.
     fn joined(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
@@ -1386,6 +1391,17 @@ trait Keeper: Send + Sync {
     fn keep(&self) -> impl Future<Output = ()> + Send;
     /// The node couldn't join the tailnet, for `error`.
     fn off_tailnet(&self, error: &str);
+}
+
+/// Marks the failure of [`Keeper::prepare`]: a node that may let in what its
+/// `Keeper` has to keep out.
+#[derive(Debug)]
+struct Unprepared;
+
+impl std::fmt::Display for Unprepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("prepare the node")
+    }
 }
 
 /// How a node joins the tailnet.
@@ -1437,8 +1453,16 @@ struct Node {
     /// under it, so once a deleting App is unpublished no pass serves it
     /// again after its removal.
     writes: tokio::sync::Mutex<()>,
-    /// Set once a clean stop drains what it serves; no pass runs after it.
+    /// Set once a clean stop drains what it serves, or a delete logs it out;
+    /// no pass runs after it.
     draining: AtomicBool,
+    /// Held while the node logs in, to join or to change its tags. A delete
+    /// takes it first: once the tailnet has the device, only the key its
+    /// answer brings can log it out.
+    joining: tokio::sync::Mutex<()>,
+    /// Ends the joins and the passes for good, while `tailscaled` runs on, so
+    /// nothing logs the node in again once a delete logs it out.
+    leaving: CancellationToken,
     /// Woken whenever what status reports of it changes, so its subscribers
     /// see it without waiting for a sample.
     changed: OnceLock<Arc<Notify>>,
@@ -1484,6 +1508,8 @@ impl Node {
             served: watch::channel(Served::default()).0,
             writes: tokio::sync::Mutex::new(()),
             draining: AtomicBool::new(false),
+            joining: tokio::sync::Mutex::new(()),
+            leaving: CancellationToken::new(),
             changed: OnceLock::new(),
             stop: CancellationToken::new(),
             kill: CancellationToken::new(),
@@ -1710,7 +1736,7 @@ impl Node {
             let started = Instant::now();
             let exit = match self.spawn() {
                 Ok(child) => match self.run(child, keeper).await {
-                    Some(status) => format!("tailscaled exited ({status})"),
+                    Some(exit) => exit,
                     None => return,
                 },
                 Err(error) => format!("{error:#}"),
@@ -1736,43 +1762,55 @@ impl Node {
         }
     }
 
-    /// Runs one `tailscaled` until it exits on its own, returning its exit
-    /// status, or until it is stopped or killed, returning `None`. While it
-    /// runs, the node is kept on the tailnet serving what `keeper` keeps.
-    async fn run(&self, mut child: Child, keeper: &impl Keeper) -> Option<ExitStatus> {
+    /// Runs one `tailscaled` until it exits on its own or can't be prepared,
+    /// returning what happened, or until it is stopped or killed, returning
+    /// `None`. While it runs, and isn't leaving, the node is kept on the tailnet
+    /// serving what `keeper` keeps.
+    async fn run(&self, mut child: Child, keeper: &impl Keeper) -> Option<String> {
         let pid = child.id();
         self.diagnostics.lock().unwrap().pid = pid;
-        let maintaining = self.maintain(keeper);
-        tokio::pin!(maintaining);
-        loop {
+        let maintaining = async {
             tokio::select! {
-                status = child.wait() => {
-                    return Some(status.unwrap_or_else(|error| {
-                        eprintln!("organismd: {}wait for tailscaled: {error}", self.who);
-                        ExitStatus::default()
-                    }));
-                }
-                () = &mut maintaining => {}
-                () = self.kill.cancelled() => {
-                    let _ = child.kill().await;
-                    self.diagnostics.lock().unwrap().pid = None;
-                    return None;
-                }
-                () = self.stop.cancelled() => {
-                    terminate(&mut child, &self.kill).await;
-                    self.diagnostics.lock().unwrap().pid = None;
-                    println!("organismd: {}tailscaled stopped", self.who);
-                    return None;
-                }
+                biased;
+                () = self.leaving.cancelled() => std::future::pending().await,
+                unprepared = self.maintain(keeper) => unprepared,
+            }
+        };
+        tokio::pin!(maintaining);
+        tokio::select! {
+            status = child.wait() => {
+                let status = status.unwrap_or_else(|error| {
+                    eprintln!("organismd: {}wait for tailscaled: {error}", self.who);
+                    ExitStatus::default()
+                });
+                Some(format!("tailscaled exited ({status})"))
+            }
+            unprepared = &mut maintaining => {
+                terminate(&mut child, &self.kill).await;
+                Some(format!("stopped tailscaled: {unprepared}"))
+            }
+            () = self.kill.cancelled() => {
+                let _ = child.kill().await;
+                self.diagnostics.lock().unwrap().pid = None;
+                None
+            }
+            () = self.stop.cancelled() => {
+                terminate(&mut child, &self.kill).await;
+                self.diagnostics.lock().unwrap().pid = None;
+                println!("organismd: {}tailscaled stopped", self.who);
+                None
             }
         }
     }
 
     /// Joins the tailnet, then has `keeper` keep what the node serves in
     /// place, and joins again should the node ever need a login once more.
-    async fn maintain(&self, keeper: &impl Keeper) {
+    /// Returns only when `keeper` can't prepare the node, with the reason.
+    async fn maintain(&self, keeper: &impl Keeper) -> String {
         loop {
-            self.join_tailnet(keeper).await;
+            if let Err(unprepared) = self.join_tailnet(keeper).await {
+                return unprepared;
+            }
             keeper.keep().await;
             eprintln!(
                 "organismd: {}the node left the tailnet; joining it again",
@@ -1827,18 +1865,22 @@ impl Node {
 
     /// Brings the node onto the tailnet, retrying with backoff until it is
     /// `Running`. A node with persisted state needs no key; one that needs a
-    /// login gets a freshly minted one.
-    async fn join_tailnet(&self, keeper: &impl Keeper) {
+    /// login gets a freshly minted one. A node `keeper` can't prepare must not
+    /// go on running: that is the error, at once.
+    async fn join_tailnet(&self, keeper: &impl Keeper) -> Result<(), String> {
         let mut backoff = Backoff::default();
         let mut repeats = Repeats::default();
         loop {
             match self.try_join(keeper).await {
                 Ok(()) => {
                     self.record_error(None);
-                    return;
+                    return Ok(());
                 }
                 Err(error) => {
                     let cause = format!("{error:#}");
+                    if error.is::<Unprepared>() {
+                        return Err(cause);
+                    }
                     keeper.off_tailnet(&format!("join the tailnet: {cause}"));
                     let delay = self.retry(&mut backoff, &mut repeats, "join the tailnet", &cause);
                     tokio::time::sleep(delay).await;
@@ -1849,8 +1891,11 @@ impl Node {
 
     async fn try_join(&self, keeper: &impl Keeper) -> anyhow::Result<()> {
         self.status_once(|_| true).await?;
-        keeper.prepare().await?;
-        self.bring_up().await?;
+        keeper.prepare().await.context(Unprepared)?;
+        {
+            let _joining = self.joining.lock().await;
+            self.bring_up().await?;
+        }
         keeper.joined().await
     }
 
@@ -1932,6 +1977,7 @@ impl Node {
             self.join.hostname,
             tags.join(", ")
         );
+        let _joining = self.joining.lock().await;
         let retagged = async {
             self.log_in(&tags).await?;
             self.running(|status| status.has_tags(&tags)).await

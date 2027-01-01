@@ -1398,10 +1398,21 @@ impl Supervisor {
                 }
                 let removed = tailscale.remove_services(name, &labels);
                 lease::guard(self.registry.fence(), removed).await?;
-                // Its state stays on disk: the machine is still the
-                // tailnet's until it is logged out.
-                let stopped = tailscale.stop_machine(name);
-                lease::guard(self.registry.fence(), stopped).await?;
+            }
+            if let Some(machine) = &tombstone.machine {
+                let dir = self.app_dir(name);
+                if let Some(tailscale) = &self.tailscale {
+                    let left = tailscale.remove_machine(name, &machine.name, tombstone.created);
+                    lease::guard(self.registry.fence(), left).await?;
+                } else if machine_state_dir(&dir).exists() {
+                    anyhow::bail!(
+                        "App {name}'s machine {} can't be logged out of the tailnet without the config's tailscale section; restore it, or remove the machine from the tailnet and then {}",
+                        machine.name,
+                        machine_state_dir(&dir).display()
+                    );
+                }
+                // What held the machine's state is empty now.
+                remove_app_dir(&dir)?;
             }
             if let Some(public) = &self.public {
                 lease::guard(self.registry.fence(), public.remove_route(name)).await?;
@@ -2087,19 +2098,15 @@ impl Entry {
             .collect()
     }
 
-    /// The App's machine, if it has one and isn't left to its delete's
-    /// cleanup, and what it serves: the listener of the Primary Worker, once
-    /// an Instance says where that is.
+    /// The App's machine, if it has one, and what it serves: the listener of
+    /// the Primary Worker, once an Instance says where that is. A delete
+    /// changes nothing until it logs the machine out: what it serves holds its
+    /// port, which another App could otherwise take.
     fn app_machine(&self) -> Option<AppMachine> {
         let machine = self.machine.as_ref()?;
-        let draining = match self.deletion {
-            Deletion::Live => false,
-            Deletion::Active => true,
-            Deletion::Pending | Deletion::Uncertain => return None,
-        };
         let primary = (self.deployed.as_ref()).and_then(Deployed::primary_address);
         let target = match primary {
-            _ if !self.can_publish() => MachineTarget::Unchanged,
+            _ if self.deletion != Deletion::Live || !self.can_publish() => MachineTarget::Unchanged,
             None => MachineTarget::Nothing,
             Some(script) => {
                 let exposure = ServiceExposure {
@@ -2115,9 +2122,10 @@ impl Entry {
         };
         Some(AppMachine {
             name: machine.name.clone(),
+            created: self.created,
             tags: (self.deployed.as_ref()).and_then(|deployed| deployed.machine_tags().cloned()),
             target,
-            draining,
+            draining: self.deletion != Deletion::Live,
         })
     }
 

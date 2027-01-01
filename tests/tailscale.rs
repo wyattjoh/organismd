@@ -3112,9 +3112,10 @@ fn rolls_that_change_the_addresses_fail_no_request() {
     let first = address_blocks(&bucket, "shop");
     wait_advertised(&fake, &["svc:admin", "svc:cart"]);
     wait_served_ports(data.path(), &["admin", "cart", "shop"], |_| true);
+    // Its shields go down for the first time only after its config is served.
+    let joined = wait_machine(&daemon, "shop", "serving");
     let node = machine_data(data.path(), "shop");
     let (machine, shared) = (serve_port(&node), serve_port(data.path()));
-    let joined = machine_view(&daemon, "shop");
     let keys = api.keys().len();
     // Holds Serve on the old listeners for a while after the new Instance
     // serves, which the Roll must wait out: longest on the machine, which
@@ -3784,7 +3785,7 @@ fn a_new_app_joins_as_its_own_machine_which_serves_its_primary_worker() {
     assert!(!json!(events).to_string().contains(CLIENT_SECRET));
     let starts = machine_events_named(&fake, data.path(), "shop", "start");
     assert_eq!(starts.len(), 1, "{starts:?}");
-    assert_eq!(starts[0]["authKey"], "tskey-auth-fake2-secret");
+    assert_eq!(starts[0]["authKey"], "tskey-auth-fake2-ephemeral");
     assert_eq!(
         starts[0]["prefs"],
         json!({
@@ -4335,6 +4336,7 @@ fn a_machine_lets_nothing_in_until_what_it_served_before_is_cleared() {
     leave_serving(data.path(), "shop", spare);
     let node = machine_data(data.path(), "shop").join("tailscale/fake-node.json");
     std::fs::remove_file(node).unwrap();
+    fake.hold_name("shop", false);
     let before = machine_events(&fake, data.path(), "shop").len();
     api.fail_keys(usize::MAX);
     let daemon = harness.daemon_with(&bucket, config());
@@ -4417,6 +4419,7 @@ fn no_app_gets_a_new_port_while_a_machine_has_lost_the_list_of_its_own() {
         }
         // It has to log in before it shows what it serves, and can't yet.
         std::fs::remove_file(&node).unwrap();
+        fake.hold_name("shop", false);
         api.fail_keys(usize::MAX);
         daemon = harness.daemon_with(&bucket, config());
         running(&daemon, None);
@@ -4461,8 +4464,31 @@ fn no_app_gets_a_new_port_while_a_machine_has_lost_the_list_of_its_own() {
     }
 }
 
+/// Waits until App `name`, being deleted, is gone.
+fn wait_gone(daemon: &Daemon, name: &str) {
+    wait_until("the delete to finish", 2 * RESTART_TIMEOUT, || {
+        (daemon.request("GET", &format!("/apps/{name}"), None).0 == 404).then_some(())
+    });
+}
+
+/// Creates App shop with one Worker and waits until its machine serves it.
+fn serve_shop(daemon: &Daemon) -> Value {
+    daemon.create_app("shop");
+    let (status, body) = commit_scripts(daemon, "shop", &["shop"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_machine(daemon, "shop", "serving")
+}
+
+/// Waits until the cleanup of App shop's delete has failed for `why`.
+fn wait_cleanup_error(daemon: &Daemon, why: &str) {
+    wait_until("the cleanup to fail", 2 * RESTART_TIMEOUT, || {
+        let error = app_view(daemon, "shop")["cleanupError"].to_string();
+        error.contains(why).then_some(())
+    });
+}
+
 #[test]
-fn a_delete_waits_until_its_machine_serves_nothing() {
+fn a_deleted_apps_machine_logs_out_and_frees_its_name() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let api = FakeTailscaleApi::start();
@@ -4472,24 +4498,378 @@ fn a_delete_waits_until_its_machine_serves_nothing() {
     let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
     let daemon = harness.daemon_with(&bucket, config);
     running(&daemon, None);
+    let tailscaled = pid(&serve_shop(&daemon));
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    assert!(!process_alive(tailscaled));
+    assert!(!machine_data(data.path(), "shop").exists());
+    assert_eq!(recorded_machine(&bucket, "shop"), Value::Null);
+
+    // It let nothing in and served nothing before it logged out, once, and
+    // that was the last it did.
+    let events = machine_events(&fake, data.path(), "shop");
+    let steps: Vec<_> = (events.iter().rev().take(4).rev())
+        .map(|event| event["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        steps,
+        ["shields", "serve-config", "serve-config", "logout"],
+        "{events:?}"
+    );
+    let last = &events[events.len() - 4..];
+    assert_eq!(last[0]["up"], true);
+    assert_eq!(
+        (&last[2]["config"], &last[2]["closed"]),
+        (&json!({}), &json!(true))
+    );
+    assert_eq!(last[3]["name"], "shop");
+
+    // Created again, it is a new device with the same name.
+    serve_shop(&daemon);
+    let starts = machine_events_named(&fake, data.path(), "shop", "start");
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    let served = wait_served_ports(data.path(), &["shop"], |_| true);
+    assert_eq!(
+        answer_on(served["shop"], "other.test"),
+        (200, "shop other.test".to_string())
+    );
+}
+
+#[test]
+fn a_delete_during_a_machines_login_frees_its_name_too() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    fake.delay_logins(Duration::from_secs(4));
     daemon.create_app("shop");
     let (status, body) = commit_scripts(&daemon, "shop", &["shop"]);
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
-    let tailscaled = pid(&wait_machine(&daemon, "shop", "serving"));
-    let outage = machine_data(data.path(), "shop").join("tailscale/fake-prefs-outage");
+    wait_until("the login", RESTART_TIMEOUT, || {
+        let logins = machine_events_named(&fake, data.path(), "shop", "login-interactive");
+        (!logins.is_empty()).then_some(())
+    });
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    let logouts = machine_events_named(&fake, data.path(), "shop", "logout");
+    assert_eq!(logouts.len(), 1, "{logouts:?}");
+    assert_eq!(logouts[0]["name"], "shop");
+    serve_shop(&daemon);
+}
+
+#[test]
+fn a_delete_during_a_tag_change_logs_out_after_it() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    serve_shop(&daemon);
+    let logins = || machine_events_named(&fake, data.path(), "shop", "login-interactive").len();
+    let before = logins();
+    fake.delay_logins(Duration::from_secs(4));
+    let (status, body) = commit_tags(&daemon, "shop", &[("shop", None)], json!(["tag:late"]));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_until("the login", RESTART_TIMEOUT, || {
+        (logins() > before).then_some(())
+    });
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    let logouts = machine_events_named(&fake, data.path(), "shop", "logout");
+    assert_eq!(logouts.len(), 1, "{logouts:?}");
+    assert_eq!(logouts[0]["tags"], json!(["tag:late"]), "{logouts:?}");
+    serve_shop(&daemon);
+}
+
+#[test]
+fn a_failed_logout_keeps_the_app_deleting_until_a_retry_succeeds() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = || app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    serve_shop(&daemon);
+    let state_dir = machine_data(data.path(), "shop").join("tailscale");
+    let outage = state_dir.join("fake-logout-outage");
     std::fs::write(&outage, "").unwrap();
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 500, "{body}");
-    assert!(body.to_string().contains("serve config"), "{body}");
-    assert!(process_alive(tailscaled));
+    assert!(body.to_string().contains("fake logout outage"), "{body}");
+    let logouts = || machine_events_named(&fake, data.path(), "shop", "logout").len();
+    let deleting = |daemon: &Daemon| {
+        wait_cleanup_error(daemon, "fake logout outage");
+        let app = app_view(daemon, "shop");
+        assert_eq!(app["deleting"], true, "{app}");
+        let create = Some(json!({ "name": "shop" }));
+        let (status, body) = daemon.request("POST", "/apps", create);
+        assert_eq!(status, 409, "{body}");
+        assert!(state_dir.join("fake-node.json").exists());
+    };
+    deleting(&daemon);
+    wait_until("a retry", RESTART_TIMEOUT, || {
+        (logouts() >= 2).then_some(())
+    });
+
+    // The tombstone alone brings the machine back, only to log it out.
+    daemon.stop();
+    let (tried, started) = (logouts(), api.keys().len());
+    let daemon = harness.daemon_with(&bucket, config());
+    deleting(&daemon);
+    assert!(logouts() > tried);
+    std::fs::remove_file(&outage).unwrap();
+    wait_gone(&daemon, "shop");
+    assert!(!state_dir.exists());
+    assert_eq!(api.keys().len(), started, "it never joined again");
+    running(&daemon, None);
+    serve_shop(&daemon);
+}
+
+#[test]
+fn a_delete_that_fails_before_its_machine_leaves_keeps_its_port_taken() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    // shop's Port block and address block, and no more.
+    let first = harness::free_blocks(2);
+    let mut config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    config.port_range = Some((first, first + 7));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    daemon.create_app("shop");
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop", "side"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_machine(&daemon, "shop", "serving");
+    wait_until("side's Service", RESTART_TIMEOUT, || {
+        (api.defines().iter())
+            .any(|(define, _)| define["name"] == "svc:side")
+            .then_some(())
+    });
+    let state_dir = machine_data(data.path(), "shop").join("tailscale");
+    let before = machine_events(&fake, data.path(), "shop").len();
+
+    // Its cleanup fails at side's Service, and its retries do.
+    api.fail_deletes(1000);
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{body}");
+    wait_until("two retries", 2 * RESTART_TIMEOUT, || {
+        (app_view(&daemon, "shop")["nextCleanupRetry"].as_u64()).filter(|_| {
+            daemon
+                .logs()
+                .matches("could not finish deleting App shop")
+                .count()
+                >= 2
+        })
+    });
+    let events = machine_events(&fake, data.path(), "shop").split_off(before);
+    assert!(events.is_empty(), "{events:?}");
+    // The stopped Instance's Port block is free, the machine's isn't.
+    // Another test may be trying the unbound ports, so a create may need more
+    // than one go.
+    let create = |name: &str| daemon.request("POST", "/apps", Some(json!({ "name": name })));
+    let created = |name: &str| {
+        wait_until("a free block", 2 * RESTART_TIMEOUT, || {
+            (create(name).0 == 201).then_some(())
+        });
+    };
+    created("blog");
+    let (status, body) = create("news");
+    assert_eq!(status, 409, "{body}");
+
+    // Nor is it logged out before its serve config is emptied.
+    let outage = state_dir.join("fake-serve-config-outage");
+    std::fs::write(&outage, "").unwrap();
+    api.fail_deletes(0);
+    wait_cleanup_error(&daemon, "empty its serve config");
+    let logouts = || machine_events_named(&fake, data.path(), "shop", "logout");
+    assert!(logouts().is_empty());
+    assert!(state_dir.join("fake-node.json").exists());
+    std::fs::remove_file(&outage).unwrap();
+    wait_gone(&daemon, "shop");
+    assert_eq!(logouts().len(), 1);
+    created("news");
+}
+
+#[test]
+fn a_deleting_apps_machine_that_has_yet_to_join_keeps_its_port_taken() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    // shop's Port block and address block, and no more.
+    let first = harness::free_blocks(2);
+    let mut config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    config.port_range = Some((first, first + 7));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    api.fail_keys(1000);
+    daemon.create_app("shop");
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop", "side"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_machine(&daemon, "shop", "error");
+    wait_until("side's Service", RESTART_TIMEOUT, || {
+        (api.defines().iter())
+            .any(|(define, _)| define["name"] == "svc:side")
+            .then_some(())
+    });
+    api.fail_deletes(1000);
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{body}");
+
+    // Once it joins it may still serve the port it was given.
+    let create = |name: &str| daemon.request("POST", "/apps", Some(json!({ "name": name })));
+    wait_until("the Port block to be free", 2 * RESTART_TIMEOUT, || {
+        (create("blog").0 == 201).then_some(())
+    });
+    let (status, body) = create("news");
+    assert_eq!(status, 409, "{body}");
+    api.fail_keys(0);
+    api.fail_deletes(0);
+    wait_gone(&daemon, "shop");
+    assert!(!machine_data(data.path(), "shop").exists());
+}
+
+#[test]
+fn a_restart_during_a_delete_clears_what_the_machine_served_before_it_logs_out() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    // shop's Port block and address block, and one more.
+    let first = harness::free_blocks(3);
+    let config = || {
+        let mut config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        config.port_range = Some((first, first + 11));
+        config
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    serve_shop(&daemon);
+    let state_dir = machine_data(data.path(), "shop").join("tailscale");
+    // The delete stops before it reaches the machine, as in a crash then.
+    let outage = state_dir.join("fake-prefs-outage");
+    std::fs::write(&outage, "").unwrap();
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{body}");
+    assert!(body.to_string().contains("raise its shields"), "{body}");
+    daemon.stop();
+    leave_serving(data.path(), "shop", first);
+    let recorded = json!([first, first + 4, first + 8]).to_string();
+    std::fs::write(state_dir.join("organismd-ports.json"), recorded).unwrap();
+    let before = machine_events(&fake, data.path(), "shop").len();
+
+    // A tailscaled whose shields don't go up is stopped, and its ports stay
+    // taken though their App is a tombstone.
+    let daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    wait_cleanup_error(&daemon, "raise its shields");
+    let create = || daemon.request("POST", "/apps", Some(json!({ "name": "blog" })));
+    let (status, body) = create();
+    assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains("no free port block"), "{body}");
+    let spawned = machine_events(&fake, data.path(), "shop").split_off(before);
+    let tailscaled = spawned[0]["pid"].as_u64().unwrap() as u32;
+    wait_until("tailscaled to be stopped", RESTART_TIMEOUT, || {
+        (!process_alive(tailscaled)).then_some(())
+    });
 
     std::fs::remove_file(&outage).unwrap();
-    wait_until("the delete to finish", RESTART_TIMEOUT, || {
-        (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(())
-    });
-    assert!(!process_alive(tailscaled));
-    assert!(shields_up(data.path(), "shop"));
-    assert_eq!(served_ports(data.path()), BTreeMap::new());
+    wait_gone(&daemon, "shop");
+    let mut events = machine_events(&fake, data.path(), "shop").split_off(before);
+    events.retain(|event| event["event"] != "spawn");
+    let steps: Vec<_> = (events.iter())
+        .map(|event| event["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(steps, ["shields", "serve-config", "serve-config", "logout"]);
+    assert_eq!(events[0]["up"], true);
+    assert_eq!(
+        (&events[2]["config"], &events[2]["closed"]),
+        (&json!({}), &json!(true))
+    );
+    assert!(!state_dir.exists());
+    let (status, body) = create();
+    assert_eq!(status, 201, "{body}");
+}
+
+#[test]
+fn an_app_created_again_never_starts_on_the_earlier_apps_machine() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    serve_shop(&daemon);
+    let state_dir = machine_data(data.path(), "shop").join("tailscale");
+    let files = [
+        "fake-node.json",
+        "organismd-app.json",
+        "organismd-ports.json",
+    ];
+    let left = files.map(|file| (file, std::fs::read(state_dir.join(file)).unwrap()));
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+
+    // As when another host finished the delete.
+    std::fs::create_dir_all(&state_dir).unwrap();
+    for (file, contents) in &left {
+        std::fs::write(state_dir.join(file), contents).unwrap();
+    }
+    serve_shop(&daemon);
+    let starts = machine_events_named(&fake, data.path(), "shop", "start");
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    for (file, contents) in &left[..2] {
+        assert_ne!(&std::fs::read(state_dir.join(file)).unwrap(), contents);
+    }
+}
+
+#[test]
+fn a_machine_whose_shields_stay_down_at_start_is_stopped() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = || app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    serve_shop(&daemon);
+    daemon.stop();
+    leave_serving(data.path(), "shop", 1);
+    let outage = machine_data(data.path(), "shop").join("tailscale/fake-prefs-outage");
+    std::fs::write(&outage, "").unwrap();
+    let before = machine_events(&fake, data.path(), "shop").len();
+    let daemon = harness.daemon_with(&bucket, config());
+    let machine = wait_machine(&daemon, "shop", "error");
+    let error = machine["error"].as_str().unwrap();
+    assert!(error.contains("stopped tailscaled"), "{error}");
+    let spawned = machine_events(&fake, data.path(), "shop").split_off(before);
+    assert!(!process_alive(spawned[0]["pid"].as_u64().unwrap() as u32));
+    std::fs::remove_file(&outage).unwrap();
+    wait_machine(&daemon, "shop", "serving");
 }
 
 #[test]
@@ -4646,11 +5026,7 @@ fn a_delete_and_a_clean_stop_drain_the_instance_before_its_machine() {
     });
     drained("shop", answer);
     assert!(!process_alive(tailscaleds[0]));
-    // The machine's state is all the delete leaves on disk.
-    let left: Vec<_> = (std::fs::read_dir(machine_data(data.path(), "shop")).unwrap())
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    assert_eq!(left, ["tailscale"]);
+    assert!(!machine_data(data.path(), "shop").exists());
     assert_eq!(recorded_machine(&bucket, "shop"), Value::Null);
     assert_eq!(wait_machine(&daemon, "blog", "serving")["restarts"], 0);
 
