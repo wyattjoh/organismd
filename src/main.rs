@@ -129,7 +129,7 @@ enum Command {
         #[arg(long, global = true)]
         socket: Option<PathBuf>,
         /// Maximum seconds to wait for organismd to send or take anything more.
-        #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, global = true, default_value_t = client::objects::TIMEOUT_SECONDS, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_seconds: u64,
     },
     /// Read and manage KV namespaces bound by an App.
@@ -198,11 +198,15 @@ async fn run(command: Command) -> ExitCode {
             let inputs = client::connection::Inputs::from_env(socket.clone());
             let timeout = std::time::Duration::from_secs(timeout_seconds);
             match client::connection::resolve(inputs, timeout) {
-                Ok(connection) => {
-                    client::objects::run(connection, socket.as_deref(), &app, command)
-                        .await
-                        .map(|()| 0)
-                }
+                Ok(connection) => client::objects::run(
+                    connection,
+                    socket.as_deref(),
+                    timeout_seconds,
+                    &app,
+                    command,
+                )
+                .await
+                .map(|()| 0),
                 Err(error) => Err(error),
             }
         }
