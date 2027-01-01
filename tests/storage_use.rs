@@ -1,0 +1,247 @@
+//! Each App's storage use (ORG-311), as status, `app show` and the HTTP API
+//! report it, in every storage mode.
+
+mod harness;
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
+
+use age::secrecy::ExposeSecret as _;
+use harness::{
+    Daemon, DaemonConfig, FakeCloudflare, Harness, TestBucket, greeter, now_ms, wait_until,
+};
+use serde_json::{Value, json};
+
+const WITHIN: Duration = Duration::from_secs(60);
+/// organismd's listing of `shop/`, and no listing a workerd makes inside it.
+const LISTING: &str = "prefix=shop%2F HTTP";
+
+/// Measures every 200 ms rather than about once an hour.
+fn measuring_often() -> DaemonConfig {
+    DaemonConfig {
+        env: vec![("ORGANISM_TEST_STORAGE_USE_MS".into(), "200".into())],
+        secrets_identity: Some(
+            age::x25519::Identity::generate()
+                .to_string()
+                .expose_secret()
+                .to_string(),
+        ),
+        ..DaemonConfig::default()
+    }
+}
+
+/// `bucketPerApp` against `cloudflare`, its API token kept in `dir`.
+fn bucket_per_app(cloudflare: &FakeCloudflare, dir: &tempfile::TempDir) -> DaemonConfig {
+    let token: PathBuf = dir.path().join("cloudflare-token");
+    std::fs::write(&token, "api-token").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    DaemonConfig {
+        storage_credentials: Some(json!({
+            "mode": "bucketPerApp",
+            "backend": "r2",
+            "accountId": "acct",
+            "apiTokenFile": token,
+            "apiUrl": cloudflare.url,
+        })),
+        ..measuring_often()
+    }
+}
+
+fn shop(daemon: &Daemon) {
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
+}
+
+/// Objects of the App's own, beside what is not: a sibling's Prefix and
+/// organismd's history and metrics of it.
+fn fill(bucket: &TestBucket) {
+    bucket.put("shop/kv/a", "12345");
+    bucket.put("shop/r2/deep/b", "1234567");
+    bucket.put("shop-2/kv/a", "not shop's");
+    bucket.put("_organism/metrics/shop/other", "not counted");
+    bucket.put("_organism/secrets/shop/other", "not counted");
+}
+
+fn view(daemon: &Daemon, app: &str) -> Value {
+    let (status, view) = daemon.request("GET", &format!("/apps/{app}"), None);
+    assert_eq!(status, 200, "{view}");
+    view
+}
+
+/// Waits until the App is reported to use exactly what `bucket` holds under
+/// its name, and returns the figure.
+fn wait_use(daemon: &Daemon, bucket: &TestBucket) -> Value {
+    wait_until("the storage use to be measured", WITHIN, || {
+        let measured = view(daemon, "shop")["storageUse"].clone();
+        let held: u64 = bucket.sizes("shop").values().sum();
+        (measured["bytes"] == held).then_some(measured)
+    })
+}
+
+fn cli(daemon: &Daemon, args: &[&str]) -> String {
+    let output = daemon.organismctl(args);
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn measured_in(config: DaemonConfig) {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, config);
+    let began = now_ms();
+    shop(&daemon);
+    fill(&bucket);
+
+    let measured = wait_use(&daemon, &bucket);
+    assert!(measured["bytes"].as_u64() >= Some(12), "{measured}");
+    let at = measured["measuredAt"].as_u64().unwrap();
+    assert!((began..=now_ms()).contains(&at), "{measured}");
+    let (status, body) = daemon.request("GET", "/status", None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["apps"][0]["storageUse"]["bytes"], measured["bytes"],
+        "{body}"
+    );
+    assert!(
+        body["apps"][0]["storageUse"]["measuredAt"].is_u64(),
+        "{body}"
+    );
+}
+
+#[test]
+fn storage_use_is_what_the_app_holds_in_shared_mode() {
+    measured_in(DaemonConfig {
+        storage_credentials: Some(json!({ "mode": "shared" })),
+        ..measuring_often()
+    });
+}
+
+#[test]
+fn storage_use_is_what_the_app_holds_in_prefix_mode() {
+    measured_in(DaemonConfig {
+        storage_credentials: Some(json!({ "mode": "prefix", "backend": "seaweedfs" })),
+        ..measuring_often()
+    });
+}
+
+#[test]
+fn storage_use_is_read_from_the_apps_own_bucket_and_kept_when_that_fails() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let cloudflare = FakeCloudflare::start();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = harness.daemon_with(&bucket, bucket_per_app(&cloudflare, &dir));
+    shop(&daemon);
+    let own = TestBucket {
+        name: cloudflare.buckets()[0].clone(),
+    };
+    own.put("shop/kv/a", "12345");
+    // Not the Organism's bucket.
+    bucket.put("shop/kv/a", "elsewhere");
+    let measured = wait_use(&daemon, &own);
+
+    cloudflare.lose_bucket(&own.name);
+    daemon.wait_for_log("could not measure App shop's storage use", WITHIN);
+    let kept = view(&daemon, "shop")["storageUse"].clone();
+    assert_eq!(kept["bytes"], measured["bytes"]);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(view(&daemon, "shop")["storageUse"], kept);
+    // The store no longer has it for the drop to delete.
+    std::mem::forget(own);
+}
+
+#[test]
+fn storage_use_is_unknown_until_measured() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    // At the usual interval.
+    let daemon = harness.daemon(&bucket);
+    shop(&daemon);
+
+    let app = view(&daemon, "shop");
+    assert!(app["storageUse"].is_null(), "{app}");
+    for args in [&["status"][..], &["app", "show", "shop"]] {
+        let printed = cli(&daemon, args);
+        assert!(printed.contains("STORAGE"), "{printed}");
+        assert!(printed.contains("unknown"), "{printed}");
+    }
+}
+
+#[test]
+fn the_cli_reports_storage_use_and_when_it_was_measured() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, measuring_often());
+    shop(&daemon);
+    fill(&bucket);
+    wait_use(&daemon, &bucket);
+
+    for args in [&["status"][..], &["app", "show", "shop"]] {
+        let printed = cli(&daemon, args);
+        assert!(printed.contains("1MiB (measured "), "{printed}");
+        assert!(printed.contains(" ago)"), "{printed}");
+    }
+}
+
+#[test]
+fn a_slow_measurement_keeps_the_last_figure_and_delays_no_deploy() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..measuring_often()
+        },
+    );
+    shop(&daemon);
+    fill(&bucket);
+    wait_use(&daemon, &bucket);
+
+    proxy.hold_matching(LISTING);
+    wait_until("a measurement to be held", WITHIN, || {
+        proxy.holding().then_some(())
+    });
+    let measured = view(&daemon, "shop")["storageUse"].clone();
+    bucket.put("shop/kv/c", "123");
+    daemon.commit_artifact("shop", greeter("again"));
+    assert_eq!(daemon.app_get("shop", "/").1, "again");
+    daemon.create_app("blog");
+    daemon.commit_artifact("blog", greeter("blog"));
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(view(&daemon, "shop")["storageUse"], measured);
+
+    proxy.release_held();
+    let after = wait_use(&daemon, &bucket);
+    assert_ne!(after["bytes"], measured["bytes"]);
+}
+
+#[test]
+fn an_app_created_again_does_not_inherit_its_figure() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..measuring_often()
+        },
+    );
+    shop(&daemon);
+    fill(&bucket);
+    wait_use(&daemon, &bucket);
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}");
+
+    // So that the new App is not measured before it is looked at.
+    proxy.hold_matching(LISTING);
+    daemon.create_app("shop");
+    let app = view(&daemon, "shop");
+    assert!(app["storageUse"].is_null(), "{app}");
+    proxy.release_held();
+    wait_use(&daemon, &bucket);
+}

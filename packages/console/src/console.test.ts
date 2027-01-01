@@ -205,11 +205,22 @@ const apps = [
 test("the Apps table shows each App's memory as its highest Instance's percent of Ceiling", async () => {
   const shown = rows(await table(apps, null));
   expect(shown).toEqual([
-    "blog Healthy v1 2 / 2 ready 40% 512 MiB —",
-    "shop Healthy v1 1 / 1 ready 90% auto —",
-    "idle Healthy v1 1 / 1 ready — auto —",
-    "jobs Healthy v1 1 / 1 ready 25% auto —",
+    "blog Healthy v1 2 / 2 ready 40% 512 MiB — —",
+    "shop Healthy v1 1 / 1 ready 90% auto — —",
+    "idle Healthy v1 1 / 1 ready — auto — —",
+    "jobs Healthy v1 1 / 1 ready 25% auto — —",
   ]);
+});
+
+test("the Apps table shows what each App stores, and when it was measured", async () => {
+  const stored = { bytes: 3 * MiB, measuredAt: Date.UTC(2026, 0, 2, 3, 4, 5) };
+  const markup = await table(
+    [{ ...named("blog", 512, []), storageUse: stored }, named("shop", 512, [])],
+    null,
+  );
+  expect(rows(markup).map((row) => row.endsWith("3 MiB"))).toEqual([true, false]);
+  expect(rows(markup)[1]).toEndWith("— —");
+  expect(markup).toContain('title="Measured 2026-01-02T03:04:05.000Z"');
 });
 
 test("CPU and memory add up over every Instance that reports them", async () => {
@@ -224,7 +235,7 @@ test("CPU and memory add up over every Instance that reports them", async () => 
   expect(memoryInUse(measured)).toBe(350 * MiB);
   expect(cpuUse(measured.slice(1))).toBeNull();
   expect(memoryInUse([])).toBeNull();
-  expect(rows(await table(measured, null)).map((row) => row.split(" ").at(-1))).toEqual([
+  expect(rows(await table(measured, null)).map((row) => row.split(" ").at(-2))).toEqual([
     "42.5%",
     "—",
     "—",
@@ -266,9 +277,9 @@ test("the Apps table flags an App with an OOM killed Instance", async () => {
     ),
   );
   expect(shown).toEqual([
-    "chat Healthy v1 2 / 2 ready 100% OOM auto —",
-    "gone Down v1 0 / 1 ready 20% OOM auto —",
-    "shop Healthy v1 1 / 1 ready 40% auto —",
+    "chat Healthy v1 2 / 2 ready 100% OOM auto — —",
+    "gone Down v1 0 / 1 ready 20% OOM auto — —",
+    "shop Healthy v1 1 / 1 ready 40% auto — —",
   ]);
 });
 

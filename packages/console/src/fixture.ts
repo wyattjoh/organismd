@@ -412,6 +412,10 @@ const appBase = (name: string) => ({
   managedBy: { stack: name, stage: "prod" },
   // `blog-91be` turned it off.
   recordRequests: name !== "blog-91be",
+  // `console-a41f` is not measured yet.
+  ...(name === "console-a41f"
+    ? {}
+    : { storageUse: { bytes: name.length * 7 * 1024 * 1024, measuredAt: Date.UTC(2026, 0, 1) } }),
   env: { OTEL_SERVICE_NAME: name, DATABASE_URL: "postgres://not-for-the-public" },
   deleting: false,
   cleanupError: null,

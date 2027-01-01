@@ -29,8 +29,8 @@ organismctl status
 ```
 
 ```text
-APP   VERSION       CONVERGED
-shop  3f9c1b7a2e40  yes
+APP   VERSION       STORAGE                    CONVERGED
+shop  3f9c1b7a2e40  42MiB (measured 12m3s ago)  yes
 
 INSTANCE  PID   PUBLIC  STATE  UPTIME  RESTARTS  MEMORY  CEILING  CPU   OOM
 shop/4    8123  20002   ready  2h14m   0         143MiB  1024 MB  1.2%  0
@@ -44,6 +44,7 @@ An instance is one running process of an app. There are briefly two during a dep
 
 | Column | Meaning |
 | --- | --- |
+| `STORAGE` | What the app stores, and how long ago that was measured. |
 | `CONVERGED` | The app's process is ready and serves the latest version. |
 | `RESTARTS` | Unexpected restarts since this version started. |
 | `MEMORY`, `CEILING` | Memory in use, and the limit at which the kernel kills the app. |
@@ -51,6 +52,8 @@ An instance is one running process of an app. There are briefly two during a dep
 | `OOM` | Out-of-memory kills counted for this process. |
 
 Errors follow the tables. `organismctl app show shop` prints one app in detail, and `--json` on either command prints everything.
+
+Storage is measured about once an hour. It counts the app's own data, not its deploy history, secrets, metrics or the built code that apps share. It reads `unknown` until first measured, also after Organism restarts.
 
 ### Health
 

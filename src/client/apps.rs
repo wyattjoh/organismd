@@ -304,6 +304,7 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
             app.memory_mb
                 .map_or_else(|| "auto".into(), |value| value.to_string()),
         ],
+        ["STORAGE".into(), super::stored(app.storage_use.as_ref())],
         [
             "RECORD REQUESTS".into(),
             super::optional(app.record_requests.map(|on| if on { "on" } else { "off" })),
