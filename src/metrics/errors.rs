@@ -98,6 +98,10 @@ fn closing(open: char) -> Option<char> {
         '「' => '」',
         '『' => '』',
         '《' => '》',
+        '❛' => '❜',
+        '❝' => '❞',
+        '〝' => '〞',
+        '′' | '″' => open,
         _ => return None,
     })
 }
@@ -129,13 +133,16 @@ fn word(word: &str) -> Cow<'_, str> {
     let switches = (core.chars().zip(core.chars().skip(1)))
         .filter(|(a, b)| a.is_lowercase() && b.is_uppercase())
         .count();
-    let secret_like = core.is_ascii()
-        && (core.len() > 32
-            || (core.len() >= 16 && (core.contains(['_', '-', '+']) || switches >= 4))
-            || (core.len() >= 8 && core.bytes().all(|b| b.is_ascii_hexdigit())));
+    // Hex of letters alone, on its own or joined to more by punctuation.
+    let hex = (core.split(|c: char| !c.is_ascii_alphanumeric()))
+        .any(|run| run.len() >= 8 && run.bytes().all(|b| b.is_ascii_hexdigit()));
+    let secret_like = hex
+        || core.is_ascii()
+            && (core.len() > 32
+                || (core.len() >= 16 && (core.contains(['_', '-', '+']) || switches >= 4)));
     let placeholder = if word.contains("://") || core.starts_with("www.") {
         "<url>"
-    } else if core.contains('@') {
+    } else if core.contains(['@', '＠']) {
         "<email>"
     } else if core.contains(['/', '\\']) {
         "<path>"
@@ -171,7 +178,14 @@ pub fn message(raw: &[u8]) -> String {
         }
         cleaned.push_str(piece);
     };
-    let mut at = 0;
+    // Whether what follows touches a quotation.
+    let (mut at, mut glued) = (0, false);
+    let flush = |held: &str, glued: bool| match glued && held.contains(char::is_alphanumeric) {
+        // Where one quotation ends and another begins is a guess, so what
+        // touches the end of one goes with it.
+        true => Cow::Borrowed("<text>"),
+        false => word(held).into_owned().into(),
+    };
     while at < text.len() {
         let c = text[at];
         let quote = closing(c).filter(|_| !contraction(&text, at));
@@ -181,25 +195,34 @@ pub fn message(raw: &[u8]) -> String {
             continue;
         }
         if !held.is_empty() {
-            push(&mut cleaned, &mut space, &word(&held));
+            push(&mut cleaned, &mut space, &flush(&held, glued));
             held.clear();
         }
         at += 1;
         let Some(close) = quote else {
-            space = true;
+            (space, glued) = (true, false);
             continue;
         };
-        // To its end, or to the end of the text when nothing closes it.
-        while at < text.len() && (text[at] != close || contraction(&text, at)) {
-            at += if text[at] == '\\' { 2 } else { 1 };
+        // A mark with a letter or a digit right after it is inside the
+        // quotation, not its end.
+        let ends =
+            |at: usize| text[at] == close && text.get(at + 1).is_none_or(|c| !c.is_alphanumeric());
+        while at < text.len() && !ends(at) {
+            at += match (text[at], text.get(at + 1)) {
+                // Whether an escaped mark ends it can't be told: all goes.
+                ('\\', Some(&next)) if next == close => text.len(),
+                ('\\', _) => 2,
+                _ => 1,
+            };
         }
-        at += 1;
+        at = at.saturating_add(1);
+        glued = true;
         push(&mut cleaned, &mut space, "<text>");
     }
     // The last word of a message that was cut may be half of something that
     // would have been recognised whole.
     if !held.is_empty() && !cut {
-        push(&mut cleaned, &mut space, &word(&held));
+        push(&mut cleaned, &mut space, &flush(&held, glued));
     }
     let mut cleaned: String = cleaned.chars().take(MAX_MESSAGE_CHARS).collect();
     cleaned.truncate(cleaned.trim_end().len());
@@ -375,7 +398,27 @@ mod tests {
                 "“a” ‘b’ «c» „d“ 「e」 『f』 《g》 ”h” »i«",
                 "<text> <text> <text> <text> <text> <text> <text> <text> <text>",
             ),
-            (r#"x="a \"b\" c" done"#, "x=<text> done"),
+            (r#"x="a \"b\" c" done"#, "x=<text>"),
+            (r#"'C:\' swordfish 'x'"#, "<text>"),
+            (r#"a "b\\" c"#, "a <text> c"),
+            // A mark inside the quotation does not end it.
+            ("no user 'D'Angelo Smith' found", "no user <text> found"),
+            (
+                r#"bad body "{"user":"bob","pw":"swordfish"}""#,
+                "bad body <text>:<text>,<text>:<text>}<text>",
+            ),
+            (
+                r#"Unexpected token 'h', ..."bob","pw":hunter}" is not valid JSON"#,
+                "Unexpected token <text>, ...<text>,<text><text><text>",
+            ),
+            (
+                "❝a❞ ❛b❜ 〝c〞 ′d′ bob＠example.com",
+                "<text> <text> <text> <text> <email>",
+            ),
+            (
+                "#deadbeef deadbeef,cafebabe deadbeef|cafebabe",
+                "<id> <id> <id>",
+            ),
             // Unclosed, everything after it goes.
             (r#"bad token "abc def"#, "bad token <text>"),
             ("bad token 'abc", "bad token <text>"),
