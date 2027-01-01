@@ -14,7 +14,7 @@ use crate::registry::{Deployed, Record};
 use crate::workerd::config::copier::{CopierInput, encode_copier_config};
 use crate::workerd::config::{self, ClusterSettings, address_socket};
 use crate::workerd::launcher::{
-    CredentialsFile, Instance, InstanceSockets, InstanceSpec, SocketNames,
+    CredentialsFile, Instance, InstanceSockets, InstanceSpec, SocketNames, Unreaped,
 };
 use crate::{lease, token, workerd};
 
@@ -33,7 +33,10 @@ impl From<Error> for NotStarted {
 
 impl From<anyhow::Error> for NotStarted {
     fn from(error: anyhow::Error) -> Self {
-        Self::Failed(Error::Internal(error))
+        match error.is::<Unreaped>() {
+            true => Self::Unconfirmed(error),
+            false => Self::Failed(Error::Internal(error)),
+        }
     }
 }
 
@@ -184,11 +187,7 @@ impl Supervisor {
             ready = instance.wait_ready(self.roll_timeout) => ready,
         };
         if let Err(error) = ready {
-            let error = instance.discard(error).await;
-            return Err(match instance.reaped() {
-                true => error.into(),
-                false => NotStarted::Unconfirmed(error),
-            });
+            return Err(instance.discard(error).await.into());
         }
         self.metrics.track(app, record.created);
         let ports = InstancePorts {
@@ -202,5 +201,19 @@ impl Supervisor {
             copier.inherit_leases(previous);
         }
         Ok(Arc::new(copier))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_that_may_still_run_is_told_apart() {
+        let failed = || anyhow!("write encoded Config to workerd stdin");
+        assert!(matches!(failed().into(), NotStarted::Failed(_)));
+        // As `Instance::discard` and its callers wrap it.
+        let error = failed().context(Unreaped).context("could not discard");
+        assert!(matches!(error.into(), NotStarted::Unconfirmed(_)));
     }
 }

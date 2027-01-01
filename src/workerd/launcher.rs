@@ -645,9 +645,14 @@ impl Instance {
         }
     }
 
-    /// Abort an unready Instance while preserving its startup diagnostics.
+    /// Abort an unready Instance while preserving its startup diagnostics. The
+    /// error holds an [`Unreaped`] when the process may still run.
     pub(crate) async fn discard(&mut self, error: anyhow::Error) -> anyhow::Error {
         let result = self.kill_and_reap().await;
+        let error = match self.reaped() {
+            true => error,
+            false => error.context(Unreaped),
+        };
         if self.exit_reason() == Some("oom") {
             eprintln!("organismd: workerd candidate exited (reason: oom)");
             return error.context("workerd candidate exited (reason: oom)");
@@ -745,6 +750,16 @@ impl Drop for Instance {
         if let Some(output) = &self.output {
             output.cut.cancel();
         }
+    }
+}
+
+/// Says in an error that an Instance's process isn't known to be gone.
+#[derive(Debug)]
+pub(crate) struct Unreaped;
+
+impl std::fmt::Display for Unreaped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("workerd may still run")
     }
 }
 
