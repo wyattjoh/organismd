@@ -118,12 +118,12 @@ impl Supervisor {
             handle.sampled.clone(),
             handle.published.clone(),
             instance.cluster_addr(),
-            (
-                handle.cgroup.clone(),
-                self.metrics.clone(),
+            Sampling {
+                cgroup: handle.cgroup.clone(),
+                metrics: self.metrics.clone(),
                 source,
                 ceiling_mb,
-            ),
+            },
             handle.exit.clone(),
             (self.unready_restart, handle.unready.clone()),
         ));
@@ -359,6 +359,15 @@ impl WorkerdInstance {
     }
 }
 
+/// What [`sample`] reads an Instance's CPU and memory from, and keeps them as.
+struct Sampling {
+    /// None under `limits.mode` `none`, where nothing is sampled.
+    cgroup: Option<PathBuf>,
+    metrics: Metrics,
+    source: Source,
+    ceiling_mb: u64,
+}
+
 /// Probes the Instance's `GET /ready` every second and its cgroup CPU time
 /// every five, until it exits. A change in readiness wakes the status feed.
 /// Each CPU sample is kept in `metrics` with the memory the cgroup takes then.
@@ -369,7 +378,12 @@ async fn sample(
     sampled: Arc<Sampled>,
     published: Arc<AtomicBool>,
     cluster: SocketAddr,
-    (cgroup, metrics, source, ceiling_mb): (Option<PathBuf>, Metrics, Source, u64),
+    Sampling {
+        cgroup,
+        metrics,
+        source,
+        ceiling_mb,
+    }: Sampling,
     mut exit: watch::Receiver<Option<InstanceExit>>,
     (unready_after, unready): (Duration, CancellationToken),
 ) {

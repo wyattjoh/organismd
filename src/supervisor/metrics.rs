@@ -13,10 +13,10 @@ use crate::access::{self, Principal};
 use crate::log::AppLogs;
 use crate::metrics::saver::{Saver, take_the_fuller};
 use crate::metrics::{
-    Counts, Errors, InstanceKey, Metrics, OTHER, Read, SCALE, Slices, Usage, roll_up,
+    Counts, Errors, HOUR_MS, InstanceKey, Metrics, OTHER, Read, SCALE, Slices, Trigger, Usage,
+    roll_up,
 };
 
-const HOUR_MS: u64 = 60 * 60 * 1000;
 /// How long reading a long range's objects may take.
 const STORED_TIMEOUT: Wait = Wait::from_secs(20);
 /// How many types and messages one answer lists; the rest are summed as
@@ -178,8 +178,7 @@ struct Duration {
     buckets: Vec<(i16, u32)>,
 }
 
-/// The names of [`Counts::triggers`] and [`Counts::statuses`], in order.
-const TRIGGERS: [&str; 5] = ["http", "service", "queue", "cron", "other"];
+/// The names of [`Counts::statuses`], in order.
 const STATUSES: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "5xx", "none"];
 
 fn named(names: &[&'static str], counts: &[u32]) -> BTreeMap<&'static str, u32> {
@@ -197,7 +196,7 @@ fn point((minute, counts): &(u64, Counts)) -> Point {
         t: minute * 60_000,
         count: counts.count,
         errors: counts.errors,
-        triggers: named(&TRIGGERS, &counts.triggers),
+        triggers: named(&Trigger::NAMES, &counts.triggers),
         statuses: named(&STATUSES, &counts.statuses),
         duration: Duration {
             zero: counts.duration.zero(),
@@ -281,6 +280,12 @@ fn instance_point((minute, usage): (u64, Usage)) -> InstancePoint {
     }
 }
 
+/// The first and last hour, since the Unix epoch, that begin from `start` to
+/// `end`.
+fn whole_hours(start: u64, end: u64) -> (u64, u64) {
+    (start.div_ceil(HOUR_MS), end / HOUR_MS)
+}
+
 impl AppMetrics {
     /// Whether `script` is one of the App's Workers.
     pub fn knows(&self, script: &str) -> bool {
@@ -319,7 +324,7 @@ impl AppMetrics {
 
     /// What the daily ring holds of the whole hours from `start` to `end`.
     async fn stored(&self, start: u64, end: u64) -> Result<Slices, Error> {
-        let (first, last) = (start.div_ceil(HOUR_MS), end / HOUR_MS);
+        let (first, last) = whole_hours(start, end);
         let read = self
             .saver
             .stored_hours(&self.app, self.created, first, last);
@@ -332,7 +337,7 @@ impl AppMetrics {
     /// `stored`'s hours, with what memory holds of the last day in place of
     /// whatever of it holds less.
     fn hours(&self, (start, end): (u64, u64), mut stored: Slices) -> Slices {
-        let (first, last) = (start.div_ceil(HOUR_MS), end / HOUR_MS);
+        let (first, last) = whole_hours(start, end);
         for hour in first.max(last.saturating_sub(24))..=last {
             let minutes = self.metrics.hour(end, &self.app, self.created, hour);
             if !minutes.is_empty() {
@@ -362,7 +367,7 @@ impl AppMetrics {
                 .metrics
                 .read(end, &self.app, self.created, start, worker),
             Some(stored) => {
-                let first = start.div_ceil(HOUR_MS);
+                let (first, _) = whole_hours(start, end);
                 Read::hourly(self.hours((start, end), stored), first, worker)
             }
         };

@@ -2049,10 +2049,12 @@ fn reopen_tree(dir: &std::path::Path) -> std::io::Result<()> {
 /// How much of [`saver::STOP_BUDGET`] waiting for the receivers may take.
 const DRAIN_BUDGET: Duration = Duration::from_secs(1);
 
-/// How often metrics are saved: [`saver::INTERVAL`], or what
-/// `ORGANISM_TEST_METRICS_SAVE_MS` says, for tests that can't wait that long.
+/// How often metrics are saved: [`saver::INTERVAL`]. A debug build takes
+/// `ORGANISM_TEST_METRICS_SAVE_MS` instead, for tests that can't wait that long.
 fn save_interval() -> Duration {
-    let test = std::env::var("ORGANISM_TEST_METRICS_SAVE_MS").ok();
+    let test = cfg!(debug_assertions)
+        .then(|| std::env::var("ORGANISM_TEST_METRICS_SAVE_MS").ok())
+        .flatten();
     let test = test.and_then(|millis| millis.parse().ok());
     test.map_or(saver::INTERVAL, Duration::from_millis)
 }

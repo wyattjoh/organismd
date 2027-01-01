@@ -24,9 +24,9 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::Metrics;
 use super::ring::{self, DAY_SLOTS, HOUR_SLOTS, Slice, Slices, Unit, Unreadable};
 use super::store::{MAX_ANSWER_CELLS, complete};
+use super::{HOUR_MS, Metrics};
 use crate::bucket::Bucket;
 use crate::lease::now_ms;
 
@@ -41,7 +41,6 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The first wait after a failed save; each further one doubles it, up to the
 /// interval.
 const FIRST_RETRY: Duration = Duration::from_secs(1);
-const HOUR_MS: u64 = 60 * 60 * 1000;
 /// Every hourly slot still to be loaded.
 const ALL_SLOTS: u32 = (1 << HOUR_SLOTS) - 1;
 
