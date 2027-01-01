@@ -411,3 +411,22 @@ impl Supervisor {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_lists_so_many_and_sums_the_rest() {
+        let counts = BTreeMap::from([("a", 5), ("b", 9), ("c", 2), ("d", 2)]);
+        assert_eq!(
+            most(counts.clone(), 0, "other", 2),
+            [("b", 9), ("a", 5), ("other", 4)]
+        );
+        assert_eq!(
+            most(counts, 20, "other", 2),
+            [("other", 24), ("b", 9), ("a", 5)]
+        );
+        assert_eq!(most::<&str>(BTreeMap::new(), 0, "other", 2), []);
+    }
+}

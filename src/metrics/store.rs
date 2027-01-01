@@ -1100,6 +1100,7 @@ fn copy_hour(app: &App, hour: u64) -> Slices {
 
 #[cfg(test)]
 mod tests {
+    use super::super::errors::Failure;
     use super::*;
 
     /// The start of a minute, late enough that a day fits before it.
@@ -1559,6 +1560,114 @@ mod tests {
             (full.count, full.errors, full.triggers, full.statuses)
         );
         assert_eq!(read.dropped, u64::from(u32::MAX));
+    }
+
+    fn failed_with(kind: &str, message: &str) -> Invocation {
+        Invocation {
+            ok: false,
+            error: Some(Box::new(Failure {
+                kind: kind.into(),
+                message: message.into(),
+            })),
+            ..invocation(NOW)
+        }
+    }
+
+    /// Each type over the hours of `read`.
+    fn types(read: &Read) -> BTreeMap<String, u32> {
+        let mut types = BTreeMap::new();
+        for (kind, count) in read.errors.iter().flat_map(Errors::types) {
+            *types.entry(kind.to_owned()).or_default() += count;
+        }
+        types
+    }
+
+    #[test]
+    fn every_error_has_one_type_in_its_hour() {
+        let metrics = Metrics::default();
+        let status = |status| Invocation {
+            status: Some(status),
+            ..invocation(NOW)
+        };
+        let failed = failed_with("TypeError", "no <text>");
+        let batch = [failed.clone(), failed, status(503), status(200)];
+        metrics.record_at(NOW, &source(1, "v1"), &batch);
+        let read = read(&metrics, 1);
+        let expected = [(HTTP_5XX.to_owned(), 1), ("TypeError".to_owned(), 2)];
+        assert_eq!(types(&read), BTreeMap::from(expected));
+        let messages: Vec<_> = read.errors.iter().flat_map(Errors::messages).collect();
+        assert_eq!(messages, [("TypeError", "no <text>", 2)]);
+        let (estimated, actual) = bytes(&metrics);
+        assert_eq!(estimated, actual);
+
+        // They are the whole App's, whichever Worker is asked for.
+        let one = metrics.read(NOW, "shop", 1, 0, Some("api"));
+        assert_eq!(types(&one), types(&read));
+        // The range's first hour counts whole or not at all.
+        let hour = NOW / HOUR_MS * HOUR_MS;
+        let later = metrics.read(NOW, "shop", 1, hour + 1, None);
+        assert!(types(&later).is_empty());
+        assert!(!types(&metrics.read(NOW, "shop", 1, hour, None)).is_empty());
+
+        // They go with their hour.
+        let expired = NOW + (RETAINED_MINUTES + 60) * 60_000;
+        metrics.read(expired, "shop", 1, 0, None);
+        assert_eq!(bytes(&metrics), (0, 0));
+    }
+
+    #[test]
+    fn errors_of_any_number_of_types_and_messages_stay_within_the_estimate() {
+        let limit = 64 * 1024;
+        let metrics = Metrics::with_limit(limit);
+        for i in 0..5_000 {
+            let kind = format!("{}Error", "A".repeat(1 + i % 30));
+            let failed = failed_with(&kind, &format!("{i} {}", "m".repeat(100)));
+            metrics.record_at(NOW, &source(1, "v1"), &[failed]);
+        }
+        let (estimated, actual) = bytes(&metrics);
+        assert_eq!(estimated, actual);
+        assert!(estimated <= limit, "{estimated}");
+        let read = read(&metrics, 1);
+        assert_eq!(types(&read).values().sum::<u32>(), 5_000);
+        assert_eq!(types(&read).len(), 21);
+        assert_eq!(read.errors[0].messages().count(), 50);
+
+        // With no memory left, an error is still counted under a type.
+        let metrics = Metrics::with_limit(1_000);
+        for _ in 0..10 {
+            let failed = failed_with("TypeError", &"m".repeat(2_000));
+            metrics.record_at(NOW, &source(1, "v1"), &[failed]);
+        }
+        let read = metrics.read(NOW, "shop", 1, 0, None);
+        assert_eq!(types(&read).values().sum::<u32>(), total(&read) as u32);
+    }
+
+    #[test]
+    fn stored_errors_are_added_to_those_counted_since_once() {
+        let earlier = Metrics::default();
+        let failed = failed_with("TypeError", "boom");
+        earlier.record_at(NOW, &source(1, "v1"), std::slice::from_ref(&failed));
+        let hour = NOW / HOUR_MS;
+        let stored = earlier.hour(NOW, "shop", 1, hour);
+
+        let metrics = Metrics::default();
+        metrics.record_at(NOW, &source(1, "v1"), &[failed]);
+        assert!(metrics.load_hour(NOW, "shop", 1, hour, &stored));
+        let copy = metrics.hour(NOW, "shop", 1, hour);
+        let rolled = super::super::ring::roll_up(&copy);
+        assert_eq!(
+            rolled.errors.types().collect::<Vec<_>>(),
+            [("TypeError", 2)]
+        );
+        let messages: Vec<_> = rolled.errors.messages().collect();
+        assert_eq!(messages, [("TypeError", "boom", 2)]);
+        let (estimated, actual) = bytes(&metrics);
+        assert_eq!(estimated, actual);
+
+        // What does not fit is counted, and the hour not stored again.
+        let full = Metrics::with_limit(0);
+        assert!(!full.load_hour(NOW, "shop", 1, hour, &stored));
+        assert!(full.take_hour(NOW, "shop", 1, hour).is_none());
     }
 
     /// A cell's share of the estimate stays near what its size was chosen for.
