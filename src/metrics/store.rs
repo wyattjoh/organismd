@@ -34,6 +34,8 @@ const MAX_NAMES: usize = 1 << 16;
 /// or fewer once they have this many cells.
 const PIECE_MINUTES: usize = 60;
 const PIECE_CELLS: usize = 2048;
+/// The most invocations one hold of the lock counts.
+const PIECE_INVOCATIONS: usize = 1000;
 
 /// The longest duration and the oldest end an invocation is taken at.
 const MAX_DURATION_US: u64 = 24 * 60 * 60 * 1_000_000;
@@ -740,24 +742,37 @@ impl Metrics {
         if invocations.is_empty() {
             return;
         }
-        let mut store = self.lock(now);
-        let Some((app, bytes, limits)) = store.app(&source.app, source.created) else {
-            return;
-        };
+        // A large batch takes the lock anew for each piece, so that no other
+        // App's Instance, sample or read waits for all of it.
         let mut refused = false;
-        for invocation in invocations {
-            let Some(worker) = source.workers.get(invocation.worker) else {
-                continue;
+        for (piece, invocations) in invocations.chunks(PIECE_INVOCATIONS).enumerate() {
+            if piece > 0 {
+                // The lock isn't fair: let a waiter have it first.
+                std::thread::yield_now();
+            }
+            let mut store = self.lock(now);
+            // Deleted or replaced between two pieces: nothing more counts.
+            let Some((app, bytes, limits)) = store.app(&source.app, source.created) else {
+                return;
             };
-            // The Instance says when it ended; take that only when it is
-            // about now, so no App writes outside the minutes it lived.
-            let ended = invocation.ended_ms;
-            let recent = ended >= now.saturating_sub(MAX_AGE_MS) && ended <= now + MAX_AHEAD_MS;
-            let at = if recent { ended } else { now } / 60_000;
-            refused |= !app.count(at, worker, &source.version, invocation, bytes, limits);
-        }
-        if refused {
-            app.minute(now / 60_000, bytes).drop_batch();
+            let mut newly_refused = false;
+            for invocation in invocations {
+                let Some(worker) = source.workers.get(invocation.worker) else {
+                    continue;
+                };
+                // The Instance says when it ended; take that only when it is
+                // about now, so no App writes outside the minutes it lived.
+                let ended = invocation.ended_ms;
+                let recent = ended >= now.saturating_sub(MAX_AGE_MS) && ended <= now + MAX_AHEAD_MS;
+                let at = if recent { ended } else { now } / 60_000;
+                let counted = app.count(at, worker, &source.version, invocation, bytes, limits);
+                newly_refused |= !counted && !refused;
+            }
+            // Once for the batch, however many pieces had no room.
+            if newly_refused {
+                app.minute(now / 60_000, bytes).drop_batch();
+                refused = true;
+            }
         }
     }
 
@@ -1256,6 +1271,26 @@ mod tests {
         assert_eq!(estimated, actual);
         // Only the drops' minute may pass the limit.
         assert!(estimated <= 2048 + MINUTE_BYTES, "{estimated}");
+    }
+
+    #[test]
+    fn a_batch_counted_in_pieces_is_counted_whole_and_dropped_once() {
+        let metrics = Metrics::default();
+        let batch = vec![invocation(NOW); 2 * PIECE_INVOCATIONS + 1];
+        metrics.record_at(NOW, &source(1, "v1"), &batch);
+        assert_eq!(total(&read(&metrics, 1)), batch.len() as u64);
+
+        // No room for the second Worker's cell, in any piece.
+        let metrics = Metrics::with_limit(APP_BYTES + 1024);
+        metrics.record_at(NOW, &source(1, "v1"), &[invocation(NOW)]);
+        metrics.0.lock().unwrap().limit = 0;
+        let other = Invocation {
+            worker: 1,
+            ..invocation(NOW)
+        };
+        let batch = vec![other; 2 * PIECE_INVOCATIONS + 1];
+        metrics.record_at(NOW, &source(1, "v1"), &batch);
+        assert_eq!(read(&metrics, 1).dropped, 1);
     }
 
     #[test]
