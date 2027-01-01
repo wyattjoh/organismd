@@ -220,7 +220,7 @@ An alarm keeps its time. One that is overdue, or falls due meanwhile, runs once 
 - **`organismctl do APP_NAME discard`** empties the object that was half written, keeps the whole ones, clears the mark and starts the App. An object that was to be replaced may be empty, and no replaced data comes back. Importing again afterwards needs `--replace`. If the discard fails or is cut, the App stays held: check `app show` and run it again.
 - **Deleting the App**, with all its data.
 
-Never choose between them for the user. Meanwhile a Commit, a settings change, a credentials rotation, an Operator command and an export get 409 with the reason. Only `organismctl app update APP_NAME --memory-mb N` alone is accepted. It starts nothing, and the next import uses it.
+Never choose between them for the user. Meanwhile a Commit, a settings change, a credentials rotation, an Operator command and an export get 409 with the reason. Only `organismctl app update APP_NAME` with `--memory-mb N`, `--protect on|off` or both is accepted. It starts nothing, and the next import uses the new limit. A protected App needs `--protect off` before it can be deleted.
 
 What can fail only in step 4, and will again: the index of a full-text table over a view or over generated columns, whose size the file doesn't tell; an index over an expression, which can be larger than its table; and a row that only SQLite refuses, mostly in a file changed by hand. workerd cuts off one transaction after about 30 seconds or 1 GiB of changes. Discard such an import.
 

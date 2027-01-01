@@ -247,8 +247,9 @@ impl Patch {
             || self.env.is_some()
     }
 
-    /// Whether the change sets the memory limit and nothing else.
-    pub fn only_memory(&self) -> bool {
+    /// Whether an App held after a failed import takes the change: it sets the
+    /// memory limit, protection or both, and nothing else.
+    pub fn fits_held(&self) -> bool {
         let Self {
             memory_mb,
             record_requests,
@@ -261,9 +262,8 @@ impl Patch {
             public: _,
             worker_services: _,
         } = self;
-        memory_mb.is_some()
+        (memory_mb.is_some() || protect.is_some())
             && record_requests.is_none()
-            && protect.is_none()
             && env.is_none()
             && owner.is_none()
             && !adopt
