@@ -36,13 +36,17 @@ pub(super) const MAX_OBJECTS: u64 = 1_000_000;
 const MAX_COLUMNS: usize = 101;
 const MAX_SQL: usize = 100_000;
 /// The most entries of a schema, and counters. No limit of SQLite's, which reads all of a schema to
-/// open a database; but each takes memory.
+/// open a database; but each takes memory. The rehearsal refuses fewer already: workerd ends the
+/// transaction of some 40,000 tables for its time.
 const MAX_SCHEMA: usize = 100_000;
 /// Far more settings than FTS5 has.
 const MAX_SETTINGS: usize = 100;
 /// The last time a JavaScript `Date` can hold.
 const MAX_ALARM: i64 = 8_640_000_000_000_000;
-/// The most bytes of rows in an object whose indexes may all be created after them.
+/// The most bytes of rows in an object whose indexes may all be created after them. An index over an
+/// expression can hold far more than its rows' text and so take more memory than [`Checked`] says.
+/// That is accepted: it only ends the copier, in the App's own cgroup, and whoever may import may
+/// run any code there anyway.
 const LATE: u64 = 16 << 20;
 
 /// The most characters that a refusal shows of a name, and has in all.
@@ -83,6 +87,10 @@ pub struct Checked {
     pub objects: Vec<Object>,
     /// The bytes of the largest row or key-value entry.
     pub largest: u64,
+    /// The bytes of the largest line that holds a schema and its counters, whitespace and all.
+    pub schema: u64,
+    /// The most entries of a schema.
+    pub entries: u64,
 }
 
 /// An object of a checked file. There may be a million, so this is small.
@@ -247,6 +255,8 @@ struct Checker {
     ids: Ids,
     late: u64,
     largest: u64,
+    schema: u64,
+    entries: u64,
     tally: Tally,
     /// How many bytes of the file were read.
     offset: u64,
@@ -322,6 +332,8 @@ impl Checker {
             header,
             late,
             largest: 0,
+            schema: 0,
+            entries: 0,
             tally,
             offset: line.len() as u64,
             seen: HashSet::new(),
@@ -390,6 +402,7 @@ impl Checker {
                 self.header.objects
             ));
         }
+        let length = line.len() as u64;
         let line = ObjectLine::read(line)?;
         let id = text(line.id, |id| {
             Id::parse(id).ok_or_else(|| format!("{} is no Durable Object ID", shown(id)))
@@ -421,9 +434,11 @@ impl Checker {
             largest: 0,
             key: None,
         };
-        (open.schema(line.schema))
-            .and_then(|()| check_sequence(line.sequence))
+        let entries = (open.schema(line.schema))
+            .and_then(|entries| check_sequence(line.sequence).map(|()| entries))
             .map_err(|reason| format!("object {id}: {reason}"))?;
+        self.schema = self.schema.max(length);
+        self.entries = self.entries.max(entries as u64);
         if !self.header.sqlite && (line.schema.get() != "[]" || line.sequence.get() != "[]") {
             return Err(format!(
                 "object {id}: it has a schema, but its class has no SQLite"
@@ -463,6 +478,8 @@ impl Checker {
             end,
             objects: self.objects,
             largest: self.largest,
+            schema: self.schema,
+            entries: self.entries,
         })
     }
 }
@@ -472,7 +489,8 @@ fn unended(id: &Id) -> String {
 }
 
 impl Open {
-    fn schema(&mut self, schema: &RawValue) -> Result<(), String> {
+    /// Answers how many entries `schema` has.
+    fn schema(&mut self, schema: &RawValue) -> Result<usize, String> {
         let mut names = HashSet::new();
         each_packed(schema, MAX_SCHEMA, "entries in a schema", |entry| {
             let [kind, entry_name, sql, settings] =
@@ -517,8 +535,7 @@ impl Open {
                 _ => {}
             }
             Ok(())
-        })?;
-        Ok(())
+        })
     }
 
     fn rows(&mut self, line: &str) -> Result<(), String> {
