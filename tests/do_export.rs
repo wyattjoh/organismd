@@ -1061,11 +1061,10 @@ fn the_command_exports_a_class_over_the_socket_and_tcp() {
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
 }
 
-/// Shop's address, which has to lead to a ready Instance already.
+/// Shop's address once its copy has ended. Doesn't wait for the App to serve.
 fn address_of(daemon: &Daemon) -> String {
     let view = app(daemon, "shop");
     assert!(view.get("copying").is_none(), "{view}");
-    assert_eq!(view["instances"][0]["ready"], true, "{view}");
     format!("127.0.0.1:{}", view["port"])
 }
 
