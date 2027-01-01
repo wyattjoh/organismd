@@ -265,9 +265,11 @@ impl Export {
             Some(ended) => (Some(ended), false),
             None => (self.copy(&class).await.err(), true),
         };
+        let mut owed = Vec::new();
         if let Some(ended) = &ended {
             eprintln!("organismd: {shown} failed: {}", ended.reason());
-            self.report(json!({ "control": "error", "message": cut(ended.reason()) }))
+            owed = self
+                .report(json!({ "control": "error", "message": cut(ended.reason()) }))
                 .await;
         } else {
             println!("organismd: {shown} is whole; starting the App again");
@@ -280,7 +282,8 @@ impl Export {
             Ok(()) => json!({ "control": "done", "started": true }),
             Err(why) => json!({ "control": "done", "started": false, "startError": cut(&why) }),
         };
-        let _ = timeout(CLIENT_STALL, body.send(control(&done))).await;
+        owed.extend_from_slice(&control(&done));
+        let _ = timeout(CLIENT_STALL, body.send(owed.into())).await;
     }
 
     fn supervisor(&self) -> Arc<Supervisor> {
@@ -321,6 +324,10 @@ impl Export {
         let supervisor = self.supervisor();
         let (name, created) = (self.name.clone(), self.created);
         let running = (self.last.as_ref()).is_some_and(|instance| instance.running());
+        if !running && let Some(last) = &self.last {
+            // Ends the loop that would restart it, should that still wait.
+            last.retired.cancel();
+        }
         drop(self);
         if !running {
             supervisor.supervise_workerd(name, created, None);
@@ -527,6 +534,12 @@ impl Export {
         if copier.uptime() < copier_max_age() {
             return Ok(());
         }
+        println!(
+            "organismd: replacing the copier of App {} before object {} ({:?})",
+            self.name,
+            self.progress.objects_done + 1,
+            self.progress.phase
+        );
         self.retire(&copier).await?;
         self.launch(class).await
     }
@@ -765,15 +778,27 @@ impl Export {
     }
 
     /// Sends a control line whatever ended the copy, after the rest of a line
-    /// that was cut: nobody keeps that file.
-    async fn report(&mut self, line: Value) {
+    /// that was cut: nobody keeps that file. Returns what the client didn't
+    /// take in time, which has to come before anything else.
+    async fn report(&mut self, line: Value) -> Vec<u8> {
         let mut bytes = Vec::new();
-        if std::mem::take(&mut self.mid_line) {
+        if self.mid_line {
             bytes.push(b'\n');
         }
         bytes.extend_from_slice(&control(&line));
         // The App waits for this.
-        let _ = timeout(PROGRESS_INTERVAL, self.watched.body.send(bytes.into())).await;
+        let sent = self.watched.body.send(bytes.clone().into());
+        match timeout(PROGRESS_INTERVAL, sent).await {
+            Ok(_) => {
+                self.mid_line = false;
+                Vec::new()
+            }
+            Err(_) => {
+                // Nothing may follow until that is sent.
+                self.mid_line = true;
+                bytes
+            }
+        }
     }
 }
 

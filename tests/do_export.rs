@@ -640,7 +640,7 @@ fn a_failed_export_starts_the_app_again() {
     let (status, body) = daemon.request("DELETE", &format!("/api-tokens/{}", admin.id), None);
     assert_eq!(status, 204, "{body}");
     serves("after the token was revoked");
-    daemon.wait_for_log("revoked or expired", TIMEOUT);
+    daemon.wait_for_log("the export of Room of App shop failed: API token", TIMEOUT);
 }
 
 /// Why an export failed, and its last line. The last line of its file may be cut.
@@ -849,7 +849,17 @@ fn a_restarted_organismd_waits_for_the_copier_then_starts_the_app() {
     daemon.kill();
     drop(stream);
     assert_eq!(record(&bucket, "shop")["copying"]["operation"], "export");
+    // The copier died with organismd, and its lease is all that tells.
+    let lapses = (bucket.keys("shop/v1/nodes").iter())
+        .filter_map(|key| serde_json::from_str::<Value>(&bucket.get(key)?).ok())
+        .filter_map(|lease| lease["expires_ms"].as_u64())
+        .max()
+        .expect("the copier's lease");
     wait_lease_out();
+    assert!(
+        lapses > now_ms() + 1_000,
+        "the lease ended {lapses} too soon"
+    );
 
     let config = DaemonConfig {
         lease_ttl_seconds: Some(FINISHING_LEASE_TTL.as_secs()),
@@ -857,6 +867,7 @@ fn a_restarted_organismd_waits_for_the_copier_then_starts_the_app() {
     };
     let daemon = harness.daemon_with(&bucket, config);
     let address = serving(&daemon, "shop");
+    assert!(now_ms() >= lapses, "started beside the copier's lease");
     assert_unmarked(&bucket);
     wait_until("the room to open", TIMEOUT, || {
         let (status, body) = http_get(
@@ -910,17 +921,23 @@ fn a_copier_replaced_between_objects_gives_the_same_file() {
     let daemon = harness.daemon_with(&bucket, config);
     serving(&daemon, "shop");
     let mut stream = open(&daemon, EXPORT);
-    let mut pids = std::collections::BTreeSet::new();
     let (mut lines, mut control) = (Vec::new(), Vec::new());
     while let Some(line) = stream.next_line() {
-        pids.extend(workerd_pid(&daemon));
         match is_control(&line) {
             true => control.push(serde_json::from_slice::<Value>(&line).unwrap()),
             false => lines.push(line),
         }
     }
     assert_eq!(control.last().unwrap()["started"], true, "{control:?}");
-    assert!(pids.len() > 2, "the copier was never replaced: {pids:?}");
+    let logs = daemon.logs();
+    for phase in ["Inspecting", "Exporting"] {
+        // The first may come before its copier is a millisecond old.
+        for object in 2..=3 {
+            let replaced =
+                format!("replacing the copier of App shop before object {object} ({phase})");
+            assert!(logs.contains(&replaced), "{replaced}: {logs}");
+        }
+    }
     assert!(lines == file, "the files differ");
     let address = serving(&daemon, "shop");
     assert_eq!(ask(&address, "/armed?name=b"), at);

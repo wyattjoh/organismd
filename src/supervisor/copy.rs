@@ -55,7 +55,7 @@ pub struct Progress {
     bytes: u64,
 }
 
-#[derive(Clone, Copy, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Phase {
     /// The App still serves.
