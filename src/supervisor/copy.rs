@@ -3,12 +3,15 @@
 //! until no Instance that copies can run, so an organismd that finds it starts
 //! nothing beside one that outlived the organismd before.
 
+mod admit;
 mod class;
 mod discard;
 mod export;
 mod launch;
 mod list;
 mod run;
+
+pub(crate) use admit::{Destination, Staged, imports_dir};
 
 use std::sync::Arc;
 use std::time::Duration;

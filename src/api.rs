@@ -4,6 +4,7 @@ mod body;
 mod objects;
 mod operator;
 mod reads;
+mod stage;
 mod state;
 mod tokens;
 
@@ -118,6 +119,10 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
             post(objects::discard),
         )
         .route(
+            "/apps/{name}/durable-objects/{class}/import",
+            post(objects::import).layer(Extension(stage::Uploads::default())),
+        )
+        .route(
             "/apps/{name}/storage-credentials/rotate",
             post(rotate_storage_credentials),
         )
@@ -145,6 +150,12 @@ pub fn local(router: Router) -> Router {
         .layer(Extension(Principal::Admin))
         .layer(Extension(Validity::default()))
         .layer(Extension(reads::Caller::default()))
+        .layer(middleware::from_fn(linger))
+}
+
+/// Takes the rest of an upload that was answered early ([`body::linger`]).
+async fn linger(request: Request, next: Next) -> Response {
+    next.run(body::linger(request)).await
 }
 
 /// The API as the TCP listener serves it: every request needs an API token,
@@ -159,9 +170,10 @@ pub fn remote(router: Router, tokens: Arc<ApiTokens>) -> Router {
 /// refused then ([`body::guard`]).
 async fn authenticate(
     State(tokens): State<Arc<ApiTokens>>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Response {
+    let mut request = body::linger(request);
     let Some((principal, validity)) =
         bearer(request.headers()).and_then(|bearer| tokens.authenticate(bearer))
     else {

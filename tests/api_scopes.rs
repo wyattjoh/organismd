@@ -1207,10 +1207,10 @@ fn only_an_admin_reads_error_messages() {
     }
 }
 
-/// The export of a class's objects needs the operator capability and a Scope
-/// that holds the App, and comes over the TCP API.
+/// The export and the import of a class's objects need the operator capability
+/// and a Scope that holds the App, and come over the TCP API.
 #[test]
-fn an_export_requires_capability_and_scope() {
+fn an_export_and_an_import_require_capability_and_scope() {
     use std::time::Duration;
     let harness = Harness::start();
     let bucket = harness.bucket();
@@ -1251,6 +1251,17 @@ fn an_export_requires_capability_and_scope() {
     // No import of this App failed.
     let (status, body) = daemon.remote_request("POST", discard, Some(&shop), None);
     assert_eq!(status, 409, "{body}");
+    // Nor does an import learn anything, or read its file.
+    let import = "/apps/shop/durable-objects/Counter/import";
+    for token in [&plain, &other, &observer] {
+        for path in [import.to_owned(), format!("{import}?unknown=1")] {
+            let (status, body) = daemon.remote_request("POST", &path, Some(token), None);
+            assert_eq!(status, 403, "{path}: {body}");
+        }
+    }
+    assert_eq!(daemon.remote_request("POST", import, None, None).0, 401);
+    let (status, body) = daemon.remote_request("POST", import, Some(&shop), None);
+    assert_eq!(status, 400, "{body}");
     assert_eq!(pid(), before);
 
     let timeout = Duration::from_secs(50);
