@@ -339,6 +339,9 @@ fn an_unknown_kind_format_or_field_is_refused() {
         let found = refusal(&sealed_under(&header(2), &lines));
         assert!(found.contains("unknown field"), "{found}");
     }
+    let twice = lines()[0].replace("\"sequence\"", "\"id\":1,\"sequence\"");
+    let found = refusal(&sealed_under(&header(2), &[twice]));
+    assert!(found.contains("its field \"id\" is there twice"), "{found}");
     let mut less = lines();
     less[10] = less[10].replace(",\"alarm\":null", "");
     let found = refusal(&sealed_under(&header(2), &less));
@@ -414,6 +417,9 @@ fn a_statement_that_sqlite_never_stores_is_refused() {
     ] {
         assert!(schema_refusal(entry("table", sql)).is_some(), "{sql}");
     }
+    // A list of the fields' values, which serde takes for the entry.
+    let listed = schema_refusal(json!([["table", "n", "CREATE TABLE n(x)", null]])).unwrap();
+    assert!(listed.contains("where an object should be"), "{listed}");
     for kind in ["", "Table", "pragma"] {
         let reason = schema_refusal(entry(kind, "CREATE TABLE n(x)")).unwrap();
         assert!(reason.contains("unknown type"), "{reason}");
@@ -463,7 +469,7 @@ fn a_page_that_no_table_can_hold_is_refused() {
         (json!([null, null, null]), "over 2 values in a row"),
         (json!([null, 1]), "a value isn't a type and its text"),
         (json!([null, ["text"]]), "a value isn't a type and its text"),
-        (json!([null, ["text", 1]]), "expected a string"),
+        (json!([null, ["text", 1]]), "where a string should be"),
         (json!([null, ["date", "1"]]), "unknown type \"date\""),
         (
             json!([null, ["integer", "9223372036854775808"]]),
@@ -481,7 +487,7 @@ fn a_page_that_no_table_can_hold_is_refused() {
         "table \"T\": it isn't in the object's schema",
     );
     refused(&with(rows("t", json!([]))), "a page is empty");
-    refused(&with(rows("t", json!({}))), "expected a list");
+    refused(&with(rows("t", json!({}))), "where a list should be");
     let spaced = of_columns("t", json!(["_rowid_", "x"]), "[ [null,null]]");
     refused(&with(spaced), "spaces between its elements");
     let damaged = rows("t", json!([row(1)])).replace("é", "è");
@@ -581,7 +587,7 @@ fn each_limit_holds_to_the_last() {
 
     let long = table(&"t".repeat(100_001));
     let reason = schema_refusal(json!([long])).unwrap();
-    assert!(reason.contains("its name is over 100000 bytes"), "{reason}");
+    assert!(reason.contains("is over 100000 bytes"), "{reason}");
 
     // Rows and keys in a page.
     let of_rows = |count: u32| {
@@ -764,12 +770,12 @@ impl Read for Repeated<'_> {
 /// Runs in a process of its own, since others' memory would count too.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_line_of_tiny_elements_doesnt_fill_memory() {
+fn no_line_fills_memory() {
     const CHILD: &str = "ORGANISM_TEST_CHECK_MEMORY";
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "--nocapture"])
-            .arg("objects::check::tests::a_line_of_tiny_elements_doesnt_fill_memory")
+            .arg("objects::check::tests::no_line_fills_memory")
             .env(CHILD, "1")
             .status()
             .unwrap();
@@ -782,9 +788,12 @@ fn a_line_of_tiny_elements_doesnt_fill_memory() {
         let kib = line.unwrap().trim().trim_end_matches(" kB");
         kib.parse::<usize>().unwrap() / 1024
     };
-    // The line, from `[` to the end of the list, and what stands around it.
-    let refuse = |start: &str, element: &str, end: &dyn Fn(&str) -> String, mib: usize| {
-        let pattern = format!("{element},").repeat(1024);
+    // A value of many small parts, and the line around it.
+    let refuse = |start: &str,
+                  (open, part, close): (&str, &str, &str),
+                  end: &dyn Fn(&str) -> String,
+                  mib: usize| {
+        let pattern = part.repeat(1024);
         let times = (mib << 20) / pattern.len();
         let list = || {
             let repeated = Repeated {
@@ -792,9 +801,7 @@ fn a_line_of_tiny_elements_doesnt_fill_memory() {
                 times,
                 at: 0,
             };
-            b"[".chain(repeated)
-                .chain(element.as_bytes())
-                .chain(&b"]"[..])
+            (open.as_bytes().chain(repeated)).chain(close.as_bytes())
         };
         let mut digest = Sha256::new();
         let mut buffer = vec![0; 1 << 20];
@@ -822,58 +829,104 @@ fn a_line_of_tiny_elements_doesnt_fill_memory() {
     let of_t = object("a", json!([table("t")]));
     let page = format!("{of_t}\n{{\"kind\":\"rows\",\"table\":\"t\",\"columns\":");
     let digested = |sha256: &str| format!(",\"sha256\":\"{sha256}\"}}\n");
-    for (start, element, end, reason, mib) in [
+    let empty_lists = ("[", "[],", "[]]");
+    // Six characters each, should an error quote them.
+    let string = ("\"", "\u{7f}", "\"");
+    let sequence = |_: &str| ",\"sequence\":[]}\n".to_owned();
+    for (start, value, end, reason, mib) in [
         (
             first.clone(),
-            "[]",
-            &(|_: &str| ",\"sequence\":[]}\n".into()) as &dyn Fn(&str) -> String,
-            "it can't be read",
+            empty_lists,
+            &sequence as &dyn Fn(&str) -> String,
+            "where an object should be",
+            32,
+        ),
+        (
+            first.clone(),
+            string,
+            &sequence,
+            "where a list should be",
+            32,
+        ),
+        (
+            format!("{first}["),
+            string,
+            &|_| "],\"sequence\":[]}\n".into(),
+            "where an object should be",
+            32,
+        ),
+        (
+            format!("{first}[],\"sequence\":["),
+            string,
+            &|_| "]}\n".into(),
+            "a counter isn't",
+            32,
+        ),
+        (
+            first.replace("\"schema\":", ""),
+            string,
+            &|_| ":1}\n".into(),
+            "an unknown field",
+            32,
+        ),
+        (
+            page.replace("\"t\",\"columns\":", ""),
+            string,
+            &|_| ",\"columns\":[],\"rows\":[],\"sha256\":\"\"}\n".into(),
+            "is over 100000 bytes",
+            32,
+        ),
+        (
+            format!("{page}[\"x\"],\"rows\":"),
+            string,
+            &digested,
+            "where a list should be",
             32,
         ),
         (
             format!("{first}[],\"sequence\":"),
-            "[\"\",\"1\"]",
+            ("[", "[\"\",\"1\"],", "[\"\",\"1\"]]"),
             &|_| "}\n".into(),
             "over 100000 counters",
             32,
         ),
         (
             page.clone(),
-            "\"\"",
+            ("[", "\"\",", "\"\"]"),
             &|_| ",\"rows\":[],\"sha256\":\"\"}\n".into(),
             "over 101 columns",
             32,
         ),
         (
             format!("{page}[\"x\"],\"rows\":"),
-            "[null]",
+            ("[", "[null],", "[null]]"),
             &digested,
             "over 10000 rows",
             32,
         ),
         (
             format!("{of_t}\n{{\"kind\":\"kv\",\"entries\":"),
-            "[]",
+            empty_lists,
             &digested,
             "an entry isn't",
             32,
         ),
         (
             format!("{page}[\"x\"],\"rows\":"),
-            "[]",
+            empty_lists,
             &digested,
             "a row has 0 values",
             127,
         ),
         (
             format!("{page}[\"x\"],\"rows\":"),
-            "[]",
+            empty_lists,
             &digested,
             &format!("line 3: object {id}: a line is over 134217728 bytes"),
             129,
         ),
     ] {
-        let found = refuse(&start, element, end, mib);
+        let found = refuse(&start, value, end, mib);
         assert!(found.contains(reason), "{reason:?} isn't in {found:?}");
         let (peak, most) = (peak(), mib.max(32) + 48);
         assert!(peak < most, "{peak} MiB for a line of {mib}: {reason}");

@@ -100,7 +100,7 @@ impl<R: BufRead> Parts<'_, R> {
             self.read()?;
             match kind(self.line.as_bytes()) {
                 Some(Kind::Object) => {
-                    let line: ObjectLine<'_> = reread(&self.line)?;
+                    let line = ObjectLine::read(&self.line).map_err(|_| changed())?;
                     return Ok(Some(Part::Object {
                         schema: line.schema.get(),
                         sequence: line.sequence.get(),
@@ -112,15 +112,15 @@ impl<R: BufRead> Parts<'_, R> {
                     return Ok(Some(Part::End(end)));
                 }
                 Some(Kind::Rows) => {
-                    let line: RowsLine<'_> = reread(&self.line)?;
+                    let line = RowsLine::read(&self.line).map_err(|_| changed())?;
                     self.page = Some(Page {
                         most: self.object.batch(&line.table),
                         rest: elements(&self.line, line.rows),
-                        table: Some((line.table.into(), line.columns.get().into())),
+                        table: Some((line.table, line.columns.get().into())),
                     });
                 }
                 Some(Kind::Kv) => {
-                    let line: KvLine<'_> = reread(&self.line)?;
+                    let line = KvLine::read(&self.line).map_err(|_| changed())?;
                     self.page = Some(Page {
                         most: MAX_PAGE,
                         rest: elements(&self.line, line.entries),
@@ -189,10 +189,6 @@ fn elements(line: &str, list: &RawValue) -> Range<usize> {
     let list = list.get();
     let start = list.as_ptr() as usize - line.as_ptr() as usize;
     start + 1..start + list.len() - 1
-}
-
-fn reread<'a, T: serde::Deserialize<'a>>(line: &'a str) -> Result<T, Failed> {
-    serde_json::from_str(line).map_err(|_| changed())
 }
 
 fn changed() -> Failed {

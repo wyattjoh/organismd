@@ -5,15 +5,14 @@
 //! values are accepted is the copier's to find out. Rows that are out of their table's order aren't
 //! seen here either, since nothing in the file says what that order is.
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, BufRead, Read as _};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use serde::de::{DeserializeOwned, Deserializer as _, IgnoredAny, SeqAccess, Visitor};
-use serde::{Deserialize, de};
+use serde::de::{DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, de};
 use serde_json::value::RawValue;
 
 use super::ids::{Id, Ids};
@@ -162,58 +161,55 @@ pub(super) fn kind(line: &[u8]) -> Option<Kind> {
 }
 
 /// An `object` line.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct ObjectLine<'a> {
-    #[serde(rename = "kind")]
-    _kind: IgnoredAny,
-    #[serde(borrow)]
-    id: Cow<'a, str>,
-    #[serde(borrow)]
+    id: &'a RawValue,
     pub(super) schema: &'a RawValue,
-    #[serde(borrow)]
     pub(super) sequence: &'a RawValue,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SchemaEntry<'a> {
-    #[serde(borrow, rename = "type")]
-    kind: Cow<'a, str>,
-    #[serde(borrow)]
-    name: Cow<'a, str>,
-    #[serde(borrow)]
-    sql: Cow<'a, str>,
-    #[serde(borrow)]
-    settings: Option<&'a RawValue>,
+impl<'a> ObjectLine<'a> {
+    pub(super) fn read(line: &'a str) -> Result<Self, String> {
+        let [_, id, schema, sequence] = all_fields(line, ["kind", "id", "schema", "sequence"])?;
+        Ok(Self {
+            id,
+            schema,
+            sequence,
+        })
+    }
 }
 
 /// A `rows` line.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RowsLine<'a> {
-    #[serde(rename = "kind")]
-    _kind: IgnoredAny,
-    #[serde(borrow)]
-    pub(super) table: Cow<'a, str>,
-    #[serde(borrow)]
+    pub(super) table: String,
     pub(super) columns: &'a RawValue,
-    #[serde(borrow)]
     pub(super) rows: &'a RawValue,
-    #[serde(borrow)]
-    sha256: Cow<'a, str>,
+    sha256: &'a RawValue,
+}
+
+impl<'a> RowsLine<'a> {
+    pub(super) fn read(line: &'a str) -> Result<Self, String> {
+        let [_, table, columns, rows, sha256] =
+            all_fields(line, ["kind", "table", "columns", "rows", "sha256"])?;
+        Ok(Self {
+            table: name(table)?,
+            columns,
+            rows,
+            sha256,
+        })
+    }
 }
 
 /// A `kv` line.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct KvLine<'a> {
-    #[serde(rename = "kind")]
-    _kind: IgnoredAny,
-    #[serde(borrow)]
     pub(super) entries: &'a RawValue,
-    #[serde(borrow)]
-    sha256: Cow<'a, str>,
+    sha256: &'a RawValue,
+}
+
+impl<'a> KvLine<'a> {
+    pub(super) fn read(line: &'a str) -> Result<Self, String> {
+        let [_, entries, sha256] = all_fields(line, ["kind", "entries", "sha256"])?;
+        Ok(Self { entries, sha256 })
+    }
 }
 
 struct Checker {
@@ -269,7 +265,8 @@ impl Checker {
         }
         let header: Header = record(
             line,
-            &[
+            [
+                "kind",
                 "format",
                 "class",
                 "uniqueKey",
@@ -315,18 +312,19 @@ impl Checker {
             Some(Kind::Control) | None => return Err("a line of an unknown kind".into()),
             Some(kind) => kind,
         };
+        let text = str::from_utf8(line).map_err(|_| "it isn't UTF-8")?;
         if kind == Kind::Object {
             if let Some(open) = &self.open {
                 return Err(unended(&open.object.id));
             }
-            self.open = Some(self.object(line)?);
+            self.open = Some(self.object(text)?);
         } else {
             let Some(open) = &mut self.open else {
                 return Err("it belongs to no object".into());
             };
             let result = match kind {
-                Kind::Rows => open.rows(line, self.large),
-                Kind::Kv => open.kv(line),
+                Kind::Rows => open.rows(text, self.large),
+                Kind::Kv => open.kv(text),
                 _ => open.end(line),
             };
             result.map_err(|reason| format!("object {}: {reason}", open.object.id))?;
@@ -347,16 +345,17 @@ impl Checker {
         Ok(())
     }
 
-    fn object(&mut self, line: &[u8]) -> Result<Open, String> {
+    fn object(&mut self, line: &str) -> Result<Open, String> {
         if self.objects.len() as u64 == self.header.objects {
             return Err(format!(
                 "the file holds more objects than the {} its header says",
                 self.header.objects
             ));
         }
-        let line: ObjectLine<'_> = serde_json::from_slice(line).map_err(unreadable)?;
-        let id = Id::parse(&line.id)
-            .ok_or_else(|| format!("{} is no Durable Object ID", shown(&line.id)))?;
+        let line = ObjectLine::read(line)?;
+        let id = text(line.id, |id| {
+            Id::parse(id).ok_or_else(|| format!("{} is no Durable Object ID", shown(id)))
+        })?;
         if !self.ids.holds(&id) {
             return Err(format!(
                 "object {id}: its ID doesn't belong to the class's key {}",
@@ -400,7 +399,7 @@ impl Checker {
         if line.len() > Kind::End.max_bytes() {
             return Err("the last line is too long".into());
         }
-        let end: End = record(line, &["objects", "rows", "keys", "sha256"])?;
+        let end: End = record(line, ["kind", "objects", "rows", "keys", "sha256"])?;
         let read = self.tally.end();
         let counts = |end: &End| (end.objects, end.rows, end.keys);
         if counts(&end) != counts(&read) || self.header.objects != read.objects {
@@ -435,34 +434,35 @@ impl Open {
     fn schema(&mut self, schema: &RawValue) -> Result<(), String> {
         let mut names = HashSet::new();
         each(schema, MAX_SCHEMA, "entries in a schema", |entry| {
-            let entry: SchemaEntry<'_> = serde_json::from_str(entry.get()).map_err(unreadable)?;
+            let [kind, entry_name, sql, settings] =
+                fields(entry.get(), ["type", "name", "sql", "settings"])?;
             // SQLite stores a statement as it was written but for its start, which is one of these.
-            let (kind, starts): (_, &[&str]) = match &*entry.kind {
-                "table" => ("table", &["CREATE TABLE ", "CREATE VIRTUAL TABLE "]),
-                "index" => ("index", &["CREATE INDEX ", "CREATE UNIQUE INDEX "]),
-                "view" => ("view", &["CREATE VIEW "]),
-                "trigger" => ("trigger", &["CREATE TRIGGER "]),
-                other => return Err(format!("its schema has an unknown type {}", shown(other))),
-            };
-            let refuse = |reason: &str| Err(format!("{kind} {}: {reason}", shown(&entry.name)));
-            if reserved(&entry.name) {
+            let (kind, starts): (_, &[&str]) = text(present("type", kind)?, |kind| match kind {
+                "table" => Ok(("table", &["CREATE TABLE ", "CREATE VIRTUAL TABLE "][..])),
+                "index" => Ok(("index", &["CREATE INDEX ", "CREATE UNIQUE INDEX "])),
+                "view" => Ok(("view", &["CREATE VIEW "])),
+                "trigger" => Ok(("trigger", &["CREATE TRIGGER "])),
+                other => Err(format!("its schema has an unknown type {}", shown(other))),
+            })?;
+            let entry_name = name(present("name", entry_name)?)?;
+            let refuse = |reason: &str| Err(format!("{kind} {}: {reason}", shown(&entry_name)));
+            if reserved(&entry_name) {
                 return refuse("its name is reserved");
             }
-            // No name is longer than the statement that gives it.
-            if entry.name.len() > MAX_SQL {
-                return refuse(&format!("its name is over {MAX_SQL} bytes"));
-            }
-            if entry.sql.len() > MAX_SQL {
-                return refuse(&format!("its SQL is over {MAX_SQL} bytes"));
-            }
-            if !starts.iter().any(|start| entry.sql.starts_with(start)) {
-                return refuse("its SQL isn't what SQLite stores for one");
-            }
+            text(present("sql", sql)?, |sql| {
+                if sql.len() > MAX_SQL {
+                    return refuse(&format!("its SQL is over {MAX_SQL} bytes"));
+                }
+                if !starts.iter().any(|start| sql.starts_with(start)) {
+                    return refuse("its SQL isn't what SQLite stores for one");
+                }
+                Ok(())
+            })?;
             // SQLite takes no two letters for one but ASCII's.
-            if !names.insert((kind, entry.name.to_ascii_lowercase())) {
+            if !names.insert((kind, entry_name.to_ascii_lowercase())) {
                 return refuse("it is in the schema twice");
             }
-            if let Some(settings) = entry.settings {
+            if let Some(settings) = settings {
                 if kind != "table" {
                     return refuse("only a table has settings");
                 }
@@ -471,7 +471,7 @@ impl Open {
                 }
             }
             match kind {
-                "table" => self.tables.push(entry.name.into()),
+                "table" => self.tables.push(entry_name.into()),
                 "index" => self.object.indexes += 1,
                 _ => {}
             }
@@ -480,8 +480,8 @@ impl Open {
         Ok(())
     }
 
-    fn rows(&mut self, line: &[u8], large: u64) -> Result<(), String> {
-        let page: RowsLine<'_> = serde_json::from_slice(line).map_err(unreadable)?;
+    fn rows(&mut self, line: &str, large: u64) -> Result<(), String> {
+        let page = RowsLine::read(line)?;
         let name = shown(&page.table);
         self.page(&page, large)
             .map_err(|reason| format!("table {name}: {reason}"))
@@ -493,10 +493,8 @@ impl Open {
         }
         let mut columns = Vec::new();
         each(page.columns, MAX_COLUMNS, "columns", |column| {
-            text(column, |column| {
-                columns.push(column.to_owned());
-                Ok(())
-            })
+            columns.push(name(column)?);
+            Ok(())
         })?;
         // An export has every page of a table together, and the tables in the schema's order.
         let table = match &mut self.table {
@@ -527,7 +525,7 @@ impl Open {
                 })
             }
         };
-        let rows = check_page(page.rows, &page.sha256, "rows", |row| {
+        let rows = check_page(page.rows, page.sha256, "rows", |row| {
             let cells = each(row, table.columns.len(), "values in a row", check_cell)?;
             if cells != table.columns.len() {
                 return Err(format!(
@@ -546,10 +544,10 @@ impl Open {
         Ok(())
     }
 
-    fn kv(&mut self, line: &[u8]) -> Result<(), String> {
-        let page: KvLine<'_> = serde_json::from_slice(line).map_err(unreadable)?;
+    fn kv(&mut self, line: &str) -> Result<(), String> {
+        let page = KvLine::read(line)?;
         let last = &mut self.key;
-        let keys = check_page(page.entries, &page.sha256, "keys", |entry| {
+        let keys = check_page(page.entries, page.sha256, "keys", |entry| {
             let (key, value) = pair(entry).ok_or("an entry isn't a key and its value")?;
             let key = text(key, |key| Ok(key.to_owned()))?;
             if key == RESERVED_KEY {
@@ -576,7 +574,7 @@ impl Open {
         if line.len() > Kind::ObjectEnd.max_bytes() {
             return Err("its last line is too long".into());
         }
-        let end: ObjectEnd = record(line, &["id", "rows", "keys", "alarm"])?;
+        let end: ObjectEnd = record(line, ["kind", "id", "rows", "keys", "alarm"])?;
         let object = &mut self.object;
         if end.id != object.id.to_string() {
             return Err(format!("it ends as object {}", shown(&end.id)));
@@ -628,11 +626,12 @@ fn check_settings(settings: &RawValue) -> Result<(), String> {
 /// Checks a page's digest and each element, and answers how many there are.
 fn check_page<'a>(
     list: &'a RawValue,
-    sha256: &str,
+    sha256: &RawValue,
     what: &str,
     mut check: impl FnMut(&'a RawValue) -> Result<(), String>,
 ) -> Result<usize, String> {
-    if sha256_hex(list.get().as_bytes()) != sha256 {
+    let digest = sha256_hex(list.get().as_bytes());
+    if !text(sha256, |sha256| Ok(digest == sha256))? {
         return Err("a page is damaged: it doesn't match its digest".into());
     }
     // With its brackets and a comma after each element but the last.
@@ -691,19 +690,91 @@ fn is_base64(text: &str) -> bool {
     true
 }
 
-/// Reads a small record, which must have `kind` and each of `fields`, and no other.
-fn record<T: DeserializeOwned>(line: &[u8], fields: &[&str]) -> Result<T, String> {
-    let mut found: BTreeMap<Cow<'_, str>, &RawValue> =
-        serde_json::from_slice(line).map_err(unreadable)?;
-    for field in fields.iter().chain(&["kind"]) {
-        if found.remove(*field).is_none() {
-            return Err(format!("its field {} is missing", shown(field)));
+/// Reads a small record, which must have `kind` and each of `names`, and no other field.
+fn record<T: DeserializeOwned, const N: usize>(line: &[u8], names: [&str; N]) -> Result<T, String> {
+    let line = str::from_utf8(line).map_err(|_| "it isn't UTF-8")?;
+    all_fields(line, names)?;
+    serde_json::from_str(line).map_err(unreadable)
+}
+
+/// The value of each field that `names` lists, all of which `object` must have.
+fn all_fields<'a, const N: usize>(
+    object: &'a str,
+    names: [&str; N],
+) -> Result<[&'a RawValue; N], String> {
+    let found = fields(object, names)?;
+    let mut all = [RawValue::NULL; N];
+    for ((value, found), name) in all.iter_mut().zip(found).zip(names) {
+        *value = present(name, found)?;
+    }
+    Ok(all)
+}
+
+fn present<'a>(name: &str, field: Option<&'a RawValue>) -> Result<&'a RawValue, String> {
+    field.ok_or_else(|| format!("its field {} is missing", shown(name)))
+}
+
+/// The value of each field that `names` lists. `object` may have no other, and none twice.
+fn fields<'a, const N: usize>(
+    object: &'a str,
+    names: [&str; N],
+) -> Result<[Option<&'a RawValue>; N], String> {
+    struct Fields<'s, const N: usize>([&'s str; N]);
+    impl<'de, const N: usize> Visitor<'de> for Fields<'_, N> {
+        type Value = [Option<&'de RawValue>; N];
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut found = [None; N];
+            while let Some(at) = map.next_key_seed(Name(&self.0))? {
+                if found[at].replace(map.next_value()?).is_some() {
+                    let reason = format!("its field {} is there twice", shown(self.0[at]));
+                    return Err(de::Error::custom(reason));
+                }
+            }
+            Ok(found)
         }
     }
-    if let Some(field) = found.keys().next() {
-        return Err(format!("it has an unknown field {}", shown(field)));
+
+    /// Reads a field's name as its place among those known.
+    struct Name<'s>(&'s [&'s str]);
+    impl<'de> DeserializeSeed<'de> for Name<'_> {
+        type Value = usize;
+
+        fn deserialize<D: Deserializer<'de>>(self, name: D) -> Result<usize, D::Error> {
+            name.deserialize_str(self)
+        }
     }
-    serde_json::from_slice(line).map_err(unreadable)
+    impl Visitor<'_> for Name<'_> {
+        type Value = usize;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a field")
+        }
+
+        fn visit_str<E: de::Error>(self, name: &str) -> Result<usize, E> {
+            (self.0.iter().position(|known| *known == name))
+                .ok_or_else(|| E::custom(format!("it has an unknown field {}", shown(name))))
+        }
+    }
+
+    starts_with('{', object, "an object")?;
+    let mut json = serde_json::Deserializer::from_str(object);
+    (json.deserialize_map(Fields(names)))
+        .and_then(|found| json.end().map(|()| found))
+        .map_err(unreadable)
+}
+
+/// Whether `json` is `what`, which its first character tells. To be asked before serde, whose
+/// error would hold all of a string that stands where something else should, and escape it.
+fn starts_with(first: char, json: &str, what: &str) -> Result<(), String> {
+    if !json.starts_with(first) {
+        return Err(format!("it has something else where {what} should be"));
+    }
+    Ok(())
 }
 
 /// Visits each element of a list, and answers how many there are. It keeps none, and stops after
@@ -739,6 +810,7 @@ fn each<'a>(
             Ok(count)
         }
     }
+    starts_with('[', list.get(), "a list")?;
     serde_json::Deserializer::from_str(list.get())
         .deserialize_seq(Each { max, what, visit })
         .map_err(|error| unplaced(&error))
@@ -746,7 +818,19 @@ fn each<'a>(
 
 /// Both elements of a list of two.
 fn pair(list: &RawValue) -> Option<(&RawValue, &RawValue)> {
-    serde_json::from_str(list.get()).ok()
+    let list = list.get();
+    list.starts_with('[')
+        .then(|| serde_json::from_str(list).ok())?
+}
+
+/// A name that SQL gave, none of which is longer than its statement.
+fn name(string: &RawValue) -> Result<String, String> {
+    text(string, |name| {
+        if name.len() > MAX_SQL {
+            return Err(format!("the name {} is over {MAX_SQL} bytes", shown(name)));
+        }
+        Ok(name.to_owned())
+    })
 }
 
 /// Hands a string to `read`, without a copy where it can.
@@ -763,12 +847,13 @@ fn text<T>(string: &RawValue, read: impl FnOnce(&str) -> Result<T, String>) -> R
             (self.0)(text).map_err(E::custom)
         }
     }
+    starts_with('"', string.get(), "a string")?;
     serde_json::Deserializer::from_str(string.get())
         .deserialize_str(Text(read))
         .map_err(|error| unplaced(&error))
 }
 
-/// Why JSON can't be read, which may quote the file.
+/// Why JSON can't be read.
 fn unreadable(error: serde_json::Error) -> String {
     format!("it can't be read: {}", unplaced(&error))
 }
