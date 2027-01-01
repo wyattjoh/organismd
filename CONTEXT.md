@@ -41,7 +41,7 @@ The stock workerd process that takes a stopped App's place while one class's Dur
 _Avoid_: exporter, helper, sidecar, maintenance Instance
 
 **Copy mark**:
-What an App's Registry record says while the App is stopped for a copy of a class's Durable Objects. An organismd that finds one starts the App only once no Copier Instance can still run (ADR 0038).
+What an App's Registry record says while the App is stopped for a copy of a class's Durable Objects. An organismd that finds one starts the App only once no Copier Instance can still run (ADR 0038). If an import had begun to write, the App stays stopped until that import is complete or discarded.
 _Avoid_: export flag, copy lock, maintenance mode
 
 **Prefix**:

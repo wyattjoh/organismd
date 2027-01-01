@@ -70,7 +70,7 @@ Each point has `count`, `errors` (outcome not `ok`, or a 5xx), `triggers`, `stat
 
 ## Work with an App's data
 
-Use `organismctl d1`, `organismctl kv`, and `organismctl r2`, and `organismctl do` to [export Durable Objects](#export-a-classs-durable-objects). `kv` and `r2` run on the daemon host and connect to organismd's management socket (`--socket` or `ORGANISM_SOCKET`), not to the App's public URL.
+Use `organismctl d1`, `organismctl kv`, and `organismctl r2`, and `organismctl do` to [export](#export-a-classs-durable-objects) and [import](#import-a-classs-durable-objects) Durable Objects. `kv` and `r2` run on the daemon host and connect to organismd's management socket (`--socket` or `ORGANISM_SOCKET`), not to the App's public URL.
 
 `d1` and `do` also reach a remote Organism over its TCP API (`api.listen`), with `ORGANISM_URL` (`http` or `https`, a base path allowed, no user name, password, query or fragment) and `ORGANISM_API_TOKEN`, an admin token or a deploy token with `operator` whose Scope reaches the App. The target is the first of `--socket`, `ORGANISM_URL`, `ORGANISM_SOCKET`, the default socket; `ORGANISM_URL` with `ORGANISM_SOCKET` and no `--socket` is an error, as is a URL without a token, and an empty variable counts as unset. They print the target to stderr (`--json` on stdout is unaffected), follow no redirect, use no proxy, and never retry: a `d1` request that fails after it was sent may have run its SQL. The client machine needs a system CA bundle (or `SSL_CERT_FILE`), for an `http` URL too.
 
@@ -123,6 +123,8 @@ The management HTTP API exposes these methods below `/apps/{name}`. Percent-enco
 | GET | `/r2/{bucket}/list` | JSON page; optional `prefix`, `cursor`, `limit`, `delimiter`, `startAfter`. |
 | POST | `/r2/{bucket}/multi-delete` | `{ "keys": ["a"] }` (1–1000 keys); returns 204. |
 | POST | `/durable-objects/{class}/export` | No body; optional `worker`. Stops the App and streams the file ([below](#export-a-classs-durable-objects)). |
+| POST | `/durable-objects/{class}/import` | The exported file, with a `Content-Length`; optional `worker`, `names`, `skipUnnamed`, `replace`, `check`. Stops the App, unless `check=true` ([below](#import-a-classs-durable-objects)). |
+| POST | `/durable-objects/discard` | No body. Gives up an import that failed halfway, and starts the App. |
 
 KV bulk puts and deletes accept 1–1000 entries and try each key independently and return `{"results":[{"key":"a","status":204}]}` in input order, with an `error` on each failed entry. They are not transactions; the CLI prints these results and exits nonzero if any entry fails.
 
@@ -161,3 +163,66 @@ Meanwhile a Commit, a settings change, a credentials rotation, an Operator comma
 - **An older organismd** doesn't start or list an App that is marked like this, and its name can't be created. Its data is safe. Start a release with this command, wait until the App runs, and only then go back.
 
 Over HTTP, `POST /apps/{name}/durable-objects/{class}/export` answers refusals as JSON, and otherwise 200 with `application/x-ndjson`. Lines that start with `{"control":` are not part of the file: `progress`, `error` with its `message`, and last `done` with `started` and, if the App didn't start, `startError`. An answer without `done` was cut off.
+
+## Import a class's Durable Objects
+
+```sh
+organismctl do APP_NAME import CLASS rooms.ndjson --check                 # changes nothing, and the App keeps serving
+organismctl do APP_NAME import CLASS rooms.ndjson                         # --worker SCRIPT if several have the class
+organismctl do APP_NAME discard                                           # gives up an import that failed halfway
+```
+
+**The App is down for the whole import, until it has started again.** The command doesn't ask first, so get approval for the outage, and another for `--replace`, whose overwritten data nothing brings back. Run `--check` before either. The App must have a Commit with the class.
+
+What happens, in order:
+
+1. `organismctl` checks the whole file, and the names, before it sends anything.
+2. organismd takes the upload into an unnamed file under `dataDir` and checks it again. The App still serves, so a slow connection doesn't make the outage longer.
+3. The App stops, and a copier tries every schema and key-value entry in an object of its own, which keeps nothing. Without `--replace` it looks whether the target objects hold data. Everything refused up to here is listed (at most 1,000 reasons), nothing was written, and the App starts again.
+4. organismd records in the App's record that the import writes, and then writes the objects one after another, each read back and compared.
+5. The App starts.
+
+**Who can end it.** Until step 4, Ctrl-C, a lost connection, or a token that ends cancels the import: nothing was written and the App starts again. **From step 4 on organismd finishes the import and starts the App without the command.** The command says which of the two it is, or that it can't tell; then check `app show`. Only a failure of the import, a stop, crash or lost Bucket lease of organismd, or a DELETE of the App ends it then.
+
+| Option | Effect |
+| --- | --- |
+| `--check` | Uploads and checks the file, reports objects, rows, keys, size, overdue alarms, another compatibility date or flags, and every refusal known while the App serves. Exits with `1` if the import would be refused, and also if objects may hold data and `--replace` isn't given. |
+| `--names FILE` | Needed when the class has another `uniqueKey` than the file's (another Worker or class name when it was first deployed). Each object then gets the ID that `idFromName` gives its name in this class. |
+| `--skip-unnamed` | With `--names`: leaves out the objects without a name instead of refusing. Objects made with `newUniqueId()` have none, so they can't move to another `uniqueKey`. |
+| `--replace` | Empties a target object that holds data, its tables, keys and alarm, before writing it. Objects that the file doesn't hold are never touched. |
+
+**What `--check` can't tell**, since it doesn't stop the App: whether the objects it counts as "may hold data" do (a deleted object leaves files in the bucket), and whether SQLite and workerd accept the file's SQL and values.
+
+**The names file** is UTF-8 with a name on each line, at most 256 MiB. Empty lines are skipped. A line that starts with a double quote is a JSON string, for a name with a newline or a leading quote. A name given twice, or one that no object of the file has, is refused. A name with an unpaired surrogate can't be given with the command.
+
+**Memory.** The copier runs under the App's Ceiling and needs 160 MB and 19 MB for each MiB of the file's largest row or key-value value, at least 256 MB. Less is refused before the App stops, with the `memoryMb` to set. An object with an external-content FTS5 table needs 160 MB and 33 MB for each MiB of its rows, and at most 64 MiB of them; that is refused in step 3. Under `limits.mode` `none` only the 64 MiB hold.
+
+**The upload.** organismd takes one at a time (else 503 with `Retry-After`). It may take 10 minutes plus the file's size at 64 KiB/s, and may not pause for 30 seconds. The disk of `dataDir` needs twice the file's size and 1 GiB free (else 507).
+
+Other refusals before the App stops: a damaged, cut or unknown file, over 1,000,000 objects, a file with tables for a class without SQLite storage, an object that has the key `__organismd_import` (organismd's own mark), and an App that is being Rolled, changed or copied (409).
+
+An alarm keeps its time. One that is overdue, or falls due meanwhile, runs once the App has started. Triggers don't run during the import, but the file's triggers and views are then the App's: import only files you trust.
+
+### An App held after a failed import
+
+**If an import fails from step 4 on, the App stays stopped.** `startError` in `app show` and `status` says `App … stays stopped: an import of its … objects ended after at least … of …` with the reason. organismd's log has it too, but only the command shows the keys or tables it was about. After a crash the next organismd first waits out the copier's leases, as after an export, and changes and a DELETE get 409 until then. The ways out:
+
+- **The same import again:** the same file to the same class, with `--replace` and the names as before. It goes on after the objects recorded as whole; no data has to be confirmed again. Another import gets an error.
+- **`organismctl do APP_NAME discard`** empties the object that was half written, keeps the whole ones, clears the mark and starts the App. An object that was to be replaced may be empty, and no replaced data comes back. Importing again afterwards needs `--replace`. If the discard fails or is cut, the App stays held: check `app show` and run it again.
+- **Deleting the App**, with all its data.
+
+Never choose between them for the user. Meanwhile a Commit, a settings change, a credentials rotation, an Operator command and an export get 409 with the reason. Only `organismctl app update APP_NAME --memory-mb N` alone is accepted. It starts nothing, and the next import uses it.
+
+What can fail only in step 4, and will again: the index of a full-text table over a view or over generated columns, whose size the file doesn't tell; an index over an expression, which can be larger than its table; and a row that only SQLite refuses, mostly in a file changed by hand. workerd cuts off one transaction after about 30 seconds or 1 GiB of changes. Discard such an import.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Every object was imported, and the App runs. |
+| `1`, "objects were imported, but" | All objects are whole, but the App isn't running yet. Check `app show`. |
+| `1`, "nothing was written" | The import was refused or cancelled. |
+| `1`, "organismd finishes the import without this command" | It goes on. Check `app show`. |
+| `1`, "stays stopped" | The App is held. The message has both commands in full. |
+
+**An older organismd**, one without these commands, doesn't start or list an App with such a mark, and its name can't be created. Its data is safe. `layout back` refuses it. Finish or discard the import before going back.
+
+Over HTTP, the import answers refusals known before the upload is whole as JSON, and otherwise 200 with `application/x-ndjson`, control lines only: `progress` (`phase` `writing` comes before the first write), `plan`, `refusal` (`reason`, `id`, `name`, `message`), `error`, `imported`, and last `done` with `started` and, if it isn't, `held` or `startError`. With `names=true`, a line `{"control":"name","name":"…"}` for each name comes before the file. The discard answers alike, with `discarded` (`emptied`, `whole`).

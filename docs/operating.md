@@ -43,6 +43,8 @@ organismctl d1 shop execute orders --command 'select count(*) from orders'
 organismctl kv shop list cache --prefix images/
 organismctl r2 shop get photos images/original > original.jpg
 organismctl do shop export Room --out rooms.ndjson   # stops the App meanwhile
+organismctl do shop import Room rooms.ndjson --check # changes nothing
+organismctl do shop import Room rooms.ndjson         # stops the App meanwhile
 ```
 
 Changing an App's memory or request recording starts a new Instance beside the old one and switches once it is ready. To restart an App by hand, change its memory limit.
@@ -52,6 +54,12 @@ organismd [counts each App's requests](https://organismd.dev/docs/observability#
 `organismctl app errors shop` lists an App's errors by type with their messages. Cleaning the messages is best effort: a bare word, such as a user name, can stay, so only admins can read them.
 
 **`organismctl do` [exports a class's Durable Objects](https://organismd.dev/docs/cli#do), and the App is down for the whole export.** A slow connection makes that longer. The file holds the App's data unencrypted.
+
+**`import` [writes such a file into a class](https://organismd.dev/docs/cli#import), and the App is down for the whole import.** organismd checks the whole file before it stops the App. Until it begins to write, Ctrl-C cancels. After that organismd finishes the import without you, and starts the App.
+
+**If an import fails while it writes, the App stays stopped,** and `organismctl app show shop` says why. Run the same import again, or give it up with `organismctl do shop discard`. If it needs more memory, raise `--memory-mb` first.
+
+Before you go back to an older organismd, finish any import or export: a release without these commands skips an App that is marked for one, and neither starts nor lists it.
 
 **`organismctl app delete` removes the App and all its data.** There is no undo.
 

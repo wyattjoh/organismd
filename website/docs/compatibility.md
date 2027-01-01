@@ -65,6 +65,10 @@ Every other binding type is refused by name. That includes Containers, Hyperdriv
 | D1 or R2 `jurisdiction` | Refused | Unless it is the default |
 | Durable Object `storage` choice | Ignored | Warns. Storage is always SQLite |
 
+## Moving Durable Objects
+
+[`organismctl do`](/docs/cli#do) exports a class to a file and imports it into a class of an app on Organism. If the class has another identity there, only objects whose names you know can move. There is no command to copy objects between Cloudflare and Organism.
+
 ## Organism's own settings
 
 Organism adds one optional key, `organism`, to a worker. Cloudflare's providers ignore it.

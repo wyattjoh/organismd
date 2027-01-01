@@ -50,6 +50,8 @@ In these cases nothing serves for a short time:
 - **A Durable Object class is renamed or moved to another worker.**
 - **One commit both adds and removes worker names.**
 
+**An export or import of Durable Objects also stops the app**, and deploys are refused meanwhile. After an import that failed halfway, they are refused until you [repeat or discard it](/docs/cli#if-an-import-fails).
+
 ## When a roll fails
 
 | What fails | What serves afterwards |
