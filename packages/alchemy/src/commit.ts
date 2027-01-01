@@ -137,6 +137,7 @@ const sourceFor = Effect.fnUntraced(function* (
  *   no Worker reach; each Worker deploys under its own script with its
  *   exposure, and `exposureChanged` says whether that exposure differs from
  *   the last Commit's, which Commits again even when no Artifact changed.
+ *   `appTags` are the tags of the App's machine, part of that exposure.
  *   `settings` names only the changed App-wide settings, if any.
  * @param previous - What the App last Committed; `undefined` for a new App.
  * @param onFailedFirstCommit - Runs when the App's first Commit fails, such
@@ -153,6 +154,7 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
     secrets: Client.CommitSecrets;
     defaultScript: string;
     exposureChanged: boolean;
+    appTags?: readonly string[] | undefined;
     settings?: SettingsChange | undefined;
   },
   previous: Committed | undefined,
@@ -210,6 +212,7 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
       want.defaultScript,
       want.settings,
       source,
+      want.appTags,
     )
     .pipe(Effect.tapError(() => (previous === undefined ? onFailedFirstCommit : Effect.void)));
   return {

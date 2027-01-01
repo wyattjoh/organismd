@@ -7,7 +7,8 @@
 //! It also has a `public` section for `example.test`, so Apps may ask for
 //! public hostnames.
 //! A second pass runs a few files against an organismd without Tailscale,
-//! and a third runs the failed-Roll file against one with a single port.
+//! a third runs the failed-Roll file against one with a single port, and a
+//! fourth the App machine file against one that gives each App a machine.
 
 mod harness;
 
@@ -36,12 +37,17 @@ const PLAIN_STACK_TESTS: &[&str] = &[
 /// App's first Instance has slot A, so the App's Rolls fail.
 const ONE_BLOCK_STACK_TESTS: &[&str] = &["test/stack/roll.test.ts"];
 
+/// The files the fourth pass runs against an Organism with
+/// `tailscale.appMachines` on.
+const MACHINE_STACK_TESTS: &[&str] = &["test/stack/machines.test.ts"];
+
 /// The kind of Organism a pass runs its files against.
 #[derive(Clone, Copy, PartialEq)]
 enum Organism {
     Tailnet,
     Plain,
     OneBlock,
+    Machines,
 }
 
 #[test]
@@ -76,6 +82,7 @@ fn alchemy_stacks_deploy_through_organismd() {
     };
     let plain = named(PLAIN_STACK_TESTS);
     let one_block = named(ONE_BLOCK_STACK_TESTS);
+    let machines = named(MACHINE_STACK_TESTS);
 
     let harness = Harness::start();
     run_stack_tests(&harness, &package, &tests, Organism::Tailnet);
@@ -85,12 +92,16 @@ fn alchemy_stacks_deploy_through_organismd() {
     if !one_block.is_empty() {
         run_stack_tests(&harness, &package, &one_block, Organism::OneBlock);
     }
+    if !machines.is_empty() {
+        run_stack_tests(&harness, &package, &machines, Organism::Machines);
+    }
 }
 
 /// Starts organismd on a fresh bucket as the kind of Organism `organism`
 /// names and runs `tests` against it.
 fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism: Organism) {
-    let tailscale = organism == Organism::Tailnet;
+    let machines = organism == Organism::Machines;
+    let tailscale = organism == Organism::Tailnet || machines;
     let one_block = (organism == Organism::OneBlock).then(|| free_blocks(1));
     let bucket = harness.bucket();
     // The container stack tests read organismd's log to tell the host's
@@ -113,7 +124,8 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
                     .to_string(),
             ),
             log_file: Some(logs.path().to_path_buf()),
-            tailscale: tailscale.then(|| json!({ "apiUrl": tailscale_api.url })),
+            tailscale: tailscale
+                .then(|| json!({ "apiUrl": tailscale_api.url, "appMachines": machines })),
             // Public hostnames under `example.test`, for `public.test.ts`.
             public: tailscale.then(|| public.config(&["example.test"])),
             port_range: one_block.map(|block| (block, block + 3)),
@@ -178,6 +190,9 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
     } else {
         command.env("ORGANISM_TEST_TAILSCALE", "off");
     }
+    if machines {
+        command.env("ORGANISM_TEST_APP_MACHINES", "on");
+    }
     if let Some(block) = one_block {
         command.env("ORGANISM_TEST_ONE_BLOCK", block.to_string());
     }
@@ -186,6 +201,7 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
         Organism::Tailnet => "with Tailscale",
         Organism::Plain => "without Tailscale",
         Organism::OneBlock => "with one port block",
+        Organism::Machines => "with App machines",
     };
     assert!(
         status.success(),

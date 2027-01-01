@@ -444,6 +444,11 @@ impl TailscaleConfig {
         check_tags("tailscale.tags", &self.tags).map_err(anyhow::Error::msg)?;
         check_tags("tailscale.serviceTags", &self.service_tags).map_err(anyhow::Error::msg)?;
         check_tags("tailscale.appTags", &self.app_tags).map_err(anyhow::Error::msg)?;
+        if let Some(tag) = self.own_tag(&self.app_tags) {
+            bail!(
+                "tailscale.appTags: {tag} is organismd's own, in tailscale.tags or tailscale.apiServiceTags; give the Apps' machines other tags"
+            );
+        }
         if !(self.api_url.starts_with("https://") || self.api_url.starts_with("http://")) {
             bail!("tailscale.apiUrl: must be an http:// or https:// URL");
         }
@@ -465,6 +470,16 @@ impl TailscaleConfig {
             (None, None) => {}
         }
         Ok(())
+    }
+
+    /// The first of `tags` that is organismd's own: one the Tailnet node or
+    /// the API Service carries. An App's machine with it would pass for
+    /// organismd on the tailnet.
+    pub fn own_tag<'a>(&self, tags: &'a [String]) -> Option<&'a str> {
+        let own = || (self.tags.iter()).chain(self.api_service_tags.iter().flatten());
+        (tags.iter())
+            .find(|tag| own().any(|own| own.eq_ignore_ascii_case(tag)))
+            .map(String::as_str)
     }
 }
 
@@ -1144,6 +1159,11 @@ mod tests {
             (r#"{ "serviceTags": ["svc"] }"#, "serviceTags"),
             (r#"{ "appTags": [] }"#, "appTags"),
             (r#"{ "appTags": ["app"] }"#, "appTags"),
+            (r#"{ "appTags": ["tag:app", "tag:organism"] }"#, "appTags"),
+            (
+                r#"{ "apiService": "organism-api", "apiServiceTags": ["tag:api"], "appTags": ["tag:API"] }"#,
+                "appTags",
+            ),
             (r#"{ "apiUrl": "api.tailscale.com" }"#, "apiUrl"),
             (
                 r#"{ "apiService": "Organism_API", "apiServiceTags": ["tag:api"] }"#,

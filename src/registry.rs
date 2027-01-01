@@ -235,9 +235,27 @@ pub struct Deployed {
     /// (REGISTRY-COMPAT (ADR 0013): make it required once no record lacks it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_script: Option<String>,
+    /// The tags of the App's machine (ADR 0035), when the stack sets them for
+    /// the whole App.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_tags: Option<Vec<String>>,
 }
 
 impl Deployed {
+    /// The tags the Primary Worker sets for its own address.
+    pub fn primary_tags(&self) -> Option<&Vec<String>> {
+        let script = self.default_script.as_ref()?;
+        (self.workers.iter())
+            .find(|worker| worker.script.as_ref() == Some(script))
+            .and_then(|worker| worker.service.as_ref()?.tags.as_ref())
+    }
+
+    /// The tags of the App's machine: the App's own, else its Primary
+    /// Worker's; `None` leaves them to `tailscale.appTags`.
+    pub fn machine_tags(&self) -> Option<&Vec<String>> {
+        self.app_tags.as_ref().or_else(|| self.primary_tags())
+    }
+
     /// The Primary Worker's script, when that Worker has an address of its
     /// own on the tailnet.
     pub fn primary_address(&self) -> Option<&str> {
@@ -424,6 +442,22 @@ mod layout_tests {
         assert_eq!(record.layout, Layout::of(1));
         let written: serde_json::Value = serde_json::from_slice(&record.encode()).unwrap();
         assert!(written.get("layout").is_none(), "{written}");
+    }
+
+    #[test]
+    fn a_commit_without_app_tags_restores_and_is_written_without_them() {
+        let old = serde_json::json!({
+            "workers": [{ "script": "shop", "artifact": "0", "service": { "tags": ["tag:shop"] } }],
+            "vars": {},
+            "defaultScript": "shop",
+        });
+        let mut deployed: Deployed = serde_json::from_value(old).unwrap();
+        assert_eq!(deployed.app_tags, None);
+        assert_eq!(deployed.machine_tags().unwrap(), &["tag:shop"]);
+        let written = serde_json::to_value(&deployed).unwrap();
+        assert!(written.get("appTags").is_none(), "{written}");
+        deployed.app_tags = Some(vec!["tag:app".into()]);
+        assert_eq!(deployed.machine_tags().unwrap(), &["tag:app"]);
     }
 
     #[test]

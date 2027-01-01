@@ -2,7 +2,8 @@
 // adds to Alchemy's `WorkerProps`, and so to every Website's props, which
 // derive from them. Alchemy's own Cloudflare providers never read it. Its
 // App-wide settings configure the App a Worker is a member of, and may be
-// set on any member; its `tailscale.tags` configure the Worker's own
+// set on any member, as may its `tailscale.appTags`, the tags of the App's
+// own machine on the tailnet; its `tailscale.tags` configure the Worker's own
 // Tailscale Service.
 import type * as Cloudflare from "@alchemy.run/cloudflare";
 import { UNRESOLVED } from "./bindings.ts";
@@ -27,7 +28,7 @@ export type OrganismWorkerOptions = {
   nodeEnv?: Record<string, string> | undefined;
   /**
    * The Worker's own Tailscale Service, which it has unless `workersDev` is
-   * off. Refused on an Organism without Tailscale.
+   * off, and its App's machine. Refused on an Organism without Tailscale.
    */
   tailscale?:
     | {
@@ -36,6 +37,13 @@ export type OrganismWorkerOptions = {
          * daemon's default `serviceTags`.
          */
         tags?: string[] | undefined;
+        /**
+         * The tags of the App's own machine on the tailnet, each `tag:name`.
+         * App-wide, as `memoryMb` is, in any order. Unset, the machine takes
+         * its primary Worker's `tags`, else the daemon's default `appTags`.
+         * Refused for an App without a machine.
+         */
+        appTags?: string[] | undefined;
       }
     | undefined;
 };
@@ -71,15 +79,64 @@ const APP_WIDE = ["memoryMb", "nodeEnv"] as const;
 export type Declaring = { id: string; options: OrganismWorkerOptions | undefined };
 
 /**
- * A setting's value as two members are compared on it: `nodeEnv` whatever
- * its keys' order.
+ * Settings as they are compared, whatever the order of their keys, which
+ * State doesn't keep.
  */
-const keyOf = (value: unknown) =>
-  JSON.stringify(
-    typeof value === "object" && value !== null && !Array.isArray(value)
-      ? sortedByKey(value as Record<string, unknown>)
-      : value,
+export const keyOf = (value: unknown) =>
+  JSON.stringify(value, (_, nested: unknown) =>
+    typeof nested === "object" && nested !== null && !Array.isArray(nested)
+      ? sortedByKey(nested as Record<string, unknown>)
+      : nested,
   );
+
+/**
+ * A setting of `organism.tailscale`, which may itself not be resolved yet.
+ */
+const tailscaleSetting = (
+  options: OrganismWorkerOptions | undefined,
+  setting: "tags" | "appTags",
+): unknown => {
+  const tailscale = options?.tailscale as unknown;
+  return typeof tailscale === "object" && tailscale !== null
+    ? (tailscale as Record<string, unknown>)[setting]
+    : undefined;
+};
+
+/**
+ * Tags as they are compared: a set, whatever their order or, as Tailscale
+ * ignores it, their case.
+ */
+const tagSet = (tags: unknown) =>
+  Array.isArray(tags) && tags.every((tag) => typeof tag === "string")
+    ? [...new Set(tags.map((tag) => tag.toLowerCase()))].sort()
+    : tags;
+
+/**
+ * What the members of an App may set only to one value, and what of the
+ * App it configures.
+ */
+const SHARED: readonly {
+  setting: string;
+  of: (options: OrganismWorkerOptions | undefined) => unknown;
+  shares: string;
+}[] = [
+  ...APP_WIDE.map((setting) => ({
+    setting,
+    of: (options: OrganismWorkerOptions | undefined) => options?.[setting],
+    shares: "Node",
+  })),
+  {
+    setting: "tailscale.appTags",
+    of: (options) => tagSet(tailscaleSetting(options, "appTags")),
+    shares: "machine on the tailnet",
+  },
+];
+
+/**
+ * Whether `skip` says a value, or one of a list, is unknown yet.
+ */
+const skipped = (value: unknown, skip: (value: unknown) => boolean) =>
+  skip(value) || (Array.isArray(value) && value.some(skip));
 
 /**
  * Why the members can't share one App's settings, or `undefined` when they
@@ -90,17 +147,17 @@ export const appSettingsRefusal = (
   members: readonly Declaring[],
   skip: (value: unknown) => boolean = () => false,
 ): string | undefined => {
-  for (const setting of APP_WIDE) {
+  for (const { setting, of, shares } of SHARED) {
     let first: { id: string; value: unknown } | undefined;
     for (const { id, options } of members) {
-      const value = options?.[setting];
-      if (value === undefined || skip(value)) {
+      const value = of(options);
+      if (value === undefined || skipped(value, skip)) {
         continue;
       }
       if (first === undefined) {
         first = { id, value };
       } else if (keyOf(first.value) !== keyOf(value)) {
-        return `Workers ${first.id} and ${id} set \`organism.${setting}\` to ${keyOf(first.value)} and ${keyOf(value)}, but the Workers of one App share its Node; set it on one of them, or give both one value`;
+        return `Workers ${first.id} and ${id} set \`organism.${setting}\` to ${keyOf(first.value)} and ${keyOf(value)}, but the Workers of one App share its ${shares}; set it on one of them, or give both one value`;
       }
     }
   }
@@ -119,6 +176,41 @@ export const appSettingsOf = (members: readonly Declaring[]): AppSettings => {
     memoryMb: of("memoryMb"),
     nodeEnv: of("nodeEnv") ?? {},
   };
+};
+
+/**
+ * The tags the members set for their App's machine, if any.
+ * {@link appSettingsRefusal} refuses members that disagree.
+ */
+export const appTagsOf = (members: readonly Declaring[]): string[] | undefined =>
+  members.find(({ options }) => options?.tailscale?.appTags !== undefined)?.options?.tailscale
+    ?.appTags;
+
+/**
+ * Why the App's machine can't take both the App's `tailscale.appTags` and
+ * its primary Worker's own `tailscale.tags`, or `undefined` when it can: the
+ * machine is that Worker's address, so they must be the same tags. A value
+ * `skip` says is unknown yet is left out.
+ *
+ * @param members - The App's members.
+ * @param primary - The logical ID of its primary Worker.
+ */
+export const primaryTagsRefusal = (
+  members: readonly Declaring[],
+  primary: string | undefined,
+  skip: (value: unknown) => boolean = () => false,
+): string | undefined => {
+  const own = tagSet(tailscaleSetting(members.find(({ id }) => id === primary)?.options, "tags"));
+  if (own === undefined || skipped(own, skip)) {
+    return undefined;
+  }
+  for (const { id, options } of members) {
+    const app = tagSet(tailscaleSetting(options, "appTags"));
+    if (app !== undefined && !skipped(app, skip) && keyOf(app) !== keyOf(own)) {
+      return `Worker ${id} sets \`organism.tailscale.appTags\` to ${keyOf(app)}, but ${primary}, the App's primary Worker, sets \`organism.tailscale.tags\` to ${keyOf(own)}, and the App's machine serves that Worker; set one of them, or give both the same tags`;
+    }
+  }
+  return undefined;
 };
 
 /**
@@ -152,10 +244,31 @@ export const settingsChange = (
 const TAG = /^tag:[A-Za-z][A-Za-z0-9-]*$/;
 
 /**
- * Why a plan refuses the Worker's `organism.tailscale.tags`, or `undefined`
- * when it doesn't: they must be a non-empty list of tags organismd accepts,
- * of a Service the Worker has. A value not resolved yet is skipped; whether
- * the Organism runs Tailscale only `GET /status` tells ({@link tagsRefusal}).
+ * Why `tags`, which `setting` holds, aren't a non-empty list of tags
+ * organismd accepts. A value not resolved yet is skipped.
+ */
+const tagListRefusal = (setting: string, tags: unknown): string | undefined => {
+  if (tags === undefined || tags === UNRESOLVED) {
+    return undefined;
+  }
+  if (!Array.isArray(tags)) {
+    return `\`${setting}\` must be a list of tags`;
+  }
+  if (tags.length === 0) {
+    return `\`${setting}\` must name at least one tag`;
+  }
+  const bad = tags.find((tag) => tag !== UNRESOLVED && (typeof tag !== "string" || !TAG.test(tag)));
+  return bad === undefined
+    ? undefined
+    : `\`${setting}\`: ${JSON.stringify(bad)} is not a tag; use the form tag:name`;
+};
+
+/**
+ * Why a plan refuses the Worker's `organism.tailscale.tags` or `appTags`, or
+ * `undefined` when it doesn't: each must be a non-empty list of tags
+ * organismd accepts, and `tags` those of a Service the Worker has. A value
+ * not resolved yet is skipped; whether the Organism runs Tailscale only
+ * `GET /status` tells ({@link tagsRefusal}).
  *
  * @param options - The Worker's `organism` settings, resolved as far as a
  *   plan allows.
@@ -166,23 +279,12 @@ export const tagsPropsRefusal = (
   options: OrganismWorkerOptions,
   props: Pick<Cloudflare.WorkerProps, "workersDev">,
 ): string | undefined => {
-  const tailscale = options.tailscale as unknown;
-  const tags =
-    typeof tailscale === "object" && tailscale !== null
-      ? (tailscale as { tags?: unknown }).tags
-      : undefined;
-  if (tags === undefined || tags === UNRESOLVED) {
-    return undefined;
-  }
-  if (!Array.isArray(tags)) {
-    return `\`organism.tailscale.tags\` must be a list of tags`;
-  }
-  if (tags.length === 0) {
-    return `\`organism.tailscale.tags\` must name at least one tag`;
-  }
-  const bad = tags.find((tag) => tag !== UNRESOLVED && (typeof tag !== "string" || !TAG.test(tag)));
-  if (bad !== undefined) {
-    return `\`organism.tailscale.tags\`: ${JSON.stringify(bad)} is not a tag; use the form tag:name`;
+  const tags = tailscaleSetting(options, "tags");
+  const refusal =
+    tagListRefusal("organism.tailscale.tags", tags) ??
+    tagListRefusal("organism.tailscale.appTags", tailscaleSetting(options, "appTags"));
+  if (refusal !== undefined || tags === undefined || tags === UNRESOLVED) {
+    return refusal;
   }
   return (props.workersDev as unknown) !== UNRESOLVED && !workersDevOf(props)
     ? "`organism.tailscale.tags` tags the Worker's own Tailscale Service, which `workersDev: false` leaves it without"
@@ -200,3 +302,24 @@ export const tagsRefusal = (
   tags === undefined || status.tailscale?.enabled === true
     ? undefined
     : "`organism.tailscale.tags` tags the Worker's own Tailscale Service, and this Organism runs no Tailscale; remove them";
+
+/**
+ * Why the Organism `status` describes can't apply the Worker's
+ * `organism.tailscale.appTags`, or `undefined` when it may: whether the App
+ * has a machine to carry them only organismd knows, which refuses the Commit
+ * otherwise.
+ */
+export const appTagsRefusal = (
+  tags: readonly string[] | undefined,
+  status: Pick<Client.Status, "tailscale">,
+): string | undefined => {
+  if (tags === undefined) {
+    return undefined;
+  }
+  if (status.tailscale?.enabled !== true) {
+    return "`organism.tailscale.appTags` tags the App's own machine on the tailnet, and this Organism runs no Tailscale; remove them";
+  }
+  return status.tailscale.appMachines === undefined
+    ? "`organism.tailscale.appTags` tags the App's own machine on the tailnet, which this organismd doesn't know; upgrade it, or remove them"
+    : undefined;
+};

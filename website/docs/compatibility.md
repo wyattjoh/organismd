@@ -79,7 +79,7 @@ yield* Cloudflare.Worker("Api", {
 });
 ```
 
-The accepted keys are `memoryMb`, `nodeEnv` and `tailscale.tags`. An unknown key is refused.
+The accepted keys are `memoryMb`, `nodeEnv`, `tailscale.tags` and [`tailscale.appTags`](/docs/tailscale#app-machines). An unknown key is refused.
 
 ## Check your stack
 

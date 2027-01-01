@@ -112,9 +112,16 @@ export type Status = {
   public?: { enabled: boolean; domains: string[] } | undefined;
   /**
    * The Organism's own tailnet node: whether organismd runs it, and the
-   * tailnet's MagicDNS suffix once the node has read it.
+   * tailnet's MagicDNS suffix once the node has read it, and whether each
+   * new App gets a machine of its own, absent on a daemon that knows none.
    */
-  tailscale?: { enabled: boolean; magicDnsSuffix?: string | null | undefined } | undefined;
+  tailscale?:
+    | {
+        enabled: boolean;
+        magicDnsSuffix?: string | null | undefined;
+        appMachines?: boolean | undefined;
+      }
+    | undefined;
 };
 
 /**
@@ -206,6 +213,7 @@ export type Client = {
     defaultScript: string,
     settings?: CommitSettings | undefined,
     source?: CommitSource | undefined,
+    appTags?: readonly string[] | undefined,
   ) => Effect.Effect<CommitResult, OrganismApiError>;
   /**
    * Whether the deploy holds a Stack lease, so the Apps it creates or takes
@@ -605,7 +613,7 @@ export const make = (
       ),
     stageAsset: (sha256, body) =>
       request("PUT", `/artifacts/assets/${sha256}`, body, { leased: true }).pipe(Effect.asVoid),
-    commit: (name, workers, secrets, defaultScript, settings, source) =>
+    commit: (name, workers, secrets, defaultScript, settings, source, appTags) =>
       request<CommitResult>(
         "POST",
         `${app(name)}/commit`,
@@ -615,6 +623,7 @@ export const make = (
           ...(secrets === undefined ? {} : { secrets }),
           ...(settings === undefined ? {} : { settings }),
           ...(source === undefined ? {} : { source }),
+          ...(appTags === undefined ? {} : { appTags }),
         },
         { leased: true },
       ).pipe(Effect.map((response) => response.body)),

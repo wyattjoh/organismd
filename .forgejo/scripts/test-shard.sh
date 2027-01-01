@@ -41,6 +41,7 @@ STACKS_SHARD_1=(
 STACKS_SHARD_2=(
   test/stack/app-members.test.ts
   test/stack/tailscale.test.ts
+  test/stack/machines.test.ts
   test/stack/astro.test.ts
   test/stack/containers.test.ts
 )

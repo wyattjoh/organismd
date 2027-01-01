@@ -21,6 +21,9 @@
 // and while it holds `fake-serve-config-delay-ms`, every serve-config write
 // waits that many milliseconds before it applies and answers. While it holds
 // `fake-serve-config-outage`, every serve-config write fails with 500.
+// A node that has joined and logs in again keeps its device and takes the new
+// tags, as with `tailscale up --force-reauth`. It reports tags in lowercase,
+// since Tailscale ignores their case.
 // Every fake of one FakeTailscaled shares a tailnet: FAKE_TAILNET_DEVICES
 // maps each device's name to its state directory, and a node that joins under
 // a name another holds gets it with a `-1` suffix, as the real one does.
@@ -40,6 +43,10 @@ import { join } from "node:path";
  * The node identity the fake persists in its state directory.
  */
 type Node = {
+  /**
+   * The device on the tailnet, which a login of a node that has one keeps.
+   */
+  id: string;
   hostname: string;
   tags: string[];
   authKey: string;
@@ -175,7 +182,7 @@ const status = (): Record<string, unknown> => ({
       : {
           DNSName: `${node.name}.${SUFFIX}.`,
           HostName: node.hostname,
-          Tags: node.tags,
+          Tags: node.tags.map((tag) => tag.toLowerCase()),
           CapMap:
             approved.length === 0
               ? {}
@@ -223,11 +230,12 @@ Bun.serve({
       return new Response(null, { status: 204 });
     }
     if (request.method === "POST" && path === "/localapi/v0/login-interactive") {
-      log({ event: "login-interactive" });
       if (pending?.authKey.startsWith("tskey-auth-")) {
-        node = { ...pending, name: register(pending.hostname) };
+        const id = node?.id ?? crypto.randomUUID();
+        node = { ...pending, id, name: register(pending.hostname) };
         writeFileSync(stateFile, JSON.stringify(node));
       }
+      log({ event: "login-interactive", id: node?.id, tags: node?.tags });
       return new Response(null, { status: 204 });
     }
     if (request.method === "POST" && path === "/localapi/v0/logout") {

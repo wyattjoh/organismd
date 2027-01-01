@@ -1032,6 +1032,57 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       ).toBeUndefined();
     });
 
+    test("refuses App tags that two Workers or the primary Worker contradict", async () => {
+      const tailscale = (settings: Record<string, unknown>) => ({
+        organism: { tailscale: settings },
+      });
+      const joined = { Api: [bindsTo(helper)] };
+      const api = worker(tailscale({ tags: ["tag:api"] }));
+      expect(
+        await sweep(
+          [worker(tailscale({ appTags: ["tag:a"] })), helperOf(tailscale({ appTags: ["tag:b"] }))],
+          joined,
+        ),
+      ).toContain("Workers Helper and Api set `organism.tailscale.appTags`");
+      const conflict = "but Api, the App's primary Worker, sets `organism.tailscale.tags`";
+      const app = helperOf(tailscale({ appTags: ["tag:app"], tags: ["tag:helper"] }));
+      expect(await sweep([api, app], joined)).toContain(conflict);
+      // A callee's own tags are its Service's, and a value waiting on another
+      // resource is checked once it is known.
+      expect(await sweep([worker({}), app], joined)).toBeUndefined();
+      for (const appTags of [pending, [pending, "tag:app"]]) {
+        expect(await sweep([api, helperOf(tailscale({ appTags }))], joined)).toBeUndefined();
+      }
+      // The recorded primary Worker stays it while it is a member.
+      const recorded = {
+        Helper: {
+          resourceType: "Cloudflare.Worker",
+          fqn: "Helper",
+          logicalId: "Helper",
+          instanceId: "helper-instance",
+          providerVersion: 0,
+          status: "created",
+          downstream: [],
+          bindings: [],
+          props: {},
+          attr: { workerName: "helper", organism: { app: "helper", primary: true } },
+        },
+      };
+      expect(await sweep([api, app], joined, recorded)).toContain(
+        "but Helper, the App's primary Worker",
+      );
+    });
+
+    test("refuses App tags that aren't tags, without needing a Service", async () => {
+      const tagged = (appTags: unknown) =>
+        worker({ workersDev: false, organism: { tailscale: { appTags } } });
+      expect(await sweep([tagged(["shop"])])).toContain(
+        'Worker Api: `organism.tailscale.appTags`: "shop" is not a tag; use the form tag:name',
+      );
+      expect(await sweep([tagged([])])).toContain("must name at least one tag");
+      expect(await sweep([tagged(["tag:shop"])])).toBeUndefined();
+    });
+
     test("refuses the removed `organism.placementWeight` setting even when undefined", async () => {
       for (const placementWeight of [2, undefined]) {
         expect(await sweep([worker({ organism: { placementWeight } })])).toContain(

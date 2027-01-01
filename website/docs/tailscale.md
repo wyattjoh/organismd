@@ -190,14 +190,26 @@ Before you turn it on, add the machines' tag to your policy:
 
 A machine needs no approval. `organismctl status` lists each one with its state. If another device already has the name, the app's machine serves nothing and its state is `error`: free the name, then remove the app's machine from your tailnet, and it joins again.
 
+To give an app's machine its own tags, set `appTags` on any of its workers:
+
+```ts
+organism: { tailscale: { appTags: ["tag:shop"] } },
+```
+
+Add each tag to your policy first, like `tag:organism-app`. When you change the tags, the machine logs in again under the same name, and serves nothing until it has them.
+
 Apps you deployed before keep their services. An app with a machine keeps it when you turn the setting off.
 <!-- agents -->
 
 - The machine is named after the primary worker's script. An app whose primary worker has `workersDev` off gets a machine named after the app, which serves nothing.
 - A deploy does not fail when the machine cannot join. It waits up to 30 seconds, then prints a notice.
 - A deploy that would rename the machine is refused with 409: one that changes which worker is primary, renames its script, or turns its `workersDev` on or off. To rename it, delete the app, remove its machine from your tailnet, then deploy it again.
-- A primary worker with `organism.tailscale.tags` is refused with 400 while its app has a machine.
-- A capability grant for a primary worker's [access policy](#what-policies-do-not-do) has `tag:organism-app` as its `dst`.
+- Without `appTags`, the machine takes its primary worker's `organism.tailscale.tags`, then the daemon's `tailscale.appTags`. Other workers' `tags` stay on their own services.
+- Workers that set different `appTags`, or `appTags` that differ from the primary worker's `tags`, are refused in the plan. Order does not matter.
+- A deploy that gives the machine a tag from the daemon's `tailscale.tags` or `tailscale.apiServiceTags`, in `appTags` or the primary worker's `tags`, is refused with 400. The daemon's own `tailscale.appTags` can't hold one either.
+- `appTags` on an Organism without Tailscale is refused in the plan. On an app without a machine the deploy is refused with 400.
+- If the machine cannot take its new tags, its state is `error` and it retries. `organismctl app show` has the reason.
+- A capability grant for a primary worker's [access policy](#what-policies-do-not-do) has one of the machine's tags, by default `tag:organism-app`, as its `dst`.
 - Deleting an app stops its machine. The device stays in your tailnet's list until Tailscale removes it, since it is ephemeral.
 <!-- /agents -->
 
