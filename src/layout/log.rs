@@ -28,6 +28,15 @@ const HEADER_LIMIT: usize = 1 << 17;
 /// The most of a frame that [`Lanes`] keeps, in bytes.
 const FRAME_LIMIT: u64 = 1 << 20;
 
+/// The most that [`Lanes`] unpacks of one object's log: 64 GiB. workerd replaces
+/// a log that outgrows the database by a snapshot, of which only the header is
+/// read, so this is several times what a database of 10 GB needs.
+const LANES_LIMIT: u64 = 1 << 36;
+
+/// The most lanes an object may have, freed numbers included, as many as
+/// workerd numbers facets.
+const MAX_LANES: usize = 1 << 16;
+
 /// The most segments a message may have, as `capnp` reads it.
 const SEGMENTS: u32 = 512;
 
@@ -435,25 +444,37 @@ pub struct Lanes {
     own: Vec<Option<bool>>,
     /// As in [`Replay`].
     skipped: Option<(u32, u32)>,
+    /// How many more bytes may be unpacked.
+    left: u64,
 }
 
 impl Lanes {
     pub fn new(session: u32) -> Self {
+        Self::within(session, LANES_LIMIT)
+    }
+
+    /// [`Lanes::new`], with at most `limit` bytes unpacked from all files.
+    pub fn within(session: u32, limit: u64) -> Self {
         Self {
             next: (session, 0),
             own: Vec::new(),
             skipped: None,
+            left: limit,
         }
     }
 
     /// Applies the next file of the session's [`plan`], whose gzipped bytes
     /// are `body`.
     pub fn apply(&mut self, file: File, body: impl Read) -> anyhow::Result<()> {
-        let mut body = flate2::read::GzDecoder::new(body);
+        let mut body = Bounded {
+            body: flate2::read::GzDecoder::new(body),
+            left: self.left,
+        };
         let applied = match file.snapshot {
             true => self.snapshot(file, &mut body),
             false => self.batch(file, &mut body),
         };
+        self.left = body.left;
         applied.with_context(|| file.key())
     }
 
@@ -515,6 +536,7 @@ impl Lanes {
     fn create(&mut self, number: u32, name: capnp::text::Reader) -> anyhow::Result<()> {
         let number = number as usize;
         if number == self.own.len() {
+            ensure!(number < MAX_LANES, "it has too many lanes");
             self.own.push(None);
         }
         let free = self.own.get(number).is_some_and(Option::is_none);
@@ -546,6 +568,21 @@ impl Lanes {
             frame::Initialize(_) | frame::Pages(_) => self.live(number),
             _ => bail!("a frame of a kind workerd does not write"),
         }
+    }
+}
+
+/// A reader that fails once more than `left` bytes came out of it.
+struct Bounded<R> {
+    body: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Bounded<R> {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.body.read(into)?;
+        let left = self.left.checked_sub(read as u64);
+        self.left = left.ok_or_else(|| std::io::Error::other("the log unpacks to too much"))?;
+        Ok(read)
     }
 }
 
