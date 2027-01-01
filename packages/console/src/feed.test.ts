@@ -960,6 +960,10 @@ const measured = (app: string, count = 3) => {
     histogram: { scale: 3, unit: "us" },
     dropped: { batches: 0, exporter: false },
     env: { TOKEN: "private-value" },
+    errors: {
+      types: [{ type: "TypeError", count: 2, message: "private-value" }],
+      messages: [{ type: "TypeError", message: "private-value", count: 2 }],
+    },
     series: ["store-api", "store-email"].map((worker) => ({
       worker,
       version: "v1",
@@ -1000,7 +1004,11 @@ test("figures are read once per App and range, and reduced to each viewer's Work
     expect(metricsFrames(second.messages)[0]?.metrics?.total.count).toBe(3);
     expect(metricsFrames(second.messages)[0]?.worker).toBe("store-api");
     expect(metricsFrames(bystander.messages)).toEqual([]);
-    expect(h.messages.join()).not.toContain("private-");
+    expect(metricsFrames(second.messages)[0]?.metrics?.errorTypes).toEqual([
+      { name: "TypeError", count: 2 },
+    ]);
+    // Neither organismd's messages nor anything else it sent reaches a frame.
+    expect([...h.messages, ...second.messages].join()).not.toContain("private-");
     // Another Worker, and a late viewer, get what was read without a read.
     h.feed.watchMetrics(h.viewer, api);
     h.feed.watchMetrics(bystander, all);
