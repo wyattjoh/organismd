@@ -170,6 +170,10 @@ fn an_instances_cpu_and_memory_are_kept_by_the_minute() {
         },
     );
     daemon.create_app("shop");
+    // Sampling doesn't depend on request recording.
+    let off = Some(json!({"recordRequests": false}));
+    let (status, body) = daemon.request("PATCH", "/apps/shop", off);
+    assert_eq!(status, 200, "{body}");
     // Holds 64 MiB and burns CPU for a moment on every request.
     // The clock stands still while a Worker computes, so it counts to burn.
     let version = daemon.commit_artifact(
