@@ -588,23 +588,27 @@ fn check_tables(export: &Export) {
         (
             "boxes",
             vec!["id", "low", "high", "label"],
-            json!([[two, ["real", "0.5"], ["real", "1.5"], text("box")]]),
+            json!([
+                [two, ["real", "0.5"], ["real", "1.5"], text("box")],
+                [integer(7), ["real", "2"], ["real", "3"], text("last")]
+            ]),
         ),
+        ("ä_data", vec!["_rowid_", "x"], json!([[one, text("kept")]])),
         // The column's own collation takes "a" and "A" for one.
         (
             "pairs",
             vec!["a", "b"],
             json!([
                 [text("A"), one],
-                [text("a"), one],
                 [text("a"), two],
+                [text("a"), one],
                 [text("b"), one]
             ]),
         ),
     ] {
         assert_eq!(export.table(table), (columns, rows), "{table}");
     }
-    assert_eq!(export.tables.len(), 11);
+    assert_eq!(export.tables.len(), 12);
 
     let schema = export.object["schema"].as_array().unwrap();
     let names: Vec<_> = schema
@@ -632,10 +636,19 @@ fn check_tables(export: &Export) {
         ("table", "docs_content"),
         ("table", "docs"),
         ("table", "boxes"),
+        ("table", "Ä"),
+        ("table", "ä_data"),
     ];
     assert_eq!(names, expected);
     let made = "CREATE TABLE made(a, b AS (a * 2) STORED, c AS (a + 1))";
     assert_eq!(schema[6]["sql"], made);
+    let settings = |name| {
+        let entry = schema.iter().find(|entry| entry["name"] == name);
+        entry.unwrap().get("settings")
+    };
+    let rank = json!([["rank", ["text", "bm25(10.0, 1.0)"]]]);
+    assert_eq!(settings("notes"), Some(&rank));
+    assert_eq!(settings("docs"), None);
     assert_eq!(export.object["sequence"], json!([["counted", "3"]]));
 }
 
@@ -644,6 +657,14 @@ fn check_entries(export: &Export) {
         (
             "bytes",
             r#"{"v":1,"root":["r",0],"nodes":[["V","Uint8Array",["r",1],0,2],["B","AQI=",null]]}"#,
+        ),
+        (
+            "full fixed",
+            r#"{"v":1,"root":["r",0],"nodes":[["V","DataView",["r",1],0,1],["B","AA==",1]]}"#,
+        ),
+        (
+            "full tracking",
+            r#"{"v":1,"root":["r",0],"nodes":[["V","Uint8Array",["r",1],0,null],["B","AA==",1]]}"#,
         ),
         (
             "loop",
@@ -658,7 +679,7 @@ fn check_entries(export: &Export) {
     assert_eq!(export.keys(), expected);
 }
 
-/// A reader that stops holds the copier to the page it is at, not the object's 176 MiB.
+/// A reader that stops holds the copier to the page it is at, not the object's 212 MiB.
 async fn check_backpressure(rig: &Rig, id: &str, pid: u32) {
     let peak = || {
         let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
@@ -667,7 +688,8 @@ async fn check_backpressure(rig: &Rig, id: &str, pid: u32) {
         kib.parse::<u64>().unwrap() / 1024
     };
     // Opening the object reads its database back from the bucket.
-    assert_eq!(rig.inspect(id).await.0, StatusCode::OK);
+    let inspected = rig.inspect(id).await;
+    assert_eq!(inspected, (StatusCode::OK, json!({"empty": false})));
     let before = peak();
     let stream = tokio::net::UnixStream::connect(rig.operator())
         .await
@@ -707,7 +729,13 @@ fn check_large(export: &Export) {
         .flat_map(|key| [json!([key, integer(0)]), json!([key, integer(1)])])
         .collect();
     assert_eq!(keys, expected);
-    assert_eq!(export.pages, rows.len());
+    let (_, newest) = &export.tables["newest"];
+    let times: Vec<_> = newest.iter().map(|row| row[1].clone()).collect();
+    assert_eq!(times, [3, 2, 1].map(integer));
+    let (_, deep) = &export.tables["deep"];
+    let last: Vec<_> = deep.iter().map(|row| row[98].clone()).collect();
+    assert_eq!(last, [1, 2, 3].map(integer));
+    assert_eq!(export.pages, rows.len() + newest.len() + 2);
 }
 
 fn check_many(export: &Export) {
