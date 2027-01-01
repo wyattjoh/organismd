@@ -53,7 +53,7 @@ An instance is one running process of an app. There are briefly two during a dep
 
 Errors follow the tables. `organismctl app show shop` prints one app in detail, and `--json` on either command prints everything.
 
-Storage is measured about once an hour. It counts the app's own data, not its deploy history, secrets, metrics or the built code that apps share. It reads `unknown` until first measured, also after Organism restarts.
+Storage is measured about once an hour. It counts the app's own data, not its deploy history, secrets, metrics or the built code that apps share. It reads `unknown` until first measured, within about five minutes of the app's creation or of an Organism restart.
 
 ### Health
 

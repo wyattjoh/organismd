@@ -1,11 +1,13 @@
 //! Measures what each App stores (ORG-311): the bytes listed under its
 //! Prefix, in the bucket the App lives in.
 //!
-//! One task measures one App at a time, each about every [`INTERVAL`], the
-//! Apps' turns spread over it. It takes the `apps` lock only to list the Apps
-//! and to record a figure, never while it lists a Prefix. A figure lives in
-//! the App's entry, so it goes with the incarnation it was measured of, and
-//! none is stored: after a restart each is unknown until its next turn.
+//! One task measures one App at a time, each first within a twelfth of
+//! [`INTERVAL`] of the start (or of its creation) and then about every
+//! [`INTERVAL`], the Apps' turns spread over both. It takes the `apps` lock
+//! only to list the Apps and to record a figure, never while it lists a
+//! Prefix. A figure lives in the App's entry, so it goes with the incarnation
+//! it was measured of, and none is stored: after a restart each is unknown
+//! until its first turn.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -68,6 +70,9 @@ impl Supervisor {
             began + Duration::from_millis(at)
         };
         let pause = (interval / 100).clamp(Duration::from_millis(10), Duration::from_secs(1));
+        // A first turn comes sooner, spread over a twelfth of the interval.
+        let soon = interval / 12;
+        let first = |name: &str| Instant::now() + phase(name, soon);
         // Each live App incarnation's next turn.
         let mut due = BTreeMap::<(String, u64), Instant>::new();
         loop {
@@ -77,7 +82,7 @@ impl Supervisor {
                 .collect();
             due = (live.into_iter())
                 .map(|app| {
-                    let at = due.get(&app).copied().unwrap_or_else(|| next(&app.0));
+                    let at = due.get(&app).copied().unwrap_or_else(|| first(&app.0));
                     (app, at)
                 })
                 .collect();

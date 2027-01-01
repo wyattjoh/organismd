@@ -56,7 +56,7 @@ Operator updates and deletion do not edit Alchemy state. For an App managed by A
 
 Each App's view (`GET /apps/{name}`, `GET /status`) has `storageUse`, `{"bytes", "measuredAt"}` (`measuredAt` in Unix ms), which `organismctl status`, `app show` and the console show. `bytes` is the sum of the sizes of the objects under the App's Prefix, in the bucket the App lives in (the Organism's, or its own in `bucketPerApp`). The Registry record, deploy history, sealed secrets, metrics and Artifacts, all under `_organism/`, don't count.
 
-organismd measures one App at a time, each about once an hour, the Apps' turns spread over it. The field is absent (`unknown` in the CLI) until the App's first turn, which can be up to an hour after it is created or organismd restarts: no figure is stored. A measurement that fails is logged and leaves the last figure, as does one still under way, which also holds back the other Apps' turns; a page of a listing that takes 30 s fails it. A deleted App's figure goes with it.
+organismd measures one App at a time, each about once an hour, the Apps' turns spread over it. The field is absent (`unknown` in the CLI) until the App's first turn, which comes within about five minutes of its creation or of organismd's start (still one App at a time, so slow listings delay it), and each following one about hourly: no figure is stored. A measurement that fails is logged and leaves the last figure, as does one still under way, which also holds back the other Apps' turns; a page of a listing that takes 30 s fails it. A deleted App's figure goes with it.
 
 ## Deploy history
 
