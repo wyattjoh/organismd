@@ -484,7 +484,7 @@ impl Copy {
         hand_over(&body, owed).await;
     }
 
-    fn supervisor(&self) -> Arc<Supervisor> {
+    pub(super) fn supervisor(&self) -> Arc<Supervisor> {
         self.watched.supervisor.clone()
     }
 

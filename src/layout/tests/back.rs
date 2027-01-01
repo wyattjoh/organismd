@@ -7,7 +7,7 @@ use crate::frames_capnp::{frame, snapshot_header};
 const NOBODY: &str = "shop/v1/alarms/00000000000000000000000000000000";
 
 /// What a frame does.
-enum Change<'a> {
+pub(super) enum Change<'a> {
     New(&'a str),
     NewJournal(&'a str),
     Clone(&'a str, u32),
@@ -19,7 +19,7 @@ enum Change<'a> {
 }
 
 /// One frame as workerd's `frame_at` writes it.
-fn frame(session: u32, sequence: u32, lane: u32, change: Change) -> Vec<u8> {
+pub(super) fn frame(session: u32, sequence: u32, lane: u32, change: Change) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let mut frame = message.init_root::<frame::Builder>();
     frame.set_session(session);
@@ -61,7 +61,7 @@ fn frame(session: u32, sequence: u32, lane: u32, change: Change) -> Vec<u8> {
     bytes
 }
 
-fn gzip(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn gzip(bytes: &[u8]) -> Vec<u8> {
     use std::io::Write as _;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(bytes).unwrap();
@@ -69,7 +69,7 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Session 1's batch up to frame `end`.
-fn batch(end: u32, frames: &[Vec<u8>]) -> (File, Vec<u8>) {
+pub(super) fn batch(end: u32, frames: &[Vec<u8>]) -> (File, Vec<u8>) {
     let file = File {
         snapshot: false,
         session: 1,
@@ -88,7 +88,7 @@ fn snapshot(at: u32, database: &[u8]) -> (File, Vec<u8>) {
     (file, log::snapshot(file, database).unwrap())
 }
 
-fn page(byte: u8) -> Vec<u8> {
+pub(super) fn page(byte: u8) -> Vec<u8> {
     vec![byte; 512]
 }
 

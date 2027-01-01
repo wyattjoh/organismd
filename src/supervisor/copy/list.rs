@@ -30,6 +30,12 @@ fn namespace_hash(unique_key: &str) -> String {
     URL_SAFE_NO_PAD.encode(&hash.finalize()[..16])
 }
 
+/// Where App `app` keeps the objects of the namespace `unique_key`, each below
+/// its ID.
+pub(super) fn namespace_root(app: &str, unique_key: &str) -> String {
+    format!("{app}/v1/do/{}/", namespace_hash(unique_key))
+}
+
 impl Supervisor {
     /// Deletes what the rehearsals of App `app`'s imports left in its Prefix.
     /// Call it only once no copier runs. Nothing depends on it, and the end of
@@ -59,7 +65,7 @@ pub(super) async fn objects(
     app: &str,
     unique_key: &str,
 ) -> anyhow::Result<Vec<String>> {
-    let root = format!("{app}/v1/do/{}/", namespace_hash(unique_key));
+    let root = namespace_root(app, unique_key);
     let mut listed = bucket.store().list(Some(&Path::parse(&root)?));
     let mut ids = BTreeSet::new();
     while let Some(object) = (listed.try_next().await).with_context(|| format!("list {root}"))? {

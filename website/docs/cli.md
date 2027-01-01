@@ -237,6 +237,7 @@ An export never leaves data out. If it meets something it cannot copy, it stops,
 - An FTS5 table over another table (`content='posts'`) whose index differs from that table, for example because it leaves out drafts. An import builds the index from the table again, so the drafts would become searchable. If that is fine, run FTS5's `rebuild` command in the app and export again.
 - Keys, table names and SQL with an unpaired surrogate, which is half of a character such as an emoji.
 - Key-value data that holds a `Request`, `Response`, `Blob` or a stub.
+- Objects with facets, the child objects that your code makes with `ctx.facets`.
 
 ### If the daemon stops during an export
 

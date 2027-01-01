@@ -14,7 +14,7 @@ _Amended 2027-01-01: an import writes such a file into a class the same way (see
 - **The App is down for the whole copy.** An App and a copier that overlap form one Cluster, and nothing in workerd fences their two Configs: a request for an object the App leads is forwarded to the App's class. The copier therefore starts only once the App's Instance is known to be reaped, and the App only once the copier is. If that can't be confirmed, nothing starts until no lease in the Prefix is valid.
 - **It takes the App's place on its ports**, its addresses' included, and answers 503 there. Tailscale Services and the App machine keep their targets, so no device is renamed and no certificate is issued again.
 - **A task of organismd's owns the copy**, not the request that asked for it. However the copy ends, it stops the copier, clears the mark and starts the App.
-- **Whatever can't be carried refuses the export**, by the object's ID and the name of the table or key. Nothing is skipped. Every object is opened once before the file begins, for the exact count in its header and to find most refusals early.
+- **Whatever can't be carried refuses the export**, by the object's ID and the name of the table or key. Nothing is skipped. A facet's database is a lane of its own in the object's log, which no Worker but the object's own can list, so organismd reads the names of the lanes from the bucket itself. Every object is opened once before the file begins, for the exact count in its header and to find most refusals early.
 
 ## The copy mark
 
