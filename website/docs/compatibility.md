@@ -17,7 +17,7 @@ Organism runs real workerd, so the language, web APIs and Node.js compatibility 
 | [Durable Objects](/docs/durable-objects) | Partial | SQLite storage. No binding to a class in another worker |
 | [Workflows](/docs/workflows) | Partial | No `limits`, `schedules` or `jurisdiction` |
 | [KV](/docs/kv) | Supported | One copy, no edge cache |
-| [D1](/docs/d1) | Partial | No replicas, import, clone or Time Travel |
+| [D1](/docs/d1) | Partial | No replicas, clone or Time Travel. [Import](/docs/d1#move-a-database-from-cloudflare) with `organismctl` |
 | [R2](/docs/r2) | Partial | No public URLs, lifecycle rules, CORS or events |
 | [Queues](/docs/queues-and-cron) | Partial | One consumer for each queue. No delivery delay, pause or retention setting on the queue |
 | [Cron triggers](/docs/queues-and-cron) | Supported | |
@@ -58,7 +58,7 @@ Every other binding type is refused by name. That includes Containers, Hyperdriv
 | Setting | Result | Notes |
 | --- | --- | --- |
 | D1 `migrations` | Supported | |
-| D1 `importFiles`, `clone` | Refused | |
+| D1 `importFiles`, `clone` | Refused | [Import](/docs/d1#move-a-database-from-cloudflare) with `organismctl` instead |
 | D1 `readReplication`, `primaryLocationHint` | Ignored | **No warning** |
 | R2 `domains`, `publicAccess`, `lifecycleRules`, `cors`, `localUploads` | Refused | |
 | R2 `storageClass`, `locationHint`, `locks`, `forceDestroy` | Ignored | **No warning** |

@@ -70,7 +70,7 @@ Without this section, an Organism that already has apps runs as `shared` and log
 | `limits.mode` | `"cgroup"` | `"none"` turns memory limits off. |
 | `limits.maxRequestBodyBytes` | `1073741824` | Largest request body an app accepts. 1 GiB is also the maximum. |
 | `portRange.first`, `portRange.last` | `20000`, `29999` | [Loopback ports](/docs/resources) for apps. Set both together. |
-| `rollTimeoutSeconds` | `120` | How long a new version may take to become ready. |
+| `rollTimeoutSeconds` | `120` | How long a new version may take to become ready, and how long one `organismctl d1` request may run. |
 | `unreadyRestartSeconds` | `30` | How long a serving app may fail every health check before it is [killed and restarted](/docs/resources#cpu). A blocked app is ended after about 60 seconds whatever the value. |
 | `d1.migrationTimeoutSeconds` | `120` | Time limit for [D1](/docs/d1) migrations in a deploy. |
 <!-- agents -->
