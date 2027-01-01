@@ -40,6 +40,7 @@ fn an_app_nothing_was_counted_for_answers_an_empty_range() {
                 "dropped": {"batches": 0, "exporter": false},
                 "series": [],
                 "instances": [],
+                "errors": {"types": [], "messages": []},
             }),
             "{path}"
         );

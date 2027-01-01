@@ -125,7 +125,12 @@ export default {
     const url = new URL(request.url);
     const body = await request.text();
     console.log("zzlogmarker", url.href, body);
-    if (url.pathname.endsWith("/throw")) throw new Zzclassmarker("zzerrormarker " + body);
+    if (url.pathname.endsWith("/throw")) {
+      const about = `"zzerrormarker ${body}" at http://zzurlhost.test/zzpath?zzq=1`;
+      throw new Zzclassmarker(`failed for ${about} by zzuser@zzmail.test key zzkey123456789`);
+    }
+    // A DOMException takes any text as its name.
+    if (url.pathname.endsWith("/dom")) throw new DOMException("'zzdom' 123", "zz type marker");
     const inner = await env.API.fetch("http://zzcallhost.test/zzcallpath?q=zzcallquery", {
       method: "POST",
       headers: { "x-zzcallheader": "zzcallvalue" },
@@ -237,11 +242,13 @@ fn nothing_a_request_or_a_worker_says_is_in_the_answer() {
         let response = send("/throw");
         assert!(response.starts_with("HTTP/1.1 500"), "{response}");
     }
+    let response = send("/dom");
+    assert!(response.starts_with("HTTP/1.1 500"), "{response}");
 
-    // Three answered, each with a service call, and two thrown.
-    wait_counted(&daemon, "shop", 8);
+    // Three answered, each with a service call, and three thrown.
+    wait_counted(&daemon, "shop", 9);
     thread::sleep(SETTLE);
-    assert_eq!(totals(&metrics(&daemon, "shop")), (8, 2));
+    assert_eq!(totals(&metrics(&daemon, "shop")), (9, 3));
 
     let remote = daemon.remote.expect("TCP API enabled");
     for path in [
@@ -258,8 +265,19 @@ fn nothing_a_request_or_a_worker_says_is_in_the_answer() {
             );
             answers.push(raw(TcpStream::connect(remote).unwrap(), &request));
         }
-        for answer in answers {
+        // The first is the Unix socket's: an admin's, who reads messages.
+        for (role, answer) in answers.into_iter().enumerate() {
             assert!(answer.starts_with("HTTP/1.1 200"), "{path}: {answer}");
+            let said = "failed for <text> at <url> by <email> key <id>";
+            assert_eq!(answer.contains(said), role == 0, "{path}: {answer}");
+            assert_eq!(
+                answer.contains("\"messages\""),
+                role == 0,
+                "{path}: {answer}"
+            );
+            // Neither name, which workerd sends as the App set it, is shown.
+            let types = r#""types":[{"type":"other","count":3}]"#;
+            assert!(answer.contains(types), "{path}: {answer}");
             assert!(answer.contains("\"points\""), "{path}: {answer}");
             assert!(
                 !answer.to_lowercase().contains(MARKER),
