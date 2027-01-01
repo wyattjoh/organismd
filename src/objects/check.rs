@@ -468,7 +468,7 @@ fn unended(id: &Id) -> String {
 impl Open {
     fn schema(&mut self, schema: &RawValue) -> Result<(), String> {
         let mut names = HashSet::new();
-        each(schema, MAX_SCHEMA, "entries in a schema", |entry| {
+        each_packed(schema, MAX_SCHEMA, "entries in a schema", |entry| {
             let [kind, entry_name, sql, settings] =
                 fields(entry.get(), ["type", "name", "sql", "settings"])?;
             // SQLite stores a statement as it was written but for its start, which is one of these.
@@ -672,6 +672,10 @@ fn reserved(name: &str) -> bool {
 fn check_sequence(sequence: &RawValue) -> Result<(), String> {
     each_packed(sequence, MAX_SCHEMA, "counters", |counter| {
         let (table, value) = pair(counter).ok_or("a counter isn't a table and its value")?;
+        // With its brackets and the comma.
+        if table.get().len() + value.get().len() + 3 != counter.get().len() {
+            return Err("a counter has spaces between its table and its value".into());
+        }
         let table = text(table, |table| Ok(shown(table)))?;
         text(value, |value| check_value("integer", value))
             .map_err(|reason| format!("table {table}: its counter: {reason}"))
