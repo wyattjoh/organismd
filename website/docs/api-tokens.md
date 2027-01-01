@@ -10,7 +10,7 @@ API tokens decide who can deploy apps, read status and change data over the netw
 
 ## The API address
 
-`organismctl` uses a Unix socket that needs no token, so anyone who can open it is an admin. Alchemy, CI and the console use a TCP listener, which needs a token and is off until you set `api.listen`:
+`organismctl` uses a Unix socket that needs no token, so anyone who can open it is an admin. Alchemy, CI, the console and remote `organismctl d1` use a TCP listener, which needs a token and is off until you set `api.listen`:
 
 ```jsonc
 { "api": { "listen": "127.0.0.1:8081" } }
@@ -19,6 +19,8 @@ API tokens decide who can deploy apps, read status and change data over the netw
 The listener does not provide TLS, so keep it on loopback or a private network. [Tailscale](/docs/tailscale) can serve it over HTTPS at `https://<apiService>.your-tailnet.ts.net` if you set `tailscale.apiService`.
 
 The [sandbox](/docs/security) stops apps from connecting to the listener's port unless you name them in `sandbox.apiApps`.<!-- agents --> An app may still reach the API through a proxy on another port. It needs a token either way.<!-- /agents -->
+
+To run [`organismctl d1`](/docs/cli#from-another-machine) from another machine, set `ORGANISM_URL` to this address and `ORGANISM_API_TOKEN` to an admin token, or a deploy token with `operator`.
 
 ## Create and revoke tokens
 

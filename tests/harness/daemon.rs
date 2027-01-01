@@ -630,6 +630,20 @@ impl Daemon {
         Command::new(ORGANISMCTL)
             .args(args)
             .env("ORGANISM_SOCKET", &self.socket)
+            .env_remove("ORGANISM_URL")
+            .env_remove("ORGANISM_API_TOKEN")
+            .output()
+            .expect("run organismctl")
+    }
+
+    /// Runs `organismctl` against this daemon's TCP API with `token`.
+    pub fn organismctl_remote(&self, token: &str, args: &[&str]) -> Output {
+        let address = self.remote.expect("the daemon serves no TCP API");
+        Command::new(ORGANISMCTL)
+            .args(args)
+            .env_remove("ORGANISM_SOCKET")
+            .env("ORGANISM_URL", format!("http://{address}"))
+            .env("ORGANISM_API_TOKEN", token)
             .output()
             .expect("run organismctl")
     }

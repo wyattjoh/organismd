@@ -104,9 +104,11 @@ enum Command {
         app: String,
         #[command(subcommand)]
         command: client::d1::Command,
-        /// organismd's API socket.
-        #[arg(long, global = true, env = "ORGANISM_SOCKET", default_value_os_t = config::default_socket())]
-        socket: PathBuf,
+        /// organismd's API socket. Without it, ORGANISM_URL (with
+        /// ORGANISM_API_TOKEN) names the TCP API, else ORGANISM_SOCKET the
+        /// socket, else the default socket is used.
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
         /// Maximum seconds for each API request.
         #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_seconds: u64,
@@ -159,14 +161,14 @@ async fn run(command: Command) -> ExitCode {
             command,
             socket,
             timeout_seconds,
-        } => client::d1::run(
-            &socket,
-            std::time::Duration::from_secs(timeout_seconds),
-            &app,
-            command,
-        )
-        .await
-        .map(|()| 0),
+        } => {
+            let inputs = client::connection::Inputs::from_env(socket);
+            let timeout = std::time::Duration::from_secs(timeout_seconds);
+            match client::connection::resolve(inputs, timeout) {
+                Ok(connection) => client::d1::run(connection, &app, command).await.map(|()| 0),
+                Err(error) => Err(error),
+            }
+        }
         Command::Kv {
             app,
             command,

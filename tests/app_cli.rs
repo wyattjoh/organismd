@@ -25,6 +25,7 @@ const ORGANISMCTL: &str = env!("CARGO_BIN_EXE_organismctl");
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Requests = Arc<Mutex<Vec<(String, String, Value)>>>;
+const TOKEN: &str = "organism_secret-token-under-test";
 
 struct Reply {
     status: StatusCode,
@@ -46,17 +47,23 @@ impl Reply {
 struct Api {
     replies: Arc<Mutex<VecDeque<Reply>>>,
     requests: Requests,
+    authorizations: Arc<Mutex<Vec<String>>>,
 }
 
 async fn answer(State(api): State<Api>, request: Request) -> Response {
     let method = request.method().to_string();
     let path = request.uri().to_string();
+    let request_authorization =
+        (request.headers().get("authorization")).map(|value| value.to_str().unwrap().to_string());
     let bytes = to_bytes(request.into_body(), 1024 * 1024).await.unwrap();
     let body = if bytes.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice(&bytes).unwrap()
     };
+    if let Some(value) = request_authorization {
+        api.authorizations.lock().unwrap().push(value);
+    }
     api.requests.lock().unwrap().push((method, path, body));
     let reply = api
         .replies
@@ -88,6 +95,7 @@ impl Server {
         let router = Router::new().fallback(answer).with_state(Api {
             replies: Arc::new(Mutex::new(replies.into())),
             requests: requests.clone(),
+            authorizations: Arc::default(),
         });
         let task = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
@@ -110,6 +118,8 @@ impl Server {
             Command::new(ORGANISMCTL)
                 .args(args)
                 .env("ORGANISM_SOCKET", &self.socket)
+                .env_remove("ORGANISM_URL")
+                .env_remove("ORGANISM_API_TOKEN")
                 .stdin(stdin)
                 .kill_on_drop(true)
                 .output(),
@@ -854,4 +864,302 @@ async fn errors_are_listed_without_what_a_terminal_would_act_on() {
             "/apps/shop/metrics?range=7d"
         ]
     );
+}
+
+/// The scripted API behind a TCP listener, as organismd's `api.listen` is.
+struct Remote {
+    url: String,
+    api: Api,
+    task: JoinHandle<()>,
+}
+
+impl Remote {
+    async fn new(replies: Vec<Reply>) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let api = Api {
+            replies: Arc::new(Mutex::new(replies.into())),
+            requests: Requests::default(),
+            authorizations: Arc::default(),
+        };
+        let router = Router::new().fallback(answer).with_state(api.clone());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        Self { url, api, task }
+    }
+
+    fn paths(&self) -> Vec<String> {
+        let requests = self.api.requests.lock().unwrap();
+        requests.iter().map(|(_, path, _)| path.clone()).collect()
+    }
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Runs organismctl with only `env` naming where organismd is.
+async fn organismctl(env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
+    let mut command = Command::new(ORGANISMCTL);
+    command
+        .args(args)
+        .env_remove("ORGANISM_SOCKET")
+        .env_remove("ORGANISM_URL")
+        .env_remove("ORGANISM_API_TOKEN")
+        .envs(env.iter().copied())
+        // A proxy would be another place the token could go.
+        .env("http_proxy", "http://127.0.0.1:1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    tokio::time::timeout(TEST_TIMEOUT, command.output())
+        .await
+        .expect("organismctl did not finish within 10 seconds")
+        .expect("run organismctl")
+}
+
+fn stderr(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+const LIST: &[&str] = &["d1", "shop", "migrations", "list", "db", "--json"];
+
+#[tokio::test]
+async fn d1_runs_over_the_tcp_api_named_by_the_environment() {
+    let remote = Remote::new(vec![
+        Reply::new(200, json!([{"results": [{"answer": 7}]}])),
+        Reply::new(200, json!([])),
+    ])
+    .await;
+    let url = format!("{}/behind/a/proxy/", remote.url);
+    let env = [
+        ("ORGANISM_URL", url.as_str()),
+        ("ORGANISM_API_TOKEN", TOKEN),
+    ];
+    let output = organismctl(
+        &env,
+        &[
+            "d1",
+            "shop",
+            "execute",
+            "db",
+            "--command",
+            "SELECT 7",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(output.stdout, b"[{\"results\":[{\"answer\":7}]}]\n");
+    assert!(
+        stderr(&output).contains(url.trim_end_matches('/')),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stderr(&output).contains(TOKEN));
+    let output = organismctl(&env, LIST).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(output.stdout, b"[]\n");
+    assert_eq!(
+        remote.paths(),
+        [
+            "/behind/a/proxy/apps/shop/d1/db/query",
+            "/behind/a/proxy/apps/shop/d1/db/migrations"
+        ]
+    );
+    assert_eq!(
+        *remote.api.authorizations.lock().unwrap(),
+        [format!("Bearer {TOKEN}"), format!("Bearer {TOKEN}")]
+    );
+}
+
+#[tokio::test]
+async fn d1_takes_the_socket_flag_then_the_url_then_the_socket_variable() {
+    let local = Server::new(vec![Reply::new(200, json!([])), Reply::new(200, json!([]))]);
+    let remote = Remote::new(vec![Reply::new(200, json!([]))]).await;
+    let socket = local.socket.to_str().unwrap();
+    let both = [
+        ("ORGANISM_URL", remote.url.as_str()),
+        ("ORGANISM_API_TOKEN", TOKEN),
+        ("ORGANISM_SOCKET", socket),
+    ];
+    let output = organismctl(&both, LIST).await;
+    assert_eq!(output.status.code(), Some(1));
+    let error = stderr(&output);
+    assert!(
+        error.contains("ORGANISM_URL") && error.contains("ORGANISM_SOCKET"),
+        "{error}"
+    );
+    assert!(local.requests().is_empty() && remote.paths().is_empty());
+
+    let output = organismctl(&both, &[LIST, &["--socket", socket]].concat()).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains(socket), "{}", stderr(&output));
+    assert_eq!(local.requests().len(), 1);
+
+    // An empty variable is unset.
+    let output = organismctl(&[("ORGANISM_URL", ""), ("ORGANISM_SOCKET", socket)], LIST).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(local.requests().len(), 2);
+    let output = organismctl(
+        &[
+            ("ORGANISM_URL", &remote.url),
+            ("ORGANISM_API_TOKEN", TOKEN),
+            ("ORGANISM_SOCKET", ""),
+        ],
+        LIST,
+    )
+    .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(remote.paths().len(), 1);
+
+    for token in [&[][..], &[("ORGANISM_API_TOKEN", "")]] {
+        let env = [&[("ORGANISM_URL", remote.url.as_str())], token].concat();
+        let output = organismctl(&env, LIST).await;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            stderr(&output).contains("ORGANISM_API_TOKEN"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    assert_eq!(remote.paths().len(), 1);
+}
+
+#[tokio::test]
+async fn d1_over_tcp_shows_refusals_and_keeps_the_token_to_itself() {
+    let elsewhere = Remote::new(vec![]).await;
+    let remote = Remote::new(vec![
+        Reply::new(401, json!({"error": "unknown API token"})),
+        Reply::new(403, json!({"error": "this token lacks operator"})),
+    ])
+    .await;
+    for (status, reason) in [("401", "unknown API token"), ("403", "lacks operator")] {
+        let output = organismctl(
+            &[("ORGANISM_URL", &remote.url), ("ORGANISM_API_TOKEN", TOKEN)],
+            LIST,
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1));
+        let error = stderr(&output);
+        assert!(error.contains(status) && error.contains(reason), "{error}");
+        assert!(!error.contains(TOKEN), "{error}");
+    }
+
+    // A redirect is an answer, not somewhere else to send the token.
+    let redirect = Router::new().fallback({
+        let to = elsewhere.url.clone();
+        move || async move { axum::response::Redirect::temporary(&to) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, redirect).await });
+    let output = organismctl(
+        &[("ORGANISM_URL", &url), ("ORGANISM_API_TOKEN", TOKEN)],
+        LIST,
+    )
+    .await;
+    task.abort();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("307"), "{}", stderr(&output));
+    assert!(elsewhere.paths().is_empty());
+
+    let host = remote.url.trim_start_matches("http://");
+    for url in [
+        format!("http://user:hunter2@{host}"),
+        format!("http://hunter2@{host}"),
+        format!("ftp://{host}"),
+        format!("{host}?key=hunter2"),
+        format!("http://{host}/?key=hunter2"),
+        "not a URL hunter2".to_string(),
+    ] {
+        let output = organismctl(
+            &[("ORGANISM_URL", &url), ("ORGANISM_API_TOKEN", TOKEN)],
+            LIST,
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1), "{url}");
+        let error = stderr(&output);
+        assert!(error.contains("ORGANISM_URL"), "{url}: {error}");
+        assert!(
+            !error.contains("hunter2") && !error.contains(TOKEN),
+            "{error}"
+        );
+    }
+    let output = organismctl(
+        &[
+            ("ORGANISM_URL", &remote.url),
+            ("ORGANISM_API_TOKEN", "bad\ntoken"),
+        ],
+        LIST,
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!stderr(&output).contains("bad"), "{}", stderr(&output));
+    assert_eq!(remote.paths().len(), 2);
+}
+
+// The platform verifier reads SSL_CERT_FILE on Linux alone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn d1_runs_over_https() {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let made = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+        ])
+        .args(["-nodes", "-days", "1", "-subj", "/CN=localhost"])
+        .args(["-addext", "subjectAltName=DNS:localhost"])
+        .args(["-addext", "basicConstraints=critical,CA:FALSE"])
+        .args(["-keyout", "key.pem", "-out", "cert.pem"])
+        .current_dir(dir.path())
+        .output()
+        .await
+        .expect("run openssl");
+    assert!(made.status.success(), "{}", stderr(&made));
+    // `s_server -HTTP` answers a GET with the file at its path, verbatim.
+    let reply = dir.path().join("apps/shop/d1/db/migrations");
+    std::fs::create_dir_all(reply.parent().unwrap()).unwrap();
+    std::fs::write(&reply, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]").unwrap();
+    let mut server = Command::new("openssl")
+        .args(["s_server", "-accept", "127.0.0.1:0", "-HTTP"])
+        .args(["-cert", "cert.pem", "-key", "key.pem"])
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("run openssl s_server");
+    let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+    let port = tokio::time::timeout(TEST_TIMEOUT, async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Some(port) = line.strip_prefix("ACCEPT 127.0.0.1:") {
+                return port.to_string();
+            }
+        }
+        panic!("openssl s_server named no port");
+    })
+    .await
+    .unwrap();
+    // Keep draining, so the server never blocks on its log.
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    let url = format!("https://localhost:{port}");
+    let cert = dir.path().join("cert.pem");
+    let env = [
+        ("ORGANISM_URL", url.as_str()),
+        ("ORGANISM_API_TOKEN", TOKEN),
+        ("SSL_CERT_FILE", cert.to_str().unwrap()),
+    ];
+    let output = organismctl(&env, LIST).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(output.stdout, b"[]\n");
 }

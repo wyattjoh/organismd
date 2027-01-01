@@ -1,6 +1,7 @@
 //! organismctl's side of the Unix-socket API.
 
 pub mod apps;
+pub mod connection;
 pub mod d1;
 pub mod operator;
 pub mod tailnet;

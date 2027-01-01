@@ -70,7 +70,11 @@ Each point has `count`, `errors` (outcome not `ok`, or a 5xx), `triggers`, `stat
 
 ## Work with an App's data
 
-Use `organismctl d1`, `organismctl kv`, and `organismctl r2` on the daemon host. They connect to organismd's management socket (`--socket` or `ORGANISM_SOCKET`), not to the App's public URL. Use the deployed database identity, KV namespace ID (the binding name if the Artifact has no `id`), or R2 bucket name. The same names in another App refer to different storage.
+Use `organismctl d1`, `organismctl kv`, and `organismctl r2`. `kv` and `r2` run on the daemon host and connect to organismd's management socket (`--socket` or `ORGANISM_SOCKET`), not to the App's public URL.
+
+`d1` also reaches a remote Organism over its TCP API (`api.listen`), with `ORGANISM_URL` (`http` or `https`, a base path allowed, no user name, password, query or fragment) and `ORGANISM_API_TOKEN`, an admin token or a deploy token with `operator` whose Scope reaches the App. The target is the first of `--socket`, `ORGANISM_URL`, `ORGANISM_SOCKET`, the default socket; `ORGANISM_URL` with `ORGANISM_SOCKET` and no `--socket` is an error, as is a URL without a token, and an empty variable counts as unset. It prints the target to stderr (`--json` on stdout is unaffected), follows no redirect, uses no proxy, and never retries: a request that fails after it was sent may have run its SQL. The client machine needs a system CA bundle (or `SSL_CERT_FILE`), for an `http` URL too.
+
+Use the deployed database identity, KV namespace ID (the binding name if the Artifact has no `id`), or R2 bucket name. The same names in another App refer to different storage.
 
 ```sh
 organismctl d1 shop execute orders --command 'select count(*) from orders'

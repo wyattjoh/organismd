@@ -1,12 +1,12 @@
 # CLI
 
-`organismctl` inspects and maintains a running Organism. Run it on the host, as a user who can open the daemon's Unix socket. It takes no token and does not work over the network. To create and deploy apps, use [Alchemy](/docs/deploys).
+`organismctl` inspects and maintains a running Organism. Run it on the host, as a user who can open the daemon's Unix socket, which takes no token. Only the `d1` commands also work [over the network](#from-another-machine). To create and deploy apps, use [Alchemy](/docs/deploys).
 
 ## Common options
 
 | Option | Applies to | Default |
 | --- | --- | --- |
-| `--socket <path>` | every command but `daemon` and `layout` | `ORGANISM_SOCKET`, else the [default socket](/docs/configuration) |
+| `--socket <path>` | every command but `daemon` and `layout` | `ORGANISM_SOCKET`, else the [default socket](/docs/configuration). `d1` also reads [`ORGANISM_URL`](#from-another-machine) |
 | `--timeout-seconds <n>` | `app`, `token`, `d1`, `kv`, `r2` | `60` |
 | `--help`, `--version` | `organismctl` (`--help` on every command) | |
 
@@ -127,6 +127,20 @@ organismctl d1 shop migrations list orders
 > `execute` runs any SQL against the live database, writes included, without asking first.
 
 Name the database by its deployed identity, which `app config` shows.
+
+#### From another machine
+
+Point the `d1` commands at the [API address](/docs/api-tokens#the-api-address) with an admin token, or a deploy token allowed `operator`:
+
+```sh
+export ORGANISM_URL=https://organism-api.your-tailnet.ts.net
+export ORGANISM_API_TOKEN=organism-api...
+organismctl d1 shop migrations list orders
+```
+
+<!-- agents -->
+The first of these wins: `--socket`, `ORGANISM_URL`, `ORGANISM_SOCKET`, the default socket. Setting both variables without `--socket` is an error, as is a URL without a token. An empty variable counts as unset. The URL is `http` or `https`, may have a path, and holds no user name, password or query. Redirects and `HTTP_PROXY`-style variables are ignored. The chosen target is printed to standard error.
+<!-- /agents -->
 
 ### kv
 
