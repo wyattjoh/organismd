@@ -279,7 +279,7 @@ The daemon takes one upload at a time, and refuses a second with a `503`. An upl
 
 ### If an import fails
 
-If it fails before it writes, nothing has changed and the app starts again.
+If it fails before it writes, nothing has changed and the app starts again. An app that an earlier import left stopped stays stopped.
 
 **If it fails while it writes, the app stays stopped**, so that it never serves half of the data. `organismctl app show shop` says why. This also happens if the daemon stops or crashes meanwhile. You have three ways out:
 

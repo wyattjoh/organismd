@@ -85,7 +85,7 @@ With the App stopped, the copier tries every schema and every key-value entry in
 
 Before the first object changes, the copy mark gets `writing`: a digest of what the import writes and where, the number of objects, and how many are whole. Nothing is written until the bucket has acknowledged it.
 
-- **Without `writing`** nothing has changed. A client that leaves, a refusal, a dead copier or a restart of organismd ends the import, and the App starts.
+- **Without `writing`** nothing has changed. A client that leaves, a refusal, a dead copier or a restart of organismd ends the import, and the App starts. A repeat of a failed import finds `writing` already there, so the App stays held.
 - **With `writing`** organismd finishes the import and starts the App, whatever the client or its token does. Ending it there would hold the App although organismd has the whole file.
 
 Objects are written one after another. One that takes several requests carries the import's ID under a reserved key until its last, so at most one object is half written.
