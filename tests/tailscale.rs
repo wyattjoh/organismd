@@ -4385,6 +4385,71 @@ fn node_key(data: &Path, app: &str) -> String {
     key.to_string()
 }
 
+/// Where the `tailscaled` of `data` keeps its Let's Encrypt account's key.
+fn account_file(data: &Path) -> PathBuf {
+    data.join("tailscale/certs/acme-account.key.pem")
+}
+
+/// The shared node's, which every machine below `data` should have too.
+fn account_key(data: &Path) -> String {
+    std::fs::read_to_string(account_file(data)).unwrap()
+}
+
+#[test]
+fn every_tailscaled_of_a_data_directory_has_one_acme_account() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = || app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    let apps = ["shop", "blog"];
+    for app in apps {
+        daemon.create_app(app);
+    }
+    thread::scope(|scope| {
+        for app in apps {
+            let daemon = &daemon;
+            scope.spawn(move || {
+                let (status, body) = commit_scripts(daemon, app, &[app]);
+                assert_eq!(status, 200, "{body}");
+            });
+        }
+    });
+    for app in apps {
+        wait_machine(&daemon, app, "serving");
+    }
+    let shared = account_key(data.path());
+    let [shop, blog] = apps.map(|app| machine_data(data.path(), app));
+    for data in [data.path(), &shop, &blog] {
+        assert!(
+            account_key(data) == shared,
+            "{} has another",
+            data.display()
+        );
+        let file = account_file(data);
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(file.parent().unwrap()), 0o700);
+    }
+    let body = shared.lines().nth(1).unwrap();
+    assert!(!daemon.logs().contains(body));
+
+    // A key that is there stays, and one that is gone is the shared one again.
+    daemon.stop();
+    std::fs::write(account_file(&blog), "its own").unwrap();
+    std::fs::remove_dir_all(shop.join("tailscale/certs")).unwrap();
+    let daemon = harness.daemon_with(&bucket, config());
+    for app in apps {
+        wait_machine(&daemon, app, "serving");
+    }
+    assert!(account_key(data.path()) == shared);
+    assert!(account_key(&shop) == shared);
+    assert_eq!(account_key(&blog), "its own");
+}
+
 #[test]
 fn a_machine_keeps_its_identity_on_another_host() {
     let harness = Harness::start();
@@ -4438,6 +4503,10 @@ fn a_machine_keeps_its_identity_on_another_host() {
     let ports = wait_served_ports(other.path(), &["shop"], |_| true);
     assert_eq!(answer_on(ports["shop"], "other.test").0, 200);
     assert_eq!(wait_copy(&daemon, &bucket, "shop"), sealed);
+    // The account isn't in the copy: this host has one of its own.
+    let account = account_key(other.path());
+    assert!(account != account_key(data.path()));
+    assert!(account_key(&machine_data(other.path(), "shop")) == account);
 
     // The key is nowhere in the clear.
     let secret = key.trim_start_matches("privkey:");
@@ -5244,6 +5313,9 @@ fn a_commit_that_changes_the_primary_worker_renames_the_machine() {
     wait_advertised(&fake, &["svc:cart"]);
     let names = logins(&fake, data.path(), "shop");
     assert_eq!(names[names.len() - 2..], ["-cart", "shop"], "{names:?}");
+    // Its state directory is a new one.
+    let machine = machine_data(data.path(), "shop");
+    assert!(account_key(&machine) == account_key(data.path()));
     assert_eq!(api.clashes(), [""; 0]);
 }
 

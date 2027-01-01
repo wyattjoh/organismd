@@ -73,8 +73,10 @@ use crate::process::{inherited_env, supervise};
 use crate::public::write_atomic;
 use crate::supervisor::backoff::Backoff;
 
+mod acme;
 mod copies;
 mod machine;
+use acme::Account;
 pub use copies::Copies;
 use machine::Machines;
 pub use machine::{AppMachine, MachineTarget, MachineView, machine_state_dir};
@@ -572,11 +574,12 @@ impl Tailscaled {
         };
         let hosted = Arc::new(watch::Sender::new(Hosted::new()));
         let state_dir = data_dir.join("tailscale");
+        let account = Arc::new(Account::new(&state_dir));
         Ok(Self {
             config,
             organism_id,
             data_dir: data_dir.to_path_buf(),
-            node: Node::new(None, join, state_dir, socket, api, hosted.clone()),
+            node: Node::new(None, join, state_dir, account, socket, api, hosted.clone()),
             hosted,
             diagnostics: Mutex::default(),
             services: watch::channel(None).0,
@@ -1562,6 +1565,7 @@ struct Node {
     prefix: String,
     join: Join,
     state_dir: PathBuf,
+    account: Arc<Account>,
     local: LocalApi,
     api: Arc<Api>,
     diagnostics: Mutex<NodeDiagnostics>,
@@ -1597,6 +1601,7 @@ impl Node {
         app: Option<&str>,
         join: Join,
         state_dir: PathBuf,
+        account: Arc<Account>,
         socket: PathBuf,
         api: Arc<Api>,
         hosted: Arc<watch::Sender<Hosted>>,
@@ -1621,6 +1626,7 @@ impl Node {
             },
             join,
             state_dir,
+            account,
             local: LocalApi { socket },
             api,
             diagnostics: Mutex::default(),
@@ -1942,6 +1948,12 @@ impl Node {
 
     fn spawn(&self) -> anyhow::Result<Child> {
         machine::create_state_dir(&self.state_dir)?;
+        if let Err(error) = self.account.share(&self.state_dir) {
+            eprintln!(
+                "organismd: {}tailscaled starts without the shared Let's Encrypt account and may register its own: {error:#}",
+                self.who
+            );
+        }
         // It may come back under others.
         self.tell_addresses(Vec::new());
         // Again before every start: tailscaled would make a directory lost

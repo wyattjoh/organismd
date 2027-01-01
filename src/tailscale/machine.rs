@@ -1071,6 +1071,7 @@ impl Tailscaled {
                 portable: (self.copies.get()).is_some_and(Copies::made),
             },
             state_dir,
+            self.node.account.clone(),
             machine_socket_path(&self.data_dir, app),
             self.node.api.clone(),
             self.hosted.clone(),
