@@ -664,6 +664,24 @@ fn a_killed_copier_before_the_first_write_starts_the_app() {
     });
 }
 
+/// Kills the copier within the big room, and the next one too, and returns why
+/// the App is then held.
+fn kill_twice(daemon: &Daemon, stream: &mut Ndjson) -> String {
+    for left in [1, 0] {
+        wait_within(daemon, 6);
+        signal(workerd_pid(daemon).unwrap(), libc::SIGKILL);
+        if left > 0 {
+            daemon.wait_for_log("once more, with another copier", TIMEOUT);
+        }
+    }
+    let control = lines(stream);
+    let done = control.last().unwrap();
+    assert_eq!(done["started"], false, "{control:?}");
+    let why = done["held"].as_str().unwrap();
+    assert!(why.contains("the Instance that copies broke off"), "{why}");
+    why.to_owned()
+}
+
 /// One copier's death costs the import nothing but time. Should the next one
 /// die in the same object, the App is held, and only the same import goes on.
 #[test]
@@ -675,19 +693,8 @@ fn a_kill_during_writing_is_overcome_once_and_then_holds_the_app() {
     store_app(&daemon);
 
     let mut stream = send(&daemon, IMPORT, &file);
-    for left in [1, 0] {
-        wait_within(&daemon, 6);
-        let pid = workerd_pid(&daemon).unwrap();
-        signal(pid, libc::SIGKILL);
-        if left > 0 {
-            daemon.wait_for_log("once more, with another copier", TIMEOUT);
-        }
-    }
-    let control = lines(&mut stream);
-    let done = control.last().unwrap();
-    assert_eq!(done["started"], false, "{control:?}");
-    let why = done["held"].as_str().unwrap();
-    assert!(why.contains("the Instance that copies broke off"), "{why}");
+    let why = kill_twice(&daemon, &mut stream);
+    let why = why.as_str();
     let view = app(&daemon, "shop");
     assert_eq!(view["copying"]["failed"], why, "{view}");
     assert!(view["startError"].as_str().unwrap().contains(why), "{view}");
@@ -718,6 +725,40 @@ fn a_kill_during_writing_is_overcome_once_and_then_holds_the_app() {
     assert_eq!(first("rehearsing")["objects"], 5 - done);
     assert_eq!(first("writing")["objectsDone"], done);
     assert_same(&daemon, EXPORT, &file);
+}
+
+/// What a repeat leaves half written is the same import's, which the discard
+/// tells by its ID.
+#[test]
+fn a_discard_after_a_repeat_that_failed_too_empties_the_half_written_room() {
+    let harness = Harness::start();
+    let file = some_rooms(&harness, 48);
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    store_app(&daemon);
+    kill_twice(&daemon, &mut send(&daemon, IMPORT, &file));
+    let mark = record(&bucket, "shop")["copying"].clone();
+    kill_twice(&daemon, &mut send(&daemon, IMPORT, &file));
+    assert_eq!(record(&bucket, "shop")["copying"]["id"], mark["id"]);
+
+    let done = copying(&daemon)["objectsDone"].as_u64().unwrap();
+    let discard = "/apps/shop/durable-objects/discard";
+    let control = lines(&mut Ndjson::post_local(
+        &daemon.socket,
+        discard,
+        EXPORT_TIMEOUT,
+    ));
+    let whole = [
+        json!({ "control": "discarded", "emptied": 1, "whole": done }),
+        json!({ "control": "done", "started": true }),
+    ];
+    assert!(control.ends_with(&whole), "{control:?}");
+    // The rooms before the big one are there as the file has them, and no other.
+    let (now, _) = rest(&mut open(&daemon, EXPORT));
+    let header: Value = serde_json::from_slice(&now[0]).unwrap();
+    assert_eq!(header["objects"], done, "{header}");
+    let rooms = &now[1..now.len() - 1];
+    assert!(file[1..].starts_with(rooms), "other rooms than the file's");
 }
 
 #[derive(Debug, PartialEq)]
