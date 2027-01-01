@@ -100,6 +100,7 @@ export class Copier extends Exporter {
   /**
    * Whether the object is empty, and the ID of the import that marked it. What can't be read isn't
    * empty: an object of the App's that no export takes must not keep a failed import from ending.
+   * Only a mark that can't be read is an error, since nothing tells then whose the object is.
    */
   async inspect() {
     const [copy] = await this.mark();
