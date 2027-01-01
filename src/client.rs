@@ -125,6 +125,9 @@ struct Copying {
     operation: String,
     /// Absent from a copy that an earlier organismd left.
     phase: Option<String>,
+    /// Why an import ended that had begun to write; the App is held.
+    #[serde(default)]
+    failed: Option<String>,
     #[serde(default)]
     objects: u64,
     #[serde(default)]
@@ -144,6 +147,9 @@ impl Copying {
         let Class { script, class_name } = &self.class;
         let (operation, done, all) = (&self.operation, self.objects_done, self.objects);
         let copy = format!("{operation} of {class_name} in Worker {script}");
+        if self.failed.is_some() {
+            return format!("{copy} (failed, at least {done} of {all} objects written)");
+        }
         match &self.phase {
             Some(phase) if all > 0 => format!("{copy} ({phase}, {done} of {all} objects)"),
             Some(phase) => format!("{copy} ({phase})"),

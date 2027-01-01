@@ -25,7 +25,7 @@ use super::launch::NotStarted;
 use super::{CopyState, Phase, Progress, list};
 use crate::access::{Scope, Validity, reach_app};
 use crate::app_config::ClassId;
-use crate::registry::{CopyOperation, Copying, Deployed, Record};
+use crate::registry::{CopyOperation, Copying, Deployed, Record, Writing};
 use crate::state::Authority;
 use crate::token;
 
@@ -33,6 +33,8 @@ use crate::token;
 const BODY_CHUNKS: usize = 4;
 /// How often the client hears from a copy that has nothing else to send.
 pub(super) const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+/// How often an import's mark hears how many objects are whole.
+const RECORD_INTERVAL: Duration = Duration::from_secs(10);
 /// How long the client may take nothing of what waits for it.
 const CLIENT_STALL: Duration = Duration::from_secs(60);
 /// How long the copier may send nothing of what it was asked for.
@@ -131,6 +133,13 @@ impl From<Ended> for OperatorError {
     }
 }
 
+/// Why the App isn't running after its copy.
+enum Down {
+    /// The import had begun to write, and not every object is whole.
+    Held(String),
+    NotStarted(String),
+}
+
 /// What ends a copy from outside.
 #[derive(Clone)]
 struct Watched {
@@ -140,6 +149,9 @@ struct Watched {
     stopping: watch::Receiver<bool>,
     validity: Validity,
     body: mpsc::Sender<Bytes>,
+    /// Set once the import's first write is recorded. It is then completed
+    /// without its client: neither what the client takes nor its token ends it.
+    writing: bool,
 }
 
 impl Watched {
@@ -150,10 +162,10 @@ impl Watched {
             _ = self.operators.wait_for(|cancelled| *cancelled) => Ended::Deleted,
             _ = self.stopping.wait_for(|stopping| *stopping) => Ended::Stopping,
             () = self.supervisor.cleanup_stop.cancelled() => Ended::Stopping,
-            id = self.validity.ended() => {
+            id = self.validity.ended(), if !self.writing => {
                 Ended::failed(format!("API token {id} was revoked or expired"))
             }
-            () = self.body.closed() => Ended::failed("the client went away"),
+            () = self.body.closed(), if !self.writing => Ended::failed("the client went away"),
         }
     }
 }
@@ -162,6 +174,7 @@ impl Watched {
 pub(super) struct Copy {
     name: String,
     created: u64,
+    operation: CopyOperation,
     record: Record,
     deployed: Deployed,
     watched: Watched,
@@ -170,6 +183,8 @@ pub(super) struct Copy {
     /// Whether what the client was sent ends within a line.
     mid_line: bool,
     pub progress: Progress,
+    /// When the mark last said how many objects are written.
+    recorded: Instant,
     /// The App's last Instance, and then each copier after the other.
     last: Option<Arc<WorkerdInstance>>,
     /// Set once the last Instance can't be told to be gone.
@@ -205,12 +220,17 @@ impl Supervisor {
             }
             let deployed = entry.deployed.clone().filter(|_| entry.is_workerd());
             let deployed = deployed.ok_or_else(|| {
-                Error::Conflict(format!("App {name} has no Commit whose objects to export"))
+                let objects = match operation {
+                    CopyOperation::Export => "whose objects to export",
+                    CopyOperation::Import => "to import objects for",
+                };
+                Error::Conflict(format!("App {name} has no Commit {objects}"))
             })?;
             let roll = (entry.roll_lock.clone().try_lock_owned()).map_err(|_| busy(name))?;
             let copy = Copy {
                 name: name.to_owned(),
                 created: entry.created,
+                operation,
                 record: entry.record(),
                 deployed,
                 watched: Watched {
@@ -219,10 +239,12 @@ impl Supervisor {
                     stopping,
                     validity,
                     body,
+                    writing: false,
                 },
                 told: Instant::now(),
                 mid_line: false,
                 progress: Progress::default(),
+                recorded: Instant::now(),
                 last: entry.workerd.clone(),
                 unconfirmed: false,
                 _roll: roll,
@@ -234,9 +256,11 @@ impl Supervisor {
                     id,
                     class,
                     operation,
+                    writing: None,
                 },
                 progress: Some(Progress::default()),
                 held: None,
+                failed: None,
             });
             copy
         };
@@ -266,12 +290,13 @@ impl Copy {
         work: impl Work,
     ) -> Result<(), OperatorError> {
         let (admit, admitted) = oneshot::channel();
+        let failed = format!("the {} failed", self.operation);
         let (class, worker) = (class.to_owned(), worker.map(str::to_owned));
         tokio::spawn(self.run(class, worker, admit, work));
         // Nothing but a panic drops the sender.
         admitted
             .await
-            .unwrap_or_else(|_| Err(Ended::failed("the export failed").into()))
+            .unwrap_or_else(|_| Err(Ended::failed(failed).into()))
     }
 
     async fn run(
@@ -291,7 +316,10 @@ impl Copy {
         };
         // When the client has gone, so has the body, which ends the copy.
         let _ = admit.send(Ok(()));
-        let shown = format!("the export of {} of App {}", class.id.class_name, self.name);
+        let shown = format!(
+            "the {} of {} of App {}",
+            self.operation, class.id.class_name, self.name
+        );
         println!("organismd: {shown} started");
         let stopped = self.watched.clone().ended().now_or_never();
         let (ended, stopped) = match stopped {
@@ -313,7 +341,12 @@ impl Copy {
         drop(tracked);
         let done = match started {
             Ok(()) => json!({ "control": "done", "started": true }),
-            Err(why) => json!({ "control": "done", "started": false, "startError": cut(&why) }),
+            Err(Down::NotStarted(why)) => {
+                json!({ "control": "done", "started": false, "startError": cut(&why) })
+            }
+            Err(Down::Held(why)) => {
+                json!({ "control": "done", "started": false, "held": cut(&why) })
+            }
         };
         owed.extend_from_slice(&control(&done));
         let _ = timeout(CLIENT_STALL, body.send(owed.into())).await;
@@ -387,25 +420,113 @@ impl Copy {
         Ok(ids)
     }
 
-    /// Ends the mark and starts the App again, whatever became of the copy,
-    /// unless the Instance before can't be told to be gone.
-    async fn finish(mut self, ended: Option<Ended>, stopped: bool) -> Result<(), String> {
+    /// Records that the import writes from here on, as `writing` says. Until
+    /// this returned `Ok` nothing may be written, and whatever ends the import
+    /// leaves the App as it was. From then on the client no longer matters,
+    /// and only a complete import, a repeat or a discard lets the App start.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the import, which comes next, calls it")
+    )]
+    pub(super) async fn begin_writing(&mut self, writing: Writing) -> Result<(), Ended> {
+        if let Some(ended) = self.watched.clone().ended().now_or_never() {
+            return Err(ended);
+        }
         let supervisor = self.supervisor();
         let (name, created) = (self.name.clone(), self.created);
+        let authority = Authority::new(None, self.watched.validity.clone());
+        self.progress.objects = writing.objects;
+        self.progress.objects_done = writing.done;
+        let recorded = supervisor.record_writing(&name, created, writing, &authority);
+        if let Err(error) = self.waiting(recorded).await {
+            let logged = "could not record that the import begins to write";
+            let reason = format!("{logged}: {}", error.message());
+            return Err(Ended::told(logged, reason));
+        }
+        self.recorded = Instant::now();
+        self.watched.writing = true;
+        self.enter(Phase::Writing);
+        Ok(())
+    }
+
+    /// Counts one more object of the import that is whole.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the import, which comes next, calls it")
+    )]
+    pub(super) async fn wrote_object(&mut self) {
+        self.progress.objects_done += 1;
+        self.show();
+        let supervisor = self.supervisor();
+        let _ = supervisor.count_written(&self.name, self.created, self.progress.objects_done);
+        if self.recorded.elapsed() >= RECORD_INTERVAL {
+            self.record_written().await;
+        }
+    }
+
+    /// Records how many objects are whole. The import doesn't depend on it: a
+    /// repeat writes those again that the mark doesn't count.
+    async fn record_written(&mut self) {
+        let supervisor = self.supervisor();
+        let (name, created) = (self.name.clone(), self.created);
+        let recorded = self.waiting(supervisor.record_written(&name, created));
+        if let Err(error) = recorded.await {
+            eprintln!(
+                "organismd: could not record how far the import of App {name} is: {}",
+                error.message()
+            );
+        }
+        self.recorded = Instant::now();
+    }
+
+    /// Ends the mark and starts the App again, whatever became of the copy,
+    /// unless the Instance before can't be told to be gone, or an import had
+    /// begun to write and isn't complete: then the App is held.
+    async fn finish(mut self, ended: Option<Ended>, stopped: bool) -> Result<(), Down> {
+        let supervisor = self.supervisor();
+        let (name, created) = (self.name.clone(), self.created);
+        let unfinished = supervisor.copied_entry(&name, created, |entry| {
+            let mark = &mut entry.copying.as_mut()?.mark;
+            if ended.is_none() {
+                // Complete, should anything below leave the mark to
+                // [`Supervisor::finish_interrupted_copy`].
+                mark.writing = None;
+            }
+            mark.unfinished().cloned()
+        });
+        let held = matches!(unfinished, Ok(Some(_)));
+        let down = match held {
+            true => Down::Held,
+            false => Down::NotStarted,
+        };
         if matches!(ended, Some(Ended::Fenced)) || supervisor.bucket.fence().is_cancelled() {
             // The next organismd finds the mark.
-            return Err(Ended::Fenced.reason().to_owned());
+            return Err(down(Ended::Fenced.reason().to_owned()));
         }
         self.enter(Phase::Finishing);
-        if stopped {
-            if let Some(last) = self.last.clone()
-                && self.waiting(last.finish_handoff()).await.is_err()
-            {
-                self.unconfirmed = true;
+        if stopped
+            && let Some(last) = self.last.clone()
+            && self.waiting(last.finish_handoff()).await.is_err()
+        {
+            self.unconfirmed = true;
+        }
+        let failed = (ended.as_ref()).filter(|_| held).map(|ended| match ended {
+            // Seen only when that DELETE fails.
+            Ended::Deleted => "a DELETE ended it".to_owned(),
+            _ => ended.logged().to_owned(),
+        });
+        if let Some(why) = &failed {
+            let _ = supervisor.fail_copy(&name, created, why);
+        }
+        if stopped && self.unconfirmed {
+            return Err(down(self.hold()));
+        }
+        if let Some(why) = failed {
+            if *self.watched.operators.borrow() {
+                return Err(Down::NotStarted(Ended::Deleted.reason().to_owned()));
             }
-            if self.unconfirmed {
-                return Err(self.hold());
-            }
+            self.record_written().await;
+            return Err(Down::Held(why));
         }
         let cleared = self.waiting(supervisor.clear_copy_mark(&name, created));
         if let Err(error) = cleared.await {
@@ -426,14 +547,14 @@ impl Copy {
             if !*self.watched.stopping.borrow() {
                 self.resume();
             }
-            return Err(why);
+            return Err(Down::NotStarted(why));
         }
         if !stopped {
             let running = (self.last.as_ref()).is_some_and(|instance| instance.running());
             self.resume();
             return match running {
                 true => Ok(()),
-                false => Err("the App was not running".to_owned()),
+                false => Err(Down::NotStarted("the App was not running".to_owned())),
             };
         }
         let last = self.last.clone();
@@ -452,7 +573,7 @@ impl Copy {
                     }
                 });
                 supervisor.changed.notify_one();
-                Err(why)
+                Err(Down::NotStarted(why))
             }
         };
         supervisor.supervise_workerd(name, created, started.ok());
@@ -502,9 +623,10 @@ impl Copy {
         let supervisor = self.supervisor();
         let (record, deployed) = (self.record.clone(), self.deployed.clone());
         let (last, tracked) = (self.last.clone(), self.tracked.clone());
+        let writes = self.operation == CopyOperation::Import;
         // To completion, so that no launch is left half done.
         let launched =
-            supervisor.launch_copier(&record, &deployed, class, last.as_deref(), tracked);
+            supervisor.launch_copier(&record, &deployed, class, last.as_deref(), writes, tracked);
         let why = match self.waiting(launched).await {
             Ok(copier) => {
                 self.last = Some(copier);
@@ -657,12 +779,20 @@ impl Copy {
         });
     }
 
-    /// Hands `bytes` of the file to the client.
+    /// Hands `bytes`, which are whole lines of the import or any part of the
+    /// export's file, to the client. Once an import writes, the client gets
+    /// them only if that takes no time.
     pub(super) async fn send(&mut self, bytes: Bytes) -> Result<(), Ended> {
         let Some(&last) = bytes.last() else {
             return Ok(());
         };
         let body = &self.watched.body;
+        if self.watched.writing {
+            if !self.mid_line {
+                let _ = body.try_send(bytes);
+            }
+            return Ok(());
+        }
         tokio::select! {
             biased;
             ended = self.watched.clone().ended() => return Err(ended),
@@ -689,8 +819,12 @@ impl Copy {
         }
         bytes.extend_from_slice(&control(&line));
         // The App waits for this.
+        let patience = match self.watched.writing {
+            true => Duration::ZERO,
+            false => PROGRESS_INTERVAL,
+        };
         let sent = self.watched.body.send(bytes.clone().into());
-        match timeout(PROGRESS_INTERVAL, sent).await {
+        match timeout(patience, sent).await {
             Ok(_) => {
                 self.mid_line = false;
                 Vec::new()
@@ -776,8 +910,187 @@ pub(super) async fn gone(copier: &WorkerdInstance, id: &str) -> Ended {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{Shared, copied, copying, stored, writing};
     use super::*;
     use crate::objects::{self, Kind, Lines, Piece};
+    use crate::registry::Layout;
+
+    const SOON: Duration = Duration::from_millis(50);
+
+    struct Admitted {
+        supervisor: Arc<Supervisor>,
+        store: Shared,
+        copy: Copy,
+        client: mpsc::Receiver<Bytes>,
+        revoked: tokio_util::sync::CancellationToken,
+        stopping: watch::Sender<bool>,
+    }
+
+    /// An import of App shop whose mark is recorded.
+    async fn admitted() -> Admitted {
+        let (supervisor, store) = copied().await;
+        let supervisor = Arc::new(supervisor);
+        let committed = |entry: &mut super::super::Entry| {
+            entry.copying = None;
+            entry.layout = Layout::of(crate::workerd::layout());
+            entry.deployed = serde_json::from_value(json!({ "workers": [] })).unwrap();
+        };
+        assert!(supervisor.copied_entry("shop", 1, committed).is_ok());
+        let (validity, revoked) = Validity::revocable("t");
+        let stopping = watch::Sender::new(false);
+        let admitted = supervisor.admit_copy(
+            "shop",
+            ClassId::new("shop", "Room"),
+            CopyOperation::Import,
+            None,
+            validity,
+            stopping.subscribe(),
+        );
+        let (copy, client) = admitted.unwrap_or_else(|_| panic!("refused"));
+        let authority = Authority::default();
+        let marked = supervisor.write_copy_mark("shop", 1, &authority);
+        assert!(marked.await.is_ok());
+        Admitted {
+            supervisor,
+            store,
+            copy,
+            client,
+            revoked,
+            stopping,
+        }
+    }
+
+    fn reason<T>(result: Result<T, Ended>) -> String {
+        match result {
+            Ok(_) => panic!("not ended"),
+            Err(ended) => ended.reason().to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_or_token_that_ends_before_the_first_write_ends_the_import() {
+        let mut left = admitted().await;
+        drop(left.client);
+        let why = reason(left.copy.until(std::future::pending::<()>()).await);
+        assert!(why.contains("the client went away"), "{why}");
+        let mut revoked = admitted().await;
+        revoked.revoked.cancel();
+        let why = reason(revoked.copy.until(std::future::pending::<()>()).await);
+        assert!(why.contains("API token t was revoked"), "{why}");
+        for Admitted {
+            store, mut copy, ..
+        } in [
+            Admitted {
+                client: mpsc::channel(1).1,
+                ..left
+            },
+            revoked,
+        ] {
+            reason(copy.begin_writing(writing(0)).await);
+            let record = stored(&store);
+            assert!(record["copying"].get("writing").is_none(), "{record}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_import_that_writes_needs_neither_client_nor_token() {
+        let mut import = admitted().await;
+        assert!(import.copy.begin_writing(writing(0)).await.is_ok());
+        // A client that takes nothing holds nothing up.
+        let line = || Bytes::from_static(b"{\"control\":\"progress\"}\n");
+        let started = Instant::now();
+        for _ in 0..2 * BODY_CHUNKS {
+            assert!(import.copy.send(line()).await.is_ok());
+        }
+        let owed = import.copy.report(json!({ "control": "error" })).await;
+        assert!(!owed.is_empty());
+        assert!(started.elapsed() < PROGRESS_INTERVAL);
+
+        import.revoked.cancel();
+        drop(import.client);
+        assert!(import.copy.until(tokio::time::sleep(SOON)).await.is_ok());
+        assert!(import.copy.send(line()).await.is_ok());
+
+        // A DELETE and a stop end it as before.
+        import.stopping.send_replace(true);
+        let why = reason(import.copy.until(std::future::pending::<()>()).await);
+        assert!(why.contains("organismd is stopping"), "{why}");
+        let deleting = |entry: &mut super::super::Entry| entry.operators.send_replace(true);
+        assert!(import.supervisor.copied_entry("shop", 1, deleting).is_ok());
+        let why = reason(import.copy.until(std::future::pending::<()>()).await);
+        assert!(why.contains("being deleted"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn an_import_that_wrote_nothing_leaves_no_mark() {
+        let import = admitted().await;
+        let ended = Some(Ended::failed("the client went away"));
+        let down = import.copy.finish(ended, false).await;
+        assert!(matches!(down, Err(Down::NotStarted(_))));
+        assert!(!copying(&import.supervisor));
+        let record = stored(&import.store);
+        assert!(record.get("copying").is_none(), "{record}");
+    }
+
+    #[tokio::test]
+    async fn only_a_complete_import_that_wrote_lets_the_app_go() {
+        let mut import = admitted().await;
+        assert!(import.copy.begin_writing(writing(0)).await.is_ok());
+        import.copy.wrote_object().await;
+        let refused = refused("write", "0a", "table \"alice\" is full");
+        let down = import.copy.finish(Some(refused), false).await;
+        let held = "object 0a: the copier could not write it";
+        assert!(matches!(down, Err(Down::Held(why)) if why == held));
+        // Less than ten seconds after the first write.
+        assert_eq!(stored(&import.store)["copying"]["writing"]["done"], 1);
+        let refusal = |supervisor: &Supervisor| {
+            let apps = supervisor.apps.lock().unwrap();
+            let copy = apps["shop"].copying.as_ref().expect("a mark");
+            (copy.held.clone(), copy.refusal("shop"))
+        };
+        let (_, why) = refusal(&import.supervisor);
+        assert!(
+            why.unwrap()
+                .contains("at least 1 of 3: object 0a: the copier could")
+        );
+
+        let mut import = admitted().await;
+        assert!(import.copy.begin_writing(writing(0)).await.is_ok());
+        import.copy.finish(None, false).await.err();
+        assert!(!copying(&import.supervisor));
+        let record = stored(&import.store);
+        assert!(record.get("copying").is_none(), "{record}");
+    }
+
+    #[tokio::test]
+    async fn a_delete_finds_the_mark_of_the_import_it_ended() {
+        let mut import = admitted().await;
+        assert!(import.copy.begin_writing(writing(0)).await.is_ok());
+        let deleting = |entry: &mut super::super::Entry| entry.operators.send_replace(true);
+        assert!(import.supervisor.copied_entry("shop", 1, deleting).is_ok());
+        let down = import.copy.finish(Some(Ended::Deleted), false).await;
+        assert!(matches!(down, Err(Down::NotStarted(why)) if why.contains("being deleted")));
+        assert!(copying(&import.supervisor));
+        assert!(stored(&import.store)["copying"]["writing"].is_object());
+        assert!(import.supervisor.refuse_held_delete("shop").is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_import_whose_copier_may_run_is_held_and_then_failed_or_let_go() {
+        for complete in [false, true] {
+            let mut import = admitted().await;
+            assert!(import.copy.begin_writing(writing(0)).await.is_ok());
+            import.copy.unconfirmed = true;
+            let ended = (!complete).then(|| Ended::failed("the disk is full"));
+            assert!(import.copy.finish(ended, true).await.is_err());
+            let apps = import.supervisor.apps.lock().unwrap();
+            let copy = apps["shop"].copying.as_ref().expect("a mark");
+            assert!(copy.held.is_some());
+            assert_eq!(copy.mark.unfinished().is_none(), complete);
+            let failed = copy.failed.as_deref();
+            assert_eq!(failed, (!complete).then_some("the disk is full"));
+        }
+    }
 
     #[test]
     fn a_control_line_is_told_by_its_first_bytes_and_is_short() {

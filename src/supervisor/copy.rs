@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use super::{Deletion, Entry, Error, Supervisor, check_incarnation, not_found};
 use crate::app_config::ClassId;
 use crate::layout;
-use crate::registry::{CopyOperation, Copying, Record};
+use crate::registry::{CopyOperation, Copying, Record, Writing};
 use crate::state::Authority;
 
 /// How often the leases of an interrupted copy's Instance are read.
@@ -32,6 +32,9 @@ pub(super) struct CopyState {
     /// Why an Instance that copies may still run though organismd runs none.
     /// Until that is settled the App is neither started nor deleted.
     pub held: Option<String>,
+    /// Why an import ended that had begun to write. None runs any more, but
+    /// not every object is whole, so the App is only deleted.
+    pub failed: Option<String>,
 }
 
 /// What the App's view says of it.
@@ -42,6 +45,18 @@ pub struct CopyView {
     operation: CopyOperation,
     #[serde(flatten)]
     progress: Option<Progress>,
+    #[serde(flatten)]
+    failed: Option<Failed>,
+}
+
+/// An import that ended before it was complete.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Failed {
+    failed: String,
+    objects: u64,
+    /// How many are whole at least.
+    objects_done: u64,
 }
 
 /// How far a copy is.
@@ -68,6 +83,8 @@ enum Phase {
     /// Each object is looked at, for the exact count that the file starts with.
     Inspecting,
     Exporting,
+    /// Objects change from here on, whatever the client does.
+    Writing,
     /// The copier is being stopped, and the App started again.
     Finishing,
 }
@@ -88,15 +105,39 @@ impl CopyState {
             mark,
             progress: None,
             held,
+            failed: None,
         }
     }
 
     pub fn view(&self) -> CopyView {
+        let failed = self.failed().map(|(why, writing)| Failed {
+            failed: why.to_owned(),
+            objects: writing.objects,
+            objects_done: writing.done,
+        });
         CopyView {
             class: self.mark.class.clone(),
             operation: self.mark.operation,
-            progress: self.progress.clone(),
+            progress: self.progress.clone().filter(|_| failed.is_none()),
+            failed,
         }
+    }
+
+    /// Why the import failed and how far it came, once no Instance that
+    /// copies can run.
+    fn failed(&self) -> Option<(&str, &Writing)> {
+        let why = self.failed.as_ref().filter(|_| self.held.is_none())?;
+        Some((why, self.mark.unfinished()?))
+    }
+
+    /// Why App `name` takes no change and isn't started, after an import that
+    /// failed.
+    pub fn refusal(&self, name: &str) -> Option<String> {
+        let (why, writing) = self.failed()?;
+        Some(format!(
+            "App {name} stays stopped: an import of its {} objects ended after at least {} of {}: {why}. Run the same import again, or `organismctl do {name} discard`.",
+            self.mark.class.class_name, writing.done, writing.objects
+        ))
     }
 }
 
@@ -141,8 +182,9 @@ impl Supervisor {
     }
 
     /// Waits until no Instance can run that an earlier organismd left copying,
-    /// and then clears the mark. Returns whether the App may start. Holds the
-    /// App's Roll lock meanwhile.
+    /// and then clears the mark, unless it is of an import that began to write:
+    /// that one is kept, and the App with it. Returns whether the App may
+    /// start. Holds the App's Roll lock meanwhile.
     pub(super) async fn finish_interrupted_copy(&self, name: &str, created: u64) -> bool {
         let finish = async {
             let lock = self.copied_entry(name, created, |entry| entry.roll_lock.clone())?;
@@ -154,12 +196,16 @@ impl Supervisor {
                     () = tokio::time::sleep(LEASE_INTERVAL) => {}
                 }
             }
-            let operation = self.copied_entry(name, created, |entry| {
-                (entry.copying.as_ref()).map(|copy| copy.mark.operation)
+            let mark = self.copied_entry(name, created, |entry| {
+                (entry.copying.as_ref()).map(|copy| copy.mark.clone())
             })?;
-            match operation {
+            match mark {
+                Some(mark) if mark.unfinished().is_some() => {
+                    self.fail_copy(name, created, "organismd stopped meanwhile")?;
+                    return Ok(false);
+                }
                 // It changed nothing, so the App's data is whole.
-                Some(CopyOperation::Export) => {}
+                Some(_) => {}
                 None => return Ok(true),
             }
             if let Err(error) = self.clear_copy_mark(name, created).await {
@@ -203,6 +249,24 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Leaves the App stopped and marked after an import that had begun to
+    /// write, for `why` unless an earlier reason is known. Call it only once
+    /// no Instance that copies can run, or [`Supervisor::hold_copy`] next.
+    fn fail_copy(&self, name: &str, created: u64, why: &str) -> Result<(), Error> {
+        let reason = self.copied_entry(name, created, |entry| {
+            let copy = entry.copying.as_mut()?;
+            copy.held = None;
+            copy.progress = None;
+            copy.failed.get_or_insert_with(|| why.to_owned());
+            copy.refusal(name)
+        })?;
+        if let Some(reason) = reason {
+            eprintln!("organismd: {reason}");
+        }
+        self.changed.notify_one();
+        Ok(())
+    }
+
     /// Refuses a DELETE that waited for the App's copy, once the Instance it
     /// left may still run and write the Prefix. The caller holds the Roll lock.
     pub(super) fn refuse_held_delete(&self, name: &str) -> Result<(), Error> {
@@ -240,6 +304,51 @@ impl Supervisor {
             self.changed.notify_one();
         }
         written.map(drop)
+    }
+
+    /// Records that the import begins to write. Only once this returned `Ok`,
+    /// and so the bucket acknowledged it, may an object change: after an error
+    /// the mark is as it was, in the bucket at the latest once the record's
+    /// next write repairs it. The caller holds the App's Roll lock.
+    async fn record_writing(
+        &self,
+        name: &str,
+        created: u64,
+        writing: Writing,
+        authority: &Authority,
+    ) -> Result<(), Error> {
+        let (before, _) = self.copy_records(name, created)?;
+        let mut marked = before.clone();
+        let mark = (marked.copying.as_mut()).ok_or_else(|| not_found(name))?;
+        mark.writing = Some(writing);
+        let copying = marked.copying.clone();
+        self.write_record(&marked, authority, before).await?;
+        self.copied_entry(name, created, |entry| {
+            if let (Some(copy), Some(mark)) = (&mut entry.copying, copying) {
+                copy.mark = mark;
+            }
+        })
+    }
+
+    /// Takes note that `done` objects of the import are whole. The record
+    /// hears of it from [`Supervisor::record_written`].
+    fn count_written(&self, name: &str, created: u64, done: u64) -> Result<(), Error> {
+        self.copied_entry(name, created, |entry| {
+            let writing = (entry.copying.as_mut()).and_then(|copy| copy.mark.writing.as_mut());
+            if let Some(writing) = writing {
+                writing.done = done;
+            }
+        })
+    }
+
+    /// Writes the mark as the entry has it. Should that fail, the record holds
+    /// a lower count until its next write repairs it, which is as true. The
+    /// caller holds the App's Roll lock.
+    async fn record_written(&self, name: &str, created: u64) -> Result<(), Error> {
+        let (marked, _) = self.copy_records(name, created)?;
+        (self.write_record(&marked, &Authority::default(), marked.clone()))
+            .await
+            .map(drop)
     }
 
     /// Ends the App's copy, whatever becomes of the write that clears its

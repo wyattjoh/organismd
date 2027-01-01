@@ -227,6 +227,13 @@ impl WayBack {
             return Ok("skipped, because its delete has not finished".to_string());
         }
         if let Some(copying) = &record.copying {
+            if copying.unfinished().is_some() {
+                return Err(Error::Refused(format!(
+                    "an import of its {} objects began to write and is not complete; start this organismd, run the same import again or `organismctl do {name} discard`, stop it again, and then run this command",
+                    copying.class.class_name
+                ))
+                .into());
+            }
             return Err(Error::Refused(format!(
                 "a copy of its {} objects was cut short; start this organismd, which finishes it and starts the App, stop it again, and then run this command",
                 copying.class.class_name

@@ -234,6 +234,34 @@ pub struct Copying {
     /// The class whose Durable Objects are copied.
     pub class: ClassId,
     pub operation: CopyOperation,
+    /// Set before an import writes its first object. Without it the import
+    /// changed nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writing: Option<Writing>,
+}
+
+impl Copying {
+    /// How far an import is that began to write, so that the App's objects may
+    /// not all be whole.
+    pub fn unfinished(&self) -> Option<&Writing> {
+        match self.operation {
+            CopyOperation::Export => None,
+            CopyOperation::Import => self.writing.as_ref(),
+        }
+    }
+}
+
+/// An import that began to write.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Writing {
+    /// A digest of the file, the objects it is written to and how: only the
+    /// same import may go on.
+    pub plan: String,
+    /// How many objects the import writes.
+    pub objects: u64,
+    /// How many of them, in the order of the file, are whole at least.
+    pub done: u64,
 }
 
 /// Which way the objects are copied, and so whether the App may start again
@@ -243,6 +271,18 @@ pub struct Copying {
 pub enum CopyOperation {
     /// Only reads the App's data, which is whole whenever the copy ends.
     Export,
+    /// Writes objects. Once it has begun ([`Copying::writing`]), the App may
+    /// start only after it is complete or discarded.
+    Import,
+}
+
+impl std::fmt::Display for CopyOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Export => "export",
+            Self::Import => "import",
+        })
+    }
 }
 
 /// What one Commit deployed: its Workers in deploy order, a router last,
@@ -498,11 +538,30 @@ mod layout_tests {
         let written: serde_json::Value = serde_json::from_slice(&record.encode()).unwrap();
         assert_eq!(written["copying"], mark);
         // What a later organismd adds may say that the App must not start.
-        for (key, value) in [("operation", "import"), ("other", "1")] {
+        for (key, value) in [("operation", "move"), ("other", "1")] {
             let mut unknown = mark.clone();
             unknown[key] = value.into();
             assert!(marked(&unknown).is_err(), "{unknown}");
         }
+
+        let mut import = mark.clone();
+        import["operation"] = "import".into();
+        let unfinished = |mark: &serde_json::Value| {
+            let record = marked(mark).unwrap();
+            let written: serde_json::Value = serde_json::from_slice(&record.encode()).unwrap();
+            assert_eq!(written["copying"], *mark);
+            record.copying.unwrap().unfinished().cloned()
+        };
+        assert_eq!(unfinished(&import), None);
+        import["writing"] = serde_json::json!({ "plan": "0b", "objects": 3, "done": 1 });
+        let writing = Writing {
+            plan: "0b".into(),
+            objects: 3,
+            done: 1,
+        };
+        assert_eq!(unfinished(&import), Some(writing));
+        import["writing"]["other"] = 1.into();
+        assert!(marked(&import).is_err());
     }
 
     #[test]
