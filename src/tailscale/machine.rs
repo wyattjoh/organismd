@@ -3,8 +3,8 @@
 //! ephemeral key and the App's tags, else `tailscale.appTags`. It serves the
 //! App's Primary Worker over HTTPS 443 from that Worker's own listener, and
 //! never advertises or serves a Tailscale Service. A machine the tailnet gave
-//! any other name serves nothing, and one with other tags nothing until it has
-//! logged in again.
+//! any other name serves nothing, and one with other tags logs out and joins
+//! again.
 //!
 //! Every serve config a machine gets closes its other ports, as the shared
 //! node's does (`closed_ports`). While it serves nothing its shields are up
@@ -136,8 +136,8 @@ enum Next {
     Keep,
     /// To join the tailnet again.
     Join,
-    /// To log in again, since it has other tags than it should. It serves
-    /// nothing meanwhile.
+    /// To log out and join again, since it has other tags than it should. It
+    /// serves nothing meanwhile.
     Retag,
 }
 
@@ -298,7 +298,10 @@ impl Machine {
         let status = node.status().await?;
         match status.backend_state.as_str() {
             "Running" => {}
-            "NeedsLogin" | "Stopped" => return Ok(Next::Join),
+            "NeedsLogin" | "Stopped" => {
+                self.settle(MachineState::Joining, Vec::new());
+                return Ok(Next::Join);
+            }
             other => bail!("tailscaled is {other}"),
         }
         // First, whatever the target. Only now does tailscaled show and change
@@ -347,13 +350,20 @@ impl Machine {
         Ok(Next::Keep)
     }
 
-    /// Stops serving, then stops `tailscaled`, keeping the machine's state.
+    /// Stops serving, then stops `tailscaled`, keeping the machine's state. A
+    /// login under way may end first: killed in the middle, `tailscaled` could
+    /// leave a device that holds the name and that it has no key for.
     pub(super) async fn stop(&self) {
         if !self.started() {
             return;
         }
         let drain = async {
-            if let Err(error) = self.drain().await {
+            let joined = tokio::time::timeout(DRAIN_TIMEOUT, async {
+                let _joining = self.node.joining.lock().await;
+                self.node.leaving.cancel();
+            });
+            let (drained, _) = tokio::join!(self.drain(), joined);
+            if let Err(error) = drained {
                 eprintln!("organismd: {}{error:#}", self.node.who);
             }
         };
@@ -402,7 +412,7 @@ impl Machine {
         // Without a login it serves nothing and its config can't be read. So
         // it is after a logout that failed, or whose answer got lost.
         if self.node.settled_status().await?.backend_state != "NeedsLogin" {
-            self.node.bring_up().await?;
+            self.node.bring_up(&self.node.join.tags(), None).await?;
             (self.node.serve_nothing().await).context("empty its serve config")?;
         }
         // Once logged out, this does nothing.
@@ -434,9 +444,9 @@ impl Keeper for Machine {
     }
 
     /// Runs a pass whenever the target changes, retrying a failed one with
-    /// backoff and checking a good one again now and then. Logs in again
-    /// without `writes`, which a drain needs in time.
-    async fn keep(&self) {
+    /// backoff and checking a good one again now and then. Logs out and joins
+    /// again without `writes`, which a drain needs in time.
+    async fn keep(&self) -> anyhow::Result<()> {
         let mut targets = self.target.subscribe();
         let mut backoff = Backoff::default();
         let mut repeats = Repeats::default();
@@ -453,10 +463,11 @@ impl Keeper for Machine {
             let kept = match passed {
                 // The stop that drained it ends tailscaled.
                 None => return std::future::pending().await,
-                Some(Ok(Next::Join)) => return,
+                Some(Ok(Next::Join)) => return Ok(()),
                 Some(Ok(Next::Keep)) => Ok(()),
                 Some(Ok(Next::Retag)) => match self.node.retag().await {
                     Ok(()) => continue,
+                    Err(error) if error.is::<super::Restart>() => return Err(error),
                     Err(error) => Err(error),
                 },
                 Some(Err(error)) => Err(error),
@@ -479,7 +490,7 @@ impl Keeper for Machine {
                 () = tokio::time::sleep(delay) => {}
                 changed = targets.changed() => {
                     if changed.is_err() {
-                        return;
+                        return Ok(());
                     }
                 }
             }

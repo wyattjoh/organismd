@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness::{
     CLIENT_SECRET, Daemon, DaemonConfig, FakePublic, FakeTailscaleApi, FakeTailscaled, Harness,
@@ -35,6 +35,7 @@ fn tailnet(
     runtime: &Path,
     data_dir: &Path,
 ) -> DaemonConfig {
+    api.share_tailnet(fake);
     DaemonConfig {
         tailscale: Some(json!({
             "hostname": "organism-test",
@@ -4087,8 +4088,8 @@ fn an_apps_tags_change_on_the_machine_it_has() {
     };
     assert_eq!(record()["deployed"].get("appTags"), None);
 
-    // The App's own log the same machine in again, which keeps its name,
-    // device and tailscaled. It lets nothing in meanwhile.
+    // The App's own log the machine out, which frees its name, and in again as
+    // another device of that name. It lets nothing in meanwhile.
     let before = machine_events(&fake, data.path(), "shop").len();
     commit(&daemon, None, json!(["tag:shop", "tag:web", "tag:shop"]));
     let machine = wait_tagged(&daemon, "shop", json!(["tag:shop", "tag:web"]));
@@ -4096,11 +4097,14 @@ fn an_apps_tags_change_on_the_machine_it_has() {
         assert_eq!(machine[kept], first[kept], "{kept}");
     }
     assert_eq!(logins().len(), 2);
-    assert_eq!(logins()[0]["id"], logins()[1]["id"]);
+    assert_ne!(logins()[0]["id"], logins()[1]["id"]);
+    assert_eq!(fake.devices(), ["organism-test", "site"]);
     let events = machine_events(&fake, data.path(), "shop").split_off(before);
-    let start = (events.iter().position(|event| event["event"] == "start")).unwrap();
-    assert_eq!(events[start]["prefs"]["ShieldsUp"], true);
-    let (shields, emptied) = (&events[0], &events[start - 1]);
+    let logout = (events.iter().position(|event| event["event"] == "logout")).unwrap();
+    assert_eq!(events[logout]["tags"], json!(["tag:site"]));
+    assert_eq!(events[logout + 1]["event"], "start", "{events:?}");
+    assert_eq!(events[logout + 1]["prefs"]["ShieldsUp"], true);
+    let (shields, emptied) = (&events[0], &events[logout - 1]);
     assert_eq!(
         (&shields["event"], &shields["up"]),
         (&json!("shields"), &json!(true))
@@ -4126,18 +4130,21 @@ fn an_apps_tags_change_on_the_machine_it_has() {
     wait_tagged(&daemon, "shop", json!(["tag:shop", "tag:web"]));
     assert_eq!(logins().len(), 2);
 
-    // While it can't log in again it serves nothing under the old tags; the
-    // App's other addresses go on.
+    // While no key can be minted for its new tags it stays the device it was,
+    // never logged out, and serves nothing; the App's other addresses go on.
     api.fail_keys(usize::MAX);
     commit(&daemon, Some("tag:narrow"), json!(["tag:narrow"]));
     let machine = wait_machine(&daemon, "shop", "error");
     let error = machine["error"].as_str().unwrap();
     assert!(error.contains("take on the tags tag:narrow"), "{error}");
+    assert!(error.contains("mint an auth key"), "{error}");
     assert_eq!(machine["tags"], json!(["tag:shop", "tag:web"]));
     wait_served_ports(data.path(), &["cart"], |_| true);
     assert!(shields_up(data.path(), "shop"));
     assert_eq!(answer().0, 503);
-    assert_eq!(logins().len(), 2);
+    let logouts = || machine_events_named(&fake, data.path(), "shop", "logout").len();
+    assert_eq!((logins().len(), logouts()), (2, 1));
+    assert_eq!(fake.devices(), ["organism-test", "site"]);
 
     // Nor after a restart, until it can.
     daemon.stop();
@@ -4146,9 +4153,11 @@ fn an_apps_tags_change_on_the_machine_it_has() {
     wait_machine(&daemon, "shop", "error");
     assert!(shields_up(data.path(), "shop"));
     wait_served_ports(data.path(), &["cart"], |_| true);
+    assert_eq!((logins().len(), logouts()), (2, 1));
     api.fail_keys(0);
     wait_tagged(&daemon, "shop", json!(["tag:narrow"]));
-    assert_eq!(logins()[2]["id"], logins()[0]["id"]);
+    assert_eq!((logins().len(), logouts()), (3, 2));
+    assert_eq!(fake.devices(), ["organism-test", "site"]);
 
     // Without any, it has the Organism's.
     commit(&daemon, None, Value::Null);
@@ -4191,6 +4200,7 @@ fn a_restart_with_other_app_tags_changes_the_machines_that_use_them() {
     wait_tagged(&daemon, "blog", json!(["tag:blog"]));
     wait_served_ports(data.path(), &["blog"], |_| true);
     assert!(shields_up(data.path(), "shop"));
+    assert_eq!(fake.devices(), ["blog", "organism-test", "shop"]);
 
     api.fail_keys(0);
     wait_tagged(&daemon, "shop", json!(["tag:after"]));
@@ -4199,8 +4209,8 @@ fn a_restart_with_other_app_tags_changes_the_machines_that_use_them() {
         for (app, count) in [("shop", 2), ("blog", 1)] {
             let logins = machine_events_named(&fake, data.path(), app, "login-interactive");
             assert_eq!(logins.len(), count, "{logins:?}");
-            assert!(logins.iter().all(|login| login["id"] == logins[0]["id"]));
         }
+        assert_eq!(fake.devices(), ["blog", "organism-test", "shop"]);
     };
     check_logins();
 
@@ -4585,9 +4595,224 @@ fn a_delete_during_a_tag_change_logs_out_after_it() {
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{body}\n{}", daemon.logs());
     let logouts = machine_events_named(&fake, data.path(), "shop", "logout");
-    assert_eq!(logouts.len(), 1, "{logouts:?}");
-    assert_eq!(logouts[0]["tags"], json!(["tag:late"]), "{logouts:?}");
+    assert_eq!(logouts.len(), 2, "{logouts:?}");
+    assert_eq!(logouts[1]["tags"], json!(["tag:late"]), "{logouts:?}");
+    assert_eq!(fake.devices(), ["organism-test"]);
     serve_shop(&daemon);
+}
+
+#[test]
+fn a_clean_stop_during_a_tag_change_leaves_one_device() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = || app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    serve_shop(&daemon);
+    let logins = || machine_events_named(&fake, data.path(), "shop", "login-interactive").len();
+    fake.delay_logins(Duration::from_secs(4));
+    let (status, body) = commit_tags(&daemon, "shop", &[("shop", None)], json!(["tag:late"]));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_until("the login", RESTART_TIMEOUT, || {
+        (logins() == 2).then_some(())
+    });
+    daemon.stop();
+    fake.stop_delaying_logins();
+    let daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    wait_tagged(&daemon, "shop", json!(["tag:late"]));
+    assert_eq!(logins(), 2);
+    assert_eq!(fake.devices(), ["organism-test", "shop"]);
+}
+
+#[test]
+fn no_login_starts_during_a_clean_stop() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = || app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    let events = |name: &str| machine_events_named(&fake, data.path(), "shop", name).len();
+    let minting = |count: usize| {
+        wait_until("a key to be asked for", RESTART_TIMEOUT, || {
+            (api.keys().len() == count).then_some(())
+        });
+    };
+
+    // Longer than the Instances take to drain first, and less than the stop
+    // waits for a login.
+    let slow = Duration::from_secs(8);
+
+    // Stopped while a key for its first join is minted.
+    api.delay_keys(slow);
+    daemon.create_app("shop");
+    let (status, body) = commit_scripts(&daemon, "shop", &["shop"]);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    minting(2);
+    daemon.stop();
+    assert_eq!((events("start"), events("login-interactive")), (0, 0));
+    assert_eq!(fake.devices(), ["organism-test"]);
+
+    // And for a tag change, which then hasn't logged it out either.
+    api.delay_keys(Duration::ZERO);
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    wait_machine(&daemon, "shop", "serving");
+    api.delay_keys(slow);
+    let (status, body) = commit_tags(&daemon, "shop", &[("shop", None)], json!(["tag:late"]));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    minting(4);
+    daemon.stop();
+    assert_eq!((events("logout"), events("login-interactive")), (0, 1));
+
+    api.delay_keys(Duration::ZERO);
+    let daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    wait_tagged(&daemon, "shop", json!(["tag:late"]));
+    assert_eq!((events("logout"), events("login-interactive")), (1, 2));
+    assert_eq!(fake.devices(), ["organism-test", "shop"]);
+}
+
+#[test]
+fn a_second_tag_change_during_the_first_follows_at_once() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let daemon = harness.daemon_with(&bucket, config);
+    running(&daemon, None);
+    serve_shop(&daemon);
+    let events = |name: &str| machine_events_named(&fake, data.path(), "shop", name);
+    let delay = machine_data(data.path(), "shop").join("tailscale/fake-logout-delay-ms");
+    std::fs::write(&delay, "3000").unwrap();
+    let commit = |tag: &str| {
+        let (status, body) = commit_tags(&daemon, "shop", &[("shop", None)], json!([tag]));
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    };
+    commit("tag:first");
+    wait_until("the logout", RESTART_TIMEOUT, || {
+        (!events("logout").is_empty()).then_some(())
+    });
+    commit("tag:second");
+    std::fs::remove_file(&delay).unwrap();
+    // Well within the minute a node gets to show the tags it waits for.
+    wait_tagged(&daemon, "shop", json!(["tag:second"]));
+    let tags: Vec<Value> = (events("login-interactive").iter())
+        .map(|login| login["tags"].clone())
+        .collect();
+    assert_eq!(
+        tags[1..],
+        [json!(["tag:first"]), json!(["tag:second"])],
+        "{tags:?}"
+    );
+    assert_eq!(fake.devices(), ["organism-test", "shop"]);
+}
+
+#[test]
+fn a_stopped_machine_with_other_tags_never_joins_beside_its_old_device() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = |tag: &str| {
+        let mut config = app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+        config.tailscale.as_mut().unwrap()["appTags"] = json!([tag]);
+        config
+    };
+    let take_down = || {
+        let path = machine_data(data.path(), "shop").join("tailscale/fake-node.json");
+        let node = std::fs::read_to_string(&path).unwrap();
+        let mut node: Value = serde_json::from_str(&node).unwrap();
+        node["stopped"] = json!(true);
+        std::fs::write(&path, node.to_string()).unwrap();
+    };
+    let events = |name: &str| machine_events_named(&fake, data.path(), "shop", name).len();
+    let mut daemon = harness.daemon_with(&bucket, config("tag:before"));
+    running(&daemon, None);
+    serve_shop(&daemon);
+
+    // With the same tags it comes up again as it was.
+    daemon.stop();
+    take_down();
+    let mut daemon = harness.daemon_with(&bucket, config("tag:before"));
+    running(&daemon, None);
+    wait_tagged(&daemon, "shop", json!(["tag:before"]));
+    assert_eq!((events("logout"), events("login-interactive")), (0, 1));
+
+    // With others it needs a login, as its old device still: organismd gives
+    // it a minute to come up, then logs it out first.
+    daemon.stop();
+    take_down();
+    let daemon = harness.daemon_with(&bucket, config("tag:after"));
+    running(&daemon, None);
+    wait_until("the logout", Duration::from_secs(90), || {
+        (events("logout") == 1).then_some(())
+    });
+    wait_tagged(&daemon, "shop", json!(["tag:after"]));
+    assert_eq!(events("login-interactive"), 2);
+    assert_eq!(fake.devices(), ["organism-test", "shop"]);
+}
+
+#[test]
+fn a_tag_change_whose_logout_fails_never_joins_beside_the_old_device() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = || app_machines(tailnet(&fake, &api, runtime.path(), data.path()));
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    serve_shop(&daemon);
+    let events = |name: &str| machine_events_named(&fake, data.path(), "shop", name);
+    let outage = machine_data(data.path(), "shop").join("tailscale/fake-logout-outage");
+    std::fs::write(&outage, "").unwrap();
+    let (status, body) = commit_tags(&daemon, "shop", &[("shop", None)], json!(["tag:late"]));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+
+    // Only a tailscaled started again can log out again.
+    let retried = |count: usize| {
+        wait_until("another tailscaled to log out", 2 * RESTART_TIMEOUT, || {
+            let pids: std::collections::BTreeSet<_> = (events("logout").iter())
+                .map(|logout| logout["pid"].as_u64().unwrap())
+                .collect();
+            (pids.len() >= count).then_some(())
+        });
+    };
+    retried(2);
+    let machine = wait_machine(&daemon, "shop", "error");
+    let error = machine["error"].as_str().unwrap();
+    assert!(error.contains("log its old device out"), "{error}");
+
+    // So it is after a restart of organismd.
+    daemon.stop();
+    let before = events("logout").len();
+    let daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    wait_until("another logout", 2 * RESTART_TIMEOUT, || {
+        (events("logout").len() > before).then_some(())
+    });
+    assert_eq!(events("login-interactive").len(), 1);
+    assert_eq!(fake.devices(), ["organism-test", "shop"]);
+
+    std::fs::remove_file(&outage).unwrap();
+    wait_tagged(&daemon, "shop", json!(["tag:late"]));
+    assert_eq!(events("login-interactive").len(), 2);
+    assert_eq!(fake.devices(), ["organism-test", "shop"]);
 }
 
 #[test]
@@ -4941,6 +5166,47 @@ fn a_machine_outlives_crashes_restarts_and_the_setting() {
     deploy(&daemon, "news");
     wait_advertised(&fake, &["svc:cart", "svc:news"]);
     assert_eq!(recorded_machine(&bucket, "news"), Value::Null);
+}
+
+/// macOS has no parent-death signal.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_organismd_takes_its_tailscaleds_with_it() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = || DaemonConfig {
+        lease_ttl_seconds: Some(LEASE_TTL.as_secs()),
+        ..app_machines(tailnet(&fake, &api, runtime.path(), data.path()))
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    let shared = pid(&running(&daemon, None));
+    let machine = pid(&serve_shop(&daemon));
+    let devices = fake.devices();
+    daemon.kill();
+
+    let gone = Instant::now() + RESTART_TIMEOUT;
+    while [shared, machine].into_iter().any(process_alive) && Instant::now() < gone {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut left = vec![shared, machine];
+    left.retain(|pid| process_alive(*pid));
+    for pid in &left {
+        signal(*pid, libc::SIGKILL);
+    }
+    assert!(left.is_empty(), "tailscaleds {left:?} survived");
+
+    // The next one brings both back as the devices they were.
+    thread::sleep(LEASE_TTL + Duration::from_secs(2));
+    let daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    wait_machine(&daemon, "shop", "serving");
+    wait_served_ports(data.path(), &["shop"], |_| true);
+    assert_eq!(fake.devices(), devices);
+    assert_eq!(api.keys().len(), 2);
 }
 
 #[test]
