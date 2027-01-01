@@ -175,7 +175,7 @@ The matching rule is `{ serviceToken: { tokenId: "cap-service:ci" } }`. The devi
 
 ## App machines
 
-With [`tailscale.appMachines`](/docs/configuration#tailscale) on, each new app joins your tailnet as its own machine. The machine serves the app's primary worker at the same address as before, `https://<worker>.<tailnet>.ts.net`. The app's other workers keep their services.
+With [`tailscale.appMachines`](/docs/configuration#tailscale) on, each app joins your tailnet as its own machine, from its next deploy on. The machine serves the app's primary worker at the same address as before, `https://<worker>.<tailnet>.ts.net`. The app's other workers keep their services.
 
 Before you turn it on, add the machines' tag to your policy:
 
@@ -198,12 +198,16 @@ organism: { tailscale: { appTags: ["tag:shop"] } },
 
 Add each tag to your policy first, like `tag:organism-app`. When you change the tags, the machine leaves your tailnet and joins again. It keeps its name but gets a new address, and the app is off the tailnet for a few seconds.
 
-Apps you deployed before keep their services. An app with a machine keeps it when you turn the setting off.
+An app you deployed before keeps its services until its next deploy that changes something. Then its primary worker moves from its service to the machine and keeps its URL. Expect a short outage: the service goes first, then the machine joins and gets a new certificate, which took about 35 seconds on a test tailnet. Turn the setting on, then deploy one app at a time. An app with a machine keeps it when you turn the setting off; only deleting the app ends it.
+
+A deploy that makes another worker primary renames the machine and swaps the two addresses, with an outage like the first.
 <!-- agents -->
 
 - The machine is named after the primary worker's script. An app whose primary worker has `workersDev` off gets a machine named after the app, which serves nothing.
 - A deploy does not fail when the machine cannot join. It waits up to 30 seconds, then prints a notice.
-- A deploy that would rename the machine is refused with 409: one that changes which worker is primary, renames its script, or turns its `workersDev` on or off. To rename it, delete the app, then deploy it again.
+- Renaming the primary worker's script, or turning its `workersDev` on or off, renames the machine too.
+- A deploy that is refused, or whose new version doesn't start, changes nothing on your tailnet. One that fails after the daemon has recorded the new version has made the move; its error says `committed Version`, or that a D1 migration failed on the app's first deploy. The move can't be undone: a step that fails shows as the machine's `error` and is retried, after a restart too, and the primary worker is off your tailnet until it works.
+- A machine gets a service's name only once that service is gone, and a service a machine's name only once that machine is logged out. A service waiting for a name is `defining` and says so.
 - Without `appTags`, the machine takes its primary worker's `organism.tailscale.tags`, then the daemon's `tailscale.appTags`. Other workers' `tags` stay on their own services.
 - Workers that set different `appTags`, or `appTags` that differ from the primary worker's `tags`, are refused in the plan. Order does not matter.
 - A deploy that gives the machine a tag from the daemon's `tailscale.tags` or `tailscale.apiServiceTags`, in `appTags` or the primary worker's `tags`, is refused with 400. The daemon's own `tailscale.appTags` can't hold one either.
@@ -233,7 +237,7 @@ The app calls them as its own machine, so your policy must also grant `tag:organ
 - A worker is called on port 443 with `fetch` or a WebSocket. `connect()` to it is refused.
 - A machine can be called over HTTP, HTTPS, WebSocket and raw TCP, on the declared ports. Do not trust identity headers there: a raw connection can carry any.
 - Read the reply before you close your side of a raw TCP connection. Closing either side closes both.
-- A deploy is refused when the sandbox is off, `tailscale.appMachines` is off, or the app was deployed before it was on and so has no machine.
+- A deploy is refused when the sandbox or `tailscale.appMachines` is off.
 <!-- /agents -->
 
 ## Limits

@@ -409,12 +409,11 @@ pub struct TailscaleConfig {
     /// the node directly instead of through DERP.
     #[serde(default)]
     pub port: u16,
-    /// Gives each new App a machine of its own on the tailnet, which serves
-    /// its Primary Worker, and each address of an App a loopback listener of
-    /// its own, which leads to that address's Worker alone. An App already
-    /// Committed keeps its Services, and takes the listeners up, or drops
-    /// them, at its next Commit. An App with a machine keeps both, whatever
-    /// the setting says later.
+    /// Gives each App, from its next Commit on, a machine of its own on the
+    /// tailnet, which serves its Primary Worker in place of that Worker's
+    /// Service, and each address a loopback listener of its own, which leads
+    /// to that address's Worker alone. An App with a machine keeps both,
+    /// whatever the setting says later.
     #[serde(default)]
     pub app_machines: bool,
     /// The tags of each App's machine, which its auth key carries; a tag the

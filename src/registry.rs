@@ -186,7 +186,8 @@ pub struct Record {
     /// 0035), as its last Commit left it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outbound_filter: bool,
-    /// The App's machine on the tailnet (ADR 0035), from its first Commit
+    /// The App's machine on the tailnet (ADR 0035), from its first Commit with
+    /// `tailscale.appMachines` on
     /// until its delete; absent for an App whose Workers all have Services.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<Machine>,

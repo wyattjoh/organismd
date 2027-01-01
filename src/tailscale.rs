@@ -818,39 +818,9 @@ impl Tailscaled {
     /// didn't define is left alone, and one that is already gone counts as
     /// deleted.
     pub async fn remove_services(&self, app: &str, labels: &[String]) -> anyhow::Result<()> {
-        let names: BTreeSet<String> = labels.iter().map(|label| service_name(label)).collect();
         {
             let _writing = self.node.writes.lock().await;
-            // tailscaled may be starting along with organismd.
-            self.node.settled_status().await?;
-            let advertised = self.node.local.advertised().await?;
-            if !advertised.is_disjoint(&names) {
-                self.node
-                    .local
-                    .advertise(&advertised.difference(&names).cloned().collect())
-                    .await?;
-            }
-            let (_, current) = self.node.local.serve_config().await?;
-            let served = (current.get("Services").and_then(Value::as_object))
-                .is_some_and(|services| services.keys().any(|name| names.contains(name)));
-            if served {
-                let (etag, mut config) = self.node.closed_serve_config().await?;
-                if let Some(services) = config.get_mut("Services").and_then(Value::as_object_mut) {
-                    services.retain(|name, _| !names.contains(name));
-                    if services.is_empty()
-                        && let Some(config) = config.as_object_mut()
-                    {
-                        config.remove("Services");
-                    }
-                }
-                self.node
-                    .local
-                    .set_serve_config(&config, etag.as_deref())
-                    .await?;
-            }
-            self.node.served.send_modify(|served| {
-                served.ports.retain(|label, _| !labels.contains(label));
-            });
+            self.withdraw(labels).await?;
         }
         for label in labels {
             let marker = match label == app {
@@ -860,6 +830,70 @@ impl Tailscaled {
             self.delete_definition(label, &marker).await?;
         }
         Ok(())
+    }
+
+    /// Stops advertising and then serving the services `labels` on the shared
+    /// node, leaving their definitions. Hold `writes`.
+    async fn withdraw(&self, labels: &[String]) -> anyhow::Result<()> {
+        let names: BTreeSet<String> = labels.iter().map(|label| service_name(label)).collect();
+        // tailscaled may be starting along with organismd.
+        self.node.settled_status().await?;
+        let advertised = self.node.local.advertised().await?;
+        if !advertised.is_disjoint(&names) {
+            self.node
+                .local
+                .advertise(&advertised.difference(&names).cloned().collect())
+                .await?;
+        }
+        let (_, current) = self.node.local.serve_config().await?;
+        let served = (current.get("Services").and_then(Value::as_object))
+            .is_some_and(|services| services.keys().any(|name| names.contains(name)));
+        if served {
+            let (etag, mut config) = self.node.closed_serve_config().await?;
+            if let Some(services) = config.get_mut("Services").and_then(Value::as_object_mut) {
+                services.retain(|name, _| !names.contains(name));
+                if services.is_empty()
+                    && let Some(config) = config.as_object_mut()
+                {
+                    config.remove("Services");
+                }
+            }
+            self.node
+                .local
+                .set_serve_config(&config, etag.as_deref())
+                .await?;
+        }
+        self.node.served.send_modify(|served| {
+            served.ports.retain(|label, _| !labels.contains(label));
+        });
+        Ok(())
+    }
+
+    /// Frees `name` on the tailnet for the machine of `app` before it joins:
+    /// withdraws the Service an App of this Organism had under it, then
+    /// deletes its definition. No live App has that Service any more, since
+    /// the Registry gives the name to `app`. Fails while another App's machine
+    /// still has the name, and for a Service organismd didn't define.
+    async fn free_name(&self, app: &str, name: &str) -> anyhow::Result<()> {
+        let holder = (self.machines.lock().unwrap().running.iter())
+            .find(|(other, machine)| *other != app && machine.name() == name)
+            .map(|(other, _)| other.clone());
+        if let Some(other) = holder {
+            bail!("App {other}'s machine has the name {name} until it has left the tailnet");
+        }
+        // Waits for a pass that may still define it; later ones don't.
+        let _writing = self.node.writes.lock().await;
+        let Some(marker) = self.node.api.marker(name).await? else {
+            return Ok(());
+        };
+        if !marker.starts_with(&app_marker_prefix(&self.organism_id)) {
+            bail!(
+                "{} is a Tailscale Service organismd didn't define for an App, so the machine can't have the name {name}; delete that Service or choose another name",
+                service_name(name)
+            );
+        }
+        self.withdraw(&[name.to_string()]).await?;
+        self.delete_definition(name, &marker).await
     }
 
     /// Deletes the definition of the service `label`, unless organismd
@@ -1126,7 +1160,28 @@ impl Tailscaled {
                 .retain(|label, _| live.contains(label.as_str()));
         }
 
-        let targets = self.targets(apps);
+        let mut targets = self.targets(apps);
+        // A machine that is leaving keeps its name until the tailnet has
+        // dropped it; `rename_machine` then wakes the next pass.
+        let machines = self.machine_names();
+        targets.retain(|label, target| {
+            let free = !machines.contains(label);
+            if !free {
+                // No App may take the API Service's name, unless it had it first.
+                let (state, why) = match target.api {
+                    true => (
+                        ServiceState::Conflict,
+                        format!("an App's machine has the API Service's name, {label}; rename one of them"),
+                    ),
+                    false => (
+                        ServiceState::Defining,
+                        format!("waiting for the machine named {label} to leave the tailnet"),
+                    ),
+                };
+                self.record_service(label, target.api, state, Some(why));
+            }
+            free
+        });
         defined.retain(|label, _| targets.contains_key(label));
         let (mut failed, fresh) = self.define(&targets, &approved, defined).await;
         // The existing Serve targets of the Apps being deleted, by label.
@@ -1360,6 +1415,11 @@ impl Keeper for Tailscaled {
         Ok(())
     }
 
+    /// Its name is the config's, which no App may take.
+    async fn free_name(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     async fn joined(&self) -> anyhow::Result<()> {
         let _writing = self.node.writes.lock().await;
         (self.node.closed_serve_config().await).context("close the node's ports to the tailnet")?;
@@ -1386,6 +1446,8 @@ trait Keeper: Send + Sync {
     /// `tailscaled` answers, whatever its state, before it joins the tailnet.
     /// A `tailscaled` it fails for is stopped and started again with backoff.
     fn prepare(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Frees the node's name on the tailnet before it logs in.
+    fn free_name(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
     /// Readies the node once it is on the tailnet, which is part of joining.
     fn joined(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
     /// Keeps what the node serves in place until it needs to join the
@@ -1912,6 +1974,9 @@ impl Node {
     async fn try_join(&self, keeper: &impl Keeper) -> anyhow::Result<()> {
         self.status_once(|_| true).await?;
         keeper.prepare().await.context(Restart::Unprepared)?;
+        if self.settled_status().await?.backend_state == "NeedsLogin" {
+            keeper.free_name().await?;
+        }
         {
             let _joining = self.joining.lock().await;
             self.bring_up(&self.join.tags(), None).await?;
@@ -2133,13 +2198,20 @@ fn service_name(label: &str) -> String {
 /// What a service's `comment` says when organismd defined it for `app` of
 /// the Organism `organism_id`.
 fn ownership_marker(organism_id: &str, app: &str) -> String {
-    format!("organismd: Organism {organism_id}, App {app}")
+    format!("{}{app}", app_marker_prefix(organism_id))
+}
+
+/// How the `comment` of every service organismd defined for an App of the
+/// Organism `organism_id` starts, a Worker Service's included.
+fn app_marker_prefix(organism_id: &str) -> String {
+    format!("organismd: Organism {organism_id}, App ")
 }
 
 /// What a service's `comment` says when organismd defined it as the Worker
 /// Service `label` of `app` of the Organism `organism_id`.
 fn worker_service_marker(organism_id: &str, app: &str, label: &str) -> String {
-    format!("organismd: Organism {organism_id}, App {app}, Worker Service {label}")
+    let app = ownership_marker(organism_id, app);
+    format!("{app}, Worker Service {label}")
 }
 
 /// What a service's `comment` says when organismd defined it as the API
@@ -2648,6 +2720,16 @@ impl Api {
             reqwest::StatusCode::NOT_FOUND => Ok(Removal::Absent),
             status => Err(refused(&what, status, &body)),
         }
+    }
+
+    /// The `comment` of the service `label`, or `None` when there is none.
+    async fn marker(&self, label: &str) -> anyhow::Result<Option<String>> {
+        let name = service_name(label);
+        let token = self.token().await?;
+        let existing = self
+            .service(&name, &self.service_url(&name), &token)
+            .await?;
+        Ok(existing.map(|service| service.comment))
     }
 
     /// The URL of the service `name`'s definition.
