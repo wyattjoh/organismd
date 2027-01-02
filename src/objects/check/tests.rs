@@ -1,6 +1,8 @@
+#[cfg(target_os = "linux")]
 use std::io::{BufReader, Read};
 
 use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
 use sha2::{Digest as _, Sha256};
 
 use super::*;
@@ -807,12 +809,14 @@ fn a_refusal_shows_little_of_the_file_and_nothing_unprintable() {
 }
 
 /// `pattern` again and again, and `last` after it, without holding them.
+#[cfg(target_os = "linux")]
 struct Repeated<'a> {
     pattern: &'a [u8],
     times: usize,
     at: usize,
 }
 
+#[cfg(target_os = "linux")]
 impl Read for Repeated<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let mut written = 0;
