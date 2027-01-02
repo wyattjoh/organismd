@@ -57,7 +57,7 @@ enum Swap {
     Answered,
 }
 
-fn same(one: &[Share], other: &[Share]) -> bool {
+pub fn same(one: &[Share], other: &[Share]) -> bool {
     one.len() == other.len() && one.iter().all(|share| other.contains(share))
 }
 
