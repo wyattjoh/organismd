@@ -116,7 +116,7 @@ Recording is on for every app and costs it something. Measured on x86-64:
 | Throughput, flat out | 19% less | 35% less |
 | Memory, flat out | +8 MiB | +15 MiB |
 
-An app that makes many binding calls and runs near its [memory limit](/docs/resources) should get more memory, or turn recording off. Set `organism: { recordRequests: false }` on one of its workers, or run `organismctl app update shop --record-requests off` on the host; either starts a new process. The reply above then says `"recording": false`, and still holds what was counted before. A later deploy puts back the value the stack declares, on when it declares none, so after the command set it in the stack too.
+An app that makes many binding calls and runs near its [memory limit](/docs/resources) should get more memory, or turn recording off. Set `organism: { recordRequests: false }` on one of its workers, or run `organismctl app update shop --record-requests off` on the host; either starts a new process. The reply above then says `"recording": false`, and still holds what was counted before. The next deploy that changes the app puts back the value the stack declares, on when it declares none, so after the command set it in the stack too.
 
 The same reply has each Instance's CPU and memory, the mean and maximum of each minute, whether or not requests are recorded. It needs cgroup limits: under `limits.mode` `none` there is none.
 

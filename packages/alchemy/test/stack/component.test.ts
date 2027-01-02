@@ -567,6 +567,47 @@ export default Alchemy.Stack(
   );
 
   test(
+    "puts settings changed with organismctl back at the next deploy that changes the App",
+    async () => {
+      const settings = async () => {
+        const { memoryMb, recordRequests, protect, storageWarnAtMb } = (
+          await api("GET", `/apps/${name}`)
+        ).body;
+        return { memoryMb: memoryMb ?? undefined, recordRequests, protect, storageWarnAtMb };
+      };
+      const declared = { memoryMb, recordRequests: false, protect: true, storageWarnAtMb: 512 };
+      shop.write("alchemy.run.ts", source(`organism: ${JSON.stringify(declared)},`));
+      expectSuccess("alchemy deploy", await shop.deploy());
+      expect(await settings()).toEqual(declared);
+
+      const changed = {
+        memoryMb: null,
+        recordRequests: true,
+        protect: false,
+        storageWarnAtMb: null,
+      };
+      expect((await api("PATCH", `/apps/${name}`, changed)).status).toBe(200);
+      const live = await settings();
+      expect(live).toEqual({
+        memoryMb: undefined,
+        recordRequests: true,
+        protect: undefined,
+        storageWarnAtMb: undefined,
+      });
+      expectSuccess("unchanged alchemy deploy", await shop.deploy());
+      expect(await settings()).toEqual(live);
+
+      shop.write("greeter.js", greeterSource("changed"));
+      expectSuccess("changed alchemy deploy", await shop.deploy());
+      expect(await settings()).toEqual(declared);
+
+      shop.write("alchemy.run.ts", source(""));
+      expectSuccess("alchemy deploy", await shop.deploy());
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
     "protects the App from a destroy until the setting goes",
     async () => {
       shop.write("alchemy.run.ts", source("organism: { protect: true },"));

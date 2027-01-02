@@ -35,7 +35,7 @@ export type OrganismWorkerOptions = {
   recordRequests?: boolean | undefined;
   /**
    * Whether deleting the App is refused, so a destroy can't take its data.
-   * It guards against accidents: a deploy without it turns it off. App-wide,
+   * It guards against accidents: removing it turns it off. App-wide,
    * as `memoryMb` is. Turned on only after the App's first Commit.
    */
   protect?: boolean | undefined;
