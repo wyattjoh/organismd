@@ -114,14 +114,20 @@ pub struct Cloudflare {
     pub pending: Option<(Lands, Vec<(String, f64)>)>,
     /// Whether the first deployment is refused.
     pub swap_refused: bool,
-    /// How many looks fail after that refusal.
-    pub swap_refused_blind: usize,
+    /// How many looks at the deployments fail after the first deployment was asked for.
+    pub blind_after_swap: usize,
     /// How many of the next looks at the deployments fail.
     pub failing_looks: usize,
     /// Whether every look at the deployments fails once a deletion was asked for.
     pub blind_after_delete: bool,
     /// Whether the Worker drops every request.
-    deaf: bool,
+    pub deaf: bool,
+    /// Whether it does once the recorded versions were deployed again.
+    pub deaf_after_restore: bool,
+    /// Whether the URL goes on answering as the copier, whatever is deployed after it.
+    pub sticks: bool,
+    /// The bindings of the copier it then answers as.
+    stuck: Option<Value>,
     /// Whether deploying the recorded versions again fails.
     pub restore_fails: bool,
     pub delete_fails: bool,
@@ -235,10 +241,13 @@ impl FakeCloudflareWorkers {
             silent_swap: None,
             pending: None,
             swap_refused: false,
-            swap_refused_blind: 0,
+            blind_after_swap: 0,
             failing_looks: 0,
             blind_after_delete: false,
             deaf: false,
+            deaf_after_restore: false,
+            sticks: false,
+            stuck: None,
             restore_fails: false,
             delete_fails: false,
             deploys: 0,
@@ -400,7 +409,7 @@ async fn api(
                     }
                     _ if state.swap_refused && state.deploys == 1 => {
                         // The first look after it fails too.
-                        state.failing_looks = state.swap_refused_blind;
+                        state.failing_looks = state.blind_after_swap;
                         no(StatusCode::FORBIDDEN, "not allowed")
                     }
                     _ if state.restore_fails && state.deploys > 1 => {
@@ -408,6 +417,11 @@ async fn api(
                     }
                     _ => {
                         state.deployments.insert(0, versions);
+                        if state.deploys == 1 {
+                            state.failing_looks = state.blind_after_swap;
+                        } else if state.deaf_after_restore {
+                            state.deaf = true;
+                        }
                         ok(json!({}))
                     }
                 }
@@ -603,6 +617,14 @@ async fn worker(
             .versions
             .get(&live)
             .map(|version| version["bindings"].clone());
+        let bindings = match state.stuck.clone() {
+            Some(stuck) => Some(stuck),
+            None => {
+                let copier = live.starts_with("copier");
+                state.stuck = bindings.clone().filter(|_| state.sticks && copier);
+                bindings
+            }
+        };
         let text = |name: &str| {
             let bindings = bindings.as_ref()?.as_array()?;
             let binding = bindings.iter().find(|binding| binding["name"] == name)?;

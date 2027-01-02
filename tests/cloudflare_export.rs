@@ -200,7 +200,7 @@ fn the_named_objects_are_written_and_the_worker_is_restored() {
     assert!(printed.contains("Exported 2 Room objects"), "{printed}");
     assert!(errors.contains("\"ghost\""), "{errors}");
     assert!(
-        errors.contains("at least 1 object with data has no name"),
+        errors.contains("read before the Worker went down, shows at least 1 object with data that"),
         "{errors}"
     );
     // The warnings, and the restore step that is there should this process be killed.
@@ -589,11 +589,119 @@ fn a_refused_swap_is_looked_at_again_before_anything_is_deployed() {
     {
         let mut state = export.fake.state();
         state.swap_refused = true;
-        state.swap_refused_blind = 1;
+        state.blind_after_swap = 1;
     }
     let output = export.run();
     refused(&export, &output, "not allowed");
     assert_eq!(export.deployed().len(), 1);
+}
+
+#[test]
+fn nothing_is_deployed_over_what_cannot_be_seen() {
+    // Given up on once the time for restoring is over, so all at once.
+    let exports = [true, false].map(|refused| {
+        let export = Export::new();
+        {
+            let mut state = export.fake.state();
+            state.swap_refused = refused;
+            state.blind_after_swap = usize::MAX;
+        }
+        let child = export.start();
+        (export, child)
+    });
+    for (export, child) in exports {
+        let output = child.wait_with_output().unwrap();
+        let errors = text(&output).1;
+        assert!(!output.status.success(), "{errors}");
+        let after = errors.split_once("NOT restored").expect(&errors).1;
+        assert!(after.contains("can't tell what is live"), "{errors}");
+        assert!(after.contains("deployments?force=true"), "{errors}");
+        assert_eq!(export.deployed().len(), 1, "{errors}");
+    }
+}
+
+#[test]
+fn a_restore_waits_until_the_deployments_can_be_read_again() {
+    // More than one look asks for, and all that are asked for before the time is over.
+    let exports = [4, 24].map(|blind| {
+        let export = Export::new();
+        export.fake.state().blind_after_swap = blind;
+        let child = export.start();
+        (export, child)
+    });
+    for (export, child) in exports {
+        let output = child.wait_with_output().unwrap();
+        let errors = text(&output).1;
+        assert!(output.status.success(), "{errors}");
+        assert_eq!(export.deployed().len(), 2, "{errors}");
+        assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
+    }
+}
+
+#[test]
+fn a_url_that_goes_on_answering_as_the_copier_counts_as_not_restored() {
+    let export = Export::new();
+    export.fake.state().sticks = true;
+    let output = export.run();
+    let errors = text(&output).1;
+    assert_eq!(output.status.code(), Some(1), "{errors}");
+    assert!(errors.contains("NOT restored"), "{errors}");
+    assert!(errors.contains("still answers as the copier"), "{errors}");
+    assert!(!errors.contains("runs its own versions again"), "{errors}");
+    assert!(export.out().exists(), "{errors}");
+    assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
+}
+
+#[test]
+fn a_url_that_cannot_be_reached_after_the_restore_is_only_warned_about() {
+    let export = Export::new();
+    export.fake.state().deaf_after_restore = true;
+    let output = export.run();
+    let errors = text(&output).1;
+    assert!(output.status.success(), "{errors}");
+    assert!(errors.contains("can't tell whether"), "{errors}");
+    assert!(export.out().exists());
+}
+
+#[test]
+fn a_stderr_that_nobody_reads_holds_up_neither_the_copy_nor_the_restore() {
+    use std::io::Write as _;
+
+    let export = Export::new();
+    {
+        let mut state = export.fake.state();
+        state.copies = Copies::Hangs;
+        // So that the copy waits for the full pipe.
+        state.deaf = true;
+    }
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let mut command = export.with_url("Room");
+    let stderr = writer.try_clone().unwrap();
+    let mut child = command.arg("--yes").stderr(stderr).spawn().unwrap();
+    export.wait_for(|seen| seen.method == "POST" && seen.path.contains("/deployments"));
+    // Blocks once the pipe is full, and ends with the reader.
+    let filling = std::thread::spawn(move || while writer.write_all(&[b'x'; 4096]).is_ok() {});
+    std::thread::sleep(Duration::from_millis(500));
+    export.fake.state().deaf = false;
+    export.wait_for(|seen| seen.path.ends_with("/export"));
+    signal(child.id(), libc::SIGINT);
+    let until = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= until {
+            child.kill().unwrap();
+            panic!("still running, with {:?} live", export.live());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
+    export.latest_is_own("v1");
+    drop(reader);
+    drop(command);
+    filling.join().unwrap();
 }
 
 #[test]

@@ -618,6 +618,80 @@ async fn only_a_signed_request_reaches_an_object_and_only_one_that_runs_this_cop
 
 #[tokio::test]
 #[ignore = "requires pinned workerd; run explicitly in the Linux test shard"]
+async fn another_worker_bound_to_the_class_reads_no_object_without_a_signature() {
+    let disk = Disk::new();
+    let app = disk.serve(&[("app", disk.app(DATE))]).await;
+    app.app("/ROOM/here/seed").await;
+    let mut ids = Vec::new();
+    for name in ["here", "there"] {
+        let id = app.app(&format!("/ROOM/{name}/id")).await;
+        ids.push(id.as_str().unwrap().to_owned());
+    }
+    app.stop().await;
+
+    let direct = disk.worker(
+        "direct",
+        &[("direct.js", include_str!("tests/direct.js"))],
+        DATE,
+        &[],
+        r#"bindings = [(name = "ROOM",
+            durableObjectNamespace = (className = "Room", serviceName = "copier"))]"#,
+    );
+    let copier = disk.copier("copier", RUN, DATE, r#""Room""#);
+    let workerd = disk.serve(&[("copier", copier), ("direct", direct)]).await;
+    let call = async |call: Value| {
+        let body = call.to_string().into_bytes();
+        let answer = workerd
+            .send("direct", Method::POST, "/", &[], body)
+            .await
+            .json();
+        (answer["status"].as_u64(), answer)
+    };
+    let as_id = "0".repeat(64);
+    let path = format!("/__organism/{RUN}/export");
+    let body = json!({"id": ids[0], "as": as_id}).to_string();
+    let good = signature(&SEED, &path, body.as_bytes());
+    let others = signature(&[8; 32], &path, body.as_bytes());
+    let signed = |id: &str, path: &str, signature: &str| json!({"id": id, "method": "__organismCopy", "args": [path, signature], "signed": body});
+
+    // What the command signed reaches the object it is for.
+    let (status, answer) = call(signed(&ids[0], &path, &good)).await;
+    assert_eq!(status, Some(200), "{answer}");
+    assert!(answer["body"].as_str().unwrap().contains("first"));
+
+    let inspect = format!("/__organism/{RUN}/inspect");
+    for (args, expected) in [
+        (signed(&ids[0], &path, &others), 403),
+        (signed(&ids[0], &path, ""), 403),
+        (signed(&ids[0], &inspect, &good), 403),
+        (signed(&ids[1], &path, &good), 422),
+        (
+            json!({"id": ids[0], "method": "__organismCopy", "args": [path, good, body]}),
+            403,
+        ),
+        (
+            json!({"id": ids[0], "method": "__organismCopy", "args": [path]}),
+            403,
+        ),
+    ] {
+        let (status, answer) = call(args).await;
+        assert_eq!(status, Some(expected), "{answer}");
+        assert!(!answer.to_string().contains("first"), "{answer}");
+    }
+    // The run alone, which every answer of the Worker shows.
+    let run = json!({"id": ids[0], "method": "__organismCopy", "args": [RUN, "export", as_id]});
+    let (status, answer) = call(run).await;
+    assert_eq!((status, &answer["run"]), (None, &json!(RUN)), "{answer}");
+    // Nor anything else of the object.
+    for (method, args) in [("copier", json!([])), ("alarm", json!([{}]))] {
+        let (_, answer) = call(json!({"id": ids[0], "method": method, "args": args})).await;
+        assert!(answer["error"].is_string(), "{method}: {answer}");
+    }
+    assert_eq!(workerd.stop().await, "");
+}
+
+#[tokio::test]
+#[ignore = "requires pinned workerd; run explicitly in the Linux test shard"]
 async fn a_large_object_is_streamed_as_fast_as_it_is_read() {
     let disk = Disk::new();
     let app = disk.serve(&[("app", disk.app(DATE))]).await;

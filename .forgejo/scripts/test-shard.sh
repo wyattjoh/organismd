@@ -220,6 +220,7 @@ run_workerd_fixture() {
     copier::write::an_import_stays_under_the_least_ceiling \
     client::cloudflare::modules::tests::the_copier_exports_a_class_and_leaves_every_object_and_alarm_to_the_app \
     client::cloudflare::modules::tests::only_a_signed_request_reaches_an_object_and_only_one_that_runs_this_copier \
+    client::cloudflare::modules::tests::another_worker_bound_to_the_class_reads_no_object_without_a_signature \
     client::cloudflare::modules::tests::a_large_object_is_streamed_as_fast_as_it_is_read \
     client::cloudflare::modules::tests::a_worker_with_an_old_compatibility_date_is_copied_too; do
     # The others are named from the launcher's tests.

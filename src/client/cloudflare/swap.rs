@@ -44,6 +44,15 @@ pub struct Meanwhile {
     pub left: BTreeSet<String>,
 }
 
+impl Meanwhile {
+    /// Notes what `live` has besides the copier's version `ours`.
+    fn replaces(&mut self, live: &[Share], ours: &str) {
+        let others = live.iter().filter(|share| share.version_id != ours);
+        self.replaced
+            .extend(others.map(|share| share.version_id.clone()));
+    }
+}
+
 /// The deployments of one Worker.
 pub struct Deployments<'a> {
     pub api: &'a Api,
@@ -235,17 +244,12 @@ impl Deployments<'_> {
         let until = Instant::now() + RESTORE;
         let mut wait = Duration::from_secs(1);
         loop {
-            // Asked a few times before deploying over what may be somebody else's.
+            // Nothing is deployed over what can't be seen: it may be somebody else's.
             let live = self.look().await;
             let mut unknown = None;
             match &live {
                 // Any share of the traffic means the copier is live.
-                Ok(live) if among(live, ours) => {
-                    let others = live.iter().filter(|share| share.version_id != ours);
-                    meanwhile
-                        .replaced
-                        .extend(others.map(|share| share.version_id.clone()));
-                }
+                Ok(live) if among(live, ours) => meanwhile.replaces(live, ours),
                 Ok(live) if !same(live, recorded) => {
                     match self.copier_among(live, recorded).await {
                         Ok(None) => {
@@ -265,7 +269,8 @@ impl Deployments<'_> {
                         }
                     }
                 }
-                _ => {}
+                Ok(_) => {}
+                Err(error) => unknown = Some(format!("can't tell what is live: {error:#}")),
             }
             let failed = match unknown {
                 Some(reason) => reason,
@@ -280,7 +285,17 @@ impl Deployments<'_> {
             };
             if Instant::now() + wait >= until {
                 // The deployment may have been made, and its answer lost.
-                return match self.live().await {
+                let mut live = self.live().await;
+                // It may be only now that the copier can be seen.
+                if let Ok(seen) = &live
+                    && among(seen, ours)
+                {
+                    meanwhile.replaces(seen, ours);
+                    if self.deploy(&forced, recorded).await.is_ok() {
+                        live = self.live().await;
+                    }
+                }
+                return match live {
                     Ok(live) if same(&live, recorded) => Restored::Back,
                     _ => Restored::Failed(failed),
                 };

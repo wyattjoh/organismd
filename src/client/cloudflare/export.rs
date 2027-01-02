@@ -348,7 +348,9 @@ pub async fn write(
         let listed = match stored {
             0 => "Cloudflare's list shows no object with data, but it can lag by several minutes"
                 .to_owned(),
-            _ => format!("the namespace has at least {stored} objects with data"),
+            _ => format!(
+                "the namespace had at least {stored} objects with data before the Worker went down"
+            ),
         };
         bail!(
             "none of the names holds data, though {listed}; objects in a jurisdiction can't be \

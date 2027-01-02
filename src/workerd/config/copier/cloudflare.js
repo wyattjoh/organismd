@@ -10,7 +10,9 @@ const LATER = 20_000;
 const PAGE_BYTES = 1 << 20;
 const MAX_BODY = 1 << 20;
 const MAX_NAMES = 1000;
+const OBJECT_OPERATIONS = ["inspect", "export"];
 
+const SIGNATURE = /^[0-9a-f]{128}$/;
 const utf8 = new TextEncoder();
 const hex = (bytes) =>
   Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -34,13 +36,22 @@ export class CloudflareCopier extends DurableObject {
   }
 
   // The only way in from the Worker, by a name no Worker has: an object that still runs the Worker's
-  // own code fails the call and runs none of its handlers.
-  async __organismCopy(run, operation, as) {
-    const own = this.env.ORGANISM_RUN;
+  // own code fails the call and runs none of its handlers. Any Worker with a binding to the class can
+  // call it too, and the run is no secret, so the object checks the signed request itself.
+  async __organismCopy(path, signature, body) {
+    const run = this.env.ORGANISM_RUN;
     // A copier of another run does nothing here.
-    if (run !== own) return { run: own };
+    if (!String(path).startsWith(`/__organism/${run}/`)) return { run };
+    if (!(await verified(this.env, path, signature, body))) {
+      return { run, response: failure(403, "the request isn't signed") };
+    }
+    const operation = path.slice(`/__organism/${run}/`.length);
+    const { id, as } = JSON.parse(new TextDecoder().decode(body));
+    if (!OBJECT_OPERATIONS.includes(operation) || id !== this.ctx.id.toString()) {
+      return { run, response: failure(422, "the request is for another object") };
+    }
     const request = new Request(`https://copier/${operation}/`);
-    return { run: own, response: await this.copier.fetch(request, as) };
+    return { run, response: await this.copier.fetch(request, as) };
   }
 }
 
@@ -64,17 +75,22 @@ export default {
 };
 
 /** The body of a request that the run's private key signed, or nothing. */
-async function signed(request, env, path) {
-  const signature = request.headers.get("organism-signature") ?? "";
-  if (request.method !== "POST" || !/^[0-9a-f]{128}$/.test(signature)) return null;
+async function signed(request, env, path, signature) {
+  if (request.method !== "POST" || !SIGNATURE.test(signature)) return null;
   if (!path.startsWith(`/__organism/${env.ORGANISM_RUN}/`)) return null;
   const body = await limited(request.body);
-  if (!body) return null;
+  return body && (await verified(env, path, signature, body)) ? body : null;
+}
+
+/** Whether the run's private key made `signature` of `path` and `body`, which may be anything. */
+async function verified(env, path, signature, body) {
+  if (typeof path !== "string" || typeof signature !== "string") return false;
+  if (!SIGNATURE.test(signature) || !(body instanceof Uint8Array)) return false;
   const key = await crypto.subtle.importKey("raw", unhex(env.ORGANISM_KEY), "Ed25519", false, [
     "verify",
   ]);
   const signs = utf8.encode(`${path}\n${hex(await crypto.subtle.digest("SHA-256", body))}`);
-  return (await crypto.subtle.verify("Ed25519", key, unhex(signature), signs)) ? body : null;
+  return crypto.subtle.verify("Ed25519", key, unhex(signature), signs);
 }
 
 /** All of a body, or nothing if it is over the limit. */
@@ -94,7 +110,8 @@ async function limited(stream) {
 
 async function serve(request, env) {
   const { pathname } = new URL(request.url);
-  const body = await signed(request, env, pathname);
+  const signature = request.headers.get("organism-signature") ?? "";
+  const body = await signed(request, env, pathname, signature);
   if (!body) return unavailable();
   const operation = pathname.slice(`/__organism/${env.ORGANISM_RUN}/`.length);
   let input;
@@ -113,7 +130,7 @@ async function serve(request, env) {
     if (!taken) return failure(422, `names must be at most ${MAX_NAMES} strings`);
     return Response.json({ ids: names.map((name) => objects.idFromName(name).toString()) });
   }
-  if (operation !== "inspect" && operation !== "export") {
+  if (!OBJECT_OPERATIONS.includes(operation)) {
     return failure(422, "unknown copier route");
   }
   if (operation === "export" && !(typeof input?.as === "string" && /^[0-9a-f]{64}$/.test(input.as))) {
@@ -125,13 +142,13 @@ async function serve(request, env) {
   } catch {
     return failure(422, "id is none of the class's objects");
   }
-  return ask(objects.get(id), env.ORGANISM_RUN, operation, input.as);
+  return ask(objects.get(id), env.ORGANISM_RUN, pathname, signature, body);
 }
 
-async function ask(object, run, operation, as) {
+async function ask(object, run, path, signature, body) {
   let answer;
   try {
-    answer = await object.__organismCopy(run, operation, as);
+    answer = await object.__organismCopy(path, signature, body);
   } catch (error) {
     // It couldn't be opened, or it still runs the Worker's own code.
     return failure(503, `the object can't be reached: ${error.message}`);
