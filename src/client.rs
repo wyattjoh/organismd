@@ -1,6 +1,7 @@
 //! organismctl's side of organismd's API, over the Unix socket or, for `d1`, TCP.
 
 pub mod apps;
+pub mod cloudflare;
 pub mod connection;
 pub mod d1;
 pub mod objects;
