@@ -266,7 +266,7 @@ impl<O: Objects> Saver<O> {
     }
 
     /// Loads and saves until `stop` or `fence` fires.
-    pub async fn run(self, stop: CancellationToken, fence: CancellationToken) {
+    pub async fn run(self, stop: CancellationToken, fence: crate::lease::Fence) {
         let pause =
             (self.0.interval / 100).clamp(Duration::from_millis(10), Duration::from_secs(1));
         loop {

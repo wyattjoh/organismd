@@ -400,6 +400,34 @@ fn relay(
     let _ = reverse.join();
 }
 
+/// The request lines that `read` completes, without their line ends.
+/// `unfinished` holds a connection's last line from one read to the next. One
+/// may follow the body of the request before it on the same line.
+fn request_lines(unfinished: &mut Vec<u8>, read: &[u8]) -> Vec<String> {
+    unfinished.extend_from_slice(read);
+    let end = unfinished.iter().rposition(|byte| *byte == b'\n');
+    let whole: Vec<u8> = unfinished.drain(..end.map_or(0, |end| end + 1)).collect();
+    // No longer than a body without a line end needs.
+    let excess = unfinished.len().saturating_sub(16 * 1024);
+    unfinished.drain(..excess);
+    (whole.split(|byte| *byte == b'\n'))
+        .filter_map(|line| {
+            let line = line.strip_suffix(b" HTTP/1.1\r")?;
+            let starts = [
+                b"GET /".as_slice(),
+                b"HEAD /",
+                b"PUT /",
+                b"POST /",
+                b"DELETE /",
+            ]
+            .into_iter()
+            .filter_map(|method| line.windows(method.len()).rposition(|at| at == method));
+            let line = String::from_utf8_lossy(&line[starts.max()?..]);
+            Some(format!("{line} HTTP/1.1"))
+        })
+        .collect()
+}
+
 /// Copies `from` to `to` until either end closes. A chunk read while stalled
 /// is dropped and both connections closed once the stall ends.
 /// A request chunk that matches `held` is dropped the same way once the hold
@@ -421,6 +449,7 @@ fn pump(
         .expect("relay tracks forwarded responses")
         .2;
     let mut buffer = [0; 64 * 1024];
+    let mut unfinished = Vec::new();
     let mut forwarded = false;
     loop {
         let read = match from.read(&mut buffer) {
@@ -431,15 +460,11 @@ fn pump(
             wait_while_stalled(stalled);
             break;
         }
-        if requests.is_some()
-            && [b"GET ".as_slice(), b"HEAD ", b"PUT ", b"POST ", b"DELETE "]
-                .iter()
-                .any(|method| buffer[..read].starts_with(method))
-        {
-            metrics.requests.fetch_add(1, Ordering::SeqCst);
-            let line = buffer[..read].split(|byte| *byte == b'\r').next();
-            let line = String::from_utf8_lossy(line.unwrap_or_default()).into_owned();
-            metrics.lines.lock().unwrap().push(line);
+        if requests.is_some() {
+            for line in request_lines(&mut unfinished, &buffer[..read]) {
+                metrics.requests.fetch_add(1, Ordering::SeqCst);
+                metrics.lines.lock().unwrap().push(line);
+            }
         }
         if requests.is_some() {
             match metrics.writes.take(&buffer[..read]) {

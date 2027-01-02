@@ -9,10 +9,9 @@ use object_store::path::Path;
 use object_store::{
     ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
 };
-use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, Credentials};
-use crate::lease;
+use crate::lease::{self, Fence};
 
 /// S3's limit on keys per DeleteObjects request.
 const DELETE_BATCH: usize = 1000;
@@ -21,19 +20,20 @@ const DELETE_BATCH: usize = 1000;
 pub struct Bucket {
     store: AmazonS3,
     /// The Bucket lease's fence; every write through [`Bucket`] runs under it.
-    fence: CancellationToken,
+    fence: Fence,
 }
 
 impl Bucket {
     pub fn new(config: &Config, credentials: &Credentials) -> anyhow::Result<Self> {
         Ok(Self {
             store: store(config, credentials)?,
-            fence: CancellationToken::new(),
+            fence: Fence::default(),
         })
     }
 
     /// The same bucket, with every write fenced by the Bucket lease.
-    pub fn fenced(self, fence: CancellationToken) -> Self {
+    pub fn fenced(self, fence: impl Into<Fence>) -> Self {
+        let fence = fence.into();
         Self { fence, ..self }
     }
 
@@ -44,7 +44,7 @@ impl Bucket {
     }
 
     /// The fence every write through this bucket runs under.
-    pub fn fence(&self) -> &CancellationToken {
+    pub fn fence(&self) -> &Fence {
         &self.fence
     }
 

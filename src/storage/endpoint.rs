@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use super::StorageAccess;
 use super::minio::{SignedRequest, sign_unsigned_payload};
 use crate::config::PortRange;
+use crate::lease::until_lost;
 use crate::token;
 
 mod nodes;
@@ -78,8 +79,8 @@ pub struct Endpoint {
     holds_lease: Box<dyn Fn(Duration) -> bool + Send + Sync>,
     /// What each running Instance may reach, by its key's digest.
     instances: Mutex<HashMap<String, Arc<Scope>>>,
-    /// What is known of each App's nodes, kept past its last Instance for the
-    /// leases granted to it.
+    /// What is known of each App's nodes. Past its last Instance only the
+    /// leases granted to it are kept, until they end.
     nodes: Mutex<HashMap<String, Arc<Nodes>>>,
 }
 
@@ -114,16 +115,29 @@ impl Access {
 impl Drop for Access {
     fn drop(&mut self) {
         let mut instances = self.endpoint.instances.lock().unwrap();
-        instances.remove(&self.digest);
+        let Some(scope) = instances.remove(&self.digest) else {
+            return;
+        };
+        if instances.values().any(|other| other.app == scope.app) {
+            return;
+        }
+        scope.nodes.forget();
+        drop(scope);
+        // A request under way still has its App's: it may be a write, which
+        // the next Instance must hear of.
+        (self.endpoint.nodes.lock().unwrap())
+            .retain(|_, nodes| Arc::strong_count(nodes) > 1 || nodes.granted());
     }
 }
 
 impl Endpoint {
-    /// Listens on a loopback port the kernel picks outside `apps`, whose ports
-    /// the sandbox keeps Instances from.
+    /// Listens on a loopback port the kernel picks outside `apps` and
+    /// `reserved`, whose ports the sandbox keeps Instances from or another
+    /// listener needs.
     pub async fn start(
         storage: StorageAccess,
         apps: PortRange,
+        reserved: &[u16],
         fence: CancellationToken,
         holds_lease: impl Fn(Duration) -> bool + Send + Sync + 'static,
     ) -> anyhow::Result<Arc<Self>> {
@@ -144,7 +158,7 @@ impl Endpoint {
             .no_proxy()
             .build()
             .context("configure the storage endpoint's client")?;
-        let listener = listen(apps).await?;
+        let listener = listen(apps, reserved).await?;
         let endpoint = Arc::new(Self {
             address: listener.local_addr()?,
             client,
@@ -219,7 +233,7 @@ impl Endpoint {
             Target::Node(name) if parts.method == Method::GET => {
                 self.read_node(&scope, &parts, &name).await
             }
-            Target::Node(name) => self.write_node(&scope, &parts, body, &name).await,
+            Target::Node(name) => self.write_node(&scope, parts, body, &name).await,
         }
     }
 
@@ -267,7 +281,13 @@ impl Endpoint {
         Response::from_parts(parts, body.into())
     }
 
-    async fn write_node(&self, scope: &Scope, parts: &Parts, body: Body, name: &str) -> Response {
+    async fn write_node(
+        &self,
+        scope: &Scope,
+        mut parts: Parts,
+        body: Body,
+        name: &str,
+    ) -> Response {
         // Nothing is written until the whole record arrived.
         let Ok(body) = Limited::new(body, KEPT).collect().await else {
             return refusal(StatusCode::BAD_REQUEST, "IncompleteBody");
@@ -283,7 +303,14 @@ impl Endpoint {
         // Dropped with the request, should workerd give it up: whether it
         // landed is then unknown.
         let write = scope.nodes.write(name);
-        let answer = self.forward(scope, parts, body.clone().into()).await;
+        // A renewal granted here left the store's version as it was, so an
+        // older one sent again, or a drain, would still replace the record. It
+        // must not shorten the lease.
+        let body = scope.nodes.as_granted(name, body);
+        if parts.method == Method::PUT {
+            (parts.headers).insert(header::CONTENT_LENGTH, body.len().into());
+        }
+        let answer = self.forward(scope, &parts, body.clone().into()).await;
         match (&parts.method, answer.status()) {
             (&Method::PUT, StatusCode::OK) => {
                 if let Some(record) = Record::of(answer.headers(), body) {
@@ -364,19 +391,13 @@ impl Endpoint {
             headers.insert(name, value);
         }
         let fenced = "organismd no longer holds the Bucket lease";
-        if !(self.holds_lease)(Duration::ZERO) {
-            return unanswered(&parts.method, fenced);
-        }
         let sent = (self.client.request(parts.method.clone(), url))
             .headers(headers)
             .body(body)
             .send();
-        let answer = tokio::select! {
-            biased;
-            () = self.fence.cancelled() => {
-                return unanswered(&parts.method, fenced);
-            }
-            answer = sent => answer,
+        let holds = || (self.holds_lease)(Duration::ZERO);
+        let Some(answer) = until_lost(&self.fence, holds, sent).await else {
+            return unanswered(&parts.method, fenced);
         };
         match answer {
             Ok(answer) => {
@@ -394,19 +415,27 @@ impl Endpoint {
     }
 }
 
-async fn listen(apps: PortRange) -> anyhow::Result<TcpListener> {
+/// Whether the endpoint may listen on `port`. The sandbox denies all of
+/// `apps`, the ports past its last whole block too.
+fn free(port: u16, apps: PortRange, reserved: &[u16]) -> bool {
+    !apps.contains(port) && !reserved.contains(&port)
+}
+
+async fn listen(apps: PortRange, reserved: &[u16]) -> anyhow::Result<TcpListener> {
     // Held until one fits, so the kernel doesn't offer a port twice.
     let mut refused = Vec::new();
     for _ in 0..64 {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .context("listen for the Instances' storage requests")?;
-        if apps.block_of(listener.local_addr()?.port()).is_none() {
+        if free(listener.local_addr()?.port(), apps, reserved) {
             return Ok(listener);
         }
         refused.push(listener);
     }
-    anyhow::bail!("every port the kernel offers for the storage endpoint is in portRange")
+    anyhow::bail!(
+        "every port the kernel offers for the storage endpoint is in portRange or reserved"
+    )
 }
 
 async fn answer(State(endpoint): State<Arc<Endpoint>>, request: Request) -> Response {

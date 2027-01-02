@@ -261,15 +261,24 @@ async fn serve(
     let stacks = Arc::new(Stacks::new(bucket.clone(), sealer.clone()));
     // As bound, so a kernel-picked port counts too.
     let api_address = remote.as_ref().map(TcpListener::local_addr).transpose()?;
-    let reserved = api_address
+    let reserved: Vec<u16> = api_address
         .map(|address| address.port())
         .into_iter()
         .chain(config.loopback_endpoint_port())
         .collect();
-    let endpoint = Endpoint::start(storage.clone(), config.port_range, fence.clone(), {
-        let lease = lease.clone();
-        move |time| lease.holds_for(time)
-    })
+    // Pingap binds its own only later.
+    let pingap = config.public.as_ref().map(|p| p.pingap.listen.port());
+    let others: Vec<u16> = reserved.iter().copied().chain(pingap).collect();
+    let endpoint = Endpoint::start(
+        storage.clone(),
+        config.port_range,
+        &others,
+        (*fence).clone(),
+        {
+            let lease = lease.clone();
+            move |time| lease.holds_for(time)
+        },
+    )
     .await?;
     // With the ports as bound, so a kernel-picked API port is denied too.
     let settings = sandbox::Settings {

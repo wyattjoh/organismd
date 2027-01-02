@@ -12,7 +12,7 @@ use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, Update
 use tokio_util::sync::CancellationToken;
 
 use super::{Error, Result, refused};
-use crate::lease;
+use crate::lease::{self, Fence};
 
 /// How many keys S3 answers per LIST, and takes per DeleteObjects.
 const PAGE: usize = 1000;
@@ -36,7 +36,7 @@ pub struct Requests {
 
 pub(super) struct Store<'a> {
     store: &'a dyn ObjectStore,
-    fence: &'a CancellationToken,
+    fence: &'a Fence,
     stop: &'a CancellationToken,
     app: String,
     /// The layout converted to, for what an operator reads.
@@ -50,7 +50,7 @@ impl<'a> Store<'a> {
     pub fn new(
         store: &'a dyn ObjectStore,
         app: &str,
-        fence: &'a CancellationToken,
+        fence: &'a Fence,
         stop: &'a CancellationToken,
     ) -> Self {
         Self {

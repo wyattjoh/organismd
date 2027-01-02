@@ -1,6 +1,7 @@
 mod harness;
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -116,4 +117,33 @@ fn a_proxy_cuts_a_write_before_or_after_the_store_takes_it() {
         let stored = bucket.get(RECORD).unwrap();
         assert_eq!(stored != created, landed, "{cut:?}: {stored}");
     }
+}
+
+#[test]
+fn a_proxy_counts_a_request_line_however_it_arrives() {
+    let harness = Harness::start();
+    let proxy = harness.proxy();
+    let address = proxy.endpoint.strip_prefix("http://").unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    client.set_nodelay(true).unwrap();
+    // A line in pieces, and one right after a body without a line end.
+    for part in [
+        "PU",
+        "T /nowhere/sh",
+        "op HTTP/1.1\r\nHost: store\r\nContent-Length: 4\r\n\r\nbodyGET /nowhere/shop?n",
+        "ext HTTP/1.1\r\nHost: store\r\nConnection: close\r\n\r\n",
+    ] {
+        client.write_all(part.as_bytes()).unwrap();
+        // So the proxy reads each alone.
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let mut answers = Vec::new();
+    let _ = client.read_to_end(&mut answers);
+    for line in [
+        "PUT /nowhere/shop HTTP/1.1",
+        "GET /nowhere/shop?next HTTP/1.1",
+    ] {
+        assert_eq!(proxy.requests_like(|seen| seen == line), 1, "{line}");
+    }
+    assert_eq!(proxy.requests(), 2);
 }

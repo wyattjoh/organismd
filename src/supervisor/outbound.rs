@@ -321,7 +321,7 @@ struct Task {
     sandbox: Option<Sandbox>,
     view: Arc<Mutex<OutboundView>>,
     stop: CancellationToken,
-    fence: CancellationToken,
+    fence: crate::lease::Fence,
     changed: Arc<Notify>,
 }
 

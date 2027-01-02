@@ -81,7 +81,7 @@ impl Fixture {
         let fence = CancellationToken::new();
         let held = Arc::new(Mutex::new(Some(20)));
         let storage = StorageAccess::new(&config, credentials);
-        let endpoint = Endpoint::start(storage, config.port_range, fence.clone(), {
+        let endpoint = Endpoint::start(storage, config.port_range, &[], fence.clone(), {
             let held = held.clone();
             move |time: Duration| {
                 held.lock()
@@ -487,9 +487,85 @@ fn a_write_that_outlives_its_instance_leaves_the_next_ones_records_alone() {
     nodes.forget();
     let listed = parse_listing(&listing(&[("a.json", "1")]), "shop/v1/nodes/").unwrap();
     nodes.listed(nodes.changes(), listed);
+    let headers = HeaderMap::from_iter([(header::ETAG, "\"1\"".parse().unwrap())]);
+    let before = Record::of(&headers, "before".into()).unwrap();
+    nodes.found(nodes.changes(), "a.json", before);
     assert!(nodes.listing("shop/v1/nodes/").is_some());
+    assert!(nodes.read("a.json").unwrap().is_some());
     drop(late);
-    // It may have landed since that listing.
+    // It may have landed since that listing and that read.
     assert!(nodes.listing("shop/v1/nodes/").is_none());
+    assert!(nodes.read("a.json").is_none());
     drop(nodes.write("a.json"));
+}
+
+#[tokio::test]
+async fn an_older_renewal_sent_again_never_shortens_the_lease() {
+    use serde_json::json;
+    // A retry of the last renewal, an older one, a drain and a release.
+    for (write, seconds, more) in [
+        (3, 15, json!({})),
+        (2, 12, json!({})),
+        (4, 12, json!({"draining": true})),
+        (4, 0, json!({"expires_ms": 0, "draining": true})),
+    ] {
+        let fixture = Fixture::start().await;
+        let access = joined(&fixture, 10).await;
+        let latest = node(3, 15, json!({}));
+        for renewal in [&node(2, 12, json!({})), &latest] {
+            let answer = ask_if(&access, Method::PUT, NODE, renewal, "\"1\"").await;
+            assert_eq!(answer.0, 200);
+        }
+        assert_eq!(fixture.store.asked().len(), 1);
+        fixture.store.then(200, "\"2\"", "");
+        let sent = match write {
+            3 => latest.clone(),
+            _ => node(write, seconds, more),
+        };
+        assert_eq!(
+            ask_if(&access, Method::PUT, NODE, &sent, "\"1\"").await.0,
+            200
+        );
+        let stored = {
+            let asked = fixture.store.asked.lock().unwrap();
+            let (_, _, headers, body) = asked.last().unwrap();
+            assert_eq!(headers["content-length"], body.len().to_string());
+            String::from_utf8(body.to_vec()).unwrap()
+        };
+        let released = seconds == 0;
+        let end = if released { 0 } else { expiry(&latest) };
+        assert_eq!(expiry(&stored), end, "{sent}");
+        assert_eq!(stored.contains("\"draining\":true"), write == 4);
+        // What a peer reads.
+        assert_eq!(ask(&access, Method::GET, NODE, "").await.1, stored);
+    }
+}
+
+#[tokio::test]
+async fn an_apps_last_instance_leaves_only_the_leases_granted_to_it() {
+    let fixture = Fixture::start().await;
+    let kept = || fixture.endpoint.nodes.lock().unwrap().len();
+    let (first, second) = (joined(&fixture, 10).await, fixture.admit());
+    drop(first);
+    assert!(ask(&second, Method::GET, NODE, "").await.1.contains("node"));
+    drop(second);
+    assert_eq!(kept(), 0);
+    let access = joined(&fixture, 10).await;
+    let renewal = node(2, 15, serde_json::json!({}));
+    ask_if(&access, Method::PUT, NODE, &renewal, "\"1\"").await;
+    let nodes = access.endpoint.nodes.lock().unwrap()["shop"].clone();
+    drop(access);
+    assert_eq!(kept(), 1);
+    assert!(nodes.read("a.json").is_none() && nodes.granted());
+}
+
+#[test]
+fn the_endpoint_listens_on_no_port_the_sandbox_denies_or_another_listener_needs() {
+    // The last two ports make no whole block.
+    let (first, last) = (20000, 20009);
+    let apps = PortRange { first, last };
+    for (port, fits) in [(19999, true), (20000, false), (20009, false), (20010, true)] {
+        assert_eq!(free(port, apps, &[6188]), fits, "{port}");
+    }
+    assert!(!free(6188, apps, &[6188]));
 }
