@@ -317,8 +317,11 @@ The API token is read from `CLOUDFLARE_API_TOKEN` and needs **Workers Scripts: E
 | `--account <id>` | The account. Default: `CLOUDFLARE_ACCOUNT_ID`. |
 | `--url <url>` | Where the Worker answers. No path, query or fragment; the host must send every path to the Worker. Default: its `workers.dev` URL. |
 | `--yes` | Don't ask before taking the Worker down. |
+| `--leave-copier-latest` | Export even if the copier has to stay the Worker's latest version. Default: refuse. |
 
-The command exits with `0` once the file is written and the Worker runs its own versions again, else with `1`. A warning that the URL still answers as the copier, or that it can't tell, can come with `0`: check the Worker. If it says the Worker is **not restored**, run one of the commands it prints right away.
+The command exits with `0` once the file is written and the Worker runs its own versions again, else with `1`. A warning that the URL still answers as the copier, or that it can't tell, can come with `0`: check the Worker. If it says the Worker is **not restored**, run the command it prints right away.
+
+The command uploads your latest version again afterwards, so that the copier is not the latest one. It isn't deployed, so `wrangler secret put` works again after your next deploy. If the command prints **NEXT STEP**, do that before anything else.
 
 <!-- agents -->
 - `--url` must be `https`, except for this machine. Without a terminal, `--yes` is needed.
@@ -326,6 +329,7 @@ The command exits with `0` once the file is written and the Worker runs its own 
 - A failed export writes no file. It also fails if none of the names holds data.
 - If somebody else deploys the Worker meanwhile without the copier, that deployment stays, the command exits with `1` and says so, and the file is written if the copy was complete. A deployment that gives the copier any share of the traffic is replaced by what was live before, and its versions are named in a warning.
 - One object may take 330 seconds before its first byte.
-- Restoring by hand: `curl` needs `CLOUDFLARE_API_TOKEN` set, and `CLOUDFLARE_ACCOUNT_ID=<account> npx wrangler versions deploy <version>@<percent>% --name <worker> --durable-objects-code-update-mode immediate` does the same. The command prints both with the values filled in, before it deploys anything. If it can't print them, it deploys nothing.
+- Restoring by hand: the command prints a `curl` command, with the values filled in, before it deploys anything. It needs `CLOUDFLARE_API_TOKEN` set. If it can't be printed, nothing is deployed.
 - It refuses, before anything is uploaded: a class that isn't there or has key-value storage, a class of the Worker whose name isn't a plain identifier, a class that is `expecting-transfer`, an export of a type other than a Durable Object or Worker, and a live version left by an earlier copier.
+- It also refuses, unless `--leave-copier-latest` is passed, a Worker whose latest version can't be uploaded again: one with static assets or containers, without modules, with migrations that no deployment has run, with a setting the command doesn't know, or one Cloudflare refuses. The copier then stays the latest version, and `wrangler versions secret put` or deploying the latest version would put it live until you deploy from your own source.
 <!-- /agents -->

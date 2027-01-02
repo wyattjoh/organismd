@@ -2,7 +2,7 @@
 //! copier Worker it uploads, each on a loopback port of its own. The Worker is apart, so that
 //! one served by a real workerd from the uploaded modules can take its place.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::State as Shared;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse as _, Response};
-use ring::hmac;
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -70,7 +70,7 @@ pub enum Lands {
     AtDelete,
 }
 
-/// What happens to an upload.
+/// What happens to an upload of the copier.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub enum Uploads {
     #[default]
@@ -84,6 +84,16 @@ pub enum Uploads {
 pub struct Cloudflare {
     /// Each version by its ID: as set up, or as uploaded.
     pub versions: BTreeMap<String, Value>,
+    /// The one uploaded last, which only a later upload changes.
+    pub latest: String,
+    /// How many versions were uploaded.
+    uploaded: usize,
+    /// How many of those weren't the copier.
+    standins: usize,
+    /// From which upload of the Worker's own code on, counted from 1, all are refused.
+    pub standin_refused_from: Option<usize>,
+    /// Which upload of the Worker's own code is never answered.
+    pub standin_silent: Option<usize>,
     /// Newest first, so the first is live. Each is versions and their percentages.
     pub deployments: Vec<Vec<(String, f64)>>,
     pub namespaces: Vec<Value>,
@@ -124,6 +134,56 @@ pub struct FakeCloudflareWorkers {
     cloudflare: Arc<Mutex<Cloudflare>>,
 }
 
+impl Cloudflare {
+    /// Uploads `version` as the latest one.
+    pub fn add(&mut self, id: &str, version: Value) {
+        self.versions.insert(id.into(), version);
+        self.latest = id.into();
+    }
+
+    /// As `wrangler versions secret put`: a version made from the latest, with one more secret.
+    pub fn put_secret(&mut self, name: &str) {
+        let mut version = self.versions[&self.latest].clone();
+        let secret = json!({ "type": "secret_text", "name": name, "text": name });
+        version["bindings"].as_array_mut().unwrap().push(secret);
+        self.add(&format!("with-{name}"), version);
+    }
+}
+
+fn secrets(version: &Value) -> BTreeSet<(String, String)> {
+    let bindings = version["bindings"].as_array().into_iter().flatten();
+    bindings
+        .filter(|binding| {
+            binding["type"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("secret_")
+        })
+        .map(|binding| (binding["name"].to_string(), binding["text"].to_string()))
+        .collect()
+}
+
+/// A version as the API reads it: with what only it writes, without secrets' values.
+fn read(id: &str, version: &Value, modules: bool) -> Value {
+    let mut version = version.clone();
+    for binding in version["bindings"].as_array_mut().into_iter().flatten() {
+        if binding["type"] == "secret_text" {
+            binding.as_object_mut().unwrap().remove("text");
+        }
+    }
+    let object = version.as_object_mut().unwrap();
+    if !modules {
+        object.remove("modules");
+    }
+    object.insert("id".into(), id.into());
+    object.insert("number".into(), 1.into());
+    object.insert("created_on".into(), "2027-01-01T00:00:00Z".into());
+    object.insert("source".into(), "api".into());
+    object.insert("urls".into(), json!([]));
+    object.insert("env".into(), json!({}));
+    version
+}
+
 /// The fake's `idFromName`.
 pub fn cloudflare_id(name: &str) -> String {
     hex(&Sha256::digest(name))
@@ -137,10 +197,16 @@ impl FakeCloudflareWorkers {
     /// A Worker `shop` with the SQLite classes `Room` and `Lobby`, whose version `v1` is live.
     pub fn start() -> Self {
         let version = json!({
+            "main_module": "index.js",
+            "modules": [{
+                "name": "index.js",
+                "content_type": "application/javascript+module",
+                "content_base64": "ZXhwb3J0IGRlZmF1bHQge307",
+            }],
             "compatibility_date": "2024-01-01",
             "compatibility_flags": ["nodejs_compat"],
             "bindings": [
-                { "type": "secret_text", "name": "API_KEY" },
+                { "type": "secret_text", "name": "API_KEY", "text": "key" },
                 { "type": "plain_text", "name": "MODE", "text": "on" },
                 { "type": "json", "name": "CONFIG", "json": {} },
                 { "type": "kv_namespace", "name": "CACHE", "namespace_id": "kv" },
@@ -150,6 +216,11 @@ impl FakeCloudflareWorkers {
         let namespace = |id: &str, class: &str| json!({ "id": id, "script": "shop", "class": class, "use_sqlite": true });
         let cloudflare = Arc::new(Mutex::new(Cloudflare {
             versions: BTreeMap::from([("v1".into(), version)]),
+            latest: "v1".into(),
+            uploaded: 0,
+            standins: 0,
+            standin_refused_from: None,
+            standin_silent: None,
             deployments: vec![vec![("v1".into(), 100.0)]],
             namespaces: vec![namespace("ns-room", "Room"), namespace("ns-lobby", "Lobby")],
             stored: Vec::new(),
@@ -225,12 +296,19 @@ fn record(
     });
 }
 
+/// With `null` lists, as Cloudflare's Durable Object lists answer.
 fn ok(result: Value) -> Response {
-    axum::Json(json!({ "success": true, "errors": [], "result": result })).into_response()
+    let body = json!({ "success": true, "errors": null, "messages": null, "result": result });
+    axum::Json(body).into_response()
 }
 
 fn no(status: StatusCode, message: &str) -> Response {
-    let body = json!({ "success": false, "errors": [{ "code": 10007, "message": message }] });
+    refusal(status, 10007, message)
+}
+
+fn refusal(status: StatusCode, code: u32, message: &str) -> Response {
+    let error = json!({ "code": code, "message": message, "documentation_url": null });
+    let body = json!({ "success": false, "errors": [error], "messages": null, "result": null });
     (status, axum::Json(body)).into_response()
 }
 
@@ -301,7 +379,13 @@ async fn api(
                     })
                     .collect();
                 state.deploys += 1;
+                let latest = secrets(&state.versions[&state.latest]);
+                let older = (versions.iter()).any(|(id, _)| secrets(&state.versions[id]) != latest);
+                let forced = uri.query() == Some("force=true");
                 match state.silent_swap {
+                    _ if older && !forced => {
+                        refusal(StatusCode::BAD_REQUEST, 10220, "a secret changed since")
+                    }
                     Some(lands) if state.deploys == 1 => {
                         match lands {
                             Lands::After(after) => delay = Some((after, versions)),
@@ -335,18 +419,22 @@ async fn api(
                     "versions",
                     id,
                 ],
-            ) => match state.versions.get(*id) {
-                Some(version) => ok(version.clone()),
-                None => no(StatusCode::NOT_FOUND, "no such version"),
-            },
-            ("POST", ["accounts", "acct", "workers", "workers", "shop", "versions"]) => {
-                let id = format!("copier-{}", state.versions.len());
-                state.versions.insert(id.clone(), body);
-                if state.uploads == Uploads::Meanwhile {
-                    state.deployments.insert(0, vec![("v9".into(), 100.0)]);
+            ) => {
+                let id = if *id == "latest" {
+                    state.latest.clone()
+                } else {
+                    id.to_string()
+                };
+                let modules = uri.query() == Some("include=modules");
+                match state.versions.get(&id) {
+                    Some(version) => ok(read(&id, version, modules)),
+                    None => no(StatusCode::NOT_FOUND, "no such version"),
                 }
-                silent = state.uploads == Uploads::Silent;
-                ok(json!({ "id": id }))
+            }
+            ("POST", ["accounts", "acct", "workers", "workers", "shop", "versions"]) => {
+                let (answer, unanswered) = upload(&mut state, body);
+                silent = unanswered;
+                answer
             }
             (
                 "DELETE",
@@ -368,8 +456,8 @@ async fn api(
                     state.failing_looks = usize::MAX;
                 }
                 let live = state.deployments[0].iter().any(|(live, _)| live == id);
-                if live || state.delete_fails {
-                    no(StatusCode::BAD_REQUEST, "the version is in use")
+                if live || *id == state.latest || state.delete_fails {
+                    refusal(StatusCode::CONFLICT, 10339, "the version is in use")
                 } else {
                     state.versions.remove(*id);
                     ok(json!({}))
@@ -407,6 +495,8 @@ async fn api(
                 let next = (from + 2 < state.stored.len()).then(|| (from + 2).to_string());
                 axum::Json(json!({
                     "success": true,
+                    "errors": null,
+                    "messages": null,
                     "result": page,
                     "result_info": { "cursor": next.unwrap_or_default() },
                 }))
@@ -439,6 +529,51 @@ async fn api(
     answer
 }
 
+/// Makes a version of an upload, its `inherit` bindings taken from the versions they name, and
+/// answers whether no answer is to come.
+fn upload(state: &mut Cloudflare, mut body: Value) -> (Response, bool) {
+    for binding in body["bindings"].as_array_mut().into_iter().flatten() {
+        if binding["type"] != "inherit" {
+            continue;
+        }
+        let from = binding["version_id"].as_str().unwrap();
+        let from = state.versions.get(from).and_then(|version| {
+            let bindings = version["bindings"].as_array()?;
+            bindings.iter().find(|from| from["name"] == binding["name"])
+        });
+        match from {
+            Some(from) => *binding = from.clone(),
+            None => return (no(StatusCode::BAD_REQUEST, "nothing to inherit"), false),
+        }
+    }
+    let bindings = body["bindings"].as_array().into_iter().flatten();
+    let copier = { bindings }.any(|binding| binding["name"] == "ORGANISM_RUN");
+    let mut silent = false;
+    if !copier {
+        state.standins += 1;
+        if state
+            .standin_refused_from
+            .is_some_and(|from| state.standins >= from)
+        {
+            return (no(StatusCode::BAD_REQUEST, "not this one"), false);
+        }
+        silent = state.standin_silent == Some(state.standins);
+    }
+    state.uploaded += 1;
+    let kind = if copier { "copier" } else { "standin" };
+    let id = format!("{kind}-{}", state.uploaded);
+    state.add(&id, body);
+    if copier {
+        if state.uploads == Uploads::Meanwhile {
+            state.deployments.insert(0, vec![("v9".into(), 100.0)]);
+            let version = state.versions["v1"].clone();
+            state.versions.insert("v9".into(), version);
+        }
+        silent = state.uploads == Uploads::Silent;
+    }
+    (ok(json!({ "id": id })), silent)
+}
+
 async fn worker(
     Shared(cloudflare): State,
     method: Method,
@@ -463,7 +598,7 @@ async fn worker(
             let binding = bindings.iter().find(|binding| binding["name"] == name)?;
             Some(binding["text"].as_str()?.to_string())
         };
-        let (Some(run), Some(secret)) = (text("ORGANISM_RUN"), text("ORGANISM_SECRET")) else {
+        let (Some(run), Some(key)) = (text("ORGANISM_RUN"), text("ORGANISM_KEY")) else {
             if matches!(state.pending, Some((Lands::AtProbe, _))) {
                 let (_, versions) = state.pending.take().unwrap();
                 state.deployments.insert(0, versions);
@@ -472,7 +607,7 @@ async fn worker(
         };
         let path = uri.path();
         let signed = (headers.get("organism-signature"))
-            .is_some_and(|given| *given == signature(&secret, path, &body));
+            .is_some_and(|given| verifies(&key, given.to_str().unwrap(), path, &body));
         if method != Method::POST || !signed {
             (
                 run,
@@ -498,14 +633,17 @@ async fn worker(
     answer
 }
 
-/// The lowercase hex of the signature over `path` and the body's digest.
-fn signature(secret: &str, path: &str, body: &[u8]) -> String {
-    let secret: Vec<u8> = (0..secret.len() / 2)
-        .map(|byte| u8::from_str_radix(&secret[2 * byte..2 * byte + 2], 16).unwrap())
-        .collect();
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &secret);
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len() / 2)
+        .map(|byte| u8::from_str_radix(&text[2 * byte..2 * byte + 2], 16).unwrap())
+        .collect()
+}
+
+/// Whether `signature` is the key's over `path` and the body's digest.
+fn verifies(key: &str, signature: &str, path: &str, body: &[u8]) -> bool {
     let message = format!("{path}\n{}", hex(&Sha256::digest(body)));
-    hex(hmac::sign(&key, message.as_bytes()).as_ref())
+    let key = UnparsedPublicKey::new(&ED25519, unhex(key));
+    key.verify(message.as_bytes(), &unhex(signature)).is_ok()
 }
 
 /// A refusal, which ends the copy.
@@ -566,13 +704,13 @@ fn copier(state: &mut Cloudflare, endpoint: &str, body: &Value) -> Option<Respon
                         let bindings = version["bindings"].as_array_mut().unwrap();
                         bindings.retain(|binding| binding["name"] == "ORGANISM_OBJECTS");
                     }
-                    state.versions.insert("derived".into(), version);
+                    state.add("derived", version);
                     state.deployments.insert(0, vec![("derived".into(), 100.0)]);
                     moved()
                 }
                 Copies::Meanwhile | Copies::Deaf => {
                     let version = state.versions["v1"].clone();
-                    state.versions.insert("v9".into(), version);
+                    state.add("v9", version);
                     state.deployments.insert(0, vec![("v9".into(), 100.0)]);
                     state.deaf = state.copies == Copies::Deaf;
                     moved()

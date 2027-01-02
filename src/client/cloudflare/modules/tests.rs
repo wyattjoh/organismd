@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, Method, Request, StatusCode, header::RETRY_AFTER};
 use http_body_util::BodyExt as _;
-use ring::hmac;
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader, Lines};
 use tokio::net::TcpStream;
@@ -23,7 +23,7 @@ use crate::token::sha256_hex;
 const DATE: &str = "2026-09-01";
 const RUN: &str = "0123456789abcdef0123456789abcdef";
 const OTHER_RUN: &str = "fedcba9876543210fedcba9876543210";
-const SECRET: [u8; 32] = [7; 32];
+const SEED: [u8; 32] = [7; 32];
 const KEY: &str = "cloudflare:v1:shop:Room";
 
 #[test]
@@ -117,7 +117,7 @@ impl Disk {
             .collect();
         // As the client adds it.
         let flags: &[&str] = if date < "2024-04-03" { &["rpc"] } else { &[] };
-        let secret: String = SECRET.iter().map(|byte| format!("{byte:02x}")).collect();
+        let public = crate::token::hex(key(&SEED).public_key().as_ref());
         self.worker(
             name,
             &modules,
@@ -127,7 +127,7 @@ impl Disk {
                 r#"{NAMESPACES}, bindings = [
                 (name = "ORGANISM_OBJECTS", durableObjectNamespace = {objects}),
                 (name = "ORGANISM_RUN", text = "{run}"),
-                (name = "ORGANISM_SECRET", text = "{secret}")]"#
+                (name = "ORGANISM_KEY", text = "{public}")]"#
             ),
         )
     }
@@ -188,14 +188,14 @@ impl Answer {
     }
 }
 
+fn key(seed: &[u8]) -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(seed).unwrap()
+}
+
 /// The signature the client makes of a request.
-fn signature(secret: &[u8], path: &str, body: &[u8]) -> String {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-    let tag = hmac::sign(&key, format!("{path}\n{}", sha256_hex(body)).as_bytes());
-    tag.as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+fn signature(seed: &[u8], path: &str, body: &[u8]) -> String {
+    let signed = format!("{path}\n{}", sha256_hex(body));
+    crate::token::hex(key(seed).sign(signed.as_bytes()).as_ref())
 }
 
 const SIGNATURE: HeaderName = HeaderName::from_static("organism-signature");
@@ -273,7 +273,7 @@ impl Workerd {
     async fn ask(&self, operation: &str, body: Value) -> Answer {
         let path = format!("/__organism/{RUN}/{operation}");
         let body = body.to_string().into_bytes();
-        let headers = [(SIGNATURE, signature(&SECRET, &path, &body))];
+        let headers = [(SIGNATURE, signature(&SEED, &path, &body))];
         let answer = self
             .send("copier", Method::POST, &path, &headers, body)
             .await;
@@ -548,7 +548,7 @@ async fn only_a_signed_request_reaches_an_object_and_only_one_that_runs_this_cop
 
         let path = format!("/__organism/{RUN}/inspect");
         let body = json!({"id": id}).to_string().into_bytes();
-        let good = signature(&SECRET, &path, &body);
+        let good = signature(&SEED, &path, &body);
         let other_path = format!("/__organism/{OTHER_RUN}/inspect");
         let mut oversized = body.clone();
         oversized.resize((1 << 20) + 1, b' ');
@@ -556,7 +556,7 @@ async fn only_a_signed_request_reaches_an_object_and_only_one_that_runs_this_cop
             (Method::GET, "/", None, Vec::new()),
             (Method::GET, path.as_str(), Some(good.clone()), Vec::new()),
             (Method::POST, &path, None, body.clone()),
-            (Method::POST, &path, Some("00".repeat(32)), body.clone()),
+            (Method::POST, &path, Some("00".repeat(64)), body.clone()),
             (Method::POST, &path, Some("zz".into()), body.clone()),
             (
                 Method::POST,
@@ -575,13 +575,13 @@ async fn only_a_signed_request_reaches_an_object_and_only_one_that_runs_this_cop
             (
                 Method::POST,
                 &other_path,
-                Some(signature(&SECRET, &other_path, &body)),
+                Some(signature(&SEED, &other_path, &body)),
                 body.clone(),
             ),
             (
                 Method::POST,
                 &path,
-                Some(signature(&SECRET, &path, &oversized)),
+                Some(signature(&SEED, &path, &oversized)),
                 oversized.clone(),
             ),
         ] {
@@ -642,7 +642,7 @@ async fn a_large_object_is_streamed_as_fast_as_it_is_read() {
     let body = json!({"id": id, "as": as_id}).to_string();
     let request = Request::post(&path)
         .header("host", "shop")
-        .header(SIGNATURE, signature(&SECRET, &path, body.as_bytes()))
+        .header(SIGNATURE, signature(&SEED, &path, body.as_bytes()))
         .body(Body::from(body))
         .unwrap();
     let response = crate::http::send_request(copier.connect("copier").await, request)

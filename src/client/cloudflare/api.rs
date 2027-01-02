@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use reqwest::{Method, StatusCode, header};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::client::connection::client_builder;
@@ -18,7 +18,6 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// It has no `Debug`, as it holds the token.
 pub struct Api {
     base: String,
-    account: String,
     token: String,
     client: reqwest::Client,
 }
@@ -45,9 +44,10 @@ impl std::error::Error for Error {}
 
 #[derive(Deserialize)]
 pub struct Answer {
-    #[serde(default)]
+    // Cloudflare's lists have `"errors": null`.
+    #[serde(default, deserialize_with = "or_default")]
     success: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     errors: Vec<Message>,
     #[serde(default)]
     pub result: Value,
@@ -57,10 +57,17 @@ pub struct Answer {
 
 #[derive(Deserialize)]
 struct Message {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     code: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     message: String,
+}
+
+/// `null` as if it weren't there.
+fn or_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
+    from: D,
+) -> Result<T, D::Error> {
+    Ok(Option::deserialize(from)?.unwrap_or_default())
 }
 
 impl Api {
@@ -76,14 +83,9 @@ impl Api {
             .context("set up the HTTP client")?;
         Ok(Self {
             base: format!("{base}/accounts/{account}"),
-            account: account.to_owned(),
             token,
             client,
         })
-    }
-
-    pub fn account(&self) -> &str {
-        &self.account
     }
 
     /// The URL of `path`, which follows the account's.

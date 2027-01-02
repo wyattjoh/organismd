@@ -63,22 +63,18 @@ export default {
   scheduled() {},
 };
 
-/** The body of a request that the run's secret signed, or nothing. */
+/** The body of a request that the run's private key signed, or nothing. */
 async function signed(request, env, path) {
   const signature = request.headers.get("organism-signature") ?? "";
-  if (request.method !== "POST" || !/^[0-9a-f]{64}$/.test(signature)) return null;
+  if (request.method !== "POST" || !/^[0-9a-f]{128}$/.test(signature)) return null;
   if (!path.startsWith(`/__organism/${env.ORGANISM_RUN}/`)) return null;
   const body = await limited(request.body);
   if (!body) return null;
-  const key = await crypto.subtle.importKey(
-    "raw",
-    unhex(env.ORGANISM_SECRET),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["verify"],
-  );
+  const key = await crypto.subtle.importKey("raw", unhex(env.ORGANISM_KEY), "Ed25519", false, [
+    "verify",
+  ]);
   const signs = utf8.encode(`${path}\n${hex(await crypto.subtle.digest("SHA-256", body))}`);
-  return (await crypto.subtle.verify("HMAC", key, unhex(signature), signs)) ? body : null;
+  return (await crypto.subtle.verify("Ed25519", key, unhex(signature), signs)) ? body : null;
 }
 
 /** All of a body, or nothing if it is over the limit. */
