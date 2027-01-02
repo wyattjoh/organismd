@@ -541,7 +541,7 @@ impl Supervisor {
     }
 
     /// Never gives an App a block holding one of `ports`, organismd's own
-    /// listeners and its loopback storage endpoint.
+    /// listeners and a loopback bucket endpoint.
     pub fn with_reserved_ports(mut self, ports: Vec<u16>) -> Self {
         self.reserved = ports;
         self

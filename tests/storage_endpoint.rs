@@ -218,3 +218,36 @@ fn a_frozen_organismds_instance_stops_before_another_can_take_the_bucket() {
     assert!(!daemon.wait(Duration::from_secs(20)).success());
     assert_eq!(count(&next), 3);
 }
+
+#[test]
+fn while_the_bucket_lease_cannot_be_renewed_instances_renew_theirs_in_the_store() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", counter());
+    assert_eq!(count(&daemon), 1);
+    let instance = pid(&daemon);
+    std::thread::sleep(2 * HEARTBEAT);
+    let before = node_writes(&proxy);
+    proxy.hold_matching("_organism/lease.json");
+    wait_until(
+        "a renewal reaches the store",
+        Duration::from_secs(25),
+        || (node_writes(&proxy) > before).then_some(()),
+    );
+    // Then the Bucket lease runs out, and every Instance with it.
+    assert!(!daemon.wait(Duration::from_secs(30)).success());
+    assert!(!harness::process_alive(instance));
+    proxy.release_held();
+    std::thread::sleep(Duration::from_secs(11));
+    let next = harness.daemon(&bucket);
+    assert_eq!(count(&next), 2);
+}

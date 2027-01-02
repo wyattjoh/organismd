@@ -58,8 +58,22 @@ struct State {
     /// The expiries of the writes since `version` that got no answer. One of
     /// them may have landed, and then the lease is still organismd's.
     unanswered: Vec<u64>,
+    /// When the lease runs out by the clock other hosts go by, in ms since the
+    /// epoch. The monotonic one stands still while the host is suspended.
+    expires_ms: u64,
     /// Why organismd no longer holds the lease. Once set, it never clears.
     lost: Option<String>,
+}
+
+impl State {
+    /// Whether the lease holds at `now`, which the wall clock calls `now_ms`,
+    /// and lasts `time` more until `margin` past its fence.
+    fn holds_for(&self, time: Duration, margin: Duration, now: Instant, now_ms: u64) -> bool {
+        self.lost.is_none()
+            && now < self.fence
+            && now + time <= self.fence + margin
+            && now_ms + time.as_millis() as u64 <= self.expires_ms
+    }
 }
 
 enum WriteError {
@@ -111,6 +125,7 @@ impl Lease {
             },
             fence: Instant::now(),
             unanswered: Vec::new(),
+            expires_ms: 0,
             lost: None,
         });
         let lease = Arc::new(Self {
@@ -175,7 +190,7 @@ impl Lease {
         if let Some(reason) = &state.lost {
             bail!("{reason}");
         }
-        if Instant::now() >= state.fence {
+        if !state.holds_for(Duration::ZERO, Duration::ZERO, Instant::now(), now_ms()) {
             bail!(
                 "the Bucket lease on bucket {} expired before it could be renewed",
                 self.bucket_name
@@ -187,8 +202,8 @@ impl Lease {
     /// Whether organismd holds the lease now and no other can take it within
     /// `time`, even with a clock a whole skew margin ahead.
     pub fn holds_for(&self, time: Duration) -> bool {
-        let fence = self.state.borrow().fence;
-        self.check().is_ok() && Instant::now() + time <= fence + clock_skew_margin(self.ttl)
+        let margin = clock_skew_margin(self.ttl);
+        (self.state.borrow()).holds_for(time, margin, Instant::now(), now_ms())
     }
 
     /// Cancelled once organismd no longer holds the lease, because another
@@ -332,6 +347,7 @@ impl Lease {
                     state.version = result.into();
                     state.unanswered.clear();
                     state.fence = started + ttl.saturating_sub(clock_skew_margin(ttl));
+                    state.expires_ms = record.expires_at;
                 });
                 Ok(())
             }
@@ -371,4 +387,68 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("clock is before the Unix epoch")
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A lease taken at `now`, which the wall clock calls 1,000,000 ms.
+    fn taken(now: Instant, ttl: u64) -> (State, Duration) {
+        let ttl = Duration::from_secs(ttl);
+        let margin = clock_skew_margin(ttl);
+        let state = State {
+            version: UpdateVersion {
+                e_tag: None,
+                version: None,
+            },
+            fence: now + ttl - margin,
+            unanswered: Vec::new(),
+            expires_ms: 1_000_000 + ttl.as_millis() as u64,
+            lost: None,
+        };
+        (state, margin)
+    }
+
+    #[test]
+    fn a_lease_lasts_no_longer_than_until_another_clock_may_call_it_free() {
+        let start = Instant::now();
+        // How long after taking the lease, for how long more, and whether.
+        for (ttl, after, time, holds) in [
+            (30, 0, 30, true),
+            (30, 14, 16, true),
+            (30, 15, 16, false),
+            (30, 24, 0, true),
+            // Fenced, though nobody else can take it yet.
+            (30, 25, 0, false),
+            (3, 0, 16, false),
+        ] {
+            let (state, margin) = taken(start, ttl);
+            let after = Duration::from_secs(after);
+            let now_ms = 1_000_000 + after.as_millis() as u64;
+            let time = Duration::from_secs(time);
+            assert_eq!(
+                state.holds_for(time, margin, start + after, now_ms),
+                holds,
+                "{ttl} {after:?} {time:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lease_that_ran_out_while_the_host_slept_is_gone_as_it_wakes() {
+        let now = Instant::now();
+        let (state, margin) = taken(now, 30);
+        assert!(state.holds_for(Duration::ZERO, margin, now, 1_000_000));
+        // The monotonic clock stood still.
+        assert!(!state.holds_for(Duration::ZERO, margin, now, 1_600_000));
+    }
+
+    #[test]
+    fn a_lost_lease_holds_for_no_time() {
+        let now = Instant::now();
+        let (mut state, margin) = taken(now, 30);
+        state.lost = Some("another organismd took it".into());
+        assert!(!state.holds_for(Duration::ZERO, margin, now, 1_000_000));
+    }
 }

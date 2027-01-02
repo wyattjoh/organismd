@@ -348,7 +348,10 @@ fn sign_payload(
         .join(";");
     let canonical_headers: String = headers
         .iter()
-        .map(|(name, value)| format!("{name}:{}\n", value.trim()))
+        .map(|(name, value)| {
+            let words: Vec<_> = value.split(' ').filter(|word| !word.is_empty()).collect();
+            format!("{name}:{}\n", words.join(" "))
+        })
         .collect();
     let canonical = format!(
         "{}\n{}\n{}\n{canonical_headers}\n{names}\n{payload}",

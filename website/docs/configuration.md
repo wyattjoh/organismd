@@ -27,7 +27,7 @@ The file describes the host. App settings arrive with each [deploy](/docs/deploy
 | `endpoint` | AWS S3 | URL of an S3-compatible server. |
 | `region` | `"us-east-1"` | The bucket's region. |
 | `dataDir` | `$XDG_STATE_HOME/organism`, or `~/.local/state/organism` | Local working files and the Tailscale node's identity. |
-| `lease.ttlSeconds` | `30` | How long a crashed daemon keeps the [bucket lease](/docs/state-and-recovery). At least 3; below 30, idle apps may send the store a request every 3 seconds. |
+| `lease.ttlSeconds` | `30` | How long a crashed daemon keeps the [bucket lease](/docs/state-and-recovery). At least 3. |
 
 Do not change the spelling of `endpoint`, `region` or `bucket` later. Together they identify the Organism to its Tailscale services and storage keys, even over the same data.
 

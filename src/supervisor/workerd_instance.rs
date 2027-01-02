@@ -44,7 +44,8 @@ pub(super) struct WorkerdInstance {
     /// order.
     pub(super) addresses: Vec<(String, u16)>,
     pub(super) operator_path: PathBuf,
-    /// The Instance's `aws_credentials_file`, rotated in place by rename.
+    /// The App's storage credentials as its R2 proxy reads them, rotated in
+    /// place by rename.
     pub(super) credentials: CredentialsFile,
     cluster: SocketAddr,
     started: Instant,

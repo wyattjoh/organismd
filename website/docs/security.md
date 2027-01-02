@@ -76,7 +76,7 @@ Two limits apply:
 - workerd denies link-local addresses and known cloud metadata addresses: `169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `fd20:ce::254`, `fd00:c1::a9fe:a9fe`, `fd00:42::42`, `100.100.100.200` and `168.63.129.16`. This does not hold for native code after an escape.
 - Landlock denies the TCP ports in `portRange`, the API port and the [Pingap](/docs/public-hostnames) port, on every host.
 
-With `tailscale.appMachines` on, an app's outbound calls go through its own filter process, and Landlock then lets the app's own process connect only to the bucket endpoint's port, its peer during a deploy and, for apps in `apiApps`, the API.
+With `tailscale.appMachines` on, an app's outbound calls go through its own filter process, and Landlock then lets the app's own process connect only to the bucket endpoint's port, the daemon's own storage endpoint, its peer during a deploy and, for apps in `apiApps`, the API.
 
 Landlock limits ports, not addresses, and does not limit UDP. Native code after an escape can therefore still reach any host on the bucket endpoint's port (any https server if that is 443) and send UDP anywhere. There is no per-app egress allowlist.
 <!-- /agents -->
