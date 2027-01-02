@@ -295,13 +295,13 @@ fn comparable(mut dump: Dump) -> Dump {
 }
 
 async fn inspected(store: &dyn ObjectStore, marked: bool) -> Result<Plan> {
-    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let (fence, stop) = (crate::lease::Fence::default(), CancellationToken::new());
     let store = Store::new(store, "shop", &fence, &stop);
     inspect_in(&store, marked, &NO_WAIT, MAX_KEPT).await
 }
 
 async fn converted(store: &dyn ObjectStore, plan: Plan) -> Result<Report> {
-    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let (fence, stop) = (crate::lease::Fence::default(), CancellationToken::new());
     convert_in(&Store::new(store, "shop", &fence, &stop), plan).await
 }
 
@@ -587,7 +587,7 @@ async fn a_live_lease_is_waited_for_and_then_named() {
     assert_eq!(dump(&store).await, before);
 
     put(&store, nodes, node(lease::now_ms() - CLOCK_SKEW_MS + 300)).await;
-    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let (fence, stop) = (crate::lease::Fence::default(), CancellationToken::new());
     let wait = Wait {
         limit: Duration::from_secs(20),
         interval: Duration::from_millis(50),
@@ -657,7 +657,7 @@ async fn padded_app(record_size: usize, name_size: usize) -> (Arc<InMemory>, u64
 async fn assert_over_budget(store: &Arc<InMemory>, budget: u64) {
     let before = dump(store).await;
     let faulty = Faulty::sound(store);
-    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let (fence, stop) = (crate::lease::Fence::default(), CancellationToken::new());
     let inspecting = Store::new(&faulty, "shop", &fence, &stop);
     let error = inspect_in(&inspecting, false, &NO_WAIT, budget).await;
     let error = error.unwrap_err();
@@ -680,7 +680,7 @@ async fn records_and_names_over_the_budget_are_refused_unread() {
 async fn an_app_at_the_budget_is_converted_and_a_cut_run_counts_the_same() {
     let (store, counted) = padded_app(40, 100).await;
     assert_over_budget(&store, counted - 1).await;
-    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let (fence, stop) = (crate::lease::Fence::default(), CancellationToken::new());
     for marked in [false, true] {
         let inspecting = Store::new(&store, "shop", &fence, &stop);
         let plan = inspect_in(&inspecting, marked, &NO_WAIT, counted).await;
@@ -739,7 +739,7 @@ async fn an_old_alarm_entry_is_deleted_under_the_key_it_was_listed_with() {
     for odd in ["a%b", "a#b", "a~b", "%2525"] {
         entry(format!("shop/v1/alarms/{odd}")).await;
     }
-    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let (fence, stop) = (crate::lease::Fence::default(), CancellationToken::new());
     let old = Store::new(&store, "shop", &fence, &stop);
     assert_eq!(delete_old_alarms_in(&old, 2).await.unwrap(), 4);
     assert!(dump(&store).await.is_empty());
@@ -785,11 +785,16 @@ async fn a_stop_and_a_lost_bucket_lease_end_a_run_before_its_next_write() {
     off.cancel();
     for (fence, stop) in [(&on, &off), (&off, &on)] {
         let plan = inspected(&store, false).await.unwrap();
-        let error = convert_in(&Store::new(&store, "shop", fence, stop), plan).await;
+        let error = convert_in(
+            &Store::new(&store, "shop", &fence.clone().into(), stop),
+            plan,
+        )
+        .await;
         assert!(matches!(error, Err(Error::Retry(_))), "{error:?}");
         assert_eq!(dump(&store).await, before);
     }
-    let stopped = Store::new(&store, "shop", &on, &off);
+    let fence = on.clone().into();
+    let stopped = Store::new(&store, "shop", &fence, &off);
     let error = inspect_in(&stopped, false, &NO_WAIT, MAX_KEPT).await;
     assert!(matches!(error, Err(Error::Retry(_))), "{error:?}");
 }
@@ -800,7 +805,7 @@ async fn deleting_the_old_index_deletes_nothing_else() {
     run(&store, false).await.unwrap();
     let mut expected = dump(&store).await;
     expected.retain(|key, _| !key.starts_with("shop/v1/alarms/"));
-    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let (fence, stop) = (crate::lease::Fence::default(), CancellationToken::new());
     let old = Store::new(&store, "shop", &fence, &stop);
     // Five entries, two at a time.
     assert_eq!(delete_old_alarms_in(&old, 2).await.unwrap(), 5);
@@ -961,7 +966,7 @@ async fn timing() {
         .with_allow_http(true)
         .build()
         .unwrap();
-    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let (fence, stop) = (crate::lease::Fence::default(), CancellationToken::new());
     for objects in [1_000, 10_000] {
         let app = format!("app-{objects}");
         let seed = |n: usize| {

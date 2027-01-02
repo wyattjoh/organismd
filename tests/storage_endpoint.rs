@@ -39,6 +39,43 @@ fn count(daemon: &Daemon) -> u64 {
     })
 }
 
+/// How many of an idle App's requests reach the store in six heartbeats: the
+/// renewals of its node's lease, and all else.
+fn idle_requests(proxy: &Proxy) -> (usize, usize) {
+    // The object's own writes settle first.
+    std::thread::sleep(2 * HEARTBEAT);
+    let asked = || proxy.requests_like(|line| line.contains("shop"));
+    let (renewed, before) = (node_writes(proxy), asked());
+    // The proxy saw the App come to be.
+    assert!(renewed > 0 && before > renewed, "{renewed} {before}");
+    std::thread::sleep(6 * HEARTBEAT);
+    let renewals = node_writes(proxy) - renewed;
+    (renewals, asked() - before - renewals)
+}
+
+#[test]
+fn an_idle_app_sends_the_store_a_lease_renewal_now_and_then_at_the_default_ttl() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            lease_ttl_seconds: Some(30),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", counter());
+    assert_eq!(count(&daemon), 1);
+    // Only in the last second before organismd renews the Bucket lease, which
+    // it does every 10 s.
+    let (renewals, others) = idle_requests(&proxy);
+    assert!(renewals <= 2, "{renewals}");
+    assert_eq!(others, 0);
+}
+
 #[test]
 fn an_idle_app_asks_nothing_of_the_store_and_keeps_its_objects() {
     let harness = Harness::start();
@@ -48,20 +85,15 @@ fn an_idle_app_asks_nothing_of_the_store_and_keeps_its_objects() {
         &bucket,
         DaemonConfig {
             endpoint: Some(proxy.endpoint.clone()),
+            // Long enough that every renewal is answered by organismd.
+            lease_ttl_seconds: Some(40),
             ..DaemonConfig::default()
         },
     );
     daemon.create_app("shop");
     daemon.commit_artifact("shop", counter());
     assert_eq!(count(&daemon), 1);
-    let idle = |when: &str| {
-        // The object's own writes settle first.
-        std::thread::sleep(2 * HEARTBEAT);
-        let asked = || proxy.requests_like(|line| line.contains("shop"));
-        let before = asked();
-        std::thread::sleep(6 * HEARTBEAT);
-        assert_eq!(asked() - before, 0, "{when}");
-    };
+    let idle = |when: &str| assert_eq!(idle_requests(&proxy), (0, 0), "{when}");
     idle("idle");
     let first = pid(&daemon);
     let patch = json!({ "memoryMb": 192 });

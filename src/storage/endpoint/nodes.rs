@@ -103,6 +103,12 @@ impl Nodes {
         seen.granted.retain(|_, expires| *expires > now);
     }
 
+    /// Whether a lease granted here still runs.
+    pub(super) fn granted(&self) -> bool {
+        let (seen, now) = (self.0.lock().unwrap(), crate::lease::now_ms());
+        seen.granted.values().any(|expires| *expires > now)
+    }
+
     /// Renews a lease here, if `body` replaces `version` and changes nothing
     /// but a lease's end, to no later than workerd's own lease lasts. The
     /// version stays the store's, which the next write there must name.
@@ -133,8 +139,8 @@ impl Nodes {
         true
     }
 
-    /// A record the store holds, with the end of its lease as it was last
-    /// granted here. One whose node gave its lease up ends at 0 and stays so.
+    /// A record the store holds or is about to, with the end of its lease as
+    /// it was last granted here. One whose node gave its lease up ends at 0 and stays so.
     pub(super) fn as_granted(&self, name: &str, body: Bytes) -> Bytes {
         let seen = self.0.lock().unwrap();
         let granted = seen.granted.get(name).copied();
@@ -281,9 +287,13 @@ impl Drop for Write<'_> {
             seen.granted.remove(&self.name);
         }
         if seen.forgotten != self.forgotten {
-            // A listing since may lack it, and a slot of this name is not
-            // this write's.
+            // A listing or a read since may be of before it, and a slot of this
+            // name is not this write's.
             seen.listed = false;
+            if let Some(slot) = seen.records.get_mut(&self.name) {
+                slot.known = Known::Unknown;
+                slot.overlapped |= slot.writing > 0;
+            }
             return;
         }
         let Some(slot) = seen.records.get_mut(&self.name) else {

@@ -257,7 +257,7 @@ fn a_database_that_shrinks_and_grows_again_counts_each_time() {
 #[tokio::test]
 async fn an_index_larger_than_the_limit_is_refused_before_any_is_read() {
     let store = newer().await;
-    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let (fence, stop) = (crate::lease::Fence::default(), CancellationToken::new());
     let prefix = Store::new(&store, "shop", &fence, &stop).to(1);
     let mut listed = Vec::new();
     let list = prefix.list(INDEX, |key, size| listed.push((key.to_string(), size)));
@@ -698,13 +698,13 @@ fn entries() -> Vec<(String, Bytes)> {
 }
 
 async fn planned(store: &dyn ObjectStore, run: Run) -> Result<Plan> {
-    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let (fence, stop) = (crate::lease::Fence::default(), CancellationToken::new());
     let store = Store::new(store, "shop", &fence, &stop).to(1);
     inspect_in(&store, run, &NO_WAIT).await
 }
 
 async fn returned(store: &dyn ObjectStore, plan: Plan) -> Result<Report> {
-    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let (fence, stop) = (crate::lease::Fence::default(), CancellationToken::new());
     convert_in(&Store::new(store, "shop", &fence, &stop).to(1), plan).await
 }
 
@@ -1018,7 +1018,7 @@ async fn an_app_without_an_index_gets_no_entries() {
 
 /// The alarms that layout 1's entries in `store` hold, for every object.
 async fn old_rows(store: &InMemory) -> Vec<Row> {
-    let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+    let (fence, stop) = (crate::lease::Fence::default(), CancellationToken::new());
     let objects = inspected(store, true).await.unwrap().objects;
     let store = Store::new(store, "shop", &fence, &stop);
     let mut budget = Budget {
@@ -1045,7 +1045,7 @@ async fn there_and_back_changes_only_the_names_of_alarm_entries() {
     for clean_up in [false, true, false] {
         run(&store, false).await.unwrap();
         if clean_up {
-            let (fence, stop) = (CancellationToken::new(), CancellationToken::new());
+            let (fence, stop) = (crate::lease::Fence::default(), CancellationToken::new());
             let old = Store::new(&store, "shop", &fence, &stop);
             delete_old_alarms_in(&old, MAX_KEYS).await.unwrap();
         }
@@ -1166,7 +1166,11 @@ async fn a_stop_and_a_lost_bucket_lease_end_a_way_back_before_its_next_write() {
     off.cancel();
     for (fence, stop) in [(&on, &off), (&off, &on)] {
         let plan = planned(&store, Run::First).await.unwrap();
-        let error = convert_in(&Store::new(&store, "shop", fence, stop), plan).await;
+        let error = convert_in(
+            &Store::new(&store, "shop", &fence.clone().into(), stop),
+            plan,
+        )
+        .await;
         assert!(matches!(error, Err(Error::Retry(_))), "{error:?}");
         assert_eq!(dump(&store).await, before);
     }

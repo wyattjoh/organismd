@@ -7,13 +7,13 @@ use futures::TryStreamExt;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, UpdateVersion};
 use serde::{Deserialize, Serialize};
-use tokio_util::sync::CancellationToken;
 
 use std::collections::BTreeMap;
 
 use crate::app::{App, ManagedBy};
 use crate::app_config::ClassId;
 use crate::bucket::Bucket;
+use crate::lease::Fence;
 use crate::outbound::policy::Destination;
 use crate::supervisor::{CommitSecrets, CommitWorker};
 
@@ -364,7 +364,7 @@ pub struct Registry {
 
 impl Registry {
     /// The fence every bucket write of organismd's runs under.
-    pub fn fence(&self) -> &CancellationToken {
+    pub fn fence(&self) -> &Fence {
         self.bucket.fence()
     }
 

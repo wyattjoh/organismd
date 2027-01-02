@@ -6,16 +6,23 @@
 //! The expiry in the record is wall-clock time, and hosts' clocks drift, so
 //! both sides keep a clock-skew margin of a sixth of the TTL: a daemon taking
 //! the lease over waits until the margin past the expiry it reads, and the
-//! holder fences itself the margin before that expiry by its own monotonic
-//! clock, even when its storage requests hang. Hosts sharing a bucket must
-//! keep their clocks within that margin of each other.
+//! holder fences itself the margin before that expiry, even when its storage
+//! requests hang. Hosts sharing a bucket must keep their clocks within the
+//! holder's margin of each other. The next one's own may be much shorter, since
+//! each goes by its own TTL, so the holder counts on none of it.
+//!
+//! The holder goes by two clocks: the monotonic one, and the wall clock, since
+//! the first stands still while the host is suspended.
 //!
 //! The moment organismd stops holding the lease its fence token is
 //! cancelled. Every long-running path watches it, and every write to the
-//! bucket runs under [`guard`], so nothing mutates the bucket once another
-//! daemon may own it.
+//! bucket runs under [`guard`], which also asks the clocks each time the write
+//! goes on, so nothing mutates the bucket once another daemon may own it.
 
+use std::ops::Deref;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
@@ -29,6 +36,10 @@ use tokio_util::sync::CancellationToken;
 use crate::bucket::{self, Bucket};
 
 const LEASE: &str = "_organism/lease.json";
+
+/// How often the watcher looks at the wall clock, which no timer follows
+/// through a suspend.
+const LOOK: Duration = Duration::from_millis(100);
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,21 +69,54 @@ struct State {
     /// The expiries of the writes since `version` that got no answer. One of
     /// them may have landed, and then the lease is still organismd's.
     unanswered: Vec<u64>,
-    /// When the lease runs out by the clock other hosts go by, in ms since the
-    /// epoch. The monotonic one stands still while the host is suspended.
-    expires_ms: u64,
+    /// The same by the wall clock: the margin before the recorded expiry, in ms
+    /// since the epoch.
+    fence_ms: u64,
     /// Why organismd no longer holds the lease. Once set, it never clears.
     lost: Option<String>,
 }
 
 impl State {
     /// Whether the lease holds at `now`, which the wall clock calls `now_ms`,
-    /// and lasts `time` more until `margin` past its fence.
-    fn holds_for(&self, time: Duration, margin: Duration, now: Instant, now_ms: u64) -> bool {
+    /// and for `time` more.
+    fn holds_for(&self, time: Duration, now: Instant, now_ms: u64) -> bool {
         self.lost.is_none()
-            && now < self.fence
-            && now + time <= self.fence + margin
-            && now_ms + time.as_millis() as u64 <= self.expires_ms
+            && now + time < self.fence
+            && now_ms + (time.as_millis() as u64) < self.fence_ms
+    }
+}
+
+/// Fires once organismd no longer holds the Bucket lease. The token is
+/// cancelled by a task, which a host that was suspended or a process that was
+/// stopped may run late as it wakes, so [`Fence::is_cancelled`] asks the clocks
+/// too.
+#[derive(Clone, Default)]
+pub struct Fence {
+    token: CancellationToken,
+    /// None for a fence that only its token fires.
+    state: Option<watch::Receiver<State>>,
+}
+
+impl Fence {
+    pub fn is_cancelled(&self) -> bool {
+        let holds = |state: &watch::Receiver<State>| {
+            (state.borrow()).holds_for(Duration::ZERO, Instant::now(), now_ms())
+        };
+        self.token.is_cancelled() || !self.state.as_ref().is_none_or(holds)
+    }
+}
+
+impl Deref for Fence {
+    type Target = CancellationToken;
+
+    fn deref(&self) -> &CancellationToken {
+        &self.token
+    }
+}
+
+impl From<CancellationToken> for Fence {
+    fn from(token: CancellationToken) -> Self {
+        Self { token, state: None }
     }
 }
 
@@ -85,6 +129,12 @@ enum WriteError {
 /// How far apart two hosts' clocks may be; see the module docs.
 fn clock_skew_margin(ttl: Duration) -> Duration {
     ttl / 6
+}
+
+/// When a daemon whose own TTL is `ttl` may take over a lease that names
+/// `expires_at`, by its clock.
+fn free_at(expires_at: u64, ttl: Duration) -> u64 {
+    expires_at + clock_skew_margin(ttl).as_millis() as u64
 }
 
 impl Lease {
@@ -104,8 +154,7 @@ impl Lease {
                 if let Ok(record) = serde_json::from_slice::<Record>(&body)
                     && record.expires_at != 0
                 {
-                    let free_at = record.expires_at + clock_skew_margin(ttl).as_millis() as u64;
-                    let remaining = free_at.saturating_sub(now_ms());
+                    let remaining = free_at(record.expires_at, ttl).saturating_sub(now_ms());
                     if remaining > 0 {
                         bail!(
                             "bucket {bucket_name} is leased by another organismd ({}) for {:.1}s more; stop that daemon first, or, if it crashed, start again once its lease expires",
@@ -125,7 +174,7 @@ impl Lease {
             },
             fence: Instant::now(),
             unanswered: Vec::new(),
-            expires_ms: 0,
+            fence_ms: 0,
             lost: None,
         });
         let lease = Arc::new(Self {
@@ -190,7 +239,7 @@ impl Lease {
         if let Some(reason) = &state.lost {
             bail!("{reason}");
         }
-        if !state.holds_for(Duration::ZERO, Duration::ZERO, Instant::now(), now_ms()) {
+        if !state.holds_for(Duration::ZERO, Instant::now(), now_ms()) {
             bail!(
                 "the Bucket lease on bucket {} expired before it could be renewed",
                 self.bucket_name
@@ -200,32 +249,26 @@ impl Lease {
     }
 
     /// Whether organismd holds the lease now and no other can take it within
-    /// `time`, even with a clock a whole skew margin ahead.
+    /// `time`, whatever its TTL and even with a clock a whole skew margin ahead.
     pub fn holds_for(&self, time: Duration) -> bool {
-        let margin = clock_skew_margin(self.ttl);
-        (self.state.borrow()).holds_for(time, margin, Instant::now(), now_ms())
+        (self.state.borrow()).holds_for(time, Instant::now(), now_ms())
     }
 
     /// Cancelled once organismd no longer holds the lease, because another
     /// daemon took it, because it ran out before a renewal landed, or
     /// because organismd released it. [`Lease::check`] says why.
-    pub fn fence(&self) -> CancellationToken {
-        self.fence.clone()
+    pub fn fence(&self) -> Fence {
+        Fence {
+            token: self.fence.clone(),
+            state: Some(self.state.subscribe()),
+        }
     }
 
     /// Resolves once organismd no longer holds the lease.
     async fn watch(&self) {
-        let mut state = self.state.subscribe();
-        loop {
-            if let Err(error) = self.check() {
-                self.lose(format!("{error:#}"));
-                return;
-            }
-            let fence = state.borrow_and_update().fence;
-            tokio::select! {
-                _ = tokio::time::sleep_until(fence.into()) => {}
-                _ = state.changed() => {}
-            }
+        ran_out(self.state.subscribe()).await;
+        if let Err(error) = self.check() {
+            self.lose(format!("{error:#}"));
         }
     }
 
@@ -347,7 +390,8 @@ impl Lease {
                     state.version = result.into();
                     state.unanswered.clear();
                     state.fence = started + ttl.saturating_sub(clock_skew_margin(ttl));
-                    state.expires_ms = record.expires_at;
+                    state.fence_ms = (record.expires_at)
+                        .saturating_sub(clock_skew_margin(ttl).as_millis() as u64);
                 });
                 Ok(())
             }
@@ -357,21 +401,51 @@ impl Lease {
     }
 }
 
+/// Resolves once the lease in `state` is lost or has run out by either clock.
+async fn ran_out(mut state: watch::Receiver<State>) {
+    loop {
+        let fence = {
+            let state = state.borrow_and_update();
+            if !state.holds_for(Duration::ZERO, Instant::now(), now_ms()) {
+                return;
+            }
+            state.fence
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(fence.min(Instant::now() + LOOK).into()) => {}
+            _ = state.changed() => {}
+        }
+    }
+}
+
 /// Runs a write to the bucket only while organismd holds the lease, and
 /// abandons it, retries and all, the moment the fence fires.
 pub async fn guard<T>(
-    fence: &CancellationToken,
+    fence: &Fence,
     write: impl Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
-    let fenced = || anyhow::anyhow!("organismd no longer holds the Bucket lease");
-    if fence.is_cancelled() {
-        return Err(fenced());
-    }
-    tokio::select! {
-        biased;
-        _ = fence.cancelled() => Err(fenced()),
-        written = write => written,
-    }
+    (until_lost(fence, || !fence.is_cancelled(), write).await).unwrap_or_else(|| {
+        Err(anyhow::anyhow!(
+            "organismd no longer holds the Bucket lease"
+        ))
+    })
+}
+
+/// What `work` comes to, or None once `fence` fires or `holds` says no, which
+/// is asked each time before the work goes on.
+pub async fn until_lost<T>(
+    fence: &CancellationToken,
+    holds: impl Fn() -> bool,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let (mut fired, mut work) = (pin!(fence.cancelled()), pin!(work));
+    std::future::poll_fn(|cx| {
+        if fired.as_mut().poll(cx).is_ready() || !holds() {
+            return Poll::Ready(None);
+        }
+        work.as_mut().poll(cx).map(Some)
+    })
+    .await
 }
 
 /// Names this daemon in the lease, for the refusal another one prints.
@@ -393,62 +467,125 @@ pub fn now_ms() -> u64 {
 mod tests {
     use super::*;
 
-    /// A lease taken at `now`, which the wall clock calls 1,000,000 ms.
-    fn taken(now: Instant, ttl: u64) -> (State, Duration) {
+    /// What the wall clock says at the `now` of [`taken`].
+    const TAKEN: u64 = 1_000_000;
+
+    /// A lease of `ttl` seconds taken at `now`.
+    fn taken(now: Instant, ttl: u64) -> State {
         let ttl = Duration::from_secs(ttl);
-        let margin = clock_skew_margin(ttl);
-        let state = State {
+        let lasts = ttl - clock_skew_margin(ttl);
+        State {
             version: UpdateVersion {
                 e_tag: None,
                 version: None,
             },
-            fence: now + ttl - margin,
+            fence: now + lasts,
             unanswered: Vec::new(),
-            expires_ms: 1_000_000 + ttl.as_millis() as u64,
+            fence_ms: TAKEN + lasts.as_millis() as u64,
             lost: None,
-        };
-        (state, margin)
-    }
-
-    #[test]
-    fn a_lease_lasts_no_longer_than_until_another_clock_may_call_it_free() {
-        let start = Instant::now();
-        // How long after taking the lease, for how long more, and whether.
-        for (ttl, after, time, holds) in [
-            (30, 0, 30, true),
-            (30, 14, 16, true),
-            (30, 15, 16, false),
-            (30, 24, 0, true),
-            // Fenced, though nobody else can take it yet.
-            (30, 25, 0, false),
-            (3, 0, 16, false),
-        ] {
-            let (state, margin) = taken(start, ttl);
-            let after = Duration::from_secs(after);
-            let now_ms = 1_000_000 + after.as_millis() as u64;
-            let time = Duration::from_secs(time);
-            assert_eq!(
-                state.holds_for(time, margin, start + after, now_ms),
-                holds,
-                "{ttl} {after:?} {time:?}"
-            );
         }
     }
 
     #[test]
-    fn a_lease_that_ran_out_while_the_host_slept_is_gone_as_it_wakes() {
-        let now = Instant::now();
-        let (state, margin) = taken(now, 30);
-        assert!(state.holds_for(Duration::ZERO, margin, now, 1_000_000));
-        // The monotonic clock stood still.
-        assert!(!state.holds_for(Duration::ZERO, margin, now, 1_600_000));
+    fn a_lease_holds_up_to_its_margin_by_either_clock() {
+        let start = Instant::now();
+        // How long after taking the lease, for how long more, and whether.
+        for (ttl, after, time, holds) in [
+            (30, 0, 24_999, true),
+            (30, 0, 25_000, false),
+            (30, 8_999, 16_000, true),
+            (30, 9_000, 16_000, false),
+            (30, 24_999, 0, true),
+            (30, 25_000, 0, false),
+            (3, 0, 16_000, false),
+        ] {
+            let state = taken(start, ttl);
+            let (later, time) = (Duration::from_millis(after), Duration::from_millis(time));
+            let holds_at = |now, now_ms| state.holds_for(time, now, now_ms);
+            assert_eq!(
+                holds_at(start + later, TAKEN + after),
+                holds,
+                "{ttl} {after} {time:?}"
+            );
+            // Each clock alone ends it, as when a suspend stops the other.
+            assert_eq!(holds_at(start, TAKEN + after), holds);
+            assert_eq!(holds_at(start + later, TAKEN), holds);
+        }
+    }
+
+    #[test]
+    fn no_successor_takes_a_lease_within_the_time_it_holds_for() {
+        let start = Instant::now();
+        let time = 16_000;
+        for ttl in [30, 60, 300] {
+            let state = taken(start, ttl);
+            let holds = |after| {
+                let now = start + Duration::from_millis(after);
+                state.holds_for(Duration::from_millis(time), now, TAKEN + after)
+            };
+            let last = (0..ttl * 1000).rev().find(|after| holds(*after)).unwrap();
+            let skew = clock_skew_margin(Duration::from_secs(ttl)).as_millis() as u64;
+            for next in [3, 30, 300] {
+                let free = free_at(TAKEN + ttl * 1000, Duration::from_secs(next));
+                // By this host's clock, when the other's is a margin ahead.
+                assert!(TAKEN + last + time < free - skew, "{ttl} {next}");
+            }
+        }
     }
 
     #[test]
     fn a_lost_lease_holds_for_no_time() {
         let now = Instant::now();
-        let (mut state, margin) = taken(now, 30);
+        let mut state = taken(now, 30);
         state.lost = Some("another organismd took it".into());
-        assert!(!state.holds_for(Duration::ZERO, margin, now, 1_000_000));
+        assert!(!state.holds_for(Duration::ZERO, now, TAKEN));
+    }
+
+    /// A lease whose monotonic clock has an hour left, as after a suspend, and
+    /// whose wall clock has `ms`.
+    fn suspended(ms: u64) -> watch::Sender<State> {
+        let now = Instant::now();
+        watch::Sender::new(State {
+            fence: now + Duration::from_secs(3600),
+            fence_ms: now_ms() + ms,
+            ..taken(now, 30)
+        })
+    }
+
+    #[tokio::test]
+    async fn the_watcher_sees_the_wall_clock_pass_the_lease() {
+        let state = suspended(300);
+        let mut watched = pin!(ran_out(state.subscribe()));
+        let wait = Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, &mut watched).await.is_err());
+        let wait = Duration::from_secs(5);
+        assert!(tokio::time::timeout(wait, &mut watched).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_write_goes_no_further_once_the_lease_ran_out_though_nothing_fired() {
+        let state = suspended(3_600_000);
+        let fence = Fence {
+            state: Some(state.subscribe()),
+            ..Fence::default()
+        };
+        assert_eq!(guard(&fence, async { Ok(1) }).await.unwrap(), 1);
+        let (wake, woken) = tokio::sync::oneshot::channel::<()>();
+        let went_on = std::cell::Cell::new(false);
+        let write = guard(&fence, async {
+            let _ = woken.await;
+            went_on.set(true);
+            Ok(())
+        });
+        let wakes = async {
+            tokio::task::yield_now().await;
+            state.send_modify(|state| state.fence_ms = now_ms());
+            wake.send(()).unwrap();
+        };
+        assert!(tokio::join!(write, wakes).0.is_err());
+        assert!(!went_on.get());
+        // Nor does a new one begin.
+        assert!(fence.is_cancelled() && !fence.token.is_cancelled());
+        assert!(guard(&fence, async { Ok(()) }).await.is_err());
     }
 }
