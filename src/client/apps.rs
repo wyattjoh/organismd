@@ -330,7 +330,7 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
             app.memory_mb
                 .map_or_else(|| "auto".into(), |value| value.to_string()),
         ],
-        ["STORAGE".into(), super::stored_against(&app)],
+        ["STORAGE".into(), super::stored_with_warning(&app)],
         [
             "STORAGE WARN AT MB".into(),
             app.storage_warn_at_mb

@@ -448,7 +448,7 @@ fn render(status: &Status) -> String {
                 || "-".to_string(),
                 |version| version.chars().take(SHORT_VERSION).collect(),
             ),
-            stored_against(app),
+            stored_with_warning(app),
             if app.converged { "yes" } else { "no" }.to_string(),
         ]);
     }
@@ -841,11 +841,11 @@ fn stored(usage: Option<&StorageUse>) -> String {
 }
 
 /// [`stored`], marked when the App is over its warning limit.
-fn stored_against(app: &App) -> String {
-    let use_ = stored(app.storage_use.as_ref());
+fn stored_with_warning(app: &App) -> String {
+    let used = stored(app.storage_use.as_ref());
     match app.storage_warn_at_mb {
-        Some(limit) if app.storage_warning => format!("{use_} WARNING: over {limit}MiB"),
-        _ => use_,
+        Some(limit) if app.storage_warning => format!("{used} WARNING: over {limit}MiB"),
+        _ => used,
     }
 }
 

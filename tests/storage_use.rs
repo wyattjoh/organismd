@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, FakeCloudflare, Harness, TestBucket, greeter, now_ms, wait_until,
+    Daemon, DaemonConfig, FakeCloudflare, Harness, TestBucket, counter, greeter, now_ms, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -346,7 +346,11 @@ fn an_app_over_its_warning_limit_warns_and_keeps_running() {
     let now = view(&daemon, "shop")["instances"].clone();
     assert_eq!(now[0]["pid"], running[0]["pid"], "{now}");
     assert_eq!(now[0]["generation"], running[0]["generation"], "{now}");
-    daemon.commit_artifact("shop", greeter("again"));
+    daemon.commit_artifact("shop", counter());
+    for count in ["1", "2"] {
+        assert_eq!(daemon.app_get("shop", "/?name=a"), (200, count.into()));
+    }
+    assert_eq!(view(&daemon, "shop")["storageWarning"], true);
 
     bucket.delete("shop/kv/large");
     wait_until("the warning to clear", WITHIN, || {
