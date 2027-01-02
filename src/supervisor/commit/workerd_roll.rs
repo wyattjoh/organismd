@@ -314,6 +314,7 @@ impl Supervisor {
                 entry.version.clone_from(&record.version);
                 entry.artifact.clone_from(&record.artifact);
                 entry.deployed.clone_from(&record.deployed);
+                entry.drop_unused_configs();
                 entry.class_keys.clone_from(&record.class_keys);
                 entry.sqlite_class_keys.clone_from(&record.sqlite_class_keys);
                 entry.secret_set.clone_from(&record.secret_set);

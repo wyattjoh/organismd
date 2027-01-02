@@ -317,13 +317,16 @@ pub struct Committed {
     pub artifact: String,
 }
 
+/// An Artifact's own config, as staged.
+pub(super) type ArtifactConfig = serde_json::Map<String, Value>;
+
 /// The config of the Artifact an App's last Commit deployed.
 pub struct CommittedConfig {
     pub version: Option<String>,
     /// `None` before any Commit, and when the Version was adopted from a legacy record.
     pub artifact: Option<String>,
     /// The Artifact's own config, without the vars its Commit added.
-    pub config: Option<serde_json::Map<String, Value>>,
+    pub config: Option<Arc<ArtifactConfig>>,
 }
 
 /// The part a Worker plays in its App's last Commit.
@@ -425,7 +428,7 @@ pub struct CommittedWorkers {
     /// In deploy order; empty before any Commit, when the Version was
     /// adopted from a legacy record, or for a record from before an App could have
     /// several Workers.
-    pub workers: Vec<(WorkerView, Arc<serde_json::Map<String, Value>>)>,
+    pub workers: Vec<(WorkerView, Arc<ArtifactConfig>)>,
 }
 
 /// The Artifacts one operation has read, by id, each with the bytes it is
@@ -632,11 +635,15 @@ impl Supervisor {
         name: &str,
         scope: Option<&Scope>,
     ) -> Result<CommittedConfig, Error> {
-        let (version, artifact) = {
+        let (version, artifact, configs) = {
             let apps = self.apps.lock().unwrap();
             let entry = apps.get(name).ok_or_else(|| not_found(name))?;
             access::reach_app(scope, name, entry.managed_by.as_ref())?;
-            (entry.version.clone(), entry.artifact.clone())
+            (
+                entry.version.clone(),
+                entry.artifact.clone(),
+                entry.configs.clone(),
+            )
         };
         let Some(id) = artifact else {
             return Ok(CommittedConfig {
@@ -645,7 +652,10 @@ impl Supervisor {
                 config: None,
             });
         };
-        let config = self.recorded_config(name, &id).await?;
+        let config = match configs.get(&id) {
+            Some(config) => config.clone(),
+            None => self.recorded_config(name, &id).await?,
+        };
         Ok(CommittedConfig {
             version,
             artifact: Some(id),
@@ -662,7 +672,7 @@ impl Supervisor {
         name: &str,
         scope: Option<&Scope>,
     ) -> Result<CommittedWorkers, Error> {
-        let (version, owner, managed_by, durable_object_classes, views) = {
+        let (version, owner, managed_by, durable_object_classes, views, mut configs) = {
             let apps = self.apps.lock().unwrap();
             let entry = apps.get(name).ok_or_else(|| not_found(name))?;
             access::reach_app(scope, name, entry.managed_by.as_ref())?;
@@ -672,15 +682,15 @@ impl Supervisor {
                 entry.managed_by.clone(),
                 entry.class_keys.holders().collect(),
                 entry.worker_views(),
+                entry.configs.clone(),
             )
         };
-        let mut configs = HashMap::new();
         let mut workers = Vec::with_capacity(views.len());
         for view in views {
             let config = match configs.get(&view.artifact) {
                 Some(config) => Arc::clone(config),
                 None => {
-                    let config = Arc::new(self.recorded_config(name, &view.artifact).await?);
+                    let config = self.recorded_config(name, &view.artifact).await?;
                     configs.insert(view.artifact.clone(), config.clone());
                     config
                 }
@@ -697,19 +707,21 @@ impl Supervisor {
     }
 
     /// The config of `id`, an Artifact the App `name`'s record names, which
-    /// must still be staged.
-    async fn recorded_config(
-        &self,
-        name: &str,
-        id: &str,
-    ) -> Result<serde_json::Map<String, Value>, Error> {
-        match self.load_artifact(id).await {
-            Ok((staged, _)) => Ok(staged.config),
-            Err(Error::NotFound(why)) => Err(Error::Internal(anyhow!(
-                "App {name} recorded Artifact {id}, but {why}"
-            ))),
-            Err(failure) => Err(failure),
+    /// must still be staged. Read from the bucket and kept in the App's entry.
+    async fn recorded_config(&self, name: &str, id: &str) -> Result<Arc<ArtifactConfig>, Error> {
+        let config = match self.load_artifact(id).await {
+            Ok((staged, _)) => Arc::new(staged.config),
+            Err(Error::NotFound(why)) => {
+                return Err(Error::Internal(anyhow!(
+                    "App {name} recorded Artifact {id}, but {why}"
+                )));
+            }
+            Err(failure) => return Err(failure),
+        };
+        if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
+            entry.keep_config(id, &config);
         }
+        Ok(config)
     }
 
     /// The staged Artifact `id` and the bytes it is stored in.

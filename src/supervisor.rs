@@ -239,6 +239,9 @@ struct Entry {
     artifact: Option<String>,
     /// How that Commit deployed it; see [`Record::deployed`].
     deployed: Option<Deployed>,
+    /// The configs already read of the Artifacts the App names, by id. An id
+    /// is a content hash, so none goes stale; never the module code.
+    configs: HashMap<String, Arc<commit::ArtifactConfig>>,
     /// How a Commit under way exposes the App once it deploys; see
     /// [`Self::exposure`].
     exposing: Option<exposure::Exposure>,
@@ -2123,6 +2126,7 @@ impl Entry {
             version: record.version,
             artifact: record.artifact,
             deployed: record.deployed,
+            configs: HashMap::new(),
             runtime: record.runtime,
             exposing: None,
             migration_error: record.migration_error,
@@ -2246,6 +2250,29 @@ impl Entry {
             nonce: String::new(),
             stored: None,
         }
+    }
+
+    /// Whether the App's last Commit deployed the Artifact `id`.
+    fn names_artifact(&self, id: &str) -> bool {
+        self.artifact.as_deref() == Some(id)
+            || (self.deployed.iter())
+                .flat_map(|deployed| &deployed.workers)
+                .any(|worker| worker.artifact == id)
+    }
+
+    /// Keeps the config of the Artifact `id`, unless a Commit dropped that
+    /// Artifact while it was read.
+    fn keep_config(&mut self, id: &str, config: &Arc<commit::ArtifactConfig>) {
+        if self.names_artifact(id) {
+            self.configs.insert(id.to_owned(), config.clone());
+        }
+    }
+
+    /// Forgets the configs of Artifacts the App no longer names.
+    fn drop_unused_configs(&mut self) {
+        let mut configs = std::mem::take(&mut self.configs);
+        configs.retain(|id, _| self.names_artifact(id));
+        self.configs = configs;
     }
 
     /// The Workers its last Commit deployed, as recorded in `deployed`.
@@ -2977,6 +3004,46 @@ mod cleanup_tests {
         assert_eq!(second_remaining, 8_000);
         assert_eq!(first_at, Some(10_010_000));
         assert_eq!(second_at, Some(6_408_000));
+    }
+}
+
+#[cfg(test)]
+mod config_cache_tests {
+    use super::*;
+
+    fn deployed(artifacts: &[&str]) -> Option<Deployed> {
+        let workers: Vec<_> = (artifacts.iter().enumerate())
+            .map(|(index, id)| serde_json::json!({ "artifact": id, "script": format!("w{index}") }))
+            .collect();
+        serde_json::from_value(serde_json::json!({ "workers": workers, "defaultScript": "w0" }))
+            .unwrap()
+    }
+
+    #[test]
+    fn an_entry_keeps_only_the_configs_of_artifacts_its_app_names() {
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "app": { "name": "shop" },
+            "created": 1,
+            "generation": 0,
+            "port": 1
+        }))
+        .unwrap();
+        let mut entry = Entry::new(record);
+        let kept = |entry: &Entry| -> BTreeSet<String> { entry.configs.keys().cloned().collect() };
+        let config = Arc::default();
+
+        entry.deployed = deployed(&["a", "b"]);
+        entry.keep_config("a", &config);
+        entry.keep_config("b", &config);
+        assert_eq!(kept(&entry), BTreeSet::from(["a".into(), "b".into()]));
+
+        entry.deployed = deployed(&["b", "c"]);
+        entry.drop_unused_configs();
+        assert_eq!(kept(&entry), BTreeSet::from(["b".into()]));
+
+        // Its read began before the Commit that dropped it.
+        entry.keep_config("a", &config);
+        assert_eq!(kept(&entry), BTreeSet::from(["b".into()]));
     }
 }
 
