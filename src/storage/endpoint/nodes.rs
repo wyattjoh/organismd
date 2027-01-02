@@ -25,13 +25,14 @@ struct Seen {
     /// Whether `records` holds every record there is.
     listed: bool,
     records: HashMap<String, Slot>,
-    /// When the leases end that were renewed here and not in the store, by
-    /// node, in ms since the epoch.
+    /// The latest ends of the leases renewed here and not in the store, by
+    /// node, in ms since the epoch. Only time removes one: a later end in the
+    /// store counts over it, and so does a lease given up.
     granted: HashMap<String, u64>,
     /// How often all this was forgotten.
     forgotten: u64,
-    /// Counts the writes as they start and end, so a read that one of them
-    /// overtook is not kept.
+    /// Counts the writes as they start and end, and the renewals here, so a
+    /// read that one of them overtook is not kept.
     changes: u64,
 }
 
@@ -124,7 +125,8 @@ impl Nodes {
         let (Some((before, kept)), Some((expires, renewed))) = (current, lease_of(body)) else {
             return false;
         };
-        let latest = crate::lease::now_ms() + LEASE.as_millis() as u64;
+        let now = crate::lease::now_ms();
+        let latest = now + LEASE.as_millis() as u64;
         if slot.writing > 0
             || version.as_bytes() != record.etag.as_bytes()
             || kept != renewed
@@ -135,7 +137,10 @@ impl Nodes {
         }
         record.size = body.len();
         record.body = Some(body.clone());
-        seen.granted.insert(name.to_owned(), expires);
+        seen.changes += 1;
+        seen.granted.retain(|_, expires| *expires > now);
+        let granted = seen.granted.entry(name.to_owned()).or_default();
+        *granted = expires.max(*granted);
         true
     }
 
@@ -282,10 +287,6 @@ impl Drop for Write<'_> {
     fn drop(&mut self) {
         let mut seen = self.nodes.0.lock().unwrap();
         seen.changes += 1;
-        if !matches!(self.outcome, Known::Unknown) {
-            // The store now says it itself.
-            seen.granted.remove(&self.name);
-        }
         if seen.forgotten != self.forgotten {
             // A listing or a read since may be of before it, and a slot of this
             // name is not this write's.

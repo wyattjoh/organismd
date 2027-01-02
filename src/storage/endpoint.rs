@@ -64,6 +64,8 @@ const DROPPED: &[HeaderName] = &[
 ];
 const SIGNING: &[&str] = &["x-amz-content-sha256", "x-amz-date", "x-amz-security-token"];
 
+type HoldsLease = Arc<dyn Fn(Duration) -> bool + Send + Sync>;
+
 pub struct Endpoint {
     address: SocketAddr,
     client: reqwest::Client,
@@ -76,7 +78,7 @@ pub struct Endpoint {
     /// Whether it still does by the clock, which a daemon that was frozen past
     /// its lease learns before that token fires, and no other organismd can
     /// take it for the time given.
-    holds_lease: Box<dyn Fn(Duration) -> bool + Send + Sync>,
+    holds_lease: HoldsLease,
     /// What each running Instance may reach, by its key's digest.
     instances: Mutex<HashMap<String, Arc<Scope>>>,
     /// What is known of each App's nodes. Past its last Instance only the
@@ -166,7 +168,7 @@ impl Endpoint {
             host,
             storage,
             fence,
-            holds_lease: Box::new(holds_lease),
+            holds_lease: Arc::new(holds_lease),
             instances: Mutex::default(),
             nodes: Mutex::default(),
         });
@@ -228,7 +230,7 @@ impl Endpoint {
         let (parts, body) = request.into_parts();
         match scope.target(&parts) {
             Target::Outside => refusal(StatusCode::FORBIDDEN, "AccessDenied"),
-            Target::Other => self.forward(&scope, &parts, streamed(body)).await,
+            Target::Other => self.forward(&scope, &parts, body).await,
             Target::Nodes => self.list_nodes(&scope, &parts).await,
             Target::Node(name) if parts.method == Method::GET => {
                 self.read_node(&scope, &parts, &name).await
@@ -337,7 +339,7 @@ impl Endpoint {
 
     /// Sends a request on to the store with the App's credentials as they
     /// are now, so a rotation needs nothing of the Instance.
-    async fn forward(&self, scope: &Scope, parts: &Parts, body: reqwest::Body) -> Response {
+    async fn forward(&self, scope: &Scope, parts: &Parts, body: Body) -> Response {
         let Ok(credentials) = (self.storage.credentials())
             .get(&scope.app)
             .context("no credentials")
@@ -393,7 +395,11 @@ impl Endpoint {
         let fenced = "organismd no longer holds the Bucket lease";
         let sent = (self.client.request(parts.method.clone(), url))
             .headers(headers)
-            .body(body)
+            .body(reqwest::Body::wrap(Upload {
+                body: Mutex::new(body),
+                fence: self.fence.clone(),
+                holds_lease: self.holds_lease.clone(),
+            }))
             .send();
         let holds = || (self.holds_lease)(Duration::ZERO);
         let Some(answer) = until_lost(&self.fence, holds, sent).await else {
@@ -538,15 +544,17 @@ fn unanswered(method: &Method, error: &str) -> Response {
     refusal(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
 }
 
-/// A request's body as reqwest takes one, its length kept.
-fn streamed(body: Body) -> reqwest::Body {
-    reqwest::Body::wrap(Streamed(Mutex::new(body)))
+/// A request's body as reqwest takes one, its length kept. A task of the
+/// client's own reads it, whatever becomes of the request, so it breaks off by
+/// itself once organismd no longer holds the Bucket lease.
+struct Upload {
+    /// Never locked: reqwest wants a body it could share, and polls it alone.
+    body: Mutex<Body>,
+    fence: CancellationToken,
+    holds_lease: HoldsLease,
 }
 
-/// Never locked: reqwest wants a body it could share, and polls it alone.
-struct Streamed(Mutex<Body>);
-
-impl hyper::body::Body for Streamed {
+impl hyper::body::Body for Upload {
     type Data = Bytes;
     type Error = axum::Error;
 
@@ -554,15 +562,19 @@ impl hyper::body::Body for Streamed {
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, axum::Error>>> {
-        Pin::new(self.0.get_mut().unwrap()).poll_frame(cx)
+        if self.fence.is_cancelled() || !(self.holds_lease)(Duration::ZERO) {
+            let error = std::io::Error::other("organismd no longer holds the Bucket lease");
+            return Poll::Ready(Some(Err(axum::Error::new(error))));
+        }
+        Pin::new(self.body.get_mut().unwrap()).poll_frame(cx)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.0.lock().unwrap().is_end_stream()
+        self.body.lock().unwrap().is_end_stream()
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
-        self.0.lock().unwrap().size_hint()
+        self.body.lock().unwrap().size_hint()
     }
 }
 
