@@ -80,10 +80,10 @@ impl Supervisor {
     }
 
     /// Rotates the App's storage credentials without a Roll: new ones are
-    /// issued and proved beside the App's, each running Instance's
-    /// `aws_credentials_file` is replaced by rename (workerd rereads it when
-    /// it changes, so its PID and generation stay), and, once the Instance
-    /// still answers, the old ones are revoked. A failure before then puts
+    /// issued and proved beside the App's, the storage endpoint signs with
+    /// them, each running Instance's credentials file is replaced by rename
+    /// (its R2 proxy rereads it, so its PID and generation stay), and, once the
+    /// Instance still answers, the old ones are revoked. A failure before then puts
     /// the old ones back and revokes the new. Refused in `shared` mode,
     /// where Apps hold organismd's own.
     pub async fn rotate_storage_credentials(

@@ -142,8 +142,9 @@ pub struct Settings {
     /// The bucket endpoint's port when the endpoint is on loopback; allowed
     /// even inside the denied ports.
     pub s3_port: Option<u16>,
-    /// The bucket endpoint's port wherever it is: all that an Instance behind
-    /// its App's Outbound filter may connect to outside its own block.
+    /// The bucket endpoint's port wherever it is: with `endpoint_port`, all
+    /// that an Instance behind its App's Outbound filter may connect to
+    /// outside its own block.
     pub store_port: Option<u16>,
     /// organismd's own storage endpoint's port, which every Instance needs,
     /// behind a filter or not.

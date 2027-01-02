@@ -199,6 +199,8 @@ async fn an_instance_reaches_only_its_apps_prefix_and_only_while_it_runs() {
             "/bucket?list-type=2&prefix=shop%2F&prefix=other%2F",
         ),
         (Method::POST, "/bucket?delete=&prefix=shop%2F"),
+        (Method::GET, "/bucket/shop/..%2Fother/a"),
+        (Method::GET, "/bucket/shop/%2e%2e%2Fother/a"),
         // Parts of a node record would go unseen.
         (Method::POST, "/bucket/shop/v1/nodes/a.json?uploads="),
     ] {
@@ -206,6 +208,17 @@ async fn an_instance_reaches_only_its_apps_prefix_and_only_while_it_runs() {
         assert_eq!(status, 403, "{target}");
     }
     let (url, key) = (access.url(), access.key().to_owned());
+    let copy = reqwest::Client::new()
+        .put(format!("{url}/bucket/shop/a"))
+        .header(
+            "authorization",
+            format!("AWS4-HMAC-SHA256 Credential={key}/x"),
+        )
+        .header("x-amz-copy-source", "/bucket/other/a")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(copy.status(), 403);
     drop(access);
     let answer = reqwest::Client::new()
         .get(format!("{url}/bucket/shop/a"))
@@ -465,4 +478,18 @@ async fn a_lease_granted_here_outlives_what_the_store_says_of_it() {
     let left = node(4, 0, serde_json::json!({"expires_ms": 0, "draining": true}));
     store.then(200, "\"4\"", &left);
     assert_eq!(ask(&new, Method::GET, NODE, "").await.1, left);
+}
+
+#[test]
+fn a_write_that_outlives_its_instance_leaves_the_next_ones_records_alone() {
+    let nodes = Nodes::default();
+    let late = nodes.write("a.json");
+    nodes.forget();
+    let listed = parse_listing(&listing(&[("a.json", "1")]), "shop/v1/nodes/").unwrap();
+    nodes.listed(nodes.changes(), listed);
+    assert!(nodes.listing("shop/v1/nodes/").is_some());
+    drop(late);
+    // It may have landed since that listing.
+    assert!(nodes.listing("shop/v1/nodes/").is_none());
+    drop(nodes.write("a.json"));
 }

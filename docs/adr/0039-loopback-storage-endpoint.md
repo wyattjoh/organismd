@@ -19,10 +19,11 @@ An App's Prefix has one writer of those records: its own Instances, which organi
 - **Only while no other organismd can take the bucket first.** An Instance serves up to 16 s after a renewal. organismd renews a lease itself only if its own Bucket lease lasts longer than that from now, by a clock a sixth of `lease.ttlSeconds` ahead. At the default of 30 s, renewed every 10 s, that is always so; with a TTL too short for it, or while the Bucket lease can't be renewed, renewals go to the store as before.
 - **A lease granted here counts over the store's word.** What the store holds of a running node may have run out long ago, and a peer that read it would take the node's objects or delete its record. So a record read back from the store gets the end that was last granted, also for an Instance started after one whose end is unsure.
 - **Each Instance has a key of its own**, 32 random bytes in `endpoint-credentials` beside `aws-credentials`. It reaches only the App's Prefix and only until the Instance is reaped. The key is the whole proof: the endpoint doesn't check the request's signature, since Workers and other local processes can reach the port but not read the key.
-- **The endpoint forwards nothing once organismd has lost the Bucket lease**, by the fence and by the clock, so a daemon that was frozen sends nothing as it wakes.
+- **The endpoint forwards nothing once organismd has lost the Bucket lease**, by the fence and by the clock, so a daemon that was frozen, or whose host was suspended, sends nothing as it wakes. The Bucket lease therefore ends by the wall clock too: the monotonic one stands still during a suspend.
 - `aws_endpoint` is left out of the App Config Version, or every restart of organismd would change every Version.
+- **An Instance behind an Outbound filter** ([ADR 0035](0035-app-machines.md)) may connect to the endpoint's port beside the store's.
 
-The R2 proxy Worker ([ADR 0024](0024-r2-via-s3-proxy-worker.md)) still goes straight to the store with `aws-credentials`.
+The R2 proxy Worker ([ADR 0024](0024-r2-via-s3-proxy-worker.md)) still goes straight to the store with `aws-credentials`. So does a copier ([ADR 0038](0038-copier-instance.md)), which starts only once the App's own Instances are reaped, and whose lease in the store tells the next organismd of it.
 
 ## Considered Options
 
@@ -35,7 +36,7 @@ The R2 proxy Worker ([ADR 0024](0024-r2-via-s3-proxy-worker.md)) still goes stra
 
 - An idle App asks nothing of the store. Over 18 s, `tests/storage_endpoint.rs` counts no request for it at all; without the endpoint it made 6 listings, 6 reads and 6 writes.
 - `v1/nodes/` in the store no longer tells whether an Instance runs. Only the holder of the Bucket lease may read it, once the lease was free for it to take, as `layout::wait_for_leases` does.
-- workerd compares its clock with the store's on requests it still sends, no longer every 3 s. The peers that judge its lease run on the same host.
+- workerd no longer stops when its host's clock is more than 2 s off the store's: the lease thread compares them by the answers to its renewals, which now come from organismd. The peers that judge its lease run on the same host. Between hosts only the Bucket lease's margin, a sixth of its TTL, allows for a difference, so hosts must keep their time synchronized, as they had to already.
 - An Instance depends on organismd for its storage. On Linux it already died with organismd. On macOS, where it does not, it now stops serving within its own lease (16 s), rather than going on until something kills it.
 - Every byte of an App's Durable Objects passes through organismd once more. Bodies are streamed; only node records, at most 1 MiB each, are held.
 - A record something else changed in the store, such as by hand, goes unnoticed until the App's Instances have all stopped or a write of it is refused.

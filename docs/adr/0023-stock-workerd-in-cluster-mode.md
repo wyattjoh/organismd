@@ -8,6 +8,8 @@ _Amends [ADR 0018](0018-workers-tag-their-console-output.md): the Entry wrapper 
 
 _Amended by [ADR 0035](0035-app-machines.md) (2026-12-31): on Linux organism runs its own build of the release with one patch, for TLS in `connect()` behind the Outbound filter._
 
+_Amended by [ADR 0039](0039-loopback-storage-endpoint.md): workerd keeps its cluster state through organismd's loopback endpoint._
+
 Replace celld with the pinned, unmodified workerd release, running each App as its own one-instance workerd cluster whose bucket is the App's Prefix. This supersedes [ADR 0001](0001-stock-celld-only.md): organism still keeps all of its own behavior in organismd, organismctl, and the Alchemy provider, and still won't patch or fork its runtime or wait on upstream changes.
 
 workerd's cluster mode (`Config.cluster`, behind `--experimental`) stores Durable Objects in the bucket with leases, ownership epochs and a handoff on SIGTERM, so [ADR 0006](0006-bucket-holds-organism-state.md)'s rule that the bucket holds all state carries over. Plain `localDisk` storage would keep an App's data on one host's disk, so it is not an option. Depending on an experimental mode is accepted.

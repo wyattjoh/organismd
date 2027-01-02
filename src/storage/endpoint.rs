@@ -25,7 +25,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::serve::ListenerExt as _;
 use bytes::Bytes;
@@ -34,9 +34,13 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use super::StorageAccess;
-use super::minio::{SignedRequest, amz_date, sign_unsigned_payload};
+use super::minio::{SignedRequest, sign_unsigned_payload};
 use crate::config::PortRange;
 use crate::token;
+
+mod nodes;
+
+use nodes::{Known, Nodes, Record, parse_listing, plain};
 
 /// The most of a node's record, or of a listing of them, that is kept.
 const KEPT: usize = 1024 * 1024;
@@ -224,16 +228,15 @@ impl Endpoint {
         if let Some(listing) = scope.nodes.listing(&prefix) {
             return ([(header::CONTENT_TYPE, "application/xml")], listing).into_response();
         }
-        let seen = scope.nodes.seen();
-        let answer = self.forward(scope, parts, Bytes::new().into()).await;
-        let (answer, body) = match kept(answer).await {
-            Ok(kept) => kept,
+        let changes = scope.nodes.changes();
+        let (answer, body) = match self.fetch(scope, parts).await {
+            Ok(fetched) => fetched,
             Err(answer) => return *answer,
         };
         if answer.status() == StatusCode::OK
             && let Some(listed) = parse_listing(&String::from_utf8_lossy(&body), &prefix)
         {
-            scope.nodes.listed(seen, listed);
+            scope.nodes.listed(changes, listed);
         }
         answer
     }
@@ -244,10 +247,9 @@ impl Endpoint {
             Some(None) => return refusal(StatusCode::NOT_FOUND, "NoSuchKey"),
             None => {}
         }
-        let seen = scope.nodes.seen();
-        let answer = self.forward(scope, parts, Bytes::new().into()).await;
-        let (answer, body) = match kept(answer).await {
-            Ok(kept) => kept,
+        let changes = scope.nodes.changes();
+        let (answer, body) = match self.fetch(scope, parts).await {
+            Ok(fetched) => fetched,
             Err(answer) => return *answer,
         };
         if answer.status() != StatusCode::OK {
@@ -260,7 +262,7 @@ impl Endpoint {
             .headers
             .insert(header::CONTENT_LENGTH, body.len().into());
         if let Some(record) = Record::of(&parts.headers, body.clone()) {
-            scope.nodes.found(seen, name, record);
+            scope.nodes.found(changes, name, record);
         }
         Response::from_parts(parts, body.into())
     }
@@ -294,6 +296,16 @@ impl Endpoint {
             _ => {}
         }
         answer
+    }
+
+    /// The store's answer to a read, whole.
+    async fn fetch(
+        &self,
+        scope: &Scope,
+        parts: &Parts,
+    ) -> Result<(Response, Bytes), Box<Response>> {
+        let answer = self.forward(scope, parts, Bytes::new().into()).await;
+        kept(answer).await
     }
 
     /// Sends a request on to the store with the App's credentials as they
@@ -426,6 +438,14 @@ impl Scope {
         let Some(key) = key.strip_prefix(&format!("{}/", self.app)) else {
             return Target::Outside;
         };
+        // A store may read `%2f` as a slash, and a copy reads another key;
+        // workerd sends neither here.
+        let decoded = percent_encoding::percent_decode_str(key).decode_utf8_lossy();
+        if decoded.split('/').any(|part| part == "." || part == "..")
+            || parts.headers.contains_key("x-amz-copy-source")
+        {
+            return Target::Outside;
+        }
         let whole = query.is_empty() && !parts.headers.contains_key(header::RANGE);
         match key.strip_prefix("v1/nodes/") {
             Some(name)
@@ -463,327 +483,6 @@ impl Scope {
             _ => Target::Other,
         }
     }
-}
-
-/// Whether a node record's name reads the same in a URL and in a listing.
-fn plain(name: &str) -> bool {
-    !name.is_empty()
-        && (name.bytes()).all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-}
-
-/// What organismd knows of an App's `v1/nodes/`, from one listing and every
-/// write since. Whatever may have changed unseen is `Unknown`, and the next
-/// read of it goes to the store.
-///
-/// A renewal that changes only how long the lease lasts stays here, so what
-/// the store holds of a running node may have run out long ago. Nobody else
-/// reads it while the Bucket lease holds; what is read back from the store
-/// gets the time granted here ([`Nodes::as_granted`]).
-#[derive(Default)]
-struct Nodes(Mutex<Seen>);
-
-#[derive(Default)]
-struct Seen {
-    /// Whether `records` holds every record there is.
-    listed: bool,
-    records: HashMap<String, Slot>,
-    /// When the leases end that were renewed here and not in the store, by
-    /// node, in ms since the epoch.
-    granted: HashMap<String, u64>,
-    /// Counts the writes as they start and end, so a read that one of them
-    /// overtook is not kept.
-    changes: u64,
-}
-
-struct Slot {
-    known: Known,
-    /// The writes under way.
-    writing: usize,
-    /// Two writes overlapped, as workerd's copies of one do, and the order
-    /// they landed in is unknown.
-    overlapped: bool,
-}
-
-enum Known {
-    Unknown,
-    Absent,
-    Present(Record),
-}
-
-struct Record {
-    etag: String,
-    modified: String,
-    size: usize,
-    /// None when only a listing named it.
-    body: Option<Bytes>,
-}
-
-impl Record {
-    /// A record read or written just now.
-    fn of(headers: &HeaderMap, body: Bytes) -> Option<Self> {
-        let (_, now) = amz_date(SystemTime::now());
-        // From `YYYYMMDDTHHMMSSZ`.
-        let part = |range: std::ops::Range<usize>| &now[range];
-        Some(Self {
-            etag: headers.get(header::ETAG)?.to_str().ok()?.to_owned(),
-            modified: format!(
-                "{}-{}-{}T{}:{}:{}.000Z",
-                part(0..4),
-                part(4..6),
-                part(6..8),
-                part(9..11),
-                part(11..13),
-                part(13..15)
-            ),
-            size: body.len(),
-            body: Some(body),
-        })
-    }
-}
-
-/// A node's record as far as organismd reads it: when its lease ends, and
-/// everything else but the count of its writes, which every one changes.
-fn lease_of(body: &[u8]) -> Option<(u64, serde_json::Map<String, serde_json::Value>)> {
-    let mut record: serde_json::Map<_, _> = serde_json::from_slice(body).ok()?;
-    let expires = record.remove("expires_ms")?.as_u64()?;
-    record.remove("write")?;
-    Some((expires, record))
-}
-
-impl Nodes {
-    /// Forgets all but the leases granted: an Instance whose end is unsure
-    /// keeps its objects until then.
-    fn forget(&self) {
-        let mut seen = self.0.lock().unwrap();
-        seen.changes += 1;
-        seen.listed = false;
-        seen.records.clear();
-        let now = crate::lease::now_ms();
-        seen.granted.retain(|_, expires| *expires > now);
-    }
-
-    /// Renews a lease here, if `body` replaces `version` and changes nothing
-    /// but a lease's end, to no later than workerd's own lease lasts. The
-    /// version stays the store's, which the next write there must name.
-    fn renew(&self, name: &str, version: &HeaderValue, body: &Bytes) -> bool {
-        let mut seen = self.0.lock().unwrap();
-        let Some(slot) = seen.records.get_mut(name) else {
-            return false;
-        };
-        let Known::Present(record) = &mut slot.known else {
-            return false;
-        };
-        let current = record.body.as_deref().and_then(lease_of);
-        let (Some((before, kept)), Some((expires, renewed))) = (current, lease_of(body)) else {
-            return false;
-        };
-        let latest = crate::lease::now_ms() + LEASE.as_millis() as u64;
-        if slot.writing > 0
-            || version.as_bytes() != record.etag.as_bytes()
-            || kept != renewed
-            || expires <= before
-            || expires > latest
-        {
-            return false;
-        }
-        record.size = body.len();
-        record.body = Some(body.clone());
-        seen.granted.insert(name.to_owned(), expires);
-        true
-    }
-
-    /// A record the store holds, with the end of its lease as it was last
-    /// granted here. One whose node gave its lease up ends at 0 and stays so.
-    fn as_granted(&self, name: &str, body: Bytes) -> Bytes {
-        let seen = self.0.lock().unwrap();
-        let granted = seen.granted.get(name).copied();
-        let record = serde_json::from_slice::<serde_json::Map<_, _>>(&body);
-        let (Some(granted), Ok(mut record)) = (granted, record) else {
-            return body;
-        };
-        match record
-            .get("expires_ms")
-            .and_then(|expires| expires.as_u64())
-        {
-            Some(expires) if expires != 0 && expires < granted => {
-                record.insert("expires_ms".into(), granted.into());
-                serde_json::to_vec(&record).map_or(body, Bytes::from)
-            }
-            _ => body,
-        }
-    }
-
-    fn seen(&self) -> u64 {
-        self.0.lock().unwrap().changes
-    }
-
-    /// The listing as the store would answer it, if every record is known.
-    fn listing(&self, prefix: &str) -> Option<String> {
-        let seen = self.0.lock().unwrap();
-        if !seen.listed {
-            return None;
-        }
-        let mut listed = Vec::new();
-        for (name, slot) in &seen.records {
-            match &slot.known {
-                Known::Unknown => return None,
-                Known::Absent => {}
-                Known::Present(record) => listed.push((name, record)),
-            }
-        }
-        listed.sort_by_key(|(name, _)| *name);
-        let contents: String = (listed.iter())
-            .map(|(name, record)| {
-                format!(
-                    "<Contents><Key>{prefix}{name}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
-                    record.modified,
-                    record.etag.replace('&', "&amp;").replace('"', "&quot;"),
-                    record.size
-                )
-            })
-            .collect();
-        Some(format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Prefix>{prefix}</Prefix><KeyCount>{}</KeyCount><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>",
-            listed.len()
-        ))
-    }
-
-    /// The record's version and body, `Some(None)` when there is none, and
-    /// `None` when only the store can tell.
-    fn read(&self, name: &str) -> Option<Option<(String, Bytes)>> {
-        let seen = self.0.lock().unwrap();
-        match seen.records.get(name).map(|slot| &slot.known) {
-            None if seen.listed => Some(None),
-            None | Some(Known::Unknown) => None,
-            Some(Known::Absent) => Some(None),
-            Some(Known::Present(record)) => {
-                let body = record.body.clone()?;
-                Some(Some((record.etag.clone(), body)))
-            }
-        }
-    }
-
-    /// Keeps a listing sent when `changes` was `at`.
-    fn listed(&self, at: u64, listed: Vec<(String, Record)>) {
-        let mut seen = self.0.lock().unwrap();
-        if seen.changes != at {
-            return;
-        }
-        // A write under way settles its own record as it ends.
-        seen.records.retain(|_, slot| slot.writing > 0);
-        for (name, record) in listed {
-            seen.records.entry(name).or_insert(Slot {
-                known: Known::Present(record),
-                writing: 0,
-                overlapped: false,
-            });
-        }
-        seen.listed = true;
-    }
-
-    /// Keeps a record read when `changes` was `at`.
-    fn found(&self, at: u64, name: &str, record: Record) {
-        let mut seen = self.0.lock().unwrap();
-        if seen.changes == at
-            && let Some(slot) = seen.records.get_mut(name)
-            && slot.writing == 0
-        {
-            slot.known = Known::Present(record);
-        }
-    }
-
-    fn write(&self, name: &str) -> Write<'_> {
-        let mut seen = self.0.lock().unwrap();
-        seen.changes += 1;
-        let listed = seen.listed;
-        let slot = (seen.records.entry(name.to_owned())).or_insert_with(|| Slot {
-            known: if listed {
-                Known::Absent
-            } else {
-                Known::Unknown
-            },
-            writing: 0,
-            overlapped: false,
-        });
-        slot.overlapped |= slot.writing > 0;
-        slot.writing += 1;
-        Write {
-            nodes: self,
-            name: name.to_owned(),
-            outcome: Known::Unknown,
-        }
-    }
-}
-
-/// A write under way: until it is `done`, its record is unknown after it.
-struct Write<'a> {
-    nodes: &'a Nodes,
-    name: String,
-    outcome: Known,
-}
-
-impl Write<'_> {
-    fn done(mut self, outcome: Known) {
-        self.outcome = outcome;
-    }
-}
-
-impl Drop for Write<'_> {
-    fn drop(&mut self) {
-        let mut seen = self.nodes.0.lock().unwrap();
-        seen.changes += 1;
-        if !matches!(self.outcome, Known::Unknown) {
-            // The store now says it itself.
-            seen.granted.remove(&self.name);
-        }
-        let Some(slot) = seen.records.get_mut(&self.name) else {
-            // Forgotten meanwhile, and a listing since may lack it.
-            seen.listed = false;
-            return;
-        };
-        slot.writing -= 1;
-        slot.known = match slot.overlapped {
-            true => Known::Unknown,
-            false => std::mem::replace(&mut self.outcome, Known::Unknown),
-        };
-        if slot.writing == 0 {
-            slot.overlapped = false;
-            if matches!(slot.known, Known::Absent) {
-                seen.records.remove(&self.name);
-            }
-        }
-    }
-}
-
-/// A complete listing's records below `prefix`; `None` for one that goes on
-/// or names anything organismd would not recognise in a request.
-fn parse_listing(xml: &str, prefix: &str) -> Option<Vec<(String, Record)>> {
-    if !xml.contains("<ListBucketResult") || element(xml, "IsTruncated") != Some("false") {
-        return None;
-    }
-    let mut records = Vec::new();
-    for contents in xml.split("<Contents>").skip(1) {
-        let name = element(contents, "Key")?.strip_prefix(prefix)?;
-        if !plain(name) {
-            return None;
-        }
-        let etag = element(contents, "ETag")?
-            .replace("&quot;", "\"")
-            .replace("&#34;", "\"");
-        let record = Record {
-            etag,
-            modified: element(contents, "LastModified")?.to_owned(),
-            size: element(contents, "Size")?.parse().ok()?,
-            body: None,
-        };
-        records.push((name.to_owned(), record));
-    }
-    Some(records)
-}
-
-fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
-    let (_, rest) = xml.split_once(&format!("<{name}>"))?;
-    Some(rest.split_once(&format!("</{name}>"))?.0)
 }
 
 /// An answer with its body read, or as it is when that is too long or cut

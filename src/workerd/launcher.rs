@@ -557,8 +557,8 @@ impl Instance {
         }
     }
 
-    /// The Instance's `aws_credentials_file`, which workerd rereads when it
-    /// is replaced by rename.
+    /// The file with the App's storage credentials, which the R2 proxy rereads
+    /// when it is replaced by rename.
     pub(crate) fn credentials(&self) -> &CredentialsFile {
         &self.credentials
     }
