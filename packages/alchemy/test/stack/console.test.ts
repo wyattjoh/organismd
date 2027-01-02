@@ -113,6 +113,26 @@ test(
       expect(page.status).toBe(200);
       expect(page.body).toContain('<div id="root"></div>');
     }
+    // Browsers keep the hashed assets for good, and ask about the rest again.
+    const address = `http://${await nodeAddress(name)}`;
+    const cacheControl = async (route: string) => {
+      const response = await fetch(`${address}${route}`);
+      expect(response.status).toBe(200);
+      await response.body?.cancel();
+      return response.headers.get("cache-control");
+    };
+    const index = (await fetchApp(name, "/")).body;
+    const assets = [...index.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map(
+      ([, route]) => route!,
+    );
+    expect(assets.some((route) => route.endsWith(".js"))).toBe(true);
+    expect(assets.some((route) => route.endsWith(".css"))).toBe(true);
+    for (const route of assets) {
+      expect(await cacheControl(route)).toBe("public, max-age=31536000, immutable");
+    }
+    for (const route of ["/", "/apps/shop", "/favicon.svg"]) {
+      expect(await cacheControl(route)).toBe("public, max-age=0, must-revalidate");
+    }
     const other = unique("console-other");
     const first = await connect();
     const second = await connect();
