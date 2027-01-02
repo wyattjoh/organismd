@@ -75,6 +75,8 @@ The file is staged on the host after all: organismd takes the whole upload into 
 
 The check also finds the largest row or key-value value, and with it the memory the import needs: 160 MB and 19 MB for each MiB of that element, at least 256 MB, as measured with workerd 1.20261229.1. A large schema needs more: 72 MB for each MiB of it, and 1 MB for every 16 entries. Under a smaller Ceiling the import is refused with that figure. Otherwise the kernel would kill the copier halfway, and the App would be held.
 
+Amended 2027-01-01: that need is too low for a large object. A rehearsal with rows of 1 MiB saw the copier use 1.0 to 1.4 GB and be killed at 1024 MB on a 755 MB object. The cause isn't known and nothing checks for it: give an App with an object of several hundred MB 2 GB or more for the copy.
+
 ### The rehearsal
 
 With the App stopped, organismd first refuses a target object that has facets, as an export does. Then the copier tries every schema and every key-value entry in an object of its own, and rolls each back. Then it looks whether the target objects are empty. So all of these refusals come before the first write, and after one the App starts as it was. The rehearsal's object has a namespace of its own in the Prefix, and its files are deleted once the copier is gone.
@@ -110,23 +112,23 @@ workerd cuts off a transaction that takes more than about 30 seconds or changes 
 
 ## Amendment: the copier on Cloudflare
 
-Added 2027-01-01. `organismctl cloudflare export <Worker> <Class>` writes the same file from a Worker on Cloudflare. No organismd takes part, and there is no way to read an object's storage from outside, so the command deploys a copier Worker in the App's place and then the App's own versions again.
+Added 2027-01-01. `organismctl cloudflare export <Worker> <Class>` writes the same file from a Worker on Cloudflare. No organismd takes part, and there is no way to read an object's storage from outside, so the command deploys a copier in the Worker's place and then the Worker's own versions again. Each App moved from Cloudflare needs the command once per class.
 
-**Code swap**, not a route in the App, for the reason above. A test on a scratch Worker showed that swapping a class's code and back keeps all data, if:
+**Code swap**, not a route in the Worker, for the reason above. A test on a scratch Worker showed that swapping a class's code and back keeps all data, if:
 
 1. both deployments use code update mode `immediate`;
 2. the copier has an `alarm()` that sets the alarm again 20 seconds later. Without a handler the alarm is lost. One that never returns, as the local copier's, was not tried there;
-3. every object proves which code it runs before its data is trusted, as the Worker and each object switch separately, seconds apart. The Worker reaches objects only by an RPC method no App has, so one still on the App's code fails without running the App's handlers;
-4. the recorded versions are deployed again once the swap was sent, whatever happened, as a deploy reported as cancelled had gone live. Only a deployment somebody else made meanwhile is left as it is.
+3. every object proves which code it runs before its data is trusted, as the Worker and each object switch separately, seconds apart. The Worker reaches objects only by an RPC method no Worker is expected to have, so one still on the Worker's own code fails without running its handlers;
+4. the recorded versions are deployed again once the swap was sent, whatever happened, as a deploy reported as cancelled had gone live. A deployment somebody else made meanwhile is left as it is, unless it gives the copier a share of the traffic: then it is replaced, and named. The live versions' bindings are read, so that another copier isn't taken for somebody's own code.
 
-So an alarm that falls due during the copy runs in the App at a later time than it was set for. The file has the time the copier first saw, while the object stays in memory.
+So an alarm that falls due during the copy runs in the Worker at a later time than it was set for. The file has the time the copier first saw, while the object stays in memory.
 
-**Signed requests.** The copier is reachable on the App's public URL, and the original Worker may still answer there while deployments switch. Each request carries an HMAC of its path and body with a one-time secret, which itself never travels after the upload. Anything else gets a plain 503 and reaches no object.
+**Signed requests.** The copier is reachable on the Worker's public URL, and the original Worker may still answer there while deployments switch. Each request carries an HMAC of its path and body with a one-time secret, which itself never travels after the upload. Anything else gets a plain 503 and reaches no object.
 
 **Our own IDs in the file.** Cloudflare doesn't say what key its IDs are made with. The header's `uniqueKey` is `cloudflare:v1:<worker>:<class>` and each object's ID is derived from its name under that key, so the format and the importer stay as they are: `import --names` checks each name against its ID, and an import without names is refused by the key. Only named objects are in the file, and facets are not detected.
 
 **Pages of 1 MiB**, as an object there has 128 MB of memory, in which a page is held several times over.
 
-**Secrets.** The copier's version inherits the App's secrets and plain bindings, since a later `wrangler deploy` keeps secrets from the latest uploaded version. The command deletes that version after a restore, which also removes the one-time secret. After a kill or a failed restore it stays.
+**Secrets.** The copier's version inherits the Worker's secrets and plain bindings, since a later `wrangler deploy` keeps secrets from the latest uploaded version. The command deletes that version after a restore, which also removes the one-time secret. After a kill or a failed restore it stays.
 
 Not tried on Cloudflare: the finished command, large objects, and Workers on legacy migrations.
