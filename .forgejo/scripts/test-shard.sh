@@ -217,9 +217,16 @@ run_workerd_fixture() {
     copier::write::a_refused_import_changes_nothing_in_the_bucket \
     copier::write::a_cleared_object_keeps_nothing_and_its_alarm_never_runs \
     copier::write::the_requests_of_a_file_write_all_of_it \
-    copier::write::an_import_stays_under_the_least_ceiling; do
+    copier::write::an_import_stays_under_the_least_ceiling \
+    client::cloudflare::modules::tests::the_copier_exports_a_class_and_leaves_every_object_and_alarm_to_the_app \
+    client::cloudflare::modules::tests::only_a_signed_request_reaches_an_object_and_only_one_that_runs_this_copier \
+    client::cloudflare::modules::tests::a_large_object_is_streamed_as_fast_as_it_is_read \
+    client::cloudflare::modules::tests::a_worker_with_an_old_compatibility_date_is_copied_too; do
+    # The others are named from the launcher's tests.
+    local name="workerd::launcher::tests::$fixture"
+    if [[ "$fixture" == client::* ]]; then name="$fixture"; fi
     if ! output=$(ORGANISM_TEST_PORT_RANGE="${ORGANISM_TEST_PORT_RANGE:-30000-32767}" \
-      cargo test --bin organismctl "workerd::launcher::tests::$fixture" \
+      cargo test --bin organismctl "$name" \
         -- --ignored --exact --nocapture 2>&1); then
       printf '%s\n' "$output"
       return 1

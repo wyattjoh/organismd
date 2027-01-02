@@ -143,8 +143,11 @@ export class Copier {
     return { schema, mark, empty };
   }
 
-  /** Answers `{"empty":…}`, or streams the object's lines; an empty object has none (204). */
-  async fetch(request) {
+  /**
+   * Answers `{"empty":…}`, or streams the object's lines; an empty object has none (204). `as` is
+   * the object's ID in them.
+   */
+  async fetch(request, as = this.ctx.id.toString()) {
     let schema;
     let mark;
     let empty;
@@ -161,15 +164,15 @@ export class Copier {
     if (empty) return new Response(null, { status: 204 });
     // A write waits until the reader took the one before.
     const { readable, writable } = new IdentityTransformStream();
-    this.ctx.waitUntil(this.write(schema, writable.getWriter()));
+    this.ctx.waitUntil(this.write(schema, writable.getWriter(), as));
     return new Response(readable, { headers: { "content-type": "application/x-ndjson" } });
   }
 
-  async write(schema, writer) {
+  async write(schema, writer, id) {
     const line = (value) => writer.write(utf8.encode(JSON.stringify(value) + "\n"));
     try {
-      const counts = await this.copy(schema, writer, line);
-      await line({ kind: "objectEnd", id: this.ctx.id.toString(), ...counts });
+      const counts = await this.copy(schema, writer, line, id);
+      await line({ kind: "objectEnd", id, ...counts });
       await writer.close();
     } catch (error) {
       // Every failure but the reader's own comes between two lines.
@@ -182,10 +185,10 @@ export class Copier {
     }
   }
 
-  async copy(schema, writer, line) {
+  async copy(schema, writer, line, id) {
     await line({
       kind: "object",
-      id: this.ctx.id.toString(),
+      id,
       schema: schema.entries,
       sequence: schema.sequence,
     });
