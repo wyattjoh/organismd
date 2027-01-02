@@ -331,6 +331,24 @@ fn an_earlier_copier_is_never_recorded_as_the_workers_own() {
 }
 
 #[test]
+fn a_copiers_secret_that_an_app_version_kept_is_left_out() {
+    let export = Export::new();
+    (export.fake.state().versions.get_mut("v1").unwrap()["bindings"].as_array_mut())
+        .unwrap()
+        .push(json!({ "type": "secret_text", "name": "ORGANISM_SECRET" }));
+    let output = export.run();
+    assert!(output.status.success(), "{}", text(&output).1);
+    let state = export.fake.state();
+    let uploaded = (state.seen.iter())
+        .find(|seen| seen.method == "POST" && seen.path.ends_with("/versions"))
+        .unwrap()
+        .json();
+    let secrets = (uploaded["bindings"].as_array().unwrap().iter())
+        .filter(|binding| binding["name"] == "ORGANISM_SECRET");
+    assert_eq!(secrets.count(), 1);
+}
+
+#[test]
 fn a_deployment_made_before_the_swap_is_not_replaced() {
     let export = Export::new();
     export.fake.state().uploads = Uploads::Meanwhile;

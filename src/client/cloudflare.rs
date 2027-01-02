@@ -48,8 +48,11 @@ const CPU_MS: u64 = 300_000;
 /// The first compatibility date with RPC, which the copier needs.
 const RPC_DATE: &str = "2024-04-03";
 
-/// The bindings of the copier's own, which no version of an App has.
-const BINDINGS: [&str; 3] = ["ORGANISM_OBJECTS", "ORGANISM_RUN", "ORGANISM_SECRET"];
+/// The bindings that only the copier's own versions have.
+const MARKS: [&str; 2] = ["ORGANISM_OBJECTS", "ORGANISM_RUN"];
+
+/// The copier's secret, which a later `wrangler deploy` may have carried into an App's version.
+const SECRET: &str = "ORGANISM_SECRET";
 
 /// The most names listed of those whose objects hold nothing.
 const LISTED: usize = 20;
@@ -168,7 +171,8 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
         let hexed = token::hex(&secret);
         let ours = upload(&api, args, &found, &run, &hexed, &mut uploaded).await?;
         // The prompt and the upload took a while, and what was recorded is what gets restored.
-        if (Deployments { api: &api, worker }).live().await? != found.recorded {
+        let live = (Deployments { api: &api, worker }).live().await?;
+        if !swap::same(&live, &found.recorded) {
             bail!("Worker {worker} was deployed meanwhile, so nothing was changed; run this again");
         }
         let copier = Copier::new(found.origin.clone(), run, &secret)?;
@@ -323,8 +327,8 @@ async fn look(api: &Api, worker: &str, class: &str, url: Option<String>) -> anyh
             .get(&format!("workers/workers/{worker}/versions/{id}"))
             .await?;
         let bindings = read["bindings"].as_array().into_iter().flatten();
-        let copier = (bindings.into_iter())
-            .any(|binding| BINDINGS.iter().any(|name| binding["name"] == *name));
+        let copier =
+            (bindings.into_iter()).any(|binding| MARKS.iter().any(|name| binding["name"] == *name));
         if copier {
             bail!(
                 "version {id}, which is live, has the bindings of an earlier copier; deploy the \
@@ -499,7 +503,7 @@ async fn upload(
     for binding in recorded.into_iter().flatten() {
         let kind = binding["type"].as_str().unwrap_or_default();
         let kept = ["secret_text", "secret_key", "plain_text", "json"].contains(&kind);
-        if kept {
+        if kept && binding["name"] != SECRET {
             let version = &found.main;
             bindings
                 .push(json!({ "type": "inherit", "name": binding["name"], "version_id": version }));
