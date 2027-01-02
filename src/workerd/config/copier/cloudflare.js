@@ -26,15 +26,15 @@ export class CloudflareCopier extends DurableObject {
     this.copier = new Copier(ctx, { SQLITE: true, PAGE_BYTES });
   }
 
-  // Keeps the App's alarm: it is set again until the App is back to take it. The export reports the
+  // Keeps the Worker's alarm: it is set again until its own code is back to take it. The export reports the
   // time it was first seen at, for as long as the object stays in memory.
   async alarm(info) {
     this.copier.held ??= info.scheduledTime;
     await this.ctx.storage.setAlarm(Date.now() + LATER);
   }
 
-  // The only way in from the Worker, by a name no App has: an object that still runs the App's code
-  // fails the call and runs none of the App's handlers.
+  // The only way in from the Worker, by a name no Worker has: an object that still runs the Worker's
+  // own code fails the call and runs none of its handlers.
   async __organismCopy(run, operation, as) {
     const own = this.env.ORGANISM_RUN;
     // A copier of another run does nothing here.
@@ -137,7 +137,7 @@ async function ask(object, run, operation, as) {
   try {
     answer = await object.__organismCopy(run, operation, as);
   } catch (error) {
-    // It couldn't be opened, or it still runs the App's code.
+    // It couldn't be opened, or it still runs the Worker's own code.
     return failure(503, `the object can't be reached: ${error.message}`);
   }
   if (answer.run !== run) return failure(503, "the object doesn't run this copier yet");

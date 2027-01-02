@@ -48,6 +48,26 @@ pub enum Copies {
     Meanwhile,
     /// A version made from the copier's, as a changed secret would, is deployed while it copies.
     Derived,
+    /// As `Derived`, and the URL doesn't answer as that version.
+    Unseen,
+    /// A split with the copier's version in it is deployed while it copies.
+    Split,
+    /// Somebody else deploys while it copies, and the URL answers no more.
+    Deaf,
+    /// The object can't be reached, however often it is asked.
+    Unready,
+    /// The answer starts after more than a minute.
+    Slow,
+}
+
+/// When a deployment that is never answered takes effect.
+#[derive(Clone, Copy)]
+pub enum Lands {
+    After(Duration),
+    /// Just after the URL was next asked.
+    AtProbe,
+    /// Just before the version is deleted.
+    AtDelete,
 }
 
 /// What happens to an upload.
@@ -74,8 +94,14 @@ pub struct Cloudflare {
     pub seen: Vec<Seen>,
     pub copies: Copies,
     pub uploads: Uploads,
-    /// How long after it came the first deployment takes effect, and it is never answered.
-    pub silent_swap: Option<Duration>,
+    /// When the first deployment takes effect, which is never answered.
+    pub silent_swap: Option<Lands>,
+    /// The versions of a deployment that has yet to take effect.
+    pending: Option<(Lands, Vec<(String, f64)>)>,
+    /// Whether the first deployment is refused.
+    pub swap_refused: bool,
+    /// Whether the Worker drops every request.
+    deaf: bool,
     /// Whether deploying the recorded versions again fails.
     pub restore_fails: bool,
     pub delete_fails: bool,
@@ -126,6 +152,9 @@ impl FakeCloudflareWorkers {
             copies: Copies::Whole,
             uploads: Uploads::Answered,
             silent_swap: None,
+            pending: None,
+            swap_refused: false,
+            deaf: false,
             restore_fails: false,
             delete_fails: false,
             deploys: 0,
@@ -250,9 +279,16 @@ async fn api(
                     .collect();
                 state.deploys += 1;
                 match state.silent_swap {
-                    Some(after) if state.deploys == 1 => {
-                        delay = Some((after, versions));
+                    Some(lands) if state.deploys == 1 => {
+                        match lands {
+                            Lands::After(after) => delay = Some((after, versions)),
+                            _ => state.pending = Some((lands, versions)),
+                        }
+                        silent = true;
                         ok(json!({}))
+                    }
+                    _ if state.swap_refused && state.deploys == 1 => {
+                        no(StatusCode::FORBIDDEN, "not allowed")
                     }
                     _ if state.restore_fails && state.deploys > 1 => {
                         no(StatusCode::INTERNAL_SERVER_ERROR, "try again")
@@ -299,7 +335,12 @@ async fn api(
                     id,
                 ],
             ) => {
-                if state.delete_fails {
+                if matches!(state.pending, Some((Lands::AtDelete, _))) {
+                    let (_, versions) = state.pending.take().unwrap();
+                    state.deployments.insert(0, versions);
+                }
+                let live = state.deployments[0].iter().any(|(live, _)| live == id);
+                if live || state.delete_fails {
                     no(StatusCode::BAD_REQUEST, "the version is in use")
                 } else {
                     state.versions.remove(*id);
@@ -363,7 +404,6 @@ async fn api(
             tokio::time::sleep(after).await;
             cloudflare.lock().unwrap().deployments.insert(0, versions);
         });
-        silent = true;
     }
     if silent {
         std::future::pending::<()>().await;
@@ -378,8 +418,10 @@ async fn worker(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let mut slow = false;
     let (run, answer): (String, Option<Response>) = {
         let mut state = cloudflare.lock().unwrap();
+        assert!(!state.deaf, "the connection is to be dropped");
         record(&mut state, true, &method, &uri, &headers, &body);
         let live = state.deployments[0][0].0.clone();
         let bindings = state
@@ -392,6 +434,10 @@ async fn worker(
             Some(binding["text"].as_str()?.to_string())
         };
         let (Some(run), Some(secret)) = (text("ORGANISM_RUN"), text("ORGANISM_SECRET")) else {
+            if matches!(state.pending, Some((Lands::AtProbe, _))) {
+                let (_, versions) = state.pending.take().unwrap();
+                state.deployments.insert(0, versions);
+            }
             return "the App".into_response();
         };
         let path = uri.path();
@@ -405,9 +451,13 @@ async fn worker(
         } else {
             let body: Value = serde_json::from_slice(&body).unwrap();
             let endpoint = path.strip_prefix(&format!("/__organism/{run}/")).unwrap();
+            slow = state.copies == Copies::Slow && endpoint == "export";
             (run, copier(&mut state, endpoint, &body))
         }
     };
+    if slow {
+        tokio::time::sleep(Duration::from_secs(62)).await;
+    }
     let mut answer = match answer {
         Some(answer) => answer,
         None => std::future::pending().await,
@@ -426,6 +476,12 @@ fn signature(secret: &str, path: &str, body: &[u8]) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, &secret);
     let message = format!("{path}\n{}", hex(&Sha256::digest(body)));
     hex(hmac::sign(&key, message.as_bytes()).as_ref())
+}
+
+/// A refusal, which ends the copy.
+fn moved() -> Response {
+    let body = axum::Json(json!({ "error": "moved" }));
+    (StatusCode::UNPROCESSABLE_ENTITY, body).into_response()
 }
 
 /// The copier's answer, or `None` for none at all.
@@ -455,31 +511,41 @@ fn copier(state: &mut Cloudflare, endpoint: &str, body: &Value) -> Option<Respon
                 "{{\"kind\":\"objectEnd\",\"id\":\"{id}\",\"rows\":0,\"keys\":0,\"alarm\":{alarm}}}\n"
             );
             match state.copies {
-                Copies::Whole => Body::from(object + &end).into_response(),
+                Copies::Whole | Copies::Slow => Body::from(object + &end).into_response(),
+                Copies::Unready => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({ "error": "the object can't be reached: boom" })),
+                )
+                    .into_response(),
+                Copies::Split => {
+                    let live = state.deployments[0][0].0.clone();
+                    let split = vec![(live, 50.0), ("v9".into(), 50.0)];
+                    state.deployments.insert(0, split);
+                    moved()
+                }
                 Copies::Fails => {
                     let error = "{\"control\":\"error\",\"message\":\"the object broke\"}\n";
                     Body::from(object + error).into_response()
                 }
                 Copies::Drops => Body::from(object).into_response(),
                 Copies::Hangs => return None,
-                Copies::Derived => {
+                Copies::Derived | Copies::Unseen => {
                     let live = state.deployments[0][0].0.clone();
-                    let version = state.versions[&live].clone();
+                    let mut version = state.versions[&live].clone();
+                    if state.copies == Copies::Unseen {
+                        let bindings = version["bindings"].as_array_mut().unwrap();
+                        bindings.retain(|binding| binding["name"] == "ORGANISM_OBJECTS");
+                    }
                     state.versions.insert("derived".into(), version);
                     state.deployments.insert(0, vec![("derived".into(), 100.0)]);
-                    (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        axum::Json(json!({ "error": "moved" })),
-                    )
-                        .into_response()
+                    moved()
                 }
-                Copies::Meanwhile => {
+                Copies::Meanwhile | Copies::Deaf => {
+                    let version = state.versions["v1"].clone();
+                    state.versions.insert("v9".into(), version);
                     state.deployments.insert(0, vec![("v9".into(), 100.0)]);
-                    (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        axum::Json(json!({ "error": "moved" })),
-                    )
-                        .into_response()
+                    state.deaf = state.copies == Copies::Deaf;
+                    moved()
                 }
             }
         }

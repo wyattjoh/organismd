@@ -21,7 +21,6 @@ use base64::engine::general_purpose::STANDARD;
 use clap::Subcommand;
 use reqwest::{Method, Url};
 use serde_json::{Value, json};
-use tokio::time::{Instant, sleep};
 
 use self::api::Api;
 use self::export::{Copier, Exported};
@@ -49,9 +48,11 @@ const CPU_MS: u64 = 300_000;
 const RPC_DATE: &str = "2024-04-03";
 
 /// The bindings that only the copier's own versions have.
-const MARKS: [&str; 2] = ["ORGANISM_OBJECTS", "ORGANISM_RUN"];
+const OBJECTS: &str = "ORGANISM_OBJECTS";
+const RUN: &str = "ORGANISM_RUN";
 
-/// The copier's secret, which a later `wrangler deploy` may have carried into an App's version.
+/// The copier's secret, which a later `wrangler deploy` may have carried into the Worker's own
+/// version.
 const SECRET: &str = "ORGANISM_SECRET";
 
 /// The most names listed of those whose objects hold nothing.
@@ -130,12 +131,20 @@ fn plain(text: &str) -> bool {
     !text.is_empty() && !text.starts_with('-') && text.chars().all(plain)
 }
 
-fn identifier(class: &str) -> bool {
-    let part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
-    class != "default"
-        && !class.starts_with(|c: char| c.is_ascii_digit())
-        && !class.is_empty()
-        && class.chars().all(part)
+fn is_copier(version: &Value) -> bool {
+    let bindings = version["bindings"].as_array();
+    let mut bindings = bindings.into_iter().flatten();
+    bindings.any(|binding| binding["name"] == OBJECTS || binding["name"] == RUN)
+}
+
+/// Says `lead` and the commands that restore by hand, and fails if that couldn't be shown.
+fn say_by_hand(lead: &str, by_hand: &[String]) -> io::Result<()> {
+    let mut stderr = io::stderr();
+    writeln!(stderr, "{}", printable(lead))?;
+    for command in by_hand {
+        writeln!(stderr, "  {}", printable(command))?;
+    }
+    Ok(())
 }
 
 async fn export_class(args: &Args) -> anyhow::Result<()> {
@@ -145,7 +154,7 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
     if !plain(worker) {
         bail!("{worker:?} is no Worker's name");
     }
-    if !identifier(class) {
+    if !modules::exportable(class) {
         bail!("{class:?} is no class name that can be exported");
     }
     let set = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
@@ -176,14 +185,18 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
             bail!("Worker {worker} was deployed meanwhile, so nothing was changed; run this again");
         }
         let copier = Copier::new(found.origin.clone(), run, &secret)?;
-        anyhow::Ok((found, copier, ours))
+        let by_hand = (Deployments { api: &api, worker }).by_hand(&found.recorded);
+        let lead = format!("If this command is killed, restore Worker {worker} with either of:");
+        say_by_hand(&lead, &by_hand)
+            .context("the restore commands can't be shown, so nothing was deployed")?;
+        anyhow::Ok((found, copier, ours, by_hand))
     };
     let prepared = tokio::select! {
         biased;
         () = &mut interrupted => Err(anyhow!("interrupted; nothing was deployed")),
         prepared = prepared => prepared,
     };
-    let (found, copier, ours) = match prepared {
+    let (found, copier, ours, by_hand) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             match &uploaded {
@@ -192,18 +205,17 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
                     "warning: a version of Worker {worker} may have been uploaded; it is never \
                      deployed, but holds a one-time secret, which is of no use"
                 ),
-                Upload::Made(version) => delete(&api, worker, version).await,
+                Upload::Made(version) => {
+                    if let Err(error) = delete(&api, worker, version).await {
+                        warn_kept(version, true, &error);
+                    }
+                }
             }
             return Err(error);
         }
     };
 
     let deployments = Deployments { api: &api, worker };
-    let by_hand = deployments.by_hand(&found.recorded);
-    say!("If this command is killed, restore Worker {worker} with either of:");
-    for command in &by_hand {
-        say!("  {command}");
-    }
     let header = Header {
         format: FORMAT,
         class: class.clone(),
@@ -217,53 +229,86 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
     let work = async {
         copier.reached().await?;
         let ids = copier.ids(&names).await?;
-        let exported = export::write(&copier, &names, &ids, header, &mut output).await?;
+        let stored = found.stored.len();
+        let exported = export::write(&copier, &names, &ids, header, &mut output, stored).await?;
         anyhow::Ok((exported, ids))
     };
     say!("Worker {worker} is down while its {class} objects are copied.");
-    let (result, restored) = deployments
-        .swapped(&found.recorded, &ours, &mut interrupted, work)
+    let mut replaced = BTreeSet::new();
+    let (result, mut restored) = deployments
+        .swapped(
+            &found.recorded,
+            &ours,
+            &mut interrupted,
+            work,
+            &mut replaced,
+        )
         .await;
-    // A version made from the copier's, as a changed secret makes, is somebody else's by its ID
-    // and still the copier.
-    let until = Instant::now() + Duration::from_secs(30);
-    let mut copying = !matches!(restored, Restored::Failed(_)) && copier.answers().await;
-    while copying && Instant::now() < until {
-        sleep(Duration::from_millis(500)).await;
-        copying = copier.answers().await;
-    }
-    let restored = match restored {
-        Restored::Others if copying => {
-            Restored::Failed(format!("{} still answers as the copier", found.origin))
-        }
-        restored => restored,
+    let ours_live = async || {
+        let live = deployments.live().await;
+        live.map(|live| swap::among(&live, &ours))
     };
-    match &restored {
-        Restored::Back => {
-            say!("Worker {worker} runs its own versions again.");
-            if copying {
-                say!("warning: {} still answers as the copier", found.origin);
-            }
-            delete(&api, worker, &ours).await;
+    let mut copying = None;
+    // The deployment of the copier can take effect after a restore, so it is looked for again.
+    for attempt in 1.. {
+        if matches!(restored, Restored::Failed(_)) {
+            break;
         }
+        copying = copier.still_answers().await;
+        // A second sign, for a copier that the bindings didn't show.
+        if matches!(restored, Restored::Others) && copying == Some(true) {
+            let reason = format!("{} still answers as the copier", found.origin);
+            restored = Restored::Failed(reason);
+            break;
+        }
+        if !ours_live().await.unwrap_or(false) {
+            let Err(error) = delete(&api, worker, &ours).await else {
+                break;
+            };
+            let live = ours_live().await;
+            if !matches!(live, Ok(true)) {
+                warn_kept(&ours, live.is_ok(), &error);
+                break;
+            }
+        }
+        if attempt == 3 {
+            restored = Restored::Failed("the copier's version is live again".into());
+            break;
+        }
+        restored = deployments
+            .restore(&found.recorded, &ours, &mut replaced)
+            .await;
+    }
+    if !replaced.is_empty() && !matches!(restored, Restored::Failed(_)) {
+        let others: Vec<&str> = replaced.iter().map(String::as_str).collect();
+        say!(
+            "warning: a deployment made meanwhile, of the copier's version and {}, was replaced",
+            others.join(", ")
+        );
+    }
+    match &restored {
+        Restored::Back => say!("Worker {worker} runs its own versions again."),
         Restored::Others => {
             say!(
                 "warning: somebody else deployed Worker {worker} meanwhile, so that was left as \
                  it is"
             );
-            say!("What was live before can be deployed again with either of:");
-            for command in &by_hand {
-                say!("  {command}");
-            }
-            delete(&api, worker, &ours).await;
+            let lead = "What was live before can be deployed again with either of:";
+            let _ = say_by_hand(lead, &by_hand);
         }
         Restored::Failed(reason) => {
             say!("Worker {worker} is NOT restored: {reason}");
-            say!("Restore it now, with either of:");
-            for command in &by_hand {
-                say!("  {command}");
-            }
+            let _ = say_by_hand("Restore it now, with either of:", &by_hand);
         }
+    }
+    match copying {
+        _ if matches!(restored, Restored::Failed(_)) => {}
+        Some(true) => say!("warning: {} still answers as the copier", found.origin),
+        None => say!(
+            "warning: can't tell whether {} still answers as the copier",
+            found.origin
+        ),
+        Some(false) => {}
     }
     let (exported, ids) = result.context("no file was written")?;
     // The Worker is restored, so this may take its time.
@@ -311,7 +356,8 @@ fn origin(url: &str) -> anyhow::Result<String> {
 
 /// Reads all that the export needs, and refuses what can't be exported.
 async fn look(api: &Api, worker: &str, class: &str, url: Option<String>) -> anyhow::Result<Found> {
-    let recorded = Deployments { api, worker }.live().await?;
+    let deployments = Deployments { api, worker };
+    let recorded = deployments.live().await?;
     let main = (recorded.iter())
         .max_by(|one, other| one.percentage.total_cmp(&other.percentage))
         .expect("a deployment has a version")
@@ -320,16 +366,8 @@ async fn look(api: &Api, worker: &str, class: &str, url: Option<String>) -> anyh
     let mut version = Value::Null;
     for share in &recorded {
         let id = &share.version_id;
-        if !plain(id) {
-            bail!("{id:?} is no version ID");
-        }
-        let read = api
-            .get(&format!("workers/workers/{worker}/versions/{id}"))
-            .await?;
-        let bindings = read["bindings"].as_array().into_iter().flatten();
-        let copier =
-            (bindings.into_iter()).any(|binding| MARKS.iter().any(|name| binding["name"] == *name));
-        if copier {
+        let read = deployments.version(id).await?;
+        if is_copier(&read) {
             bail!(
                 "version {id}, which is live, has the bindings of an earlier copier; deploy the \
                  Worker's own version first, and let any other export of it end"
@@ -368,7 +406,7 @@ async fn look(api: &Api, worker: &str, class: &str, url: Option<String>) -> anyh
     let classes: BTreeSet<String> = (namespaces.iter())
         .map(|namespace| text(&namespace["class"]))
         .collect();
-    if let Some(other) = classes.iter().find(|class| !identifier(class)) {
+    if let Some(other) = classes.iter().find(|class| !modules::exportable(class)) {
         bail!("Worker {worker} has the class {other:?}, whose name the copier can't export");
     }
     let exports = version["exports"].as_object();
@@ -435,6 +473,7 @@ async fn confirm(args: &Args, found: &Found) -> anyhow::Result<()> {
     say!("- every route and class of it answers 503;");
     say!("- its crons are missed;");
     say!("- its queues' messages are retried and may use up their retries, so pause the queues;");
+    say!("- mail to an Email Worker fails;");
     let bindings = found.version["bindings"].as_array();
     let workflows = bindings.into_iter().flatten().any(|binding| {
         let own = binding["script_name"].is_null() || binding["script_name"] == worker.as_str();
@@ -492,11 +531,11 @@ async fn upload(
     let mut bindings = vec![
         json!({
             "type": "durable_object_namespace",
-            "name": "ORGANISM_OBJECTS",
+            "name": OBJECTS,
             "class_name": args.class,
         }),
-        json!({ "type": "plain_text", "name": "ORGANISM_RUN", "text": run }),
-        json!({ "type": "secret_text", "name": "ORGANISM_SECRET", "text": secret }),
+        json!({ "type": "plain_text", "name": RUN, "text": run }),
+        json!({ "type": "secret_text", "name": SECRET, "text": secret }),
     ];
     // A later `wrangler deploy` keeps the secrets of the latest uploaded version, which this is.
     let recorded = found.version["bindings"].as_array();
@@ -549,14 +588,18 @@ async fn upload(
     Ok(id)
 }
 
-async fn delete(api: &Api, worker: &str, version: &str) {
+async fn delete(api: &Api, worker: &str, version: &str) -> Result<(), api::Error> {
     let path = format!("workers/workers/{worker}/versions/{version}");
-    if let Err(error) = api.send(Method::DELETE, &path, None, api::TIMEOUT).await {
-        say!(
-            "warning: the copier's version {version} stays, with its one-time secret, which is \
-             of no use: {error}"
-        );
-    }
+    api.send(Method::DELETE, &path, None, api::TIMEOUT).await?;
+    Ok(())
+}
+
+/// `unused` says that the version is known not to be live.
+fn warn_kept(version: &str, unused: bool, error: &api::Error) {
+    let of_no_use = if unused { ", which is of no use" } else { "" };
+    say!(
+        "warning: the copier's version {version} stays, with its one-time secret{of_no_use}: {error}"
+    );
 }
 
 /// Checks the whole file, and only then gives it its name.
