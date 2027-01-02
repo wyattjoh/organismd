@@ -337,7 +337,7 @@ The API token is read from `CLOUDFLARE_API_TOKEN` and needs **Workers Scripts: E
 | `--yes` | Don't ask before taking the Worker down. |
 | `--leave-copier-latest` | Export even if the copier has to stay the Worker's latest version. Default: refuse. |
 
-The command exits with `0` once the file is written and the Worker runs its own versions again, else with `1`. A warning that the URL still answers as the copier, or that it can't tell, can come with `0`: check the Worker. If it says the Worker is **not restored**, run the command it prints right away.
+The command exits with `0` once the file is written and the Worker runs its own versions again, else with `1`. A warning that it can't tell whether the URL still answers as the copier can come with `0`: check the Worker. If it says the Worker is **not restored**, run the command it prints right away. That can also come with a whole file.
 
 The command uploads your latest version again afterwards, so that the copier is not the latest one. It isn't deployed, so `wrangler secret put` works again after your next deploy. If the command prints **NEXT STEP**, do that before anything else.
 

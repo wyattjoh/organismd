@@ -8,6 +8,7 @@ mod export;
 mod modules;
 mod standin;
 mod swap;
+mod voice;
 
 use std::collections::{BTreeSet, HashSet};
 use std::io::{self, BufRead as _, BufReader, IsTerminal as _, Write as _};
@@ -32,11 +33,11 @@ use super::objects::{Output, interrupted, printable, read_names};
 use crate::objects::{self, FORMAT, Header};
 use crate::token;
 
-/// `eprintln!` panics on a closed stderr, and a panic would leave the copier deployed.
+/// Never waits for stderr: see [`voice`]. `eprintln!` would, and panics on a closed one.
 macro_rules! say {
     ($($arg:tt)*) => {{
         let line = crate::client::objects::printable(&format!($($arg)*));
-        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{line}\n"));
+        crate::client::cloudflare::voice::say(format!("{line}\n"));
     }};
 }
 use say;
@@ -106,13 +107,15 @@ pub struct Args {
 /// Answers the exit code. Errors are shown here, as stderr may be closed.
 pub async fn run(command: Command) -> i32 {
     let Command::Export(args) = command;
-    match export_class(&args).await {
+    let code = match export_class(&args).await {
         Ok(()) => 0,
         Err(error) => {
             say!("error: {error:#}");
             1
         }
-    }
+    };
+    voice::flush().await;
+    code
 }
 
 /// What is known of the Worker before anything is changed.
@@ -166,11 +169,18 @@ fn is_copier(version: &Value) -> bool {
     bindings.any(|binding| binding["name"] == OBJECTS)
 }
 
-/// Says `lead` and the command that restores by hand, and fails if that couldn't be shown.
-fn say_by_hand(lead: &str, command: &str) -> io::Result<()> {
-    let mut stderr = io::stderr();
-    writeln!(stderr, "{}", printable(lead))?;
-    writeln!(stderr, "  {}", printable(command))
+/// `lead` and the command that restores by hand.
+fn by_hand_text(lead: &str, command: &str) -> String {
+    format!("{}\n  {}\n", printable(lead), printable(command))
+}
+
+fn say_by_hand(lead: &str, command: &str) {
+    voice::say(by_hand_text(lead, command));
+}
+
+/// As [`say_by_hand`], but waits until it is written, and fails if it can't be.
+async fn show_by_hand(lead: &str, command: &str) -> io::Result<()> {
+    voice::shown(by_hand_text(lead, command)).await
 }
 
 /// Where the copier stays the latest version, the next deploy takes its secrets, which are those
@@ -266,7 +276,7 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
         }
         uploaded.recorded = found.recorded.clone();
         // From here on the copier may be the latest version.
-        say_by_hand(
+        show_by_hand(
             &format!(
                 "If this command is killed before it says how it ended, look at Worker {worker}'s \
                  latest version. If that is a copier (it has the binding {OBJECTS}):"
@@ -274,6 +284,7 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
             "deploy the Worker from its own source, for example with: npx wrangler deploy, and \
              don't run `wrangler versions secret put` or deploy the latest version before",
         )
+        .await
         .context("what to do after a kill can't be shown, so the copier wasn't uploaded")?;
         let run = token::hex(&token::random::<16>()?);
         let key = Ed25519KeyPair::from_seed_unchecked(&token::random::<32>()?)
@@ -297,7 +308,8 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
         let copier = Copier::new(found.origin.clone(), run, key)?;
         let by_hand = deployments.by_hand(&found.recorded);
         let lead = format!("If this command is killed, restore Worker {worker} with:");
-        say_by_hand(&lead, &by_hand)
+        show_by_hand(&lead, &by_hand)
+            .await
             .context("the restore command can't be shown, so nothing was deployed")?;
         anyhow::Ok((found, copier, ours, by_hand))
     };
@@ -414,6 +426,17 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
             others.join(", ")
         );
     }
+    // Cloudflare can list the recorded versions before every request reaches them.
+    if matches!(restored, Restored::Back) && copying == Some(true) {
+        copying = copier.still_answers().await;
+        if copying == Some(true) {
+            let reason = format!(
+                "Cloudflare lists its own versions as live, but {} still answers as the copier",
+                found.origin
+            );
+            restored = Restored::Failed(reason);
+        }
+    }
     match &restored {
         Restored::Back => say!("Worker {worker} runs its own versions again."),
         Restored::Others => {
@@ -422,21 +445,19 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
                  it is"
             );
             let lead = "What was live before can be deployed again with:";
-            let _ = say_by_hand(lead, &by_hand);
+            say_by_hand(lead, &by_hand);
         }
         Restored::Failed(reason) => {
             say!("Worker {worker} is NOT restored: {reason}");
-            let _ = say_by_hand("Restore it now, with:", &by_hand);
+            say_by_hand("Restore it now, with:", &by_hand);
         }
     }
     match copying {
-        _ if matches!(restored, Restored::Failed(_)) => {}
-        Some(true) => say!("warning: {} still answers as the copier", found.origin),
-        None => say!(
-            "warning: can't tell whether {} still answers as the copier",
+        None if !matches!(restored, Restored::Failed(_)) => say!(
+            "warning: can't tell whether {} still answers as the copier, as it can't be reached",
             found.origin
         ),
-        Some(false) => {}
+        _ => {}
     }
     delete_trial(&api, worker, &uploaded).await;
     let down = matches!(restored, Restored::Failed(_));
@@ -839,14 +860,14 @@ async fn give_up(api: &Api, worker: &str, mut uploaded: Uploaded) {
                 down = true;
                 say!("Worker {worker} is NOT restored: version {id}, which is live, is a copier");
                 let by_hand = deployments.by_hand(&uploaded.recorded);
-                let _ = say_by_hand("Restore it now, with:", &by_hand);
+                say_by_hand("Restore it now, with:", &by_hand);
             }
             Err(error) => {
                 // So that nothing says it isn't.
                 down = true;
                 say!("warning: can't tell whether a copier is live: {error:#}");
                 let by_hand = deployments.by_hand(&uploaded.recorded);
-                let _ = say_by_hand("If a copier is live, restore with:", &by_hand);
+                say_by_hand("If a copier is live, restore with:", &by_hand);
             }
         }
     }
@@ -976,15 +997,17 @@ fn report(args: &Args, found: &Found, exported: &Exported, ids: &[String]) {
     }
     let named: HashSet<&String> = ids.iter().collect();
     let unnamed = found.stored.iter().filter(|id| !named.contains(id)).count();
-    // Cloudflare's list lags by minutes.
-    match unnamed {
-        0 => say!(
-            "Cloudflare's list shows no object with data that --names doesn't name, but it can \
-             lag by several minutes"
+    let found = match unnamed {
+        0 => "no object with data that --names doesn't name".to_owned(),
+        1 => "at least 1 object with data that --names doesn't name, and that is not in the file"
+            .to_owned(),
+        count => format!(
+            "at least {count} objects with data that --names doesn't name, and that are not in \
+             the file"
         ),
-        1 => say!("at least 1 object with data has no name in --names, and is not in the file"),
-        count => say!(
-            "at least {count} objects with data have no name in --names, and are not in the file"
-        ),
-    }
+    };
+    say!(
+        "Cloudflare's list, read before the Worker went down, shows {found}. It can lag by \
+         several minutes, and objects written after it was read aren't counted."
+    );
 }

@@ -160,15 +160,19 @@ Keep the Worker and the file until you are sure. **The file holds the objects' d
 
 If the command is killed or can't restore the Worker, it has printed a `curl` command that does. Run it, and check the Worker. If it prints **NEXT STEP**, deploy the Worker from its own source (for example `npx wrangler deploy`) before anything else.
 
+A command killed with SIGKILL also leaves a partial file named `.tmp` and six random characters in the folder of `--out`. **It holds objects' data unencrypted**: delete it.
+
 <!-- agents -->
 The Worker needs a `workers.dev` URL, or pass `--url` with one whose host sends every path to it, without a login in front. A `--url` with a path, query or fragment is refused. The account also comes from `--account`. Without a terminal the command refuses unless you pass `--yes`. It warns that running Workflows of the Worker may fail. All flags, exit codes and refusals are in the [CLI](/docs/cli#cloudflare-export).
 <!-- /agents -->
 
 ### What hasn't been tried
 
-A check against Cloudflare on 2027-01-01 showed: the upload is also taken from a Worker on legacy migrations, a token with **Workers Scripts: Edit** is enough, the data arrived complete, the Worker was restored after Ctrl-C, a 300 MB object was copied, and alarms ran about 20 seconds late. It ran through a proxy that corrected two fields of Cloudflare's answers.
+A check against Cloudflare on 2027-01-01 showed: the upload is also taken from a Worker on legacy migrations, a token with **Workers Scripts: Edit** is enough, the data arrived complete, the Worker was restored after Ctrl-C, a 300 MB object was copied, and alarms ran about 20 seconds late.
 
-Not tried there: the command as it is now, the upload that keeps your own code as the latest version, a kill, queues, crons, mail, Workflows, `--url`, split deployments, and importing such a file.
+A second check the same day ran the command without a proxy: your own code stayed the latest version, the copier's versions were deleted, `wrangler versions secret put`, `wrangler deploy` and a second export worked afterwards, the printed `curl` command restored the Worker after a SIGKILL, a Worker with static assets was refused and `--leave-copier-latest` exported it, and the file was imported.
+
+Not tried there: queues, crons, mail, Workflows, `--url`, split deployments, and what changed in the command since (the object checking the signature itself).
 
 ## Move objects between Organisms
 
