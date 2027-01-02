@@ -6,14 +6,14 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, bail};
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use super::api::{self, Api};
 use super::swap::{Deployments, Share, among};
-use super::{UPLOAD, is_copier, text, upload_version};
+use super::{UPLOAD, Upload, is_copier, plain, text, upload_version};
 
 /// What a version has that an upload takes as it is.
 const COPIED: [&str; 9] = [
@@ -76,6 +76,9 @@ pub async fn look(
     };
     let mut source = read("latest").await?;
     let latest = text(&source["id"]);
+    if !plain(&latest) {
+        bail!("Cloudflare names no latest version of Worker {worker}");
+    }
     if is_copier(&source) {
         source = read(main).await?;
     }
@@ -162,50 +165,37 @@ impl StandIn {
         upload_version(api, worker, &self.body, timeout).await
     }
 
-    /// Uploads it, a few times if it has to, and answers its ID once it is the latest version.
-    /// `before` are this command's uploads that it goes over: it never goes over another one.
+    /// Uploads it over `before`, which has to be the latest version, until it is the latest itself.
     pub async fn make_latest(
         &self,
         api: &Api,
         worker: &str,
-        before: &[&str],
-    ) -> anyhow::Result<String> {
-        let mut failed = None;
-        for attempt in 0..3 {
-            sleep(Duration::from_secs(attempt)).await;
-            if let Err(error) = expect_latest(api, worker, before).await {
-                return Err(match failed {
-                    Some(failed) => anyhow!(
-                        "{error:#}, which may be this command's own upload that failed: {failed}"
-                    ),
-                    None => error,
-                });
-            }
-            match self.upload(api, worker, UPLOAD).await {
-                Ok(id) => {
-                    let latest = expect_latest(api, worker, &[&id]).await?;
-                    if bindings(&latest) != self.bindings {
-                        bail!(
-                            "version {id} hasn't the bindings of version {}",
-                            self.source
-                        );
-                    }
-                    return Ok(id);
-                }
-                Err(error) => failed = Some(error),
-            }
+        before: &str,
+        made: &mut Upload,
+    ) -> anyhow::Result<()> {
+        expect_latest(api, worker, before).await?;
+        let id = made.note(self.upload(api, worker, UPLOAD)).await?;
+        let latest = expect_latest(api, worker, &id).await?;
+        if bindings(&latest) != self.bindings {
+            bail!(
+                "version {id} hasn't the bindings of version {}",
+                self.source
+            );
         }
-        Err(failed.map_or_else(|| anyhow!("not uploaded"), Into::into))
+        Ok(())
     }
 }
 
-/// The latest version, if it is one of `expected`. Asked a few times, as an upload may take a
-/// moment to show.
-pub async fn expect_latest(api: &Api, worker: &str, expected: &[&str]) -> anyhow::Result<Value> {
+/// The latest version, if it is `expected`. Asked a few times, as an upload may take a moment to
+/// show.
+pub async fn expect_latest(api: &Api, worker: &str, expected: &str) -> anyhow::Result<Value> {
+    if !plain(expected) {
+        bail!("{expected:?} is no version ID");
+    }
     let deployments = Deployments { api, worker };
     let mut latest = deployments.version("latest").await;
     for _ in 0..4 {
-        if matches!(&latest, Ok(latest) if expected.contains(&text(&latest["id"]).as_str())) {
+        if matches!(&latest, Ok(latest) if latest["id"] == expected) {
             break;
         }
         sleep(Duration::from_secs(1)).await;
@@ -213,7 +203,10 @@ pub async fn expect_latest(api: &Api, worker: &str, expected: &[&str]) -> anyhow
     }
     let latest = latest.context("can't read the Worker's latest version")?;
     let id = text(&latest["id"]);
-    if !expected.contains(&id.as_str()) {
+    if !plain(&id) {
+        bail!("Cloudflare names no latest version of Worker {worker}");
+    }
+    if id != expected {
         bail!("Worker {worker} got a new version meanwhile: {id} is the latest");
     }
     Ok(latest)
