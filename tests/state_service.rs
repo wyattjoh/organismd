@@ -3,6 +3,7 @@
 
 mod harness;
 
+use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -576,6 +577,52 @@ fn a_slow_write_neither_holds_up_a_rival_nor_outlives_its_lease() {
 }
 
 #[test]
+fn parallel_writes_to_a_stage_never_redo_each_others_snapshots() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let token = acquire(&daemon, "dev", "laptop", 600);
+    // As slow as a remote bucket, so that the writes overlap.
+    proxy.response_delay(Duration::from_millis(10));
+    let ready = Barrier::new(16);
+    thread::scope(|scope| {
+        for index in 0..16 {
+            let (daemon, token, ready) = (&daemon, &token, &ready);
+            scope.spawn(move || {
+                ready.wait();
+                let (status, body) = with_lease(
+                    daemon,
+                    "PUT",
+                    &format!("{STAGE}/resources/R{index:02}"),
+                    token,
+                    Some(json!({ "write": index })),
+                );
+                assert_eq!(status, 200, "write {index}: {body}");
+            });
+        }
+    });
+    let snapshots = bucket.keys("_organism/state-journal/shop/dev/").len();
+
+    let resources = daemon.request("GET", &format!("{STAGE}/resources"), None).1;
+    let written: Vec<String> = (0..16).map(|index| format!("R{index:02}")).collect();
+    assert_eq!(sorted(resources), written);
+    for (index, name) in written.iter().enumerate() {
+        assert_eq!(
+            daemon.request("GET", &format!("{STAGE}/resources/{name}"), None),
+            (200, json!({ "write": index }))
+        );
+    }
+    assert_eq!(snapshots, 16, "one snapshot for each write");
+}
+
+#[test]
 fn a_late_resource_delete_cannot_erase_a_successor_even_after_restart() {
     let harness = Harness::start();
     let bucket = harness.bucket();
@@ -769,6 +816,69 @@ fn a_delayed_commit_cannot_change_accepted_state_after_release() {
         || (proxy.forwarded_answers() > 0).then_some(()),
     );
     assert_eq!(daemon.request("GET", &resource, None), (200, original));
+}
+
+#[test]
+fn renewal_and_release_never_wait_for_commits_taking_turns() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let first = acquire(&daemon, "dev", "first", 60);
+    let lease = format!("{STAGE}/lease");
+    let blocked = format!("{STAGE}/resources/Blocked");
+    let waiting = format!("{STAGE}/resources/Waiting");
+    let value = json!({"status": "created"});
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/_organism/stack-leases/shop/dev.json",
+        bucket.name
+    ));
+    let write = |path| with_lease(&daemon, "PUT", path, &first, Some(value.clone()));
+    thread::scope(|scope| {
+        let held = scope.spawn(|| write(&blocked));
+        wait_until("held State commit", Duration::from_secs(10), || {
+            proxy.holding().then_some(())
+        });
+        let queued = scope.spawn(|| write(&waiting));
+        // Its shadow is the last thing a write stores before its commit.
+        wait_until("second write's shadow", Duration::from_secs(10), || {
+            bucket.get("_organism/state/shop/dev/resources/Waiting.json")
+        });
+        let started = Instant::now();
+        assert_eq!(with_lease(&daemon, "PUT", &lease, &first, None).0, 200);
+        assert_eq!(with_lease(&daemon, "DELETE", &lease, &first, None).0, 204);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(held.join().unwrap().0, 409);
+        assert_eq!(queued.join().unwrap().0, 409);
+    });
+    // The abandoned commit gives its turn up at once, though its request
+    // still hangs.
+    let next = acquire(&daemon, "dev", "next", 60);
+    let started = Instant::now();
+    assert_eq!(
+        with_lease(&daemon, "PUT", &waiting, &next, Some(value.clone())).0,
+        200
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        daemon.request("GET", &format!("{STAGE}/resources"), None).1,
+        json!(["Waiting"])
+    );
+    proxy.release_held();
 }
 
 #[test]
