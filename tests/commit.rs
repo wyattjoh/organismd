@@ -774,6 +774,17 @@ fn an_apps_configs_are_read_from_the_bucket_once() {
     let (status, body) = read("workers");
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["workers"][0]["config"], staged_config(&old_artifact));
+
+    // An App whose delete waits on its cleanup keeps no config, old or new.
+    let cleanup = "prefix=shop%2F";
+    proxy.refuse_matching_either(cleanup, &reads);
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(read("workers").0, 500);
+    proxy.refuse_matching(Some(cleanup));
+    assert_eq!(read("workers").0, 200);
+    proxy.refuse_matching_either(cleanup, &reads);
+    assert_eq!(read("workers").0, 500);
 }
 
 #[test]
