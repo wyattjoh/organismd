@@ -714,6 +714,69 @@ fn an_apps_workers_follow_its_last_commit() {
 }
 
 #[test]
+fn an_apps_configs_are_read_from_the_bucket_once() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let read = |path: &str| daemon.request("GET", &format!("/apps/shop/{path}"), None);
+    let reads = format!("GET /{}/_organism/artifacts/", bucket.name);
+
+    let old_artifact = greeter("hello v1");
+    let old = daemon.stage(old_artifact.clone());
+    commit(&daemon, "shop", &old);
+    // The first answer takes a read of the bucket, which keeps no failure.
+    proxy.refuse_matching(Some(&reads));
+    let (status, body) = read("workers");
+    assert_eq!(status, 500, "{body}");
+    assert!(proxy.refused_matches() > 0);
+    proxy.refuse_matching(None);
+    let (status, first) = read("workers");
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["workers"][0]["config"], staged_config(&old_artifact));
+
+    // Nothing asks the bucket for an unchanged App's Artifacts again.
+    proxy.refuse_matching(Some(&reads));
+    assert_eq!(read("workers"), (200, first));
+    let (status, body) = read("config");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["config"], staged_config(&old_artifact));
+    assert_eq!(proxy.refused_matches(), 0);
+    proxy.refuse_matching(None);
+
+    // The next Commit's config shows at once.
+    let new_artifact = greeter("hello v2");
+    let new = daemon.stage(new_artifact.clone());
+    commit(&daemon, "shop", &new);
+    let (status, body) = read("workers");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["workers"][0]["artifact"], new.as_str());
+    assert_eq!(body["workers"][0]["config"], staged_config(&new_artifact));
+
+    // That Commit dropped the first config, so a Commit back to it reads it
+    // again, and fails while its Artifact is missing.
+    commit(&daemon, "shop", &old);
+    let key = format!("_organism/artifacts/{old}.json");
+    let stored = bucket.get(&key).expect("the Artifact is stored");
+    bucket.delete(&key);
+    for path in ["workers", "config"] {
+        let (status, body) = read(path);
+        assert_eq!(status, 500, "{path}: {body}");
+    }
+    bucket.put(&key, &stored);
+    let (status, body) = read("workers");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["workers"][0]["config"], staged_config(&old_artifact));
+}
+
+#[test]
 fn refuses_invalid_artifacts_and_commits() {
     let harness = Harness::start();
     let bucket = harness.bucket();
