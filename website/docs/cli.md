@@ -68,7 +68,7 @@ organismctl app delete shop [--yes]
 | `--env KEY=VALUE` | Replace all stored entries. Repeat it for every entry to keep. |
 | `--clear-env` | Remove all entries. Cannot be combined with `--env`. |
 
-If a stack manages the app, a later deploy puts back the `--record-requests` value the stack declares, on when it declares none, so set `recordRequests` there too. The same goes for `--protect` and `protect`, and for `--storage-warn-at-mb` and `storageWarnAtMb`.
+If a stack manages the app, change the setting there too. The next deploy that changes the app puts back what the stack declares, or the default when it declares nothing: recording on, no protection, no storage warning. A deploy with nothing to change leaves your `app update` value in place.
 
 **`errors`** lists the app's [errors by type](/docs/observability#errors-by-type), with cleaned messages.
 

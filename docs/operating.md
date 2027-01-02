@@ -49,7 +49,7 @@ organismctl do shop import Room rooms.ndjson         # stops the App meanwhile
 
 Changing an App's memory or request recording starts a new Instance beside the old one and switches once it is ready. To restart an App by hand, change its memory limit.
 
-organismd [counts each App's requests](https://organismd.dev/docs/observability#request-metrics), which costs an App some CPU, latency, throughput and memory. An App near its memory limit or serving very many small requests may want it off: `organismctl app update shop --record-requests off`. A later deploy puts back the value the stack declares, on when it declares none, so set `organism: { recordRequests: false }` in the stack too.
+organismd [counts each App's requests](https://organismd.dev/docs/observability#request-metrics), which costs an App some CPU, latency, throughput and memory. An App near its memory limit or serving very many small requests may want it off: `organismctl app update shop --record-requests off`. The next deploy that changes the App puts back the value the stack declares, on when it declares none, so set `organism: { recordRequests: false }` in the stack too.
 
 `organismctl app errors shop` lists an App's errors by type with their messages. Cleaning the messages is best effort: a bare word, such as a user name, can stay, so only admins can read them.
 

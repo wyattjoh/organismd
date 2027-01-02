@@ -22,7 +22,7 @@ Answer the question or make the change on the running Organism the user named, u
 - Treat the bucket as organismd's. Leave `_organism/`, the leases and each App's ownership records alone, and use `organismctl d1`, `kv`, `r2` and `do` for App data. A file that `do` exports holds that data unencrypted: agree where it goes, and keep its contents out of the conversation.
 - Keep the secrets identity as it is. Nothing can move an Organism to a new one, and what the old one sealed becomes unreadable.
 - `organismctl app show --json` prints environment values, and `token create` prints a token once. Keep both, and the contents of credential files, out of the conversation.
-- An App that Alchemy manages takes its lasting settings from its stack. Change them there; an `organismctl` change lasts until the next deploy.
+- An App that Alchemy manages takes its lasting settings from its stack. Change them there; an `organismctl` change lasts until the next deploy that changes the App, and an unchanged deploy doesn't put the stack's value back.
 
 ## References
 
