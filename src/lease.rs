@@ -184,6 +184,13 @@ impl Lease {
         Ok(())
     }
 
+    /// Whether organismd holds the lease now and no other can take it within
+    /// `time`, even with a clock a whole skew margin ahead.
+    pub fn holds_for(&self, time: Duration) -> bool {
+        let fence = self.state.borrow().fence;
+        self.check().is_ok() && Instant::now() + time <= fence + clock_skew_margin(self.ttl)
+    }
+
     /// Cancelled once organismd no longer holds the lease, because another
     /// daemon took it, because it ran out before a renewal landed, or
     /// because organismd released it. [`Lease::check`] says why.

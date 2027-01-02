@@ -1,12 +1,14 @@
 //! The loopback S3 endpoint every Instance's workerd keeps its cluster state
 //! through ([ADR 0039](../../docs/adr/0039-loopback-storage-endpoint.md)).
 //!
-//! workerd lists its cluster's nodes and reads each one's record every 3 s
-//! for as long as it runs, and a store such as R2 bills each listing. Every
-//! write to an App's `v1/nodes/` passes through here, so once they were listed,
-//! organismd answers those reads from what it saw ([`Nodes`]). Everything
-//! else, the lease renewals included, goes to the store, signed with the
-//! App's own credentials, its bodies streamed both ways.
+//! workerd renews its node's lease, lists its cluster's nodes and reads each
+//! one's record every 3 s for as long as it runs, and a store such as R2 bills
+//! each of those. Every write to an App's `v1/nodes/` passes through here, so
+//! once they were listed, organismd answers those reads from what it saw
+//! ([`Nodes`]). It renews a node's lease there too, while the Bucket lease
+//! keeps every other organismd out for longer than an Instance serves on one.
+//! Everything else goes to the store, signed with the App's own credentials,
+//! its bodies streamed both ways.
 //!
 //! A request without an answer from the store gets a 503, which workerd
 //! takes for a write that may have landed, as it does a lost connection.
@@ -23,7 +25,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::serve::ListenerExt as _;
 use bytes::Bytes;
@@ -38,6 +40,11 @@ use crate::token;
 
 /// The most of a node's record, or of a listing of them, that is kept.
 const KEPT: usize = 1024 * 1024;
+
+/// workerd's lease, how long its record says it lasts.
+const LEASE: Duration = Duration::from_secs(20);
+/// How long an Instance serves after a renewal: peers' clocks may be 4 s ahead.
+const SERVES: Duration = Duration::from_secs(16);
 
 /// Headers that hold for one connection, or that the endpoint sets itself.
 const DROPPED: &[HeaderName] = &[
@@ -62,10 +69,14 @@ pub struct Endpoint {
     /// Cancelled once organismd no longer holds the Bucket lease.
     fence: CancellationToken,
     /// Whether it still does by the clock, which a daemon that was frozen past
-    /// its lease learns before that token fires.
-    holds_lease: Box<dyn Fn() -> bool + Send + Sync>,
+    /// its lease learns before that token fires, and no other organismd can
+    /// take it for the time given.
+    holds_lease: Box<dyn Fn(Duration) -> bool + Send + Sync>,
     /// What each running Instance may reach, by its key's digest.
     instances: Mutex<HashMap<String, Arc<Scope>>>,
+    /// What is known of each App's nodes, kept past its last Instance for the
+    /// leases granted to it.
+    nodes: Mutex<HashMap<String, Arc<Nodes>>>,
 }
 
 /// What one Instance may reach.
@@ -110,7 +121,7 @@ impl Endpoint {
         storage: StorageAccess,
         apps: PortRange,
         fence: CancellationToken,
-        holds_lease: impl Fn() -> bool + Send + Sync + 'static,
+        holds_lease: impl Fn(Duration) -> bool + Send + Sync + 'static,
     ) -> anyhow::Result<Arc<Self>> {
         let (endpoint, region) = storage.storage_location();
         let origin = endpoint.map_or_else(
@@ -139,6 +150,7 @@ impl Endpoint {
             fence,
             holds_lease: Box::new(holds_lease),
             instances: Mutex::default(),
+            nodes: Mutex::default(),
         });
         let router = Router::new().fallback(answer).with_state(endpoint.clone());
         let listener = listener.tap_io(|stream| {
@@ -163,9 +175,13 @@ impl Endpoint {
         // A Roll's two Instances see each other's writes. What is kept goes
         // with the App's last Instance, before organismd itself touches the
         // Prefix, to delete it or to convert it.
-        let nodes = (instances.values())
-            .find(|scope| scope.app == app)
-            .map_or_else(Arc::default, |scope| scope.nodes.clone());
+        let nodes = (self.nodes.lock().unwrap())
+            .entry(app.to_owned())
+            .or_default()
+            .clone();
+        if !instances.values().any(|scope| scope.app == app) {
+            nodes.forget();
+        }
         let scope = Scope {
             app: app.to_owned(),
             bucket: format!("/{bucket}/"),
@@ -234,12 +250,19 @@ impl Endpoint {
             Ok(kept) => kept,
             Err(answer) => return *answer,
         };
-        if answer.status() == StatusCode::OK
-            && let Some(record) = Record::of(answer.headers(), body)
-        {
+        if answer.status() != StatusCode::OK {
+            return answer;
+        }
+        let (mut parts, _) = answer.into_parts();
+        let body = scope.nodes.as_granted(name, body);
+        // The store's may be of the record before the lease granted since.
+        parts
+            .headers
+            .insert(header::CONTENT_LENGTH, body.len().into());
+        if let Some(record) = Record::of(&parts.headers, body.clone()) {
             scope.nodes.found(seen, name, record);
         }
-        answer
+        Response::from_parts(parts, body.into())
     }
 
     async fn write_node(&self, scope: &Scope, parts: &Parts, body: Body, name: &str) -> Response {
@@ -248,6 +271,13 @@ impl Endpoint {
             return refusal(StatusCode::BAD_REQUEST, "IncompleteBody");
         };
         let body = body.to_bytes();
+        if parts.method == Method::PUT
+            && let Some(version) = parts.headers.get(header::IF_MATCH)
+            && (self.holds_lease)(SERVES)
+            && scope.nodes.renew(name, version, &body)
+        {
+            return [(header::ETAG, version.clone())].into_response();
+        }
         // Dropped with the request, should workerd give it up: whether it
         // landed is then unknown.
         let write = scope.nodes.write(name);
@@ -322,7 +352,7 @@ impl Endpoint {
             headers.insert(name, value);
         }
         let fenced = "organismd no longer holds the Bucket lease";
-        if !(self.holds_lease)() {
+        if !(self.holds_lease)(Duration::ZERO) {
             return unanswered(&parts.method, fenced);
         }
         let sent = (self.client.request(parts.method.clone(), url))
@@ -444,6 +474,11 @@ fn plain(name: &str) -> bool {
 /// What organismd knows of an App's `v1/nodes/`, from one listing and every
 /// write since. Whatever may have changed unseen is `Unknown`, and the next
 /// read of it goes to the store.
+///
+/// A renewal that changes only how long the lease lasts stays here, so what
+/// the store holds of a running node may have run out long ago. Nobody else
+/// reads it while the Bucket lease holds; what is read back from the store
+/// gets the time granted here ([`Nodes::as_granted`]).
 #[derive(Default)]
 struct Nodes(Mutex<Seen>);
 
@@ -452,6 +487,9 @@ struct Seen {
     /// Whether `records` holds every record there is.
     listed: bool,
     records: HashMap<String, Slot>,
+    /// When the leases end that were renewed here and not in the store, by
+    /// node, in ms since the epoch.
+    granted: HashMap<String, u64>,
     /// Counts the writes as they start and end, so a read that one of them
     /// overtook is not kept.
     changes: u64,
@@ -503,7 +541,78 @@ impl Record {
     }
 }
 
+/// A node's record as far as organismd reads it: when its lease ends, and
+/// everything else but the count of its writes, which every one changes.
+fn lease_of(body: &[u8]) -> Option<(u64, serde_json::Map<String, serde_json::Value>)> {
+    let mut record: serde_json::Map<_, _> = serde_json::from_slice(body).ok()?;
+    let expires = record.remove("expires_ms")?.as_u64()?;
+    record.remove("write")?;
+    Some((expires, record))
+}
+
 impl Nodes {
+    /// Forgets all but the leases granted: an Instance whose end is unsure
+    /// keeps its objects until then.
+    fn forget(&self) {
+        let mut seen = self.0.lock().unwrap();
+        seen.changes += 1;
+        seen.listed = false;
+        seen.records.clear();
+        let now = crate::lease::now_ms();
+        seen.granted.retain(|_, expires| *expires > now);
+    }
+
+    /// Renews a lease here, if `body` replaces `version` and changes nothing
+    /// but a lease's end, to no later than workerd's own lease lasts. The
+    /// version stays the store's, which the next write there must name.
+    fn renew(&self, name: &str, version: &HeaderValue, body: &Bytes) -> bool {
+        let mut seen = self.0.lock().unwrap();
+        let Some(slot) = seen.records.get_mut(name) else {
+            return false;
+        };
+        let Known::Present(record) = &mut slot.known else {
+            return false;
+        };
+        let current = record.body.as_deref().and_then(lease_of);
+        let (Some((before, kept)), Some((expires, renewed))) = (current, lease_of(body)) else {
+            return false;
+        };
+        let latest = crate::lease::now_ms() + LEASE.as_millis() as u64;
+        if slot.writing > 0
+            || version.as_bytes() != record.etag.as_bytes()
+            || kept != renewed
+            || expires <= before
+            || expires > latest
+        {
+            return false;
+        }
+        record.size = body.len();
+        record.body = Some(body.clone());
+        seen.granted.insert(name.to_owned(), expires);
+        true
+    }
+
+    /// A record the store holds, with the end of its lease as it was last
+    /// granted here. One whose node gave its lease up ends at 0 and stays so.
+    fn as_granted(&self, name: &str, body: Bytes) -> Bytes {
+        let seen = self.0.lock().unwrap();
+        let granted = seen.granted.get(name).copied();
+        let record = serde_json::from_slice::<serde_json::Map<_, _>>(&body);
+        let (Some(granted), Ok(mut record)) = (granted, record) else {
+            return body;
+        };
+        match record
+            .get("expires_ms")
+            .and_then(|expires| expires.as_u64())
+        {
+            Some(expires) if expires != 0 && expires < granted => {
+                record.insert("expires_ms".into(), granted.into());
+                serde_json::to_vec(&record).map_or(body, Bytes::from)
+            }
+            _ => body,
+        }
+    }
+
     fn seen(&self) -> u64 {
         self.0.lock().unwrap().changes
     }
@@ -623,7 +732,13 @@ impl Drop for Write<'_> {
     fn drop(&mut self) {
         let mut seen = self.nodes.0.lock().unwrap();
         seen.changes += 1;
+        if !matches!(self.outcome, Known::Unknown) {
+            // The store now says it itself.
+            seen.granted.remove(&self.name);
+        }
         let Some(slot) = seen.records.get_mut(&self.name) else {
+            // Forgotten meanwhile, and a listing since may lack it.
+            seen.listed = false;
             return;
         };
         slot.writing -= 1;

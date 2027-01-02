@@ -15,7 +15,9 @@ An App's Prefix has one writer of those records: its own Instances, which organi
 - **organismd serves an S3 endpoint on loopback**, on a port the kernel picks outside `portRange`, and gives it to every Instance as its cluster's `aws_endpoint`. It signs each request with the App's own storage credentials, as they are at that moment, and streams it to the store and back. Status, version, `Date` and errors pass unchanged.
 - **Listings and reads of `v1/nodes/` are answered from memory.** They are loaded from the store once, then follow every write and delete that passes through. A Roll's two Instances share that copy, and it goes with the App's last Instance.
 - **A write with any outcome but success makes its record unknown**, as do two writes of one record that overlap; the next listing goes to the store. A stale copy can't lose a race for good: workerd writes these records with conditions the store checks, so a refused write clears it.
-- **Every write still goes to the store**, lease renewals included.
+- **A lease renewal is answered here**, with the version the store holds, when it changes nothing but the lease's end and the count of writes. Any other write of a record goes to the store before it is answered: the first, one that starts draining or leaves, and one with a field organismd doesn't know.
+- **Only while no other organismd can take the bucket first.** An Instance serves up to 16 s after a renewal. organismd renews a lease itself only if its own Bucket lease lasts longer than that from now, by a clock a sixth of `lease.ttlSeconds` ahead. At the default of 30 s, renewed every 10 s, that is always so; with a TTL too short for it, or while the Bucket lease can't be renewed, renewals go to the store as before.
+- **A lease granted here counts over the store's word.** What the store holds of a running node may have run out long ago, and a peer that read it would take the node's objects or delete its record. So a record read back from the store gets the end that was last granted, also for an Instance started after one whose end is unsure.
 - **Each Instance has a key of its own**, 32 random bytes in `endpoint-credentials` beside `aws-credentials`. It reaches only the App's Prefix and only until the Instance is reaped. The key is the whole proof: the endpoint doesn't check the request's signature, since Workers and other local processes can reach the port but not read the key.
 - **The endpoint forwards nothing once organismd has lost the Bucket lease**, by the fence and by the clock, so a daemon that was frozen sends nothing as it wakes.
 - `aws_endpoint` is left out of the App Config Version, or every restart of organismd would change every Version.
@@ -26,11 +28,14 @@ The R2 proxy Worker ([ADR 0024](0024-r2-via-s3-proxy-worker.md)) still goes stra
 
 - **Longer intervals in workerd.** Not possible with the pinned release: they are constants.
 - **A patched workerd.** Rejected by ADR 0023.
+- **Answer listings and reads only.** Halves the cost and keeps each lease in the store. It was built first, and is what remains when the Bucket lease is too short.
 - **Leave it.** Rejected: the cost grows with the number of Apps, not with their use.
 
 ## Consequences
 
-- An idle App lists and reads nothing in the store. Over 18 s, `tests/storage_endpoint.rs` counts 6 listings, 6 reads and 6 writes of `nodes/` without the endpoint, and 0, 0 and 6 with it.
+- An idle App asks nothing of the store. Over 18 s, `tests/storage_endpoint.rs` counts no request for it at all; without the endpoint it made 6 listings, 6 reads and 6 writes.
+- `v1/nodes/` in the store no longer tells whether an Instance runs. Only the holder of the Bucket lease may read it, once the lease was free for it to take, as `layout::wait_for_leases` does.
+- workerd compares its clock with the store's on requests it still sends, no longer every 3 s. The peers that judge its lease run on the same host.
 - An Instance depends on organismd for its storage. On Linux it already died with organismd. On macOS, where it does not, it now stops serving within its own lease (16 s), rather than going on until something kills it.
 - Every byte of an App's Durable Objects passes through organismd once more. Bodies are streamed; only node records, at most 1 MiB each, are held.
 - A record something else changed in the store, such as by hand, goes unnoticed until the App's Instances have all stopped or a write of it is refused.

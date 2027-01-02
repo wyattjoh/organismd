@@ -268,7 +268,7 @@ async fn serve(
         .collect();
     let endpoint = Endpoint::start(storage.clone(), config.port_range, fence.clone(), {
         let lease = lease.clone();
-        move || lease.check().is_ok()
+        move |time| lease.holds_for(time)
     })
     .await?;
     // With the ports as bound, so a kernel-picked API port is denied too.
