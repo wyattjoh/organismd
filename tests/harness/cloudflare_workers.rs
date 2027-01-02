@@ -100,6 +100,12 @@ pub struct Cloudflare {
     pending: Option<(Lands, Vec<(String, f64)>)>,
     /// Whether the first deployment is refused.
     pub swap_refused: bool,
+    /// How many looks fail after that refusal.
+    pub swap_refused_blind: usize,
+    /// How many of the next looks at the deployments fail.
+    pub failing_looks: usize,
+    /// Whether every look at the deployments fails once a deletion was asked for.
+    pub blind_after_delete: bool,
     /// Whether the Worker drops every request.
     deaf: bool,
     /// Whether deploying the recorded versions again fails.
@@ -154,6 +160,9 @@ impl FakeCloudflareWorkers {
             silent_swap: None,
             pending: None,
             swap_refused: false,
+            swap_refused_blind: 0,
+            failing_looks: 0,
+            blind_after_delete: false,
             deaf: false,
             restore_fails: false,
             delete_fails: false,
@@ -251,6 +260,20 @@ async fn api(
                     "shop",
                     "deployments",
                 ],
+            ) if state.failing_looks > 0 => {
+                state.failing_looks -= 1;
+                no(StatusCode::INTERNAL_SERVER_ERROR, "try again")
+            }
+            (
+                "GET",
+                [
+                    "accounts",
+                    "acct",
+                    "workers",
+                    "scripts",
+                    "shop",
+                    "deployments",
+                ],
             ) => {
                 let deployments = state.deployments.iter().map(|versions| {
                     let versions = versions.iter().map(
@@ -288,6 +311,8 @@ async fn api(
                         ok(json!({}))
                     }
                     _ if state.swap_refused && state.deploys == 1 => {
+                        // The first look after it fails too.
+                        state.failing_looks = state.swap_refused_blind;
                         no(StatusCode::FORBIDDEN, "not allowed")
                     }
                     _ if state.restore_fails && state.deploys > 1 => {
@@ -338,6 +363,9 @@ async fn api(
                 if matches!(state.pending, Some((Lands::AtDelete, _))) {
                     let (_, versions) = state.pending.take().unwrap();
                     state.deployments.insert(0, versions);
+                }
+                if state.blind_after_delete {
+                    state.failing_looks = usize::MAX;
                 }
                 let live = state.deployments[0].iter().any(|(live, _)| live == id);
                 if live || state.delete_fails {
@@ -420,8 +448,10 @@ async fn worker(
 ) -> Response {
     let mut slow = false;
     let (run, answer): (String, Option<Response>) = {
+        let deaf = cloudflare.lock().unwrap().deaf;
+        // Without the lock, which a panic would poison.
+        assert!(!deaf, "the connection is to be dropped");
         let mut state = cloudflare.lock().unwrap();
-        assert!(!state.deaf, "the connection is to be dropped");
         record(&mut state, true, &method, &uri, &headers, &body);
         let live = state.deployments[0][0].0.clone();
         let bindings = state

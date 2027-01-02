@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use self::api::Api;
 use self::export::{Copier, Exported};
-use self::swap::{Deployments, Restored, Share};
+use self::swap::{Deployments, Meanwhile, Restored, Share};
 use super::objects::{Output, interrupted, printable, read_names};
 use crate::objects::{self, FORMAT, Header};
 use crate::token;
@@ -234,55 +234,81 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
         anyhow::Ok((exported, ids))
     };
     say!("Worker {worker} is down while its {class} objects are copied.");
-    let mut replaced = BTreeSet::new();
+    let mut meanwhile = Meanwhile::default();
     let (result, mut restored) = deployments
         .swapped(
             &found.recorded,
             &ours,
             &mut interrupted,
             work,
-            &mut replaced,
+            &mut meanwhile,
         )
         .await;
-    let ours_live = async || {
-        let live = deployments.live().await;
-        live.map(|live| swap::among(&live, &ours))
-    };
     let mut copying = None;
-    // The deployment of the copier can take effect after a restore, so it is looked for again.
-    for attempt in 1.. {
-        if matches!(restored, Restored::Failed(_)) {
+    // The deployment of the copier can take effect after a restore, so all that is live is looked
+    // at again, before and after its version is deleted.
+    let mut settled = matches!(restored, Restored::Failed(_));
+    for _ in 0..3 {
+        if settled {
             break;
         }
         copying = copier.still_answers().await;
+        let live = match deployments.look().await {
+            Ok(live) => live,
+            Err(error) => {
+                restored = Restored::Failed(format!("can't tell what is live: {error:#}"));
+                settled = true;
+                break;
+            }
+        };
+        let ours_live = swap::among(&live, &ours);
+        restored = if swap::same(&live, &found.recorded) {
+            Restored::Back
+        } else {
+            // It leaves alone what somebody else deployed.
+            deployments
+                .restore(&found.recorded, &ours, &mut meanwhile)
+                .await
+        };
+        // The URL has to be asked again after a deployment.
+        if ours_live && !matches!(restored, Restored::Failed(_)) {
+            continue;
+        }
         // A second sign, for a copier that the bindings didn't show.
         if matches!(restored, Restored::Others) && copying == Some(true) {
             let reason = format!("{} still answers as the copier", found.origin);
             restored = Restored::Failed(reason);
+        }
+        if matches!(restored, Restored::Failed(_)) {
+            settled = true;
             break;
         }
-        if !ours_live().await.unwrap_or(false) {
-            let Err(error) = delete(&api, worker, &ours).await else {
-                break;
-            };
-            let live = ours_live().await;
-            if !matches!(live, Ok(true)) {
-                warn_kept(&ours, live.is_ok(), &error);
-                break;
-            }
-        }
-        if attempt == 3 {
-            restored = Restored::Failed("the copier's version is live again".into());
+        let Err(error) = delete(&api, worker, &ours).await else {
+            settled = true;
             break;
+        };
+        // A refusal may be because it is live after all.
+        let live = deployments.look().await;
+        if let Ok(live) = &live
+            && !swap::among(live, &ours)
+        {
+            warn_kept(&ours, true, &error);
+            settled = true;
+        } else {
+            say!("warning: the copier's version {ours} can't be deleted yet: {error}");
         }
-        restored = deployments
-            .restore(&found.recorded, &ours, &mut replaced)
-            .await;
     }
-    if !replaced.is_empty() && !matches!(restored, Restored::Failed(_)) {
-        let others: Vec<&str> = replaced.iter().map(String::as_str).collect();
+    if !settled {
+        restored = Restored::Failed("the copier's version is live again".into());
+    }
+    // What was left alone is gone too, if the recorded versions are live after all.
+    if matches!(restored, Restored::Back) {
+        meanwhile.replaced.append(&mut meanwhile.left);
+    }
+    if !meanwhile.replaced.is_empty() && !matches!(restored, Restored::Failed(_)) {
+        let others: Vec<&str> = meanwhile.replaced.iter().map(String::as_str).collect();
         say!(
-            "warning: a deployment made meanwhile, of the copier's version and {}, was replaced",
+            "warning: a deployment made meanwhile, with {}, was replaced",
             others.join(", ")
         );
     }

@@ -35,6 +35,15 @@ pub struct Share {
     pub percentage: f64,
 }
 
+/// What others deployed while the copier was in the Worker's place.
+#[derive(Default)]
+pub struct Meanwhile {
+    /// The versions that restoring replaced.
+    pub replaced: BTreeSet<String>,
+    /// The versions that were seen live and left alone.
+    pub left: BTreeSet<String>,
+}
+
 /// The deployments of one Worker.
 pub struct Deployments<'a> {
     pub api: &'a Api,
@@ -134,15 +143,14 @@ impl Deployments<'_> {
     }
 
     /// Runs `work` while the version `ours` has all the traffic, unless `interrupted`, then
-    /// deploys `recorded` again. Nothing stops the restore. The other versions of a deployment
-    /// that the restore replaced go into `replaced`.
+    /// deploys `recorded` again. Nothing stops the restore.
     pub async fn swapped<T>(
         &self,
         recorded: &[Share],
         ours: &str,
         interrupted: impl Future<Output = ()>,
         work: impl Future<Output = anyhow::Result<T>>,
-        replaced: &mut BTreeSet<String>,
+        meanwhile: &mut Meanwhile,
     ) -> (anyhow::Result<T>, Restored) {
         let copier = [Share {
             version_id: ours.to_owned(),
@@ -169,12 +177,12 @@ impl Deployments<'_> {
         };
         let restored = match swap {
             Swap::NotSent => Restored::Back,
-            Swap::Answered => self.restore(recorded, ours, replaced).await,
-            Swap::Refused => self.unless_live(recorded, ours, replaced).await,
-            Swap::Unanswered => match self.restore(recorded, ours, replaced).await {
+            Swap::Answered => self.restore(recorded, ours, meanwhile).await,
+            Swap::Refused => self.unless_live(recorded, ours, meanwhile).await,
+            Swap::Unanswered => match self.restore(recorded, ours, meanwhile).await {
                 Restored::Back => {
                     sleep(LATE).await;
-                    self.unless_live(recorded, ours, replaced).await
+                    self.unless_live(recorded, ours, meanwhile).await
                 }
                 restored => restored,
             },
@@ -187,12 +195,25 @@ impl Deployments<'_> {
         &self,
         recorded: &[Share],
         ours: &str,
-        replaced: &mut BTreeSet<String>,
+        meanwhile: &mut Meanwhile,
     ) -> Restored {
-        match self.live().await {
+        match self.look().await {
             Ok(live) if same(&live, recorded) => Restored::Back,
-            _ => self.restore(recorded, ours, replaced).await,
+            _ => self.restore(recorded, ours, meanwhile).await,
         }
+    }
+
+    /// The live versions, asked for a few times.
+    pub async fn look(&self) -> anyhow::Result<Vec<Share>> {
+        let mut live = self.live().await;
+        for _ in 0..2 {
+            if live.is_ok() {
+                break;
+            }
+            sleep(Duration::from_secs(1)).await;
+            live = self.live().await;
+        }
+        live
     }
 
     /// The first of `live`, but for the `recorded`, that has a copier's bindings.
@@ -215,31 +236,30 @@ impl Deployments<'_> {
         &self,
         recorded: &[Share],
         ours: &str,
-        replaced: &mut BTreeSet<String>,
+        meanwhile: &mut Meanwhile,
     ) -> Restored {
         let forced = format!("{}?force=true", self.path());
         let until = Instant::now() + RESTORE;
         let mut wait = Duration::from_secs(1);
         loop {
             // Asked a few times before deploying over what may be somebody else's.
-            let mut live = self.live().await;
-            for _ in 0..2 {
-                if live.is_ok() {
-                    break;
-                }
-                sleep(Duration::from_secs(1)).await;
-                live = self.live().await;
-            }
+            let live = self.look().await;
             let mut unknown = None;
             match &live {
                 // Any share of the traffic means the copier is live.
                 Ok(live) if among(live, ours) => {
                     let others = live.iter().filter(|share| share.version_id != ours);
-                    replaced.extend(others.map(|share| share.version_id.clone()));
+                    meanwhile
+                        .replaced
+                        .extend(others.map(|share| share.version_id.clone()));
                 }
                 Ok(live) if !same(live, recorded) => {
                     match self.copier_among(live, recorded).await {
-                        Ok(None) => return Restored::Others,
+                        Ok(None) => {
+                            let left = live.iter().map(|share| share.version_id.clone());
+                            meanwhile.left.extend(left);
+                            return Restored::Others;
+                        }
                         Ok(Some(id)) => {
                             let reason = format!("version {id}, which is live, is a copier too");
                             return Restored::Failed(reason);
