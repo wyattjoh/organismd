@@ -345,7 +345,8 @@ The command uploads your latest version again afterwards, so that the copier is 
 - `--url` must be `https`, except for this machine. Without a terminal, `--yes` is needed.
 - Ctrl-C, SIGTERM and a closed terminal end the export and still restore the Worker. Only a kill does not.
 - A failed export writes no file. It also fails if none of the names holds data.
-- If somebody else deploys the Worker meanwhile without the copier, that deployment stays, the command exits with `1` and says so, and the file is written if the copy was complete. A deployment that gives the copier any share of the traffic is replaced by what was live before, and its versions are named in a warning.
+- If somebody else deploys the Worker meanwhile without the copier, that deployment stays, the command exits with `1` and says so, and the file is written if the copy was complete. A deployment that gives the copier any share of the traffic is replaced by what was live before, and its versions are named in a warning. So is one made in the same moment as the swap or the restore, if it can't be deployed again.
+- A version that somebody else uploads before the Worker goes down stops the export, with nothing deployed.
 - One object may take 330 seconds before its first byte.
 - Restoring by hand: the command prints a `curl` command, with the values filled in, before it deploys anything. It needs `CLOUDFLARE_API_TOKEN` set. If it can't be printed, nothing is deployed.
 - It refuses, before anything is uploaded: a class that isn't there or has key-value storage, a class of the Worker whose name isn't a plain identifier, a class that is `expecting-transfer`, an export of a type other than a Durable Object or Worker, and a live version left by an earlier copier.

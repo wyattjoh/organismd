@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail};
+use anyhow::{Context as _, anyhow, bail};
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::time::sleep;
@@ -162,33 +162,59 @@ impl StandIn {
         upload_version(api, worker, &self.body, timeout).await
     }
 
-    /// Uploads it until it is seen to be the latest version, a few times.
-    pub async fn make_latest(&self, api: &Api, worker: &str) -> anyhow::Result<String> {
-        let mut failed = anyhow!("not uploaded");
+    /// Uploads it, a few times if it has to, and answers its ID once it is the latest version.
+    /// `before` are this command's uploads that it goes over: it never goes over another one.
+    pub async fn make_latest(
+        &self,
+        api: &Api,
+        worker: &str,
+        before: &[&str],
+    ) -> anyhow::Result<String> {
+        let mut failed = None;
         for attempt in 0..3 {
             sleep(Duration::from_secs(attempt)).await;
+            if let Err(error) = expect_latest(api, worker, before).await {
+                return Err(match failed {
+                    Some(failed) => anyhow!(
+                        "{error:#}, which may be this command's own upload that failed: {failed}"
+                    ),
+                    None => error,
+                });
+            }
             match self.upload(api, worker, UPLOAD).await {
-                Ok(id) => match self.check_latest(api, worker).await {
-                    Ok(()) => return Ok(id),
-                    Err(error) => failed = error,
-                },
-                Err(error) => failed = error.into(),
+                Ok(id) => {
+                    let latest = expect_latest(api, worker, &[&id]).await?;
+                    if bindings(&latest) != self.bindings {
+                        bail!(
+                            "version {id} hasn't the bindings of version {}",
+                            self.source
+                        );
+                    }
+                    return Ok(id);
+                }
+                Err(error) => failed = Some(error),
             }
         }
-        Err(failed)
+        Err(failed.map_or_else(|| anyhow!("not uploaded"), Into::into))
     }
+}
 
-    async fn check_latest(&self, api: &Api, worker: &str) -> anyhow::Result<()> {
-        let latest = (Deployments { api, worker }).version("latest").await?;
-        if is_copier(&latest) {
-            bail!("the latest version is still a copier");
+/// The latest version, if it is one of `expected`. Asked a few times, as an upload may take a
+/// moment to show.
+pub async fn expect_latest(api: &Api, worker: &str, expected: &[&str]) -> anyhow::Result<Value> {
+    let deployments = Deployments { api, worker };
+    let mut latest = deployments.version("latest").await;
+    for _ in 0..4 {
+        if matches!(&latest, Ok(latest) if expected.contains(&text(&latest["id"]).as_str())) {
+            break;
         }
-        if bindings(&latest) != self.bindings {
-            bail!(
-                "the latest version hasn't the bindings of version {}",
-                self.source
-            );
-        }
-        Ok(())
+        sleep(Duration::from_secs(1)).await;
+        latest = deployments.version("latest").await;
     }
+    let latest = latest.context("can't read the Worker's latest version")?;
+    let id = text(&latest["id"]);
+    if !expected.contains(&id.as_str()) {
+        bail!("Worker {worker} got a new version meanwhile: {id} is the latest");
+    }
+    Ok(latest)
 }
