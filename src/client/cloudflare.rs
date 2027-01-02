@@ -247,6 +247,10 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
                 "warning: somebody else deployed Worker {worker} meanwhile, so that was left as \
                  it is"
             );
+            say!("What was live before can be deployed again with either of:");
+            for command in &by_hand {
+                say!("  {command}");
+            }
             delete(&api, worker, &ours).await;
         }
         Restored::Failed(reason) => {

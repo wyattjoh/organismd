@@ -3,12 +3,15 @@
 
 mod harness;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use harness::cloudflare_workers::{Copies, FakeCloudflareWorkers, Seen, Uploads};
-use harness::signal;
+use harness::layouts::serving;
+use harness::{Harness, http_get, now_ms, signal, wait_until};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -435,6 +438,7 @@ fn somebody_elses_deployment_is_left_alone() {
     export.fake.state().copies = Copies::Meanwhile;
     let output = export.run();
     refused(&export, &output, "somebody else");
+    assert!(text(&output).1.contains("wrangler versions deploy v1@100%"));
     assert_eq!(export.deployed().len(), 1);
     assert_eq!(export.live(), [("v9".to_string(), 100.0)]);
 }
@@ -447,4 +451,221 @@ fn a_version_that_cannot_be_deleted_is_warned_about() {
     let (_, errors) = text(&output);
     assert!(output.status.success(), "{errors}");
     assert!(errors.contains("copier-1"), "{errors}");
+}
+
+/// The App, both on "Cloudflare" and in organismd: `Room` keeps rows, a `Map`, a `Date` and an
+/// alarm for the object that `name` names.
+const APP: &str = r#"
+export class Room {
+  constructor(state) { this.storage = state.storage; }
+  async fetch(request) {
+    const url = new URL(request.url);
+    const { sql } = this.storage;
+    if (url.pathname === "/seed") {
+      sql.exec("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)");
+      sql.exec("INSERT INTO notes(body) VALUES (?)", url.searchParams.get("name"));
+      await this.storage.put("map", new Map([["k", 1n]]));
+      await this.storage.put("when", new Date(86400000));
+      await this.storage.setAlarm(Number(url.searchParams.get("time")));
+      return Response.json(null);
+    }
+    const map = await this.storage.get("map");
+    const when = await this.storage.get("when");
+    return Response.json({
+      notes: sql.exec("SELECT id, body FROM notes").toArray(),
+      map: map instanceof Map && [...map].map(([key, value]) => [key, typeof value, String(value)]),
+      when: when instanceof Date && when.toISOString(),
+      alarm: await this.storage.getAlarm(),
+    });
+  }
+  alarm() {}
+}
+export class Lobby {
+  fetch() { return new Response("lobby"); }
+}
+export default {
+  fetch(request, env) {
+    const name = new URL(request.url).searchParams.get("name");
+    return env.ROOM.get(env.ROOM.idFromName(name)).fetch(request);
+  },
+};
+"#;
+
+/// A real workerd serving one Worker over the objects in `disk`, killed when dropped.
+struct Served(Child);
+
+impl Served {
+    /// `modules` are the Worker's, the main one first, and `bindings` is capnp.
+    fn start(
+        disk: &Path,
+        port: u16,
+        modules: &[(String, Vec<u8>)],
+        flags: &Value,
+        bindings: &str,
+    ) -> Self {
+        std::fs::create_dir_all(disk.join("storage")).unwrap();
+        let modules: Vec<String> = (modules.iter())
+            .map(|(name, source)| {
+                std::fs::write(disk.join(name), source).unwrap();
+                format!(r#"(name = "{name}", esModule = embed "{name}")"#)
+            })
+            .collect();
+        let config = format!(
+            r#"using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [
+    (name = "main", worker = (modules = [{}], compatibilityDate = "2024-01-01",
+      compatibilityFlags = {flags}, bindings = [{bindings}],
+      durableObjectNamespaces = [
+        (className = "Room", uniqueKey = "room-key", enableSql = true),
+        (className = "Lobby", uniqueKey = "lobby-key", enableSql = true)],
+      durableObjectStorage = (localDisk = "storage"))),
+    (name = "storage", disk = (path = "{}", writable = true))],
+  sockets = [(name = "main", address = "127.0.0.1:{port}", http = (), service = "main")]);
+"#,
+            modules.join(", "),
+            disk.join("storage").display(),
+        );
+        std::fs::write(disk.join("config.capnp"), config).unwrap();
+        let child = Command::new("workerd")
+            .args(["serve", "--experimental"])
+            .arg(disk.join("config.capnp"))
+            .stderr(std::fs::File::create(disk.join("stderr")).unwrap())
+            .spawn()
+            .expect("run workerd, which `devenv shell` has on PATH");
+        let mut served = Self(child);
+        let until = Instant::now() + Duration::from_secs(30);
+        while let Err(error) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            let ended = served.0.try_wait().unwrap();
+            if ended.is_some() || Instant::now() >= until {
+                let said = std::fs::read_to_string(disk.join("stderr")).unwrap();
+                panic!("workerd doesn't listen on {port} ({ended:?}, {error}): {said}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        served
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Fake API, real copier: the uploaded modules run on the disk the App's objects were written to,
+/// and `do import` takes the file into organismd.
+#[test]
+fn what_real_workerd_holds_is_exported_and_imported() {
+    let export = Export::new();
+    let disk = tempfile::tempdir().unwrap();
+    // The kernel's choice: a host may refuse the ports that organismd gives Apps.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let address = format!("127.0.0.1:{port}");
+    let alarm = now_ms() as i64 + 3_600_000;
+
+    let app = Served::start(
+        disk.path(),
+        port,
+        &[("app.js".into(), APP.into())],
+        &json!([]),
+        r#"(name = "ROOM", durableObjectNamespace = "Room")"#,
+    );
+    for name in ["lobby", "attic"] {
+        let seeded = http_get(&address, &format!("/seed?name={name}&time={alarm}"));
+        assert_eq!(seeded.0, 200, "{}", seeded.1);
+    }
+    let dump = |address: &str, name: &str| -> Value {
+        let (status, body) = http_get(address, &format!("/?name={name}"));
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let before = [dump(&address, "lobby"), dump(&address, "attic")];
+    assert_eq!(before[0]["map"], json!([["k", "bigint", "1"]]));
+    assert_eq!(before[0]["when"], "1970-01-02T00:00:00.000Z");
+    assert_eq!(before[0]["alarm"], alarm);
+    drop(app);
+
+    let mut command = export.command("Room");
+    command.args(["--yes", "--url", &format!("http://{address}")]);
+    let child = command.spawn().unwrap();
+    export.wait_for(|seen| seen.method == "POST" && seen.path.contains("/deployments"));
+    let upload = (export.fake.state().seen.iter())
+        .find(|seen| seen.method == "POST" && seen.path.ends_with("/versions"))
+        .unwrap()
+        .json();
+    let modules: Vec<(String, Vec<u8>)> = (upload["modules"].as_array().unwrap().iter())
+        .map(|module| {
+            let source = module["content_base64"].as_str().unwrap();
+            let name = module["name"].as_str().unwrap().into();
+            (name, STANDARD.decode(source).unwrap())
+        })
+        .collect();
+    let bindings: Vec<String> = (upload["bindings"].as_array().unwrap().iter())
+        .filter_map(|binding| {
+            let name = &binding["name"];
+            match binding["type"].as_str().unwrap() {
+                "durable_object_namespace" => Some(format!(
+                    "(name = {name}, durableObjectNamespace = {})",
+                    binding["class_name"]
+                )),
+                "plain_text" | "secret_text" => {
+                    Some(format!("(name = {name}, text = {})", binding["text"]))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let copier = Served::start(
+        disk.path(),
+        port,
+        &modules,
+        &upload["compatibility_flags"],
+        &bindings.join(", "),
+    );
+    // Gone once the App's version is deployed again, as the copier is on Cloudflare.
+    wait_until("the restore", Duration::from_secs(60), || {
+        (export.deployed().len() == 2).then_some(())
+    });
+    drop(copier);
+    let output = child.wait_with_output().unwrap();
+    let (printed, errors) = text(&output);
+    assert!(output.status.success(), "{errors}");
+    assert!(printed.contains("Exported 2 Room objects"), "{printed}");
+    assert!(errors.contains("\"ghost\""), "{errors}");
+
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let artifact = json!({
+        "module": { "name": "app.js", "content": APP },
+        "config": {
+            "compatibility_date": "2024-01-01",
+            "durable_objects": { "bindings": [
+                { "name": "ROOM", "class_name": "Room" },
+                { "name": "LOBBY", "class_name": "Lobby" },
+            ] },
+            "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room", "Lobby"] }],
+        },
+    });
+    daemon.commit_artifact("shop", artifact);
+    serving(&daemon, "shop");
+    let names = export.directory.path().join("imported-names");
+    std::fs::write(&names, "lobby\nattic\n").unwrap();
+    let imported = daemon.organismctl(&[
+        "do",
+        "shop",
+        "import",
+        "Room",
+        export.out().to_str().unwrap(),
+        "--names",
+        names.to_str().unwrap(),
+    ]);
+    assert!(imported.status.success(), "{}", text(&imported).1);
+    let address = serving(&daemon, "shop");
+    assert_eq!([dump(&address, "lobby"), dump(&address, "attic")], before);
 }

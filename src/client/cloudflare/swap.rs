@@ -20,6 +20,9 @@ const RESTORE: Duration = Duration::from_secs(60);
 /// How long each request of a restore has.
 const REQUEST: Duration = Duration::from_secs(15);
 
+/// How long asking what is live has. A restore waits for it before it deploys.
+const LOOK: Duration = Duration::from_secs(5);
+
 /// How long after an unanswered swap it may still take effect.
 const LATE: Duration = Duration::from_secs(5);
 
@@ -73,10 +76,7 @@ impl Deployments<'_> {
 
     /// The versions that are live.
     pub async fn live(&self) -> anyhow::Result<Vec<Share>> {
-        let answer = self
-            .api
-            .send(Method::GET, &self.path(), None, REQUEST)
-            .await?;
+        let answer = self.api.send(Method::GET, &self.path(), None, LOOK).await?;
         let versions = answer.result["deployments"][0]["versions"].clone();
         let shares: Vec<Share> = serde_json::from_value(versions).unwrap_or_default();
         if shares.is_empty() {
