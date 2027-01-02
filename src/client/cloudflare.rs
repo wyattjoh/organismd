@@ -822,7 +822,13 @@ async fn give_up(api: &Api, worker: &str, mut uploaded: Uploaded) {
                 let by_hand = deployments.by_hand(&uploaded.recorded);
                 let _ = say_by_hand("Restore it now, with:", &by_hand);
             }
-            Err(error) => say!("warning: can't tell whether a copier is live: {error:#}"),
+            Err(error) => {
+                // So that nothing says it isn't.
+                down = true;
+                say!("warning: can't tell whether a copier is live: {error:#}");
+                let by_hand = deployments.by_hand(&uploaded.recorded);
+                let _ = say_by_hand("If a copier is live, restore with:", &by_hand);
+            }
         }
     }
     delete_trial(api, worker, &uploaded).await;
