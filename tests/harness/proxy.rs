@@ -205,8 +205,13 @@ impl Proxy {
     /// How many requests so far have a first line, such as
     /// `GET /<bucket>/<key> HTTP/1.1`, that `counts`.
     pub fn requests_like(&self, counts: impl Fn(&str) -> bool) -> usize {
-        let lines = self.metrics.lines.lock().unwrap();
-        lines.iter().filter(|line| counts(line)).count()
+        self.lines().iter().filter(|line| counts(line)).count()
+    }
+
+    /// The first line of every request so far, for counts of several kinds at
+    /// one moment.
+    pub fn lines(&self) -> Vec<String> {
+        self.metrics.lines.lock().unwrap().clone()
     }
 
     pub fn responses(&self) -> usize {

@@ -17,8 +17,12 @@ const HEARTBEAT: Duration = Duration::from_secs(3);
 /// A dead Instance's lease (20 s) and the margins around it.
 const TAKEOVER: Duration = Duration::from_secs(60);
 
+fn is_node_write(line: &str) -> bool {
+    line.starts_with("PUT /") && line.contains("/shop/v1/nodes/")
+}
+
 fn node_writes(proxy: &Proxy) -> usize {
-    proxy.requests_like(|line| line.starts_with("PUT /") && line.contains("/shop/v1/nodes/"))
+    proxy.requests_like(is_node_write)
 }
 
 fn pid(daemon: &Daemon) -> u32 {
@@ -44,13 +48,18 @@ fn count(daemon: &Daemon) -> u64 {
 fn idle_requests(proxy: &Proxy) -> (usize, usize) {
     // The object's own writes settle first.
     std::thread::sleep(2 * HEARTBEAT);
-    let asked = || proxy.requests_like(|line| line.contains("shop"));
-    let (renewed, before) = (node_writes(proxy), asked());
+    let asked = || {
+        let mut lines = proxy.lines();
+        lines.retain(|line| line.contains("shop"));
+        let renewals = lines.iter().filter(|line| is_node_write(line)).count();
+        (renewals, lines.len() - renewals)
+    };
+    let before = asked();
     // The proxy saw the App come to be.
-    assert!(renewed > 0 && before > renewed, "{renewed} {before}");
+    assert!(before.0 > 0 && before.1 > 0, "{before:?}");
     std::thread::sleep(6 * HEARTBEAT);
-    let renewals = node_writes(proxy) - renewed;
-    (renewals, asked() - before - renewals)
+    let after = asked();
+    (after.0 - before.0, after.1 - before.1)
 }
 
 #[test]

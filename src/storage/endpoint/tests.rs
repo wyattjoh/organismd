@@ -569,3 +569,99 @@ fn the_endpoint_listens_on_no_port_the_sandbox_denies_or_another_listener_needs(
     }
     assert!(!free(6188, apps, &[6188]));
 }
+
+/// Records as the next reads of the store find them: `a.json`, version 1.
+fn stored(body: &str) -> Record {
+    let headers = HeaderMap::from_iter([(header::ETAG, "\"1\"".parse().unwrap())]);
+    Record::of(&headers, body.to_owned().into()).unwrap()
+}
+
+/// What is known once an Instance listed its peers and read `a.json`.
+fn read_once(nodes: &Nodes, body: &str) {
+    let listed = parse_listing(&listing(&[("a.json", "1")]), "shop/v1/nodes/").unwrap();
+    nodes.listed(nodes.changes(), listed);
+    nodes.found(nodes.changes(), "a.json", stored(body));
+}
+
+fn renewed(nodes: &Nodes, body: &str) -> bool {
+    let version = "\"1\"".parse().unwrap();
+    nodes.renew("a.json", &version, &body.to_owned().into())
+}
+
+#[test]
+fn a_read_that_a_renewal_overtook_is_not_kept() {
+    let more = serde_json::json!({});
+    let (old, new) = (node(1, 5, more.clone()), node(2, 15, more));
+    let nodes = Nodes::default();
+    let listed = parse_listing(&listing(&[("a.json", "1")]), "shop/v1/nodes/").unwrap();
+    nodes.listed(nodes.changes(), listed);
+    // Two Instances of a Roll read it at once.
+    let (first, second) = (nodes.changes(), nodes.changes());
+    let late = nodes.as_granted("a.json", old.clone().into());
+    nodes.found(second, "a.json", stored(&old));
+    assert!(renewed(&nodes, &new));
+    nodes.found(first, "a.json", stored(std::str::from_utf8(&late).unwrap()));
+    assert_eq!(nodes.read("a.json").unwrap().unwrap().1, new);
+}
+
+#[test]
+fn a_write_that_outlives_its_instance_takes_no_lease_granted_since() {
+    let more = serde_json::json!({});
+    let (old, new) = (node(1, 5, more.clone()), node(2, 15, more));
+    for outcome in [Known::Present(stored(&old)), Known::Absent, Known::Unknown] {
+        let nodes = Nodes::default();
+        let late = nodes.write("a.json");
+        nodes.forget();
+        read_once(&nodes, &old);
+        assert!(renewed(&nodes, &new));
+        late.done(outcome);
+        // The store is asked again, and its answer lasts as long as granted.
+        assert!(nodes.read("a.json").is_none());
+        let read = nodes.as_granted("a.json", old.clone().into());
+        assert_eq!(expiry(std::str::from_utf8(&read).unwrap()), expiry(&new));
+        // A lease given up stays so.
+        let left = node(3, 0, serde_json::json!({"expires_ms": 0, "draining": true}));
+        assert_eq!(nodes.as_granted("a.json", left.clone().into()), left);
+    }
+}
+
+#[tokio::test]
+async fn an_upload_goes_no_further_once_the_lease_ran_out_though_nothing_fired() {
+    let fixture = Fixture::start().await;
+    for lost in [false, true] {
+        *fixture.held.lock().unwrap() = Some(20);
+        let (frames, body) = futures::channel::mpsc::unbounded::<Result<Bytes, std::io::Error>>();
+        let (read, mut was_read) = futures::channel::mpsc::unbounded();
+        let body = futures::StreamExt::inspect(body, move |_| {
+            let _ = read.unbounded_send(());
+        });
+        let upload = Upload {
+            body: Mutex::new(Body::from_stream(body)),
+            fence: fixture.fence.clone(),
+            holds_lease: fixture.endpoint.holds_lease.clone(),
+        };
+        // Nothing but the client itself looks at the lease here.
+        let sent = tokio::spawn(
+            (reqwest::Client::new().put(&fixture.endpoint.origin))
+                .body(reqwest::Body::wrap(upload))
+                .send(),
+        );
+        frames.unbounded_send(Ok("half".into())).unwrap();
+        futures::StreamExt::next(&mut was_read).await.unwrap();
+        // The client waits for the rest as the host is suspended.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if lost {
+            *fixture.held.lock().unwrap() = None;
+        } else {
+            fixture.store.then(200, "", "");
+        }
+        frames.unbounded_send(Ok("rest".into())).unwrap();
+        drop(frames);
+        let answer = tokio::time::timeout(Duration::from_secs(5), sent);
+        assert_eq!(answer.await.unwrap().unwrap().is_err(), lost);
+        // The store took the first whole, and nothing of the second.
+        let asked = fixture.store.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].3, "halfrest");
+    }
+}
