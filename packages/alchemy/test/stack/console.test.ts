@@ -133,6 +133,15 @@ test(
     for (const route of ["/", "/apps/shop", "/favicon.svg"]) {
       expect(await cacheControl(route)).toBe("public, max-age=0, must-revalidate");
     }
+    // A missing asset is no page: its URL must not keep the SPA's for a year.
+    // A browser that kept the page from before asks with its ETag.
+    const etag = (await fetch(`${address}/`)).headers.get("etag");
+    expect(etag).not.toBeNull();
+    for (const headers of [new Headers(), new Headers({ "if-none-match": etag! })]) {
+      const missing = await fetch(`${address}/assets/missing-00000000.js`, { headers });
+      expect(missing.status).toBe(404);
+      expect(missing.headers.get("cache-control")).toBe("no-store");
+    }
     const other = unique("console-other");
     const first = await connect();
     const second = await connect();

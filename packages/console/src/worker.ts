@@ -74,7 +74,19 @@ export default class Console extends Cloudflare.Worker<Console>()(
         if (pathname !== "/api/live") {
           const site = env.SITE as { fetch: (request: Request) => Promise<Response> };
           const forwarded = yield* HttpServerRequest.toWeb(request);
-          return HttpServerResponse.fromWeb(yield* Effect.promise(() => site.fetch(forwarded)));
+          const reply = yield* Effect.promise(() => site.fetch(forwarded));
+          // The SPA answers a missing asset with its page, which `_headers`
+          // would have browsers keep under that URL for a year.
+          if (
+            pathname.startsWith("/assets/") &&
+            reply.headers.get("content-type")?.startsWith("text/html")
+          ) {
+            return HttpServerResponse.text("not found", {
+              status: 404,
+              headers: { "cache-control": "no-store" },
+            });
+          }
+          return HttpServerResponse.fromWeb(reply);
         }
         if (request.method !== "GET" || request.headers.upgrade?.toLowerCase() !== "websocket") {
           return HttpServerResponse.text("WebSocket upgrade required", { status: 426 });
