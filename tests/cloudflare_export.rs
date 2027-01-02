@@ -958,6 +958,30 @@ fn a_copier_that_somebody_deploys_before_the_swap_is_not_called_harmless() {
 }
 
 #[test]
+fn where_the_deployments_cannot_be_read_the_copier_is_not_said_to_be_down_or_up() {
+    let export = Export::new();
+    export.fake.state().uploads = Uploads::Blind;
+    let mut state = export.fake.state();
+    // Without a stand-in, the copier stays the latest version.
+    state.versions.get_mut("v1").unwrap()["assets"] = json!({});
+    drop(state);
+    let mut command = export.with_url("Room");
+    let output = command
+        .args(["--yes", "--leave-copier-latest"])
+        .output()
+        .unwrap();
+    let errors = text(&output).1;
+    assert!(!output.status.success(), "{errors}");
+    assert!(
+        errors.contains("If a copier is live, restore with:"),
+        "{errors}"
+    );
+    assert!(errors.contains("deployments?force=true"), "{errors}");
+    let (_, next) = errors.split_once("NEXT STEP").expect(&errors);
+    assert!(!next.contains("though not live"), "{errors}");
+}
+
+#[test]
 fn a_list_that_shows_no_object_without_a_name_is_said_to_lag() {
     let export = Export::new();
     export.fake.state().stored.pop();

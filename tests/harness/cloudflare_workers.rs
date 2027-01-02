@@ -81,6 +81,8 @@ pub enum Uploads {
     Meanwhile,
     /// Somebody else deploys the copier's version, as the latest one.
     Deployed,
+    /// Every later look at the deployments fails.
+    Blind,
 }
 
 pub struct Cloudflare {
@@ -573,6 +575,9 @@ fn upload(state: &mut Cloudflare, mut body: Value) -> (Response, bool) {
         }
         if state.uploads == Uploads::Deployed {
             state.deployments.insert(0, vec![(id.clone(), 100.0)]);
+        }
+        if state.uploads == Uploads::Blind {
+            state.failing_looks = usize::MAX;
         }
         silent = state.uploads == Uploads::Silent;
     }
