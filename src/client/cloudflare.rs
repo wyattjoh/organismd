@@ -639,6 +639,16 @@ async fn confirm(args: &Args, found: &Found) -> anyhow::Result<()> {
             Ok(_) => say!("Should Cloudflare refuse an upload of the Worker's own code, {stays}."),
         }
     }
+    if let Ok(plan) = &found.standin
+        && let Some(names) = plan.lacks()
+    {
+        say!(
+            "warning: version {} has fields that this command doesn't know: {names}. The copy of \
+             it that becomes the latest version may lack them, so deploy the Worker from its own \
+             source before building on it.",
+            plan.source
+        );
+    }
     say!(
         "Data in facets (ctx.facets) isn't copied, and the export can't tell whether there is any."
     );
@@ -895,6 +905,13 @@ async fn last_word(
                      after the next deploy: it refuses while the latest version isn't the live one.",
                     plan.source
                 );
+                if let Some(names) = plan.lacks() {
+                    say!(
+                        "warning: it may lack {names} of version {}, so deploy from source before \
+                         building on it.",
+                        plan.source
+                    );
+                }
             }
         }
         Err(error) => {

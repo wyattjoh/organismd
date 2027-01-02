@@ -48,6 +48,8 @@ pub struct StandIn {
     /// The version that it is a copy of.
     pub source: String,
     body: Value,
+    /// The source's fields that aren't known, which the copy may lack.
+    unknown: Vec<String>,
     /// The name and type of each of the source's bindings.
     bindings: BTreeSet<(String, String)>,
 }
@@ -103,14 +105,13 @@ impl StandIn {
         if !live && !empty(&source["migrations"]) {
             return not("has migrations that no deployment has run");
         }
+        // Cloudflare's answers differ from its schema, so none of these refuses an export.
         let handled = ["assets", "bindings", "containers", "migrations", "modules"];
-        let unknown = fields.iter().find(|(name, value)| {
-            let known = [&COPIED[..], &READ, &handled].concat();
-            !value.is_null() && !known.contains(&name.as_str())
-        });
-        if let Some((name, _)) = unknown {
-            return not(&format!("has {name:?}, which an upload may not keep"));
-        }
+        let known = [&COPIED[..], &READ, &handled].concat();
+        let unknown = (fields.iter())
+            .filter(|(name, value)| !value.is_null() && !known.contains(&name.as_str()))
+            .map(|(name, _)| name.clone())
+            .collect();
         let modules: Vec<Value> = (source["modules"].as_array().into_iter().flatten())
             .map(|module| {
                 json!({
@@ -138,8 +139,17 @@ impl StandIn {
         Ok(Self {
             source: id,
             body,
+            unknown,
             bindings,
         })
+    }
+
+    /// The names of the fields that the copy may lack, to say them.
+    pub fn lacks(&self) -> Option<String> {
+        let names: Vec<String> = (self.unknown.iter())
+            .map(|name| format!("{name:?}"))
+            .collect();
+        (!names.is_empty()).then(|| names.join(", "))
     }
 
     /// Uploads it once, and answers its ID.
