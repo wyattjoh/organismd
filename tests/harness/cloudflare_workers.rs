@@ -46,6 +46,19 @@ pub enum Copies {
     Hangs,
     /// Somebody else deploys while it copies.
     Meanwhile,
+    /// A version made from the copier's, as a changed secret would, is deployed while it copies.
+    Derived,
+}
+
+/// What happens to an upload.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Uploads {
+    #[default]
+    Answered,
+    /// The version is made, and no answer comes.
+    Silent,
+    /// Somebody else deploys while it is made.
+    Meanwhile,
 }
 
 pub struct Cloudflare {
@@ -60,6 +73,7 @@ pub struct Cloudflare {
     pub objects: BTreeMap<String, i64>,
     pub seen: Vec<Seen>,
     pub copies: Copies,
+    pub uploads: Uploads,
     /// How long after it came the first deployment takes effect, and it is never answered.
     pub silent_swap: Option<Duration>,
     /// Whether deploying the recorded versions again fails.
@@ -110,6 +124,7 @@ impl FakeCloudflareWorkers {
             objects: BTreeMap::new(),
             seen: Vec::new(),
             copies: Copies::Whole,
+            uploads: Uploads::Answered,
             silent_swap: None,
             restore_fails: false,
             delete_fails: false,
@@ -191,6 +206,7 @@ async fn api(
     let path = uri.path().to_string();
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let mut delay = None;
+    let mut silent = false;
     let answer = {
         let mut state = cloudflare.lock().unwrap();
         record(&mut state, false, &method, &uri, &headers, &body);
@@ -265,6 +281,10 @@ async fn api(
             ("POST", ["accounts", "acct", "workers", "workers", "shop", "versions"]) => {
                 let id = format!("copier-{}", state.versions.len());
                 state.versions.insert(id.clone(), body);
+                if state.uploads == Uploads::Meanwhile {
+                    state.deployments.insert(0, vec![("v9".into(), 100.0)]);
+                }
+                silent = state.uploads == Uploads::Silent;
                 ok(json!({ "id": id }))
             }
             (
@@ -343,6 +363,9 @@ async fn api(
             tokio::time::sleep(after).await;
             cloudflare.lock().unwrap().deployments.insert(0, versions);
         });
+        silent = true;
+    }
+    if silent {
         std::future::pending::<()>().await;
     }
     answer
@@ -439,6 +462,17 @@ fn copier(state: &mut Cloudflare, endpoint: &str, body: &Value) -> Option<Respon
                 }
                 Copies::Drops => Body::from(object).into_response(),
                 Copies::Hangs => return None,
+                Copies::Derived => {
+                    let live = state.deployments[0][0].0.clone();
+                    let version = state.versions[&live].clone();
+                    state.versions.insert("derived".into(), version);
+                    state.deployments.insert(0, vec![("derived".into(), 100.0)]);
+                    (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        axum::Json(json!({ "error": "moved" })),
+                    )
+                        .into_response()
+                }
                 Copies::Meanwhile => {
                     state.deployments.insert(0, vec![("v9".into(), 100.0)]);
                     (

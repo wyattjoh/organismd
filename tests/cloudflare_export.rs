@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use harness::cloudflare_workers::{Copies, FakeCloudflareWorkers, Seen};
+use harness::cloudflare_workers::{Copies, FakeCloudflareWorkers, Seen, Uploads};
 use harness::signal;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -309,6 +309,54 @@ fn what_cannot_be_exported_is_refused_before_any_upload() {
     assert!(text(&output).1.contains("already exists"));
     assert_eq!(std::fs::read_to_string(export.out()).unwrap(), "kept");
     export.changed_nothing();
+}
+
+#[test]
+fn an_earlier_copier_is_never_recorded_as_the_workers_own() {
+    let export = Export::new();
+    {
+        let mut state = export.fake.state();
+        let mut copier = state.versions["v1"].clone();
+        (copier["bindings"].as_array_mut().unwrap())
+            .push(json!({ "type": "plain_text", "name": "ORGANISM_RUN", "text": "earlier" }));
+        state.versions.insert("stranded".into(), copier);
+        state.deployments = vec![vec![("v1".into(), 90.0), ("stranded".into(), 10.0)]];
+    }
+    let output = export.run();
+    refused(&export, &output, "earlier copier");
+    export.changed_nothing();
+}
+
+#[test]
+fn a_deployment_made_before_the_swap_is_not_replaced() {
+    let export = Export::new();
+    export.fake.state().uploads = Uploads::Meanwhile;
+    let output = export.run();
+    refused(&export, &output, "was deployed meanwhile");
+    assert_eq!(export.deployed(), Vec::<Value>::new());
+    assert!(!export.fake.state().versions.contains_key("copier-1"));
+}
+
+#[test]
+fn an_upload_that_is_never_answered_is_warned_about() {
+    let export = Export::new();
+    export.fake.state().uploads = Uploads::Silent;
+    let child = export.start();
+    export.wait_for(|seen| seen.method == "POST" && seen.path.ends_with("/versions"));
+    signal(child.id(), libc::SIGINT);
+    let output = child.wait_with_output().unwrap();
+    refused(&export, &output, "may have been uploaded");
+    assert_eq!(export.deployed(), Vec::<Value>::new());
+}
+
+#[test]
+fn a_version_made_from_the_copier_counts_as_not_restored() {
+    let export = Export::new();
+    export.fake.state().copies = Copies::Derived;
+    let output = export.run();
+    refused(&export, &output, "NOT restored");
+    assert!(text(&output).1.contains("wrangler versions deploy v1@100%"));
+    assert!(export.fake.state().versions.contains_key("copier-1"));
 }
 
 #[test]

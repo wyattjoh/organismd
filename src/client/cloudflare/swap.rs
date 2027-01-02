@@ -171,7 +171,16 @@ impl Deployments<'_> {
         let until = Instant::now() + RESTORE;
         let mut wait = Duration::from_secs(1);
         loop {
-            if let Ok(live) = self.live().await
+            // Asked a few times before deploying over what may be somebody else's.
+            let mut live = self.live().await;
+            for _ in 0..2 {
+                if live.is_ok() {
+                    break;
+                }
+                sleep(Duration::from_secs(1)).await;
+                live = self.live().await;
+            }
+            if let Ok(live) = live
                 && !same(&live, ours)
                 && !same(&live, recorded)
             {
