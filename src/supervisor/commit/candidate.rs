@@ -355,20 +355,37 @@ impl Supervisor {
             app_credentials.session_token.as_deref(),
         )
         .map_err(Error::Internal)?;
-        let (endpoint, region) = self.storage.storage_location();
+        let (store, region) = self.storage.storage_location();
         let fleet = self.fleet_bucket(app);
         let bucket = format!("s3://{fleet}");
         let (store_bucket, _) = fleet.split_once('/').expect("Fleet has an App Prefix");
         let r2_store = R2Store {
-            endpoint: endpoint.map(str::to_owned),
+            endpoint: store.map(str::to_owned),
             bucket: store_bucket.to_owned(),
             prefix: app.clone(),
             region: region.to_owned(),
             credentials_dir: credentials_dir.clone(),
         };
+        // The Instance keeps its cluster state through organismd's endpoint,
+        // with a key of its own that is good for nothing else.
+        let storage_access = (self.endpoint.as_ref())
+            .map(|endpoint| endpoint.admit(app, store_bucket))
+            .transpose()
+            .map_err(Error::Internal)?;
+        let (cluster_credentials, endpoint) = match &storage_access {
+            Some(access) => (
+                CredentialsFile::for_endpoint(&credentials_dir, access.key())
+                    .map_err(Error::Internal)?,
+                Some(access.url()),
+            ),
+            None => (credentials.clone(), store.map(str::to_owned)),
+        };
         let mut bucket_options = vec![
             format!("aws_region={region}"),
-            format!("aws_credentials_file={}", credentials.path().display()),
+            format!(
+                "aws_credentials_file={}",
+                cluster_credentials.path().display()
+            ),
         ];
         if let Some(endpoint) = endpoint {
             bucket_options.push(format!("aws_endpoint={endpoint}"));
@@ -515,6 +532,7 @@ impl Supervisor {
                 region: region.to_owned(),
                 credentials,
                 ca_env: filter.is_some(),
+                storage_access,
                 sockets,
                 socket_names,
                 sandbox,

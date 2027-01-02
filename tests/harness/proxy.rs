@@ -30,6 +30,8 @@ struct Metrics {
     delay_ms: AtomicUsize,
     requests: AtomicUsize,
     responses: AtomicUsize,
+    /// The first line of every request.
+    lines: Mutex<Vec<String>>,
     writes: Writes,
 }
 
@@ -198,6 +200,13 @@ impl Proxy {
     /// call; background Bucket-lease traffic may add requests to that delta.
     pub fn requests(&self) -> usize {
         self.metrics.requests.load(Ordering::SeqCst)
+    }
+
+    /// How many requests so far have a first line, such as
+    /// `GET /<bucket>/<key> HTTP/1.1`, that `counts`.
+    pub fn requests_like(&self, counts: impl Fn(&str) -> bool) -> usize {
+        let lines = self.metrics.lines.lock().unwrap();
+        lines.iter().filter(|line| counts(line)).count()
     }
 
     pub fn responses(&self) -> usize {
@@ -428,6 +437,9 @@ fn pump(
                 .any(|method| buffer[..read].starts_with(method))
         {
             metrics.requests.fetch_add(1, Ordering::SeqCst);
+            let line = buffer[..read].split(|byte| *byte == b'\r').next();
+            let line = String::from_utf8_lossy(line.unwrap_or_default()).into_owned();
+            metrics.lines.lock().unwrap().push(line);
         }
         if requests.is_some() {
             match metrics.writes.take(&buffer[..read]) {

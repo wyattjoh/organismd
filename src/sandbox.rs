@@ -145,6 +145,9 @@ pub struct Settings {
     /// The bucket endpoint's port wherever it is: all that an Instance behind
     /// its App's Outbound filter may connect to outside its own block.
     pub store_port: Option<u16>,
+    /// organismd's own storage endpoint's port, which every Instance needs,
+    /// behind a filter or not.
+    pub endpoint_port: Option<u16>,
     /// workerd's absolute path; symlinks are resolved.
     pub workerd: PathBuf,
     /// organismd's `dataDir`, which no base grant may hold.
@@ -203,7 +206,8 @@ impl Sandbox {
             &[settings.api_port, settings.pingap_port],
             settings.s3_port,
         )?;
-        let filtered_connect = filtered_connect_ports(&connect, settings.store_port);
+        let filtered_connect =
+            filtered_connect_ports(&connect, &[settings.store_port, settings.endpoint_port]);
         let workerd = settings.workerd.canonicalize().with_context(|| {
             format!(
                 "sandbox: resolving workerd at {}",
@@ -467,14 +471,15 @@ pub fn connect_ports(
 }
 
 /// The ports an Instance behind its App's Outbound filter may connect to
-/// whatever its block: `store`, the bucket endpoint's, unless `connect`, what
-/// any other Instance gets, leaves it out. Its Workers' own calls go to the
+/// whatever its block: `stores`, the bucket endpoint's for its R2 proxy and
+/// that of organismd's storage endpoint, unless `connect`, what any other
+/// Instance gets, leaves one out. Its Workers' own calls go to the
 /// filter's Unix socket, and workerd itself opens no other TCP connection but
 /// to its peer and, for an App in `sandbox.apiApps`, to the TCP API, which
 /// [`BaseRuleset::for_workerd`] adds. A name resolves over UDP or a resolver's
 /// socket; DNS over TCP stays closed.
-pub fn filtered_connect_ports(connect: &[u16], store: Option<u16>) -> Vec<u16> {
-    (store.into_iter())
+pub fn filtered_connect_ports(connect: &[u16], stores: &[Option<u16>]) -> Vec<u16> {
+    (stores.iter().flatten().copied())
         .filter(|port| connect.contains(port))
         .collect()
 }
@@ -683,13 +688,15 @@ mod tests {
     #[test]
     fn a_filtered_instance_connects_only_to_the_store() {
         let connect = connect_ports(RANGE, &[Some(7000)], None).unwrap();
-        assert_eq!(filtered_connect_ports(&connect, Some(443)), [443]);
-        assert!(filtered_connect_ports(&connect, None).is_empty());
+        assert_eq!(filtered_connect_ports(&connect, &[Some(443), None]), [443]);
+        let stores = [Some(443), Some(40001)];
+        assert_eq!(filtered_connect_ports(&connect, &stores), [443, 40001]);
+        assert!(filtered_connect_ports(&connect, &[None, None]).is_empty());
         // Never a port that other Instances are denied.
-        assert!(filtered_connect_ports(&connect, Some(7000)).is_empty());
-        assert!(filtered_connect_ports(&connect, Some(20003)).is_empty());
+        assert!(filtered_connect_ports(&connect, &[Some(7000)]).is_empty());
+        assert!(filtered_connect_ports(&connect, &[Some(20003)]).is_empty());
         let loopback = connect_ports(RANGE, &[Some(7000)], Some(20003)).unwrap();
-        assert_eq!(filtered_connect_ports(&loopback, Some(20003)), [20003]);
+        assert_eq!(filtered_connect_ports(&loopback, &[Some(20003)]), [20003]);
     }
 
     #[test]
@@ -803,6 +810,7 @@ mod tests {
 
             s3_port: None,
             store_port: None,
+            endpoint_port: None,
             workerd: workerd.clone(),
             data_dir: data_dir.clone(),
             read_paths,
@@ -843,6 +851,7 @@ mod tests {
             pingap_port: None,
             s3_port: None,
             store_port: None,
+            endpoint_port: None,
             workerd: workerd.clone(),
             data_dir: root.join("data"),
             read_paths: vec![],
@@ -925,6 +934,7 @@ mod tests {
             pingap_port: None,
             s3_port: None,
             store_port: None,
+            endpoint_port: None,
             workerd: workerd.clone(),
             data_dir: data.clone(),
             read_paths: vec![],
@@ -1000,6 +1010,7 @@ an address of this host: ok
 
             s3_port: None,
             store_port: None,
+            endpoint_port: None,
             workerd,
             data_dir: data_dir.path().to_path_buf(),
             read_paths: vec![],

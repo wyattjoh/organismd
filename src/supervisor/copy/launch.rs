@@ -183,6 +183,9 @@ impl Supervisor {
                 credentials,
                 // It has no Outbound filter, so no TLS of workerd's own either.
                 ca_env: false,
+                // Straight to the store: the App's own Instances are gone, and
+                // the store has to tell the next organismd of its lease.
+                storage_access: None,
                 sockets,
                 socket_names: SocketNames {
                     public: "public".into(),

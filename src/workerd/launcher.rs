@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::metrics::receiver::Receiver;
 use crate::sandbox::landlock::Ruleset;
+use crate::storage::endpoint::Access;
 use crate::workerd::cgroup::InstanceCgroup;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -143,6 +144,8 @@ pub struct InstanceSpec {
     /// Trust the CA certificates organismd's environment names, as the App's
     /// Outbound filter does, for the TLS workerd starts in its tunnels.
     pub ca_env: bool,
+    /// Its way into organismd's storage endpoint, closed once it is reaped.
+    pub storage_access: Option<Access>,
     pub sockets: InstanceSockets,
     pub socket_names: SocketNames,
     /// The per-Instance Landlock rules, or `None` only for sandbox.mode none.
@@ -168,6 +171,19 @@ impl CredentialsFile {
         secret_access_key: &str,
         session_token: Option<&str>,
     ) -> anyhow::Result<Self> {
+        let file = Self::named(directory, "aws-credentials")?;
+        file.rotate(access_key_id, secret_access_key, session_token)?;
+        Ok(file)
+    }
+
+    /// The Instance's key to organismd's own storage endpoint.
+    pub fn for_endpoint(directory: &Path, key: &str) -> anyhow::Result<Self> {
+        let file = Self::named(directory, "endpoint-credentials")?;
+        file.rotate(key, key, None)?;
+        Ok(file)
+    }
+
+    fn named(directory: &Path, name: &str) -> anyhow::Result<Self> {
         fs::create_dir_all(directory)?;
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
         let metadata = fs::metadata(directory)?;
@@ -175,11 +191,9 @@ impl CredentialsFile {
         if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
             bail!("workerd credential directory must be owned by the daemon and have mode 0700");
         }
-        let file = Self {
-            path: directory.join("aws-credentials"),
-        };
-        file.rotate(access_key_id, secret_access_key, session_token)?;
-        Ok(file)
+        Ok(Self {
+            path: directory.join(name),
+        })
     }
 
     /// The file of a running Instance, to rotate it.
@@ -251,6 +265,7 @@ pub struct Instance {
     cgroup: Option<InstanceCgroup>,
     credentials: CredentialsFile,
     _metrics: Option<Receiver>,
+    _storage_access: Option<Access>,
 }
 
 /// The tasks draining an Instance's stdout and stderr.
@@ -449,6 +464,7 @@ impl Instance {
             cgroup: spec.cgroup,
             credentials: spec.credentials.clone(),
             _metrics: spec.metrics,
+            _storage_access: spec.storage_access,
         };
         let written = tokio::select! {
             biased;
@@ -981,6 +997,7 @@ mod tests {
             cgroup: None,
             _metrics: None,
             credentials: CredentialsFile::at(PathBuf::new()),
+            _storage_access: None,
         };
 
         assert_eq!(candidate.pid(), Some(pid));
@@ -1033,6 +1050,7 @@ mod tests {
                 region: "us-east-1".into(),
                 credentials,
                 ca_env: false,
+                storage_access: None,
                 sockets,
                 socket_names: SocketNames {
                     public: "public".into(),
@@ -1580,6 +1598,7 @@ export class MovedCounter {
             region: region.clone(),
             credentials,
             ca_env: false,
+            storage_access: None,
             sockets,
             socket_names: SocketNames {
                 public: "public".into(),
@@ -1690,6 +1709,7 @@ export class MovedCounter {
             region,
             credentials: restarted_credentials,
             ca_env: false,
+            storage_access: None,
             sockets: restarted_sockets,
             socket_names: SocketNames {
                 public: "public".into(),

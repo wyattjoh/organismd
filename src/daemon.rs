@@ -25,7 +25,7 @@ use crate::registry::Registry;
 use crate::sandbox::{self, Sandbox, SandboxView};
 use crate::secrets;
 use crate::state::Stacks;
-use crate::storage::{self, AppCredentials, StorageAccess};
+use crate::storage::{self, AppCredentials, StorageAccess, endpoint::Endpoint};
 use crate::supervisor::outbound::Filters;
 use crate::supervisor::{Supervisor, Unsettled};
 use crate::tailscale::{self, Tailscaled};
@@ -266,9 +266,15 @@ async fn serve(
         .into_iter()
         .chain(config.loopback_endpoint_port())
         .collect();
+    let endpoint = Endpoint::start(storage.clone(), config.port_range, fence.clone(), {
+        let lease = lease.clone();
+        move || lease.check().is_ok()
+    })
+    .await?;
     // With the ports as bound, so a kernel-picked API port is denied too.
     let settings = sandbox::Settings {
         api_port: api_address.map(|address| address.port()),
+        endpoint_port: Some(endpoint.port()),
         ..sandbox_settings(config, &workerd_path)
     };
     // Whatever `sandbox.mode` is: the filter refuses what the Sandbox would.
@@ -295,6 +301,7 @@ async fn serve(
         .with_cgroup_parent(cgroup_parent)
         .with_port_range(config.port_range)
         .with_reserved_ports(reserved)
+        .with_storage_endpoint(endpoint)
         .with_native_api(api_address, config.sandbox.api_apps.clone())
         .with_sandbox(sandbox, sandbox_view)
         .with_roll_timeout(Duration::from_secs(config.roll_timeout_seconds))
@@ -548,6 +555,7 @@ fn sandbox_settings(config: &Config, workerd: &Path) -> sandbox::Settings {
             .map(|public| public.pingap.listen.port()),
         s3_port: config.loopback_endpoint_port(),
         store_port: config.endpoint_port(),
+        endpoint_port: None,
         workerd: workerd.to_path_buf(),
         data_dir: config.data_dir.clone(),
         read_paths: config.sandbox.read_paths.clone(),

@@ -1606,6 +1606,8 @@ fn write_cluster(
                             | "aws_secret_access_key"
                             | "aws_token"
                             | "aws_credentials_file"
+                            // organismd's own, on another port each time it starts.
+                            | "aws_endpoint"
                     ) =>
                 {
                     normalized = format!("{key}=<redacted>");
@@ -2921,6 +2923,7 @@ mod tests {
             bucket: "s3://bucket/shop".into(),
             bucket_options: vec![
                 "aws_credentials_file=/var/run/one".into(),
+                "aws_endpoint=http://127.0.0.1:40001".into(),
                 "aws_region=auto".into(),
             ],
             key: "first-secret-cluster-key-long-enough".into(),
@@ -2936,6 +2939,7 @@ mod tests {
             bucket_options: vec![
                 "aws_region=auto".into(),
                 "aws_credentials_file=/var/run/two".into(),
+                "aws_endpoint=http://127.0.0.1:40002".into(),
             ],
             key: "second-secret-cluster-key-long-enough".into(),
             r2_store: None,
