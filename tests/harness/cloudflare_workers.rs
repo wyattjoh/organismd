@@ -79,6 +79,8 @@ pub enum Uploads {
     Silent,
     /// Somebody else deploys while it is made.
     Meanwhile,
+    /// Somebody else deploys the copier's version, as the latest one.
+    Deployed,
 }
 
 pub struct Cloudflare {
@@ -547,7 +549,7 @@ fn upload(state: &mut Cloudflare, mut body: Value) -> (Response, bool) {
         }
     }
     let bindings = body["bindings"].as_array().into_iter().flatten();
-    let copier = { bindings }.any(|binding| binding["name"] == "ORGANISM_RUN");
+    let copier = { bindings }.any(|binding| binding["name"] == "ORGANISM_OBJECTS");
     let mut silent = false;
     if !copier {
         state.standins += 1;
@@ -568,6 +570,9 @@ fn upload(state: &mut Cloudflare, mut body: Value) -> (Response, bool) {
             state.deployments.insert(0, vec![("v9".into(), 100.0)]);
             let version = state.versions["v1"].clone();
             state.versions.insert("v9".into(), version);
+        }
+        if state.uploads == Uploads::Deployed {
+            state.deployments.insert(0, vec![(id.clone(), 100.0)]);
         }
         silent = state.uploads == Uploads::Silent;
     }

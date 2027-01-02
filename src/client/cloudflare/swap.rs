@@ -210,7 +210,7 @@ impl Deployments<'_> {
     }
 
     /// The first of `live`, but for the `recorded`, that has a copier's bindings.
-    async fn copier_among(
+    pub async fn copier_among(
         &self,
         live: &[Share],
         recorded: &[Share],
