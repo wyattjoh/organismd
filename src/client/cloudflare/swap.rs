@@ -119,29 +119,20 @@ impl Deployments<'_> {
         Ok(())
     }
 
-    /// The commands that deploy `recorded` again, for when this command can't.
-    pub fn by_hand(&self, recorded: &[Share]) -> [String; 2] {
-        let url = self.api.url(&format!("{}?force=true", self.path()));
-        let curl = format!(
+    /// Deploys even over a newer version's secrets, which Cloudflare refuses otherwise.
+    fn forced(&self) -> String {
+        format!("{}?force=true", self.path())
+    }
+
+    /// The command that deploys `recorded` again, for when this command can't.
+    pub fn by_hand(&self, recorded: &[Share]) -> String {
+        let url = self.api.url(&self.forced());
+        format!(
             "curl -X POST {} -H \"Authorization: Bearer $CLOUDFLARE_API_TOKEN\" \
              -H 'Content-Type: application/json' -d {}",
             quoted(url.as_ref()),
             quoted(body(recorded).to_string().as_ref())
-        );
-        let versions: Vec<String> = (recorded.iter())
-            .map(|share| {
-                let version = format!("{}@{}%", share.version_id, share.percentage);
-                quoted(version.as_ref())
-            })
-            .collect();
-        let wrangler = format!(
-            "CLOUDFLARE_ACCOUNT_ID={} npx wrangler versions deploy {} --name {} \
-             --durable-objects-code-update-mode immediate",
-            quoted(self.api.account().as_ref()),
-            versions.join(" "),
-            quoted(self.worker.as_ref())
-        );
-        [curl, wrangler]
+        )
     }
 
     /// Runs `work` while the version `ours` has all the traffic, unless `interrupted`, then
@@ -165,7 +156,7 @@ impl Deployments<'_> {
             () = interrupted => Err(anyhow!("interrupted")),
             result = async {
                 swap = Swap::Unanswered;
-                if let Err(error) = self.deploy(&self.path(), &copier).await {
+                if let Err(error) = self.deploy(&self.forced(), &copier).await {
                     match error {
                         Error::NotSent(_) => swap = Swap::NotSent,
                         Error::Refused(_) => swap = Swap::Refused,
@@ -240,7 +231,7 @@ impl Deployments<'_> {
         ours: &str,
         meanwhile: &mut Meanwhile,
     ) -> Restored {
-        let forced = format!("{}?force=true", self.path());
+        let forced = self.forced();
         let until = Instant::now() + RESTORE;
         let mut wait = Duration::from_secs(1);
         loop {

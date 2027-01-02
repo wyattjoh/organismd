@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context as _, anyhow, bail};
 use futures::stream::{self, StreamExt as _};
 use reqwest::{Method, Response, StatusCode};
-use ring::hmac;
+use ring::signature::Ed25519KeyPair;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -39,18 +39,18 @@ const LOOKS: usize = 16;
 const BATCH: (usize, usize) = (1000, 900 * 1024);
 
 /// The copier Worker at one origin, and what proves who each side is. It has no `Debug`, as it
-/// holds the secret.
+/// holds the private key.
 pub struct Copier {
     origin: String,
     run: String,
-    key: hmac::Key,
+    key: Ed25519KeyPair,
     client: reqwest::Client,
     /// [`PATIENCE`], but in a test.
     patience: Duration,
 }
 
 impl Copier {
-    pub fn new(origin: String, run: String, secret: &[u8]) -> anyhow::Result<Self> {
+    pub fn new(origin: String, run: String, key: Ed25519KeyPair) -> anyhow::Result<Self> {
         let client = client_builder()
             .connect_timeout(IDLE)
             .build()
@@ -58,7 +58,7 @@ impl Copier {
         Ok(Self {
             origin,
             run,
-            key: hmac::Key::new(hmac::HMAC_SHA256, secret),
+            key,
             client,
             patience: PATIENCE,
         })
@@ -120,7 +120,7 @@ impl Copier {
         let path = self.path(endpoint);
         let body = body.to_string();
         let signed = format!("{path}\n{}", sha256_hex(body.as_bytes()));
-        let signature = hex(hmac::sign(&self.key, signed.as_bytes()).as_ref());
+        let signature = hex(self.key.sign(signed.as_bytes()).as_ref());
         // Asked again, a look at a large object would start over, and take as long.
         let patient = matches!(endpoint, "inspect" | "export");
         let head = if patient { self.patience } else { IDLE };
@@ -344,9 +344,15 @@ pub async fn write(
         }
     }
     if held.is_empty() {
+        // Cloudflare's list lags by minutes.
+        let listed = match stored {
+            0 => "Cloudflare's list shows no object with data, but it can lag by several minutes"
+                .to_owned(),
+            _ => format!("the namespace has at least {stored} objects with data"),
+        };
         bail!(
-            "none of the names holds data, though the namespace has {stored} objects with data; \
-             objects in a jurisdiction can't be found by name"
+            "none of the names holds data, though {listed}; objects in a jurisdiction can't be \
+             found by name"
         );
     }
     header.objects = held.len() as u64;
@@ -380,6 +386,10 @@ mod tests {
 
     use super::*;
 
+    fn key() -> Ed25519KeyPair {
+        Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap()
+    }
+
     #[tokio::test]
     async fn what_the_copier_said_is_kept_when_no_answer_comes_in_time() {
         use std::io::{BufRead as _, Write as _};
@@ -407,7 +417,7 @@ mod tests {
                 held.push(stream);
             }
         });
-        let mut copier = Copier::new(origin, "run".into(), b"secret").unwrap();
+        let mut copier = Copier::new(origin, "run".into(), key()).unwrap();
         copier.patience = Duration::from_millis(200);
         let error = copier.is_empty("id").await.unwrap_err().to_string();
         assert!(error.contains("within 0 seconds, after: boom"), "{error}");
@@ -427,7 +437,7 @@ mod tests {
                 std::thread::spawn(move || std::io::copy(&mut stream.by_ref(), &mut Vec::new()));
             }
         });
-        let mut copier = Copier::new(origin, "run".into(), b"secret").unwrap();
+        let mut copier = Copier::new(origin, "run".into(), key()).unwrap();
         copier.patience = Duration::from_millis(200);
         let error = copier.is_empty("id").await.unwrap_err().to_string();
         assert!(error.contains("no answer came within"), "{error}");

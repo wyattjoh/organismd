@@ -6,6 +6,7 @@
 mod api;
 mod export;
 mod modules;
+mod standin;
 mod swap;
 
 use std::collections::{BTreeSet, HashSet};
@@ -20,10 +21,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clap::Subcommand;
 use reqwest::{Method, Url};
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::{Value, json};
 
 use self::api::Api;
 use self::export::{Copier, Exported};
+use self::standin::StandIn;
 use self::swap::{Deployments, Meanwhile, Restored, Share};
 use super::objects::{Output, interrupted, printable, read_names};
 use crate::objects::{self, FORMAT, Header};
@@ -51,9 +54,14 @@ const RPC_DATE: &str = "2024-04-03";
 const OBJECTS: &str = "ORGANISM_OBJECTS";
 const RUN: &str = "ORGANISM_RUN";
 
-/// The copier's secret, which a later `wrangler deploy` may have carried into the Worker's own
-/// version.
-const SECRET: &str = "ORGANISM_SECRET";
+/// The copier's public key, which verifies the run's requests.
+const KEY: &str = "ORGANISM_KEY";
+
+/// How long a version's modules have to be sent or received.
+const UPLOAD: Duration = Duration::from_secs(120);
+
+/// How long the one more upload of a stand-in has, before giving up.
+const LAST_TRY: Duration = Duration::from_secs(30);
 
 /// The most names listed of those whose objects hold nothing.
 const LISTED: usize = 20;
@@ -89,6 +97,10 @@ pub struct Args {
     /// Don't ask before the Worker is taken down.
     #[arg(long)]
     yes: bool,
+    /// Export even if the copier has to stay the Worker's latest version, though
+    /// not live, until the Worker is deployed again from its own source.
+    #[arg(long)]
+    leave_copier_latest: bool,
 }
 
 /// Answers the exit code. Errors are shown here, as stderr may be closed.
@@ -115,6 +127,20 @@ struct Found {
     /// The Cloudflare IDs of the class's objects that hold data.
     stored: Vec<String>,
     origin: String,
+    /// The ID of the latest version, and what can be uploaded to stay the latest.
+    latest: String,
+    standin: Result<StandIn, String>,
+}
+
+/// What this run has uploaded, besides what was deployed.
+struct Uploaded {
+    copier: Upload,
+    /// None where the copier is left the latest version.
+    plan: Option<StandIn>,
+    /// The stand-in that showed that one can be uploaded.
+    trial: Option<String>,
+    /// The stand-in made after the copier, which is the latest version.
+    standin: Option<String>,
 }
 
 /// What became of the copier's version before it was ever deployed.
@@ -137,14 +163,21 @@ fn is_copier(version: &Value) -> bool {
     bindings.any(|binding| binding["name"] == OBJECTS || binding["name"] == RUN)
 }
 
-/// Says `lead` and the commands that restore by hand, and fails if that couldn't be shown.
-fn say_by_hand(lead: &str, by_hand: &[String]) -> io::Result<()> {
+/// Says `lead` and the command that restores by hand, and fails if that couldn't be shown.
+fn say_by_hand(lead: &str, command: &str) -> io::Result<()> {
     let mut stderr = io::stderr();
     writeln!(stderr, "{}", printable(lead))?;
-    for command in by_hand {
-        writeln!(stderr, "  {}", printable(command))?;
-    }
-    Ok(())
+    writeln!(stderr, "  {}", printable(command))
+}
+
+/// Why an export is refused where the copier would stay the latest version.
+fn cannot_stand_in(why: &str) -> anyhow::Error {
+    anyhow!(
+        "the Worker's own code can't be kept as its latest version, as {why}. The copier's \
+         version would stay the latest one, and until the Worker is deployed again from its own \
+         source, `wrangler versions secret put` or deploying the latest version would put the \
+         copier live. To export all the same, pass --leave-copier-latest; nothing was deployed"
+    )
 }
 
 async fn export_class(args: &Args) -> anyhow::Result<()> {
@@ -171,24 +204,73 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
     let names = read_names(&args.names)?;
     let api = Api::new(&account, token)?;
 
-    let mut uploaded = Upload::NotMade;
+    let mut uploaded = Uploaded {
+        copier: Upload::NotMade,
+        plan: None,
+        trial: None,
+        standin: None,
+    };
     let prepared = async {
-        let found = look(&api, worker, class, given).await?;
-        confirm(args, &found).await?;
-        let run = token::hex(&token::random::<16>()?);
-        let secret = token::random::<32>()?;
-        let hexed = token::hex(&secret);
-        let ours = upload(&api, args, &found, &run, &hexed, &mut uploaded).await?;
-        // The prompt and the upload took a while, and what was recorded is what gets restored.
-        let live = (Deployments { api: &api, worker }).live().await?;
-        if !swap::same(&live, &found.recorded) {
-            bail!("Worker {worker} was deployed meanwhile, so nothing was changed; run this again");
+        let mut found = look(&api, worker, class, given).await?;
+        if let Err(why) = &found.standin
+            && !args.leave_copier_latest
+        {
+            return Err(cannot_stand_in(why));
         }
-        let copier = Copier::new(found.origin.clone(), run, &secret)?;
-        let by_hand = (Deployments { api: &api, worker }).by_hand(&found.recorded);
-        let lead = format!("If this command is killed, restore Worker {worker} with either of:");
+        confirm(args, &found).await?;
+        let deployments = Deployments { api: &api, worker };
+        // A stand-in of what was latest before would hide a newer version.
+        if text(&deployments.version("latest").await?["id"]) != found.latest {
+            bail!(
+                "Worker {worker} got a new version meanwhile, so nothing was changed; run this again"
+            );
+        }
+        let standin = std::mem::replace(&mut found.standin, Err(String::new()));
+        if let Ok(plan) = standin {
+            match plan.upload(&api, worker, UPLOAD).await {
+                Ok(id) => {
+                    uploaded.trial = Some(id);
+                    uploaded.plan = Some(plan);
+                }
+                Err(api::Error::Refused(refusal)) => {
+                    let why = format!(
+                        "Cloudflare refused an upload of version {} again: {refusal}",
+                        plan.source
+                    );
+                    if !args.leave_copier_latest {
+                        return Err(cannot_stand_in(&why));
+                    }
+                    say!("warning: the copier's version will stay the latest one, as {why}");
+                }
+                Err(error) => {
+                    return Err(anyhow!(error).context("upload the Worker's own code again"));
+                }
+            }
+        }
+        let run = token::hex(&token::random::<16>()?);
+        let key = Ed25519KeyPair::from_seed_unchecked(&token::random::<32>()?)
+            .map_err(|_| anyhow!("can't make a key pair"))?;
+        let public = token::hex(key.public_key().as_ref());
+        let ours = upload(&api, args, &found, &run, &public, &mut uploaded.copier).await?;
+        if let Some(plan) = &uploaded.plan {
+            let made = plan.make_latest(&api, worker).await;
+            uploaded.standin = Some(made.context(
+                "the Worker's own code can't be made its latest version again, so nothing was \
+                 deployed",
+            )?);
+        }
+        // The prompt and the uploads took a while, and what was recorded is what gets restored.
+        let live = deployments.live().await?;
+        if !swap::same(&live, &found.recorded) {
+            bail!(
+                "Worker {worker} was deployed meanwhile, so nothing was deployed; run this again"
+            );
+        }
+        let copier = Copier::new(found.origin.clone(), run, key)?;
+        let by_hand = deployments.by_hand(&found.recorded);
+        let lead = format!("If this command is killed, restore Worker {worker} with:");
         say_by_hand(&lead, &by_hand)
-            .context("the restore commands can't be shown, so nothing was deployed")?;
+            .context("the restore command can't be shown, so nothing was deployed")?;
         anyhow::Ok((found, copier, ours, by_hand))
     };
     let prepared = tokio::select! {
@@ -199,19 +281,9 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
     let (found, copier, ours, by_hand) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
-            match &uploaded {
-                Upload::NotMade => {}
-                Upload::Unknown => say!(
-                    "warning: a version of Worker {worker} may have been uploaded; it is never \
-                     deployed, but holds a one-time secret, which is of no use"
-                ),
-                Upload::Made(version) => {
-                    if let Err(error) = delete(&api, worker, version).await {
-                        warn_kept(version, true, &error);
-                    }
-                }
-            }
-            return Err(error);
+            say!("error: {error:#}");
+            give_up(&api, worker, uploaded).await;
+            return Err(anyhow!("no file was written"));
         }
     };
 
@@ -245,6 +317,7 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
         )
         .await;
     let mut copying = None;
+    let mut gone = false;
     // The deployment of the copier can take effect after a restore, so all that is live is looked
     // at again, before and after its version is deleted.
     let mut settled = matches!(restored, Restored::Failed(_));
@@ -284,7 +357,7 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
             break;
         }
         let Err(error) = delete(&api, worker, &ours).await else {
-            settled = true;
+            (settled, gone) = (true, true);
             break;
         };
         // A refusal may be because it is live after all.
@@ -292,7 +365,7 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
         if let Ok(live) = &live
             && !swap::among(live, &ours)
         {
-            warn_kept(&ours, true, &error);
+            warn_kept(&ours, uploaded.standin.is_some(), &error);
             settled = true;
         } else {
             say!("warning: the copier's version {ours} can't be deleted yet: {error}");
@@ -320,12 +393,12 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
                 "warning: somebody else deployed Worker {worker} meanwhile, so that was left as \
                  it is"
             );
-            let lead = "What was live before can be deployed again with either of:";
+            let lead = "What was live before can be deployed again with:";
             let _ = say_by_hand(lead, &by_hand);
         }
         Restored::Failed(reason) => {
             say!("Worker {worker} is NOT restored: {reason}");
-            let _ = say_by_hand("Restore it now, with either of:", &by_hand);
+            let _ = say_by_hand("Restore it now, with:", &by_hand);
         }
     }
     match copying {
@@ -337,6 +410,9 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
         ),
         Some(false) => {}
     }
+    delete_trial(&api, worker, &uploaded).await;
+    let down = matches!(restored, Restored::Failed(_));
+    last_word(&api, worker, &uploaded, (!gone).then_some(&ours), down).await;
     let (exported, ids) = result.context("no file was written")?;
     // The Worker is restored, so this may take its time.
     keep(output).await?;
@@ -473,6 +549,8 @@ async fn look(api: &Api, worker: &str, class: &str, url: Option<String>) -> anyh
         cursor = next;
     }
 
+    let (standin, latest) = standin::look(api, worker, &recorded, &main).await?;
+
     let origin = match url {
         Some(origin) => origin,
         None => workers_dev(api, worker).await?,
@@ -484,6 +562,8 @@ async fn look(api: &Api, worker: &str, class: &str, url: Option<String>) -> anyh
         classes,
         stored,
         origin,
+        latest,
+        standin,
     })
 }
 
@@ -519,6 +599,15 @@ async fn confirm(args: &Args, found: &Found) -> anyhow::Result<()> {
     if workflows {
         say!("- its running Workflows may fail.");
     }
+    if args.leave_copier_latest {
+        let stays = "the copier's version stays the latest one, though not live: until the Worker \
+                     is deployed again from its own source, `wrangler versions secret put` or \
+                     deploying the latest version would put it live";
+        match &found.standin {
+            Err(why) => say!("As {why}, {stays}."),
+            Ok(_) => say!("Should Cloudflare refuse an upload of the Worker's own code, {stays}."),
+        }
+    }
     say!(
         "Data in facets (ctx.facets) isn't copied, and the export can't tell whether there is any."
     );
@@ -553,7 +642,7 @@ async fn upload(
     args: &Args,
     found: &Found,
     run: &str,
-    secret: &str,
+    public: &str,
     uploaded: &mut Upload,
 ) -> anyhow::Result<String> {
     let classes: Vec<&str> = found.classes.iter().map(String::as_str).collect();
@@ -575,14 +664,15 @@ async fn upload(
             "class_name": args.class,
         }),
         json!({ "type": "plain_text", "name": RUN, "text": run }),
-        json!({ "type": "secret_text", "name": SECRET, "text": secret }),
+        json!({ "type": "plain_text", "name": KEY, "text": public }),
     ];
     // A later `wrangler deploy` keeps the secrets of the latest uploaded version, which this is.
     let recorded = found.version["bindings"].as_array();
     for binding in recorded.into_iter().flatten() {
         let kind = binding["type"].as_str().unwrap_or_default();
         let kept = ["secret_text", "secret_key", "plain_text", "json"].contains(&kind);
-        if kept && binding["name"] != SECRET {
+        // A `wrangler deploy` with `keep_vars` may have carried an earlier key along.
+        if kept && binding["name"] != KEY {
             let version = &found.main;
             bindings
                 .push(json!({ "type": "inherit", "name": binding["name"], "version_id": version }));
@@ -611,23 +701,30 @@ async fn upload(
     if !objects.is_empty() {
         body["exports"] = objects.into();
     }
-    let path = format!("workers/workers/{}/versions", args.worker);
     *uploaded = Upload::Unknown;
-    let answer = api
-        .send(Method::POST, &path, Some(&body), Duration::from_secs(120))
-        .await;
+    let answer = upload_version(api, &args.worker, &body, UPLOAD).await;
     if let Err(api::Error::NotSent(_) | api::Error::Refused(_)) = &answer {
         *uploaded = Upload::NotMade;
     }
-    let answer = answer
-        // Cloudflare's words may repeat what was sent.
-        .map_err(|error| anyhow!(error.to_string().replace(secret, "…")))
-        .context("upload the copier")?;
+    let id = answer.context("upload the copier")?;
+    *uploaded = Upload::Made(id.clone());
+    Ok(id)
+}
+
+/// Uploads one version of the Worker, once, and answers its ID.
+async fn upload_version(
+    api: &Api,
+    worker: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<String, api::Error> {
+    let path = format!("workers/workers/{worker}/versions");
+    let answer = api.send(Method::POST, &path, Some(body), timeout).await?;
     let id = text(&answer.result["id"]);
     if !plain(&id) {
-        bail!("Cloudflare answered the upload without a version ID");
+        let reason = "Cloudflare answered the upload without a version ID";
+        return Err(api::Error::Unanswered(reason.into()));
     }
-    *uploaded = Upload::Made(id.clone());
     Ok(id)
 }
 
@@ -637,12 +734,116 @@ async fn delete(api: &Api, worker: &str, version: &str) -> Result<(), api::Error
     Ok(())
 }
 
-/// `unused` says that the version is known not to be live.
-fn warn_kept(version: &str, unused: bool, error: &api::Error) {
-    let of_no_use = if unused { ", which is of no use" } else { "" };
-    say!(
-        "warning: the copier's version {version} stays, with its one-time secret{of_no_use}: {error}"
-    );
+/// `harmless` says that the version is neither live nor the latest.
+fn warn_kept(version: &str, harmless: bool, error: &api::Error) {
+    let harm = if harmless {
+        " It is neither live nor the latest, so it does no harm."
+    } else {
+        ""
+    };
+    say!("warning: the copier's version {version} stays: {error}.{harm}");
+}
+
+/// Deletes the first stand-in, once a later one is the latest version.
+async fn delete_trial(api: &Api, worker: &str, uploaded: &Uploaded) {
+    let (Some(trial), Some(_)) = (&uploaded.trial, &uploaded.standin) else {
+        return;
+    };
+    if let Err(error) = delete(api, worker, trial).await {
+        say!(
+            "warning: version {trial}, an unused copy of the Worker's own code, stays, which does \
+             no harm: {error}"
+        );
+    }
+}
+
+/// What is left to do where nothing was deployed: the latest version is made the Worker's own
+/// again, and what was uploaded is deleted.
+async fn give_up(api: &Api, worker: &str, mut uploaded: Uploaded) {
+    let mut kept = None;
+    if !matches!(uploaded.copier, Upload::NotMade) {
+        if let (Some(plan), None) = (&uploaded.plan, &uploaded.standin) {
+            let latest = (Deployments { api, worker }).version("latest").await;
+            if latest.map_or(true, |latest| is_copier(&latest)) {
+                match plan.upload(api, worker, LAST_TRY).await {
+                    Ok(id) => uploaded.standin = Some(id),
+                    Err(error) => say!("warning: one more upload failed too: {error}"),
+                }
+            }
+        }
+        match &uploaded.copier {
+            Upload::Made(version) => {
+                if let Err(error) = delete(api, worker, version).await {
+                    warn_kept(version, uploaded.standin.is_some(), &error);
+                    kept = Some(version);
+                }
+            }
+            _ => say!(
+                "warning: a version of Worker {worker} with the copier may have been uploaded; it \
+                 is never deployed"
+            ),
+        }
+    }
+    delete_trial(api, worker, &uploaded).await;
+    if uploaded.trial.is_some() || !matches!(uploaded.copier, Upload::NotMade) {
+        last_word(api, worker, &uploaded, kept, false).await;
+    }
+}
+
+/// Looks at the latest version, whatever happened before, and says what to do about it. `kept`
+/// is the copier's version if it wasn't deleted, and `down` that it may be live.
+async fn last_word(
+    api: &Api,
+    worker: &str,
+    uploaded: &Uploaded,
+    kept: Option<&String>,
+    down: bool,
+) {
+    let next_step = |version: Option<&str>| {
+        let version = match version {
+            Some(id) => format!("The copier's version {id}"),
+            None => "A version with the copier".into(),
+        };
+        let live = if down { "" } else { ", though not live" };
+        let first = if down {
+            "Once it is restored, and before anything else,"
+        } else {
+            "Before anything else"
+        };
+        say!(
+            "NEXT STEP: {version} is the latest version of Worker {worker}{live}. {first} deploy \
+             the Worker from its own source, for example with: npx wrangler deploy. Until then \
+             don't run `wrangler versions secret put` or deploy the latest version: either would \
+             put the copier live."
+        );
+    };
+    // Without a stand-in, a copier that stays is the latest, whatever a look says.
+    let left = kept.filter(|_| uploaded.plan.is_none());
+    match (Deployments { api, worker }).version("latest").await {
+        Ok(latest) if is_copier(&latest) => next_step(latest["id"].as_str()),
+        Ok(latest) => {
+            let standin = uploaded.standin.as_ref().or(uploaded.trial.as_ref());
+            if let Some(left) = left {
+                next_step(Some(left));
+            } else if let (Some(id), Some(plan)) = (standin, &uploaded.plan)
+                && latest["id"] == id.as_str()
+            {
+                say!(
+                    "Version {id}, with the same code and settings as version {}, is now the latest \
+                     version of Worker {worker} and isn't live. `wrangler secret put` works again \
+                     after the next deploy: it refuses while the latest version isn't the live one.",
+                    plan.source
+                );
+            }
+        }
+        Err(error) => {
+            say!("warning: can't read the latest version of Worker {worker}: {error:#}");
+            if !matches!(uploaded.copier, Upload::NotMade) {
+                say!("If it is a copier:");
+                next_step(kept.map(String::as_str));
+            }
+        }
+    }
 }
 
 /// Checks the whole file, and only then gives it its name.
@@ -689,11 +890,15 @@ fn report(args: &Args, found: &Found, exported: &Exported, ids: &[String]) {
     }
     let named: HashSet<&String> = ids.iter().collect();
     let unnamed = found.stored.iter().filter(|id| !named.contains(id)).count();
+    // Cloudflare's list lags by minutes.
     match unnamed {
-        0 => {}
-        1 => say!("1 object with data has no name in --names, and is not in the file"),
-        count => {
-            say!("{count} objects with data have no name in --names, and are not in the file")
-        }
+        0 => say!(
+            "Cloudflare's list shows no object with data that --names doesn't name, but it can \
+             lag by several minutes"
+        ),
+        1 => say!("at least 1 object with data has no name in --names, and is not in the file"),
+        count => say!(
+            "at least {count} objects with data have no name in --names, and are not in the file"
+        ),
     }
 }

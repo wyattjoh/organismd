@@ -125,9 +125,9 @@ No command deletes one retired class. To reclaim the space, call `ctx.storage.de
 
 > **The whole Worker is down while it copies**, not only the class. Every route and class of it answers `503`, its crons are missed, and mail to an Email Worker fails.
 
-Cloudflare can't run this kind of copy beside your code, so the command deploys a copier in the Worker's place, and afterwards deploys your own versions again.
+Cloudflare can't run this kind of copy beside your code, so the command deploys a copier in the Worker's place, and afterwards deploys your own versions again. It also uploads your latest version again, without deploying it, so that the copier is never the latest one.
 
-**Anything written after the export is lost.** The Worker runs again when the export ends, so stop writes first. Rehearse with an earlier export before the real move. The finished command has not yet been run against Cloudflare itself (see [what hasn't been tried](#what-hasnt-been-tried)), so try it on a copy of your Worker first.
+**Anything written after the export is lost.** The Worker runs again when the export ends, so stop writes first. Rehearse with an earlier export before the real move. Not all of it has been tried on Cloudflare (see [what hasn't been tried](#what-hasnt-been-tried)), so try it on a copy of your Worker first.
 
 1. Deploy the app to Organism with the class.
 2. Collect the objects' names, one on each line, in a file such as `names.txt`. Only names you give are copied, and Cloudflare can't list them: take them from your own data, such as user or room IDs.
@@ -158,7 +158,7 @@ Cloudflare can't run this kind of copy beside your code, so the command deploys 
 
 Keep the Worker and the file until you are sure. **The file holds the objects' data unencrypted.**
 
-If the command is killed or can't restore the Worker, it has printed two commands that do: one with `curl`, one with `npx wrangler versions deploy`. Run either, and check the Worker.
+If the command is killed or can't restore the Worker, it has printed a `curl` command that does. Run it, and check the Worker. If it prints **NEXT STEP**, deploy the Worker from its own source (for example `npx wrangler deploy`) before anything else.
 
 <!-- agents -->
 The Worker needs a `workers.dev` URL, or pass `--url` with one whose host sends every path to it, without a login in front. A `--url` with a path, query or fragment is refused. The account also comes from `--account`. Without a terminal the command refuses unless you pass `--yes`. It warns that running Workflows of the Worker may fail. All flags, exit codes and refusals are in the [CLI](/docs/cli#cloudflare-export).
@@ -166,7 +166,9 @@ The Worker needs a `workers.dev` URL, or pass `--url` with one whose host sends 
 
 ### What hasn't been tried
 
-The way the copier takes the Worker's place and gives it back was tested on a scratch Worker. The finished command has not been run against Cloudflare. Neither have large objects (an object there has 128 MB of memory) or Workers that still use legacy migrations.
+A check against Cloudflare on 2027-01-01 showed: the upload is also taken from a Worker on legacy migrations, a token with **Workers Scripts: Edit** is enough, the data arrived complete, the Worker was restored after Ctrl-C, a 300 MB object was copied, and alarms ran about 20 seconds late. It ran through a proxy that corrected two fields of Cloudflare's answers.
+
+Not tried there: the command as it is now, the upload that keeps your own code as the latest version, a kill, queues, crons, mail, Workflows, `--url`, split deployments, and importing such a file.
 
 ## Move objects between Organisms
 

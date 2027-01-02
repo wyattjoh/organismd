@@ -103,9 +103,45 @@ impl Export {
         assert!(changing.is_none(), "{changing:?}");
     }
 
+    /// The copier's upload.
+    fn copier(&self) -> Value {
+        let mut uploads = self.uploads().into_iter();
+        uploads.find(is_copier).expect("an upload of the copier")
+    }
+
+    fn uploads(&self) -> Vec<Value> {
+        let state = self.fake.state();
+        (state.seen.iter())
+            .filter(|seen| seen.method == "POST" && seen.path.ends_with("/versions"))
+            .map(Seen::json)
+            .collect()
+    }
+
+    /// The latest version is no copier, and has the bindings of `source`.
+    #[track_caller]
+    fn latest_is_own(&self, source: &str) {
+        let state = self.fake.state();
+        let names = |id: &str| -> Vec<String> {
+            let bindings = state.versions[id]["bindings"].as_array().unwrap();
+            let mut names: Vec<String> = (bindings.iter())
+                .map(|binding| binding["name"].to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&state.latest), names(source), "{}", state.latest);
+    }
+
     fn live(&self) -> Vec<(String, f64)> {
         self.fake.state().deployments[0].clone()
     }
+}
+
+fn is_copier(version: &Value) -> bool {
+    let bindings = version["bindings"].as_array().unwrap();
+    bindings
+        .iter()
+        .any(|binding| binding["name"] == "ORGANISM_RUN")
 }
 
 fn text(output: &Output) -> (String, String) {
@@ -164,7 +200,7 @@ fn the_named_objects_are_written_and_the_worker_is_restored() {
     assert!(printed.contains("Exported 2 Room objects"), "{printed}");
     assert!(errors.contains("\"ghost\""), "{errors}");
     assert!(
-        errors.contains("1 object with data has no name"),
+        errors.contains("at least 1 object with data has no name"),
         "{errors}"
     );
     // The warnings, and the restore step that is there should this process be killed.
@@ -175,30 +211,48 @@ fn the_named_objects_are_written_and_the_worker_is_restored() {
         "Workflows",
         "mail to an Email Worker fails",
         "Data in facets (ctx.facets) isn't copied, and the export can't tell whether there is any",
-        "CLOUDFLARE_ACCOUNT_ID=acct npx wrangler",
-        "wrangler versions deploy v1@100%",
+        "deployments?force=true",
+        "Version standin-3, with the same code and settings as version v1, is now the latest",
+        "wrangler secret put` works again",
     ] {
         assert!(errors.contains(said), "{said} is not in {errors}");
     }
+    for said in ["wrangler versions deploy", "NEXT STEP"] {
+        assert!(!errors.contains(said), "{said} is in {errors}");
+    }
 
+    export.latest_is_own("v1");
+    let uploads: Vec<bool> = export.uploads().iter().map(is_copier).collect();
+    assert_eq!(uploads, [false, true, false]);
+    let stand_in = &export.uploads()[2];
+    assert_eq!(stand_in["modules"][0]["name"], "index.js");
+    assert_eq!(stand_in["main_module"], "index.js");
+    assert_eq!(stand_in.get("migrations"), None);
+    for binding in stand_in["bindings"].as_array().unwrap() {
+        assert_eq!(binding["type"], "inherit");
+        assert_eq!(binding["version_id"], "v1");
+    }
     assert_eq!(
         export.deployed(),
         [
-            json!([share("copier-1", 100.0)]),
+            json!([share("copier-2", 100.0)]),
             json!([share("v1", 100.0)])
         ]
     );
     assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
 
+    let uploaded = export.copier();
     let state = export.fake.state();
-    assert!(
-        !state.versions.contains_key("copier-1"),
-        "the version stays"
-    );
-    let uploaded = (state.seen.iter())
-        .find(|seen| seen.method == "POST" && seen.path.ends_with("/versions"))
-        .unwrap()
-        .json();
+    let kept: Vec<&str> = state.versions.keys().map(String::as_str).collect();
+    assert_eq!(kept, ["standin-3", "v1"]);
+    for seen in state
+        .seen
+        .iter()
+        .filter(|seen| seen.path.contains("/deployments"))
+    {
+        let swap = seen.method == "POST";
+        assert_eq!(seen.path.ends_with("?force=true"), swap, "{seen:?}");
+    }
     assert_eq!(uploaded.get("migrations"), None);
     assert_eq!(uploaded.get("exports"), None);
     assert_eq!(uploaded["main_module"], "worker.js");
@@ -217,22 +271,23 @@ fn the_named_objects_are_written_and_the_worker_is_restored() {
     assert_eq!(of("CACHE"), None);
     assert_eq!(of("ORGANISM_OBJECTS").unwrap()["class_name"], "Room");
     assert_eq!(of("ORGANISM_RUN").unwrap()["type"], "plain_text");
-    assert_eq!(of("ORGANISM_SECRET").unwrap()["type"], "secret_text");
-
-    // The token goes to the API alone, and the secret only into the upload.
-    let secret = of("ORGANISM_SECRET").unwrap()["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(secret.len(), 64);
+    assert_eq!(of("ORGANISM_KEY").unwrap()["type"], "plain_text");
+    assert_eq!(
+        of("ORGANISM_KEY").unwrap()["text"].as_str().unwrap().len(),
+        64
+    );
+    // The copier has no secret of its own, and the token goes to the API alone.
+    assert!(
+        bindings
+            .iter()
+            .all(|binding| binding["type"] != "secret_text")
+    );
     for seen in &state.seen {
         let all = format!("{} {} {}", seen.path, seen.headers, seen.body);
         assert_eq!(all.contains(TOKEN), !seen.worker, "{seen:?}");
-        let upload = seen.method == "POST" && seen.path.ends_with("/versions");
-        assert_eq!(all.contains(&secret), upload, "{seen:?}");
     }
     for said in [&printed, &errors, &file] {
-        assert!(!said.contains(TOKEN) && !said.contains(&secret), "{said}");
+        assert!(!said.contains(TOKEN), "{said}");
     }
 }
 
@@ -248,20 +303,13 @@ fn a_split_deployment_is_restored_as_it_was() {
     let output = export.run();
     let (_, errors) = text(&output);
     assert!(output.status.success(), "{errors}");
-    assert!(errors.contains("v1@10% v2@90%"), "{errors}");
+    assert!(errors.contains(r#""percentage":10.0"#), "{errors}");
     assert_eq!(
         export.deployed()[1],
         json!([share("v1", 10.0), share("v2", 90.0)])
     );
-    let state = export.fake.state();
-    let uploaded = (state.seen.iter())
-        .find(|seen| seen.method == "POST" && seen.path.ends_with("/versions"))
-        .unwrap();
-    assert!(
-        uploaded.body.contains("\"version_id\":\"v2\""),
-        "{}",
-        uploaded.body
-    );
+    let uploaded = export.copier().to_string();
+    assert!(uploaded.contains("\"version_id\":\"v2\""), "{uploaded}");
 }
 
 #[test]
@@ -334,31 +382,14 @@ fn an_earlier_copier_is_never_recorded_as_the_workers_own() {
 }
 
 #[test]
-fn a_copiers_secret_that_an_app_version_kept_is_left_out() {
-    let export = Export::new();
-    (export.fake.state().versions.get_mut("v1").unwrap()["bindings"].as_array_mut())
-        .unwrap()
-        .push(json!({ "type": "secret_text", "name": "ORGANISM_SECRET" }));
-    let output = export.run();
-    assert!(output.status.success(), "{}", text(&output).1);
-    let state = export.fake.state();
-    let uploaded = (state.seen.iter())
-        .find(|seen| seen.method == "POST" && seen.path.ends_with("/versions"))
-        .unwrap()
-        .json();
-    let secrets = (uploaded["bindings"].as_array().unwrap().iter())
-        .filter(|binding| binding["name"] == "ORGANISM_SECRET");
-    assert_eq!(secrets.count(), 1);
-}
-
-#[test]
 fn a_deployment_made_before_the_swap_is_not_replaced() {
     let export = Export::new();
     export.fake.state().uploads = Uploads::Meanwhile;
     let output = export.run();
     refused(&export, &output, "was deployed meanwhile");
     assert_eq!(export.deployed(), Vec::<Value>::new());
-    assert!(!export.fake.state().versions.contains_key("copier-1"));
+    assert!(!export.fake.state().versions.contains_key("copier-2"));
+    export.latest_is_own("v1");
 }
 
 #[test]
@@ -371,6 +402,12 @@ fn an_upload_that_is_never_answered_is_warned_about() {
     let output = child.wait_with_output().unwrap();
     refused(&export, &output, "may have been uploaded");
     assert_eq!(export.deployed(), Vec::<Value>::new());
+    export.latest_is_own("v1");
+    assert!(
+        !text(&output).1.contains("NEXT STEP"),
+        "{}",
+        text(&output).1
+    );
 }
 
 #[test]
@@ -379,8 +416,13 @@ fn a_version_made_from_the_copier_counts_as_not_restored() {
     export.fake.state().copies = Copies::Derived;
     let output = export.run();
     refused(&export, &output, "NOT restored");
-    assert!(text(&output).1.contains("wrangler versions deploy v1@100%"));
-    assert!(export.fake.state().versions.contains_key("copier-1"));
+    let errors = text(&output).1;
+    assert!(errors.contains("Restore it now, with:"), "{errors}");
+    // The latest version is a copier, which is said last.
+    assert!(
+        errors.contains("NEXT STEP: The copier's version derived"),
+        "{errors}"
+    );
 }
 
 #[test]
@@ -394,7 +436,8 @@ fn a_copy_that_fails_is_restored_and_leaves_no_file() {
         let output = export.run();
         refused(&export, &output, expected);
         assert_eq!(export.deployed()[1], json!([share("v1", 100.0)]));
-        assert!(!export.fake.state().versions.contains_key("copier-1"));
+        assert!(!export.fake.state().versions.contains_key("copier-2"));
+        export.latest_is_own("v1");
     }
 }
 
@@ -415,6 +458,7 @@ fn an_interrupt_during_the_export_restores_the_worker() {
             [("v1".to_string(), 100.0)],
             "signal {number}"
         );
+        export.latest_is_own("v1");
         assert!(!export.out().exists());
     }
 }
@@ -429,6 +473,7 @@ fn a_swap_that_is_never_answered_is_restored_even_when_it_takes_effect_late() {
     let output = child.wait_with_output().unwrap();
     refused(&export, &output, "interrupted");
     assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
+    export.latest_is_own("v1");
     let v1 = json!([share("v1", 100.0)]);
     assert_eq!(export.deployed()[1..], [v1.clone(), v1]);
 }
@@ -444,13 +489,15 @@ fn a_restore_that_fails_prints_the_step_to_take() {
     for said in [
         "curl",
         "Bearer $CLOUDFLARE_API_TOKEN",
-        "CLOUDFLARE_ACCOUNT_ID=acct npx wrangler versions deploy v1@100% --name shop --durable-objects-code-update-mode immediate",
+        "deployments?force=true",
+        "\"version_id\":\"v1\"",
     ] {
         assert!(after.contains(said), "{said} is not in {after}");
     }
     assert!(!errors.contains(TOKEN));
-    // The live version stays.
-    assert!(export.fake.state().versions.contains_key("copier-1"));
+    // The live version stays, and isn't the latest.
+    assert!(export.fake.state().versions.contains_key("copier-2"));
+    export.latest_is_own("v1");
 }
 
 #[test]
@@ -459,7 +506,7 @@ fn somebody_elses_deployment_is_left_alone() {
     export.fake.state().copies = Copies::Meanwhile;
     let output = export.run();
     refused(&export, &output, "somebody else");
-    assert!(text(&output).1.contains("wrangler versions deploy v1@100%"));
+    assert!(text(&output).1.contains("can be deployed again with:"));
     assert_eq!(export.deployed().len(), 1);
     assert_eq!(export.live(), [("v9".to_string(), 100.0)]);
 }
@@ -471,7 +518,9 @@ fn a_version_that_cannot_be_deleted_is_warned_about() {
     let output = export.run();
     let (_, errors) = text(&output);
     assert!(output.status.success(), "{errors}");
-    assert!(errors.contains("copier-1"), "{errors}");
+    assert!(errors.contains("copier-2 stays"), "{errors}");
+    assert!(errors.contains("does no harm"), "{errors}");
+    assert!(!errors.contains("NEXT STEP"), "{errors}");
 }
 
 #[test]
@@ -484,7 +533,7 @@ fn a_split_with_the_copier_in_it_is_restored_and_named() {
     assert!(errors.contains("v9, was replaced"), "{errors}");
     assert_eq!(export.deployed()[1], json!([share("v1", 100.0)]));
     assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
-    assert!(!export.fake.state().versions.contains_key("copier-1"));
+    assert!(!export.fake.state().versions.contains_key("copier-2"));
 }
 
 #[test]
@@ -494,7 +543,7 @@ fn a_copier_that_the_url_does_not_show_counts_as_not_restored() {
     let output = export.run();
     refused(&export, &output, "NOT restored");
     assert_eq!(export.deployed().len(), 1);
-    assert!(export.fake.state().versions.contains_key("copier-1"));
+    assert!(export.fake.state().versions.contains_key("copier-2"));
 }
 
 #[test]
@@ -520,8 +569,8 @@ fn a_swap_that_takes_effect_after_the_restore_is_restored_again() {
         let errors = text(&output).1;
         assert_eq!(export.live(), [("v1".to_string(), 100.0)], "{errors}");
         assert!(errors.contains("runs its own versions again"), "{errors}");
-        assert!(!errors.contains("of no use"), "{errors}");
-        assert!(!export.fake.state().versions.contains_key("copier-1"));
+        assert!(!errors.contains("neither live nor the latest"), "{errors}");
+        assert!(!export.fake.state().versions.contains_key("copier-2"));
     }
 }
 
@@ -532,7 +581,7 @@ fn a_swap_that_is_refused_deploys_nothing_more() {
     let output = export.run();
     refused(&export, &output, "not allowed");
     assert_eq!(export.deployed().len(), 1);
-    assert!(!export.fake.state().versions.contains_key("copier-1"));
+    assert!(!export.fake.state().versions.contains_key("copier-2"));
 }
 
 #[test]
@@ -584,7 +633,7 @@ fn a_worker_that_cannot_be_looked_at_is_not_said_to_be_restored() {
     assert!(!output.status.success(), "{errors}");
     assert!(errors.contains("NOT restored"), "{errors}");
     assert!(!errors.contains("runs its own versions"), "{errors}");
-    assert!(!errors.contains("of no use"), "{errors}");
+    assert!(!errors.contains("neither live nor the latest"), "{errors}");
 }
 
 #[test]
@@ -603,11 +652,7 @@ fn only_the_durable_object_exports_are_uploaded() {
         export.fake.state().versions.get_mut("v1").unwrap()["exports"] = exports;
         let output = export.run();
         assert!(output.status.success(), "{}", text(&output).1);
-        let state = export.fake.state();
-        let upload = (state.seen.iter())
-            .find(|seen| seen.method == "POST" && seen.path.ends_with("/versions"))
-            .unwrap()
-            .json();
+        let upload = export.copier();
         assert_eq!(upload.get("exports"), uploaded.as_ref());
     }
 }
@@ -680,14 +725,14 @@ fn names_that_all_hold_nothing_make_no_file() {
     let output = export.run();
     refused(&export, &output, "none of the names holds data");
     let errors = text(&output).1;
-    for said in ["3 objects with data", "jurisdiction"] {
+    for said in ["at least 3 objects with data", "jurisdiction"] {
         assert!(errors.contains(said), "{said} is not in {errors}");
     }
     assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
 }
 
 #[test]
-fn restore_commands_that_cannot_be_shown_keep_the_worker_up() {
+fn a_restore_command_that_cannot_be_shown_keeps_the_worker_up() {
     let export = Export::new();
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
@@ -695,8 +740,220 @@ fn restore_commands_that_cannot_be_shown_keep_the_worker_up() {
     let status = command.arg("--yes").stderr(writer).status().unwrap();
     assert_eq!(status.code(), Some(1));
     assert_eq!(export.deployed(), Vec::<Value>::new());
-    assert!(!export.fake.state().versions.contains_key("copier-1"));
+    assert!(!export.fake.state().versions.contains_key("copier-2"));
     assert!(!export.out().exists());
+}
+
+#[test]
+fn the_latest_version_is_the_workers_own_after_a_kill_during_the_copy() {
+    let export = Export::new();
+    export.fake.state().copies = Copies::Hangs;
+    let mut child = export.start();
+    export.wait_for(|seen| seen.path.ends_with("/export"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    export.latest_is_own("v1");
+}
+
+#[test]
+fn a_secret_put_after_an_export_holds_nothing_of_the_copiers_and_a_second_export_works() {
+    let export = Export::new();
+    assert!(export.run().status.success());
+    export.fake.state().put_secret("NEW");
+    {
+        let state = export.fake.state();
+        let latest = state.versions[&state.latest].to_string();
+        assert!(!latest.contains("ORGANISM"), "{latest}");
+    }
+    std::fs::remove_file(export.out()).unwrap();
+    let output = export.run();
+    assert!(output.status.success(), "{}", text(&output).1);
+    export.latest_is_own("with-NEW");
+}
+
+#[test]
+fn an_undeployed_newer_version_is_what_stays_the_latest() {
+    let export = Export::new();
+    {
+        let mut state = export.fake.state();
+        let mut newer = state.versions["v1"].clone();
+        newer["modules"][0]["name"] = json!("newer.js");
+        newer["main_module"] = json!("newer.js");
+        state.add("v2", newer);
+        state.put_secret("NEW");
+    }
+    let output = export.run();
+    assert!(output.status.success(), "{}", text(&output).1);
+    export.latest_is_own("with-NEW");
+    assert_eq!(export.uploads()[2]["main_module"], "newer.js");
+    // The copier takes its secrets from what is live.
+    assert!(!export.copier().to_string().contains("NEW"));
+    assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
+}
+
+#[test]
+fn a_copier_that_was_left_the_latest_version_is_replaced() {
+    let export = Export::new();
+    {
+        let mut state = export.fake.state();
+        let mut copier = state.versions["v1"].clone();
+        (copier["bindings"].as_array_mut().unwrap())
+            .push(json!({ "type": "plain_text", "name": "ORGANISM_RUN", "text": "earlier" }));
+        state.add("stranded", copier);
+    }
+    let output = export.run();
+    assert!(output.status.success(), "{}", text(&output).1);
+    export.latest_is_own("v1");
+}
+
+type Change = fn(&mut Value);
+
+/// Changes `v1` so that an upload can't make the same again.
+const NOT_AGAIN: [(&str, Change); 5] = [
+    ("static assets", |version| {
+        version["assets"] = json!({ "config": {} })
+    }),
+    ("static assets", |version| {
+        let assets = json!({ "type": "assets", "name": "ASSETS" });
+        version["bindings"].as_array_mut().unwrap().push(assets);
+    }),
+    ("containers", |version| {
+        version["containers"] = json!([{ "class_name": "Room" }])
+    }),
+    ("no modules", |version| version["modules"] = json!([])),
+    ("\"tail_consumers\"", |version| {
+        version["tail_consumers"] = json!([])
+    }),
+];
+
+#[test]
+fn a_worker_whose_code_cannot_be_uploaded_again_is_refused() {
+    for (why, change) in NOT_AGAIN {
+        let export = Export::new();
+        change(export.fake.state().versions.get_mut("v1").unwrap());
+        let output = export.run();
+        refused(&export, &output, why);
+        assert!(text(&output).1.contains("--leave-copier-latest"));
+        export.changed_nothing();
+    }
+    // Migrations that a deployment ran are not sent again; others can't be left out.
+    let export = Export::new();
+    {
+        let mut state = export.fake.state();
+        let mut newer = state.versions["v1"].clone();
+        newer["migrations"] = json!({ "new_tag": "v2" });
+        state.add("v2", newer);
+    }
+    let output = export.run();
+    refused(&export, &output, "migrations");
+    export.changed_nothing();
+    let export = Export::new();
+    export.fake.state().versions.get_mut("v1").unwrap()["migrations"] = json!({ "new_tag": "v1" });
+    let output = export.run();
+    assert!(output.status.success(), "{}", text(&output).1);
+    assert!(
+        export
+            .uploads()
+            .iter()
+            .all(|upload| upload.get("migrations").is_none())
+    );
+}
+
+#[test]
+fn the_copier_is_left_the_latest_version_only_when_asked() {
+    for copies in [Copies::Whole, Copies::Fails] {
+        let export = Export::new();
+        {
+            let mut state = export.fake.state();
+            state.copies = copies;
+            state.versions.get_mut("v1").unwrap()["assets"] = json!({});
+        }
+        let mut command = export.with_url("Room");
+        let output = command
+            .args(["--yes", "--leave-copier-latest"])
+            .output()
+            .unwrap();
+        let errors = text(&output).1;
+        assert_eq!(output.status.success(), copies == Copies::Whole, "{errors}");
+        let (before, after) = errors.split_once("is down while").expect(&errors);
+        assert!(before.contains("stays the latest one"), "{errors}");
+        assert!(
+            after.contains("NEXT STEP: The copier's version copier-1"),
+            "{errors}"
+        );
+        assert!(after.contains("npx wrangler deploy"), "{errors}");
+        assert_eq!(export.uploads().len(), 1);
+        assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
+    }
+}
+
+#[test]
+fn a_refused_upload_of_the_workers_own_code_stops_before_the_copier() {
+    let export = Export::new();
+    export.fake.state().standin_refused_from = Some(1);
+    let output = export.run();
+    refused(&export, &output, "--leave-copier-latest");
+    assert_eq!(export.uploads().len(), 1);
+    assert_eq!(export.deployed(), Vec::<Value>::new());
+
+    let mut command = export.with_url("Room");
+    let output = command
+        .args(["--yes", "--leave-copier-latest"])
+        .output()
+        .unwrap();
+    let errors = text(&output).1;
+    assert!(output.status.success(), "{errors}");
+    assert!(errors.contains("NEXT STEP"), "{errors}");
+}
+
+#[test]
+fn a_copier_that_cannot_be_covered_is_never_deployed() {
+    let export = Export::new();
+    export.fake.state().standin_refused_from = Some(2);
+    let output = export.run();
+    refused(&export, &output, "made its latest version again");
+    assert!(
+        text(&output)
+            .1
+            .contains("NEXT STEP: The copier's version copier-2")
+    );
+    assert_eq!(export.deployed(), Vec::<Value>::new());
+    // The trial, the copier, three tries and one more.
+    assert_eq!(export.uploads().len(), 6);
+    let deleted = |seen: &Seen| seen.method == "DELETE" && seen.path.ends_with("/copier-2");
+    assert!(export.fake.state().seen.iter().any(deleted));
+}
+
+#[test]
+fn an_interrupt_while_the_copier_is_covered_tries_once_more() {
+    let export = Export::new();
+    export.fake.state().standin_silent = Some(2);
+    let child = export.start();
+    let until = Instant::now() + Duration::from_secs(20);
+    while export.uploads().len() < 3 {
+        assert!(
+            Instant::now() < until,
+            "no second upload of the Worker's own code"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    signal(child.id(), libc::SIGINT);
+    let output = child.wait_with_output().unwrap();
+    refused(&export, &output, "interrupted");
+    assert_eq!(export.deployed(), Vec::<Value>::new());
+    export.latest_is_own("v1");
+    assert!(!export.fake.state().versions.contains_key("copier-2"));
+    assert!(!text(&output).1.contains("NEXT STEP"));
+}
+
+#[test]
+fn a_list_that_shows_no_object_without_a_name_is_said_to_lag() {
+    let export = Export::new();
+    export.fake.state().stored.pop();
+    let output = export.run();
+    let errors = text(&output).1;
+    assert!(output.status.success(), "{errors}");
+    assert!(errors.contains("can lag by several minutes"), "{errors}");
 }
 
 /// The App, both on "Cloudflare" and in organismd: `Room` keeps rows, a `Map`, a `Date` and an
@@ -839,10 +1096,7 @@ fn what_real_workerd_holds_is_exported_and_imported() {
     command.args(["--yes", "--url", &format!("http://{address}")]);
     let child = command.spawn().unwrap();
     export.wait_for(|seen| seen.method == "POST" && seen.path.contains("/deployments"));
-    let upload = (export.fake.state().seen.iter())
-        .find(|seen| seen.method == "POST" && seen.path.ends_with("/versions"))
-        .unwrap()
-        .json();
+    let upload = export.copier();
     let modules: Vec<(String, Vec<u8>)> = (upload["modules"].as_array().unwrap().iter())
         .map(|module| {
             let source = module["content_base64"].as_str().unwrap();
