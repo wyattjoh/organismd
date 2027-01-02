@@ -808,7 +808,7 @@ fn a_copier_that_was_left_the_latest_version_is_replaced() {
 type Change = fn(&mut Value);
 
 /// Changes `v1` so that an upload can't make the same again.
-const NOT_AGAIN: [(&str, Change); 5] = [
+const NOT_AGAIN: [(&str, Change); 4] = [
     ("static assets", |version| {
         version["assets"] = json!({ "config": {} })
     }),
@@ -820,10 +820,36 @@ const NOT_AGAIN: [(&str, Change); 5] = [
         version["containers"] = json!([{ "class_name": "Room" }])
     }),
     ("no modules", |version| version["modules"] = json!([])),
-    ("\"tail_consumers\"", |version| {
-        version["tail_consumers"] = json!([])
-    }),
 ];
+
+#[test]
+fn a_field_that_is_not_known_is_left_out_of_the_copy_and_named() {
+    let export = Export::new();
+    {
+        let mut state = export.fake.state();
+        let version = state.versions.get_mut("v1").unwrap();
+        version["tail_consumers"] = json!([]);
+        version["observability"] = json!({ "enabled": true });
+        version["logpush"] = Value::Null;
+    }
+    let output = export.run();
+    let errors = text(&output).1;
+    assert!(output.status.success(), "{errors}");
+    let names = r#""observability", "tail_consumers""#;
+    let (before, after) = errors.split_once("is down while").expect(&errors);
+    assert!(before.contains(names), "{errors}");
+    assert!(
+        before.contains("from its own source before building on it"),
+        "{errors}"
+    );
+    let (_, closing) = after.split_once("Version standin-3").expect(&errors);
+    assert!(closing.contains(names), "{errors}");
+    for upload in export.uploads().iter().filter(|upload| !is_copier(upload)) {
+        assert_eq!(upload.get("tail_consumers"), None);
+        assert_eq!(upload.get("observability"), None);
+    }
+    export.latest_is_own("v1");
+}
 
 #[test]
 fn a_worker_whose_code_cannot_be_uploaded_again_is_refused() {
