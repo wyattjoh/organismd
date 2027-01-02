@@ -8,13 +8,13 @@ use ring::hmac;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::client::connection::client_builder;
 use crate::client::objects::{Output, Shown};
 use crate::objects::ids::Ids;
 use crate::objects::{self, Header, Kind, Lines, ObjectEnd, Piece, Tally};
+use crate::token::{hex, sha256_hex};
 
 /// How long the copier has to answer, or to go on answering.
 const IDLE: Duration = Duration::from_secs(60);
@@ -32,10 +32,6 @@ pub struct Copier {
     run: String,
     key: hmac::Key,
     client: reqwest::Client,
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 impl Copier {
@@ -93,7 +89,7 @@ impl Copier {
     async fn post(&self, endpoint: &str, body: &Value) -> anyhow::Result<Response> {
         let path = self.path(endpoint);
         let body = body.to_string();
-        let signed = format!("{path}\n{}", hex(&Sha256::digest(&body)));
+        let signed = format!("{path}\n{}", sha256_hex(body.as_bytes()));
         let signature = hex(hmac::sign(&self.key, signed.as_bytes()).as_ref());
         let until = Instant::now() + REACH;
         loop {

@@ -75,13 +75,7 @@ pub async fn run(
     command: Command,
 ) -> anyhow::Result<()> {
     // Caught before there is a temporary file, so that it is always removed.
-    let (interrupted, hung_up) = (crate::daemon::shutdown_requested(), hung_up());
-    let interrupted = async {
-        tokio::select! {
-            () = interrupted => {}
-            () = hung_up => {}
-        }
-    };
+    let interrupted = interrupted();
     let target = import::Target {
         connection: &connection,
         socket,
@@ -159,8 +153,20 @@ async fn export(
     Ok(())
 }
 
+/// Resolves on SIGINT, SIGTERM or the terminal's closing. Once this was called, none of them
+/// ends the process.
+pub(super) fn interrupted() -> impl Future<Output = ()> {
+    let (stopped, hung_up) = (crate::daemon::shutdown_requested(), hung_up());
+    async {
+        tokio::select! {
+            () = stopped => {}
+            () = hung_up => {}
+        }
+    }
+}
+
 /// Resolves when the terminal closes, unless that is ignored, as under nohup.
-pub(super) fn hung_up() -> impl Future<Output = ()> {
+fn hung_up() -> impl Future<Output = ()> {
     let mut action = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
     // SAFETY: a null new action changes nothing, and all zeroes is a valid `sigaction`.
     let ignored = unsafe {

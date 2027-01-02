@@ -26,8 +26,9 @@ use tokio::time::{Instant, sleep};
 use self::api::Api;
 use self::export::{Copier, Exported};
 use self::swap::{Deployments, Restored, Share};
-use super::objects::{Output, hung_up, printable, read_names};
+use super::objects::{Output, interrupted, printable, read_names};
 use crate::objects::{self, FORMAT, Header};
+use crate::token;
 
 /// `eprintln!` panics on a closed stderr, and a panic would leave the copier deployed.
 macro_rules! say {
@@ -46,6 +47,9 @@ const CPU_MS: u64 = 300_000;
 
 /// The first compatibility date with RPC, which the copier needs.
 const RPC_DATE: &str = "2024-04-03";
+
+/// The bindings of the copier's own, which no version of an App has.
+const BINDINGS: [&str; 3] = ["ORGANISM_OBJECTS", "ORGANISM_RUN", "ORGANISM_SECRET"];
 
 /// The most names listed of those whose objects hold nothing.
 const LISTED: usize = 20;
@@ -95,17 +99,6 @@ pub async fn run(command: Command) -> i32 {
     }
 }
 
-/// Resolves on SIGINT, SIGTERM or SIGHUP. Once this was called, none of them ends the process.
-fn interrupted() -> impl Future<Output = ()> {
-    let (stopped, hung_up) = (crate::daemon::shutdown_requested(), hung_up());
-    async {
-        tokio::select! {
-            () = stopped => {}
-            () = hung_up => {}
-        }
-    }
-}
-
 /// What is known of the Worker before anything is changed.
 struct Found {
     /// The live versions.
@@ -118,6 +111,14 @@ struct Found {
     /// The Cloudflare IDs of the class's objects that hold data.
     stored: Vec<String>,
     origin: String,
+}
+
+/// What became of the copier's version before it was ever deployed.
+enum Upload {
+    NotMade,
+    /// The upload was sent, and no answer says whether it made a version.
+    Unknown,
+    Made(String),
 }
 
 /// A name that is safe in a URL's path.
@@ -158,22 +159,39 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
     let names = read_names(&args.names)?;
     let api = Api::new(&account, token)?;
 
+    let mut uploaded = Upload::NotMade;
     let prepared = async {
         let found = look(&api, worker, class, given).await?;
         confirm(args, &found).await?;
-        let mut random = [0; 48];
-        getrandom::fill(&mut random).map_err(|error| anyhow!("make a secret: {error}"))?;
-        let (run, secret) = random.split_at(16);
-        let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        let (run, hexed): (String, String) = (hex(run), hex(secret));
-        let ours = upload(&api, args, &found, &run, &hexed).await?;
-        let copier = Copier::new(found.origin.clone(), run, secret)?;
+        let run = token::hex(&token::random::<16>()?);
+        let secret = token::random::<32>()?;
+        let hexed = token::hex(&secret);
+        let ours = upload(&api, args, &found, &run, &hexed, &mut uploaded).await?;
+        // The prompt and the upload took a while, and what was recorded is what gets restored.
+        if (Deployments { api: &api, worker }).live().await? != found.recorded {
+            bail!("Worker {worker} was deployed meanwhile, so nothing was changed; run this again");
+        }
+        let copier = Copier::new(found.origin.clone(), run, &secret)?;
         anyhow::Ok((found, copier, ours))
     };
-    let (found, copier, ours) = tokio::select! {
+    let prepared = tokio::select! {
         biased;
-        () = &mut interrupted => bail!("interrupted; nothing was deployed"),
-        prepared = prepared => prepared?,
+        () = &mut interrupted => Err(anyhow!("interrupted; nothing was deployed")),
+        prepared = prepared => prepared,
+    };
+    let (found, copier, ours) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            match &uploaded {
+                Upload::NotMade => {}
+                Upload::Unknown => say!(
+                    "warning: a version of Worker {worker} may have been uploaded; it is never \
+                     deployed, but holds a one-time secret, which is of no use"
+                ),
+                Upload::Made(version) => delete(&api, worker, version).await,
+            }
+            return Err(error);
+        }
     };
 
     let deployments = Deployments { api: &api, worker };
@@ -202,16 +220,25 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
     let (result, restored) = deployments
         .swapped(&found.recorded, &ours, &mut interrupted, work)
         .await;
+    // A version made from the copier's, as a changed secret makes, is somebody else's by its ID
+    // and still the copier.
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut copying = !matches!(restored, Restored::Failed(_)) && copier.answers().await;
+    while copying && Instant::now() < until {
+        sleep(Duration::from_millis(500)).await;
+        copying = copier.answers().await;
+    }
+    let restored = match restored {
+        Restored::Others if copying => {
+            Restored::Failed(format!("{} still answers as the copier", found.origin))
+        }
+        restored => restored,
+    };
     match &restored {
         Restored::Back => {
             say!("Worker {worker} runs its own versions again.");
-            let until = Instant::now() + Duration::from_secs(30);
-            while copier.answers().await {
-                if Instant::now() >= until {
-                    say!("warning: {} still answers as the copier", found.origin);
-                    break;
-                }
-                sleep(Duration::from_millis(500)).await;
+            if copying {
+                say!("warning: {} still answers as the copier", found.origin);
             }
             delete(&api, worker, &ours).await;
         }
@@ -282,12 +309,28 @@ async fn look(api: &Api, worker: &str, class: &str, url: Option<String>) -> anyh
         .expect("a deployment has a version")
         .version_id
         .clone();
-    if !plain(&main) {
-        bail!("{main:?} is no version ID");
+    let mut version = Value::Null;
+    for share in &recorded {
+        let id = &share.version_id;
+        if !plain(id) {
+            bail!("{id:?} is no version ID");
+        }
+        let read = api
+            .get(&format!("workers/workers/{worker}/versions/{id}"))
+            .await?;
+        let bindings = read["bindings"].as_array().into_iter().flatten();
+        let copier = (bindings.into_iter())
+            .any(|binding| BINDINGS.iter().any(|name| binding["name"] == *name));
+        if copier {
+            bail!(
+                "version {id}, which is live, has the bindings of an earlier copier; deploy the \
+                 Worker's own version first, and let any other export of it end"
+            );
+        }
+        if *id == main {
+            version = read;
+        }
     }
-    let version = api
-        .get(&format!("workers/workers/{worker}/versions/{main}"))
-        .await?;
 
     let mut namespaces = Vec::new();
     for page in 1.. {
@@ -424,6 +467,7 @@ async fn upload(
     found: &Found,
     run: &str,
     secret: &str,
+    uploaded: &mut Upload,
 ) -> anyhow::Result<String> {
     let classes: Vec<&str> = found.classes.iter().map(String::as_str).collect();
     let modules = modules::modules(&classes)?;
@@ -447,14 +491,11 @@ async fn upload(
         json!({ "type": "secret_text", "name": "ORGANISM_SECRET", "text": secret }),
     ];
     // A later `wrangler deploy` keeps the secrets of the latest uploaded version, which this is.
-    let ours: HashSet<String> = (bindings.iter())
-        .map(|binding| text(&binding["name"]))
-        .collect();
     let recorded = found.version["bindings"].as_array();
     for binding in recorded.into_iter().flatten() {
         let kind = binding["type"].as_str().unwrap_or_default();
         let kept = ["secret_text", "secret_key", "plain_text", "json"].contains(&kind);
-        if kept && !ours.contains(&text(&binding["name"])) {
+        if kept {
             let version = &found.main;
             bindings
                 .push(json!({ "type": "inherit", "name": binding["name"], "version_id": version }));
@@ -481,9 +522,14 @@ async fn upload(
         body["exports"] = exports.clone();
     }
     let path = format!("workers/workers/{}/versions", args.worker);
+    *uploaded = Upload::Unknown;
     let answer = api
         .send(Method::POST, &path, Some(&body), Duration::from_secs(120))
-        .await
+        .await;
+    if let Err(api::Error::NotSent(_) | api::Error::Refused(_)) = &answer {
+        *uploaded = Upload::NotMade;
+    }
+    let answer = answer
         // Cloudflare's words may repeat what was sent.
         .map_err(|error| anyhow!(error.to_string().replace(secret, "…")))
         .context("upload the copier")?;
@@ -491,6 +537,7 @@ async fn upload(
     if !plain(&id) {
         bail!("Cloudflare answered the upload without a version ID");
     }
+    *uploaded = Upload::Made(id.clone());
     Ok(id)
 }
 
