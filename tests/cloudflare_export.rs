@@ -141,7 +141,7 @@ fn is_copier(version: &Value) -> bool {
     let bindings = version["bindings"].as_array().unwrap();
     bindings
         .iter()
-        .any(|binding| binding["name"] == "ORGANISM_RUN")
+        .any(|binding| binding["name"] == "ORGANISM_OBJECTS")
 }
 
 fn text(output: &Output) -> (String, String) {
@@ -214,6 +214,7 @@ fn the_named_objects_are_written_and_the_worker_is_restored() {
         "deployments?force=true",
         "Version standin-3, with the same code and settings as version v1, is now the latest",
         "wrangler secret put` works again",
+        "If this command is killed before it says how it ended",
     ] {
         assert!(errors.contains(said), "{said} is not in {errors}");
     }
@@ -372,7 +373,7 @@ fn an_earlier_copier_is_never_recorded_as_the_workers_own() {
         let mut state = export.fake.state();
         let mut copier = state.versions["v1"].clone();
         (copier["bindings"].as_array_mut().unwrap())
-            .push(json!({ "type": "plain_text", "name": "ORGANISM_RUN", "text": "earlier" }));
+            .push(json!({ "type": "durable_object_namespace", "name": "ORGANISM_OBJECTS" }));
         state.versions.insert("stranded".into(), copier);
         state.deployments = vec![vec![("v1".into(), 90.0), ("stranded".into(), 10.0)]];
     }
@@ -403,11 +404,9 @@ fn an_upload_that_is_never_answered_is_warned_about() {
     refused(&export, &output, "may have been uploaded");
     assert_eq!(export.deployed(), Vec::<Value>::new());
     export.latest_is_own("v1");
-    assert!(
-        !text(&output).1.contains("NEXT STEP"),
-        "{}",
-        text(&output).1
-    );
+    // It may still become the latest version.
+    let errors = text(&output).1;
+    assert!(errors.contains("If it turns up:\nNEXT STEP"), "{errors}");
 }
 
 #[test]
@@ -798,7 +797,7 @@ fn a_copier_that_was_left_the_latest_version_is_replaced() {
         let mut state = export.fake.state();
         let mut copier = state.versions["v1"].clone();
         (copier["bindings"].as_array_mut().unwrap())
-            .push(json!({ "type": "plain_text", "name": "ORGANISM_RUN", "text": "earlier" }));
+            .push(json!({ "type": "durable_object_namespace", "name": "ORGANISM_OBJECTS" }));
         state.add("stranded", copier);
     }
     let output = export.run();
@@ -944,6 +943,18 @@ fn an_interrupt_while_the_copier_is_covered_tries_once_more() {
     export.latest_is_own("v1");
     assert!(!export.fake.state().versions.contains_key("copier-2"));
     assert!(!text(&output).1.contains("NEXT STEP"));
+}
+
+#[test]
+fn a_copier_that_somebody_deploys_before_the_swap_is_not_called_harmless() {
+    let export = Export::new();
+    export.fake.state().uploads = Uploads::Deployed;
+    let output = export.run();
+    refused(&export, &output, "NOT restored");
+    let errors = text(&output).1;
+    assert!(errors.contains("deployments?force=true"), "{errors}");
+    assert!(!errors.contains("does no harm"), "{errors}");
+    assert_eq!(export.deployed(), Vec::<Value>::new());
 }
 
 #[test]
