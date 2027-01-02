@@ -163,7 +163,7 @@ Keep the Worker and the file until you are sure. **The file holds the objects' d
 If the command is killed or can't restore the Worker, it has printed two commands that do: one with `curl`, one with `npx wrangler versions deploy`. Run either, and check the Worker.
 
 <!-- agents -->
-The Worker needs a `workers.dev` URL, or pass `--url` with one that reaches it without a login in front. The account also comes from `--account`. Without a terminal the command refuses unless you pass `--yes`. It warns that running Workflows of the Worker may fail. All flags, exit codes and refusals are in the [CLI](/docs/cli#cloudflare-export).
+The Worker needs a `workers.dev` URL, or pass `--url` with one whose host sends every path to it, without a login in front. The path of `--url` is ignored. The account also comes from `--account`. Without a terminal the command refuses unless you pass `--yes`. It warns that running Workflows of the Worker may fail. All flags, exit codes and refusals are in the [CLI](/docs/cli#cloudflare-export).
 <!-- /agents -->
 
 ### What hasn't been tried
@@ -173,9 +173,9 @@ The way the copier takes the Worker's place and gives it back was tested on a sc
 ## Move objects between Organisms
 
 1. Deploy the app to the new Organism with the class.
-2. Stop writes.
-3. Export on the old one: `organismctl do shop export Room --out rooms.ndjson`. The app is down while it copies.
-4. Check and import on the new one:
+2. Stop writes. **Anything written after the export is lost.**
+3. Export on the old one: `organismctl do shop export Room --out rooms.ndjson`. The app is down while it copies, and the file holds its data unencrypted.
+4. Check and import on the new one. Its app is down during the import:
 
    ```sh
    organismctl do shop import Room rooms.ndjson --check
@@ -192,7 +192,7 @@ If the class has another worker or class name than it was first deployed with, a
 - **Classes with key-value storage on Cloudflare.** Only SQLite-backed classes can be exported from there.
 - **Objects in a jurisdiction on Cloudflare.** Names are looked up without one, so such an object is not found.
 - **Facets on Cloudflare.** The data of `ctx.facets` is not in the file, and **nothing tells you**. An export from Organism refuses them instead.
-- Some tables and values, such as other virtual tables. An export refuses these and writes no file: see [what cannot be exported](/docs/cli#what-cannot-be-exported).
+- Some tables and values, such as contentless FTS5 tables. An export refuses these and writes no file: see [what cannot be exported](/docs/cli#what-cannot-be-exported).
 
 **`do import --replace` can't be undone.** Export the class it overwrites first.
 

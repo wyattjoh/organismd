@@ -315,15 +315,15 @@ The API token is read from `CLOUDFLARE_API_TOKEN` and needs **Workers Scripts: E
 | `--names <file>` | The objects' names, one on each line. Required. |
 | `--out <file>` | The file to create, which must not exist. Required. |
 | `--account <id>` | The account. Default: `CLOUDFLARE_ACCOUNT_ID`. |
-| `--url <url>` | Where the Worker answers. Default: its `workers.dev` URL. |
+| `--url <url>` | Where the Worker answers. Only the host counts, and it must send every path to the Worker. Default: its `workers.dev` URL. |
 | `--yes` | Don't ask before taking the Worker down. |
 
-The command exits with `0` once the file is written and the Worker runs its own versions again, else with `1`. If it says the Worker is **not restored**, run one of the commands it prints right away.
+The command exits with `0` once the file is written and the Worker runs its own versions again, else with `1`. A warning that the URL still answers as the copier can come with `0`: check the Worker. If it says the Worker is **not restored**, run one of the commands it prints right away.
 
 <!-- agents -->
 - `--url` must be `https`, except for this machine. Without a terminal, `--yes` is needed.
 - Ctrl-C, SIGTERM and a closed terminal end the export and still restore the Worker. Only a kill does not.
 - A failed export writes no file. If somebody else deploys the Worker meanwhile, that deployment stays, the command exits with `1` and says so, and the file is written if the copy was complete.
-- Restoring by hand: `curl` needs `CLOUDFLARE_API_TOKEN` set, and `npx wrangler versions deploy <version>@<percent>% --name <worker> --durable-objects-code-update-mode immediate` does the same. The command prints both with the values filled in.
+- Restoring by hand: `curl` needs `CLOUDFLARE_API_TOKEN` set, and `npx wrangler versions deploy <version>@<percent>% --name <worker> --durable-objects-code-update-mode immediate` does the same, with `CLOUDFLARE_ACCOUNT_ID` set. The command prints both with the values filled in.
 - It refuses, before anything is uploaded: a class that isn't there or has key-value storage, a class of the Worker whose name isn't a plain identifier, a class that is `expecting-transfer`, and a live version left by an earlier copier.
 <!-- /agents -->

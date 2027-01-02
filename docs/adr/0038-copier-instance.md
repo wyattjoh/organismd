@@ -117,7 +117,7 @@ Added 2027-01-01. `organismctl cloudflare export <Worker> <Class>` writes the sa
 1. both deployments use code update mode `immediate`;
 2. the copier has an `alarm()` that sets the alarm again 20 seconds later. Without a handler the alarm is lost. One that never returns, as the local copier's, was not tried there;
 3. every object proves which code it runs before its data is trusted, as the Worker and each object switch separately, seconds apart. The Worker reaches objects only by an RPC method no App has, so one still on the App's code fails without running the App's handlers;
-4. the recorded versions are always deployed again once the swap was sent, whatever happened: a deploy reported as cancelled had gone live.
+4. the recorded versions are deployed again once the swap was sent, whatever happened, as a deploy reported as cancelled had gone live. Only a deployment somebody else made meanwhile is left as it is.
 
 So an alarm that falls due during the copy runs in the App at a later time than it was set for. The file has the time the copier first saw, while the object stays in memory.
 
@@ -127,6 +127,6 @@ So an alarm that falls due during the copy runs in the App at a later time than 
 
 **Pages of 1 MiB**, as an object there has 128 MB of memory, in which a page is held several times over.
 
-**Secrets.** The copier's version inherits the App's secrets and plain bindings, since a later `wrangler deploy` keeps secrets from the latest uploaded version. The command deletes that version afterwards, which also removes the one-time secret.
+**Secrets.** The copier's version inherits the App's secrets and plain bindings, since a later `wrangler deploy` keeps secrets from the latest uploaded version. The command deletes that version after a restore, which also removes the one-time secret. After a kill or a failed restore it stays.
 
 Not tried on Cloudflare: the finished command, large objects, and Workers on legacy migrations.
