@@ -69,6 +69,7 @@ export class Copier {
     this.storage = ctx.storage;
     this.sqlite = env.SQLITE;
     this.held = null;
+    this.pageBytes = env.PAGE_BYTES ?? PAGE_BYTES;
   }
 
   // Keeps an alarm that falls due for the App: to return, throw or set it again would lose it or
@@ -202,7 +203,7 @@ export class Copier {
     for (const table of schema.tables) {
       const head = { kind: "rows", table: table.name, columns: table.columns };
       for (let after, more = true; more;) {
-        const read = this.page(table, after, PAGE_ROWS);
+        const read = this.page(table, after, PAGE_ROWS, this.pageBytes);
         ({ last: after, more } = read);
         rows += read.rows.length;
         if (read.rows.length) await page(head, "rows", read.rows);
@@ -210,7 +211,7 @@ export class Copier {
     }
     let keys = 0;
     for (let after, more = true; more;) {
-      const read = await this.keys(after, PAGE_ROWS);
+      const read = await this.keys(after, PAGE_ROWS, this.pageBytes);
       ({ last: after, more } = read);
       keys += read.entries.length;
       if (read.entries.length) await page({ kind: "kv" }, "entries", read.entries);
