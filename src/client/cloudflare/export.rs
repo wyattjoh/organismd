@@ -125,6 +125,7 @@ impl Copier {
         let patient = matches!(endpoint, "inspect" | "export");
         let head = if patient { self.patience } else { IDLE };
         let until = Instant::now() + REACH;
+        let mut refused = None;
         loop {
             let request = self
                 .client
@@ -133,8 +134,11 @@ impl Copier {
                 .body(body.clone());
             let why = match timeout(head, request.send()).await {
                 Ok(Ok(response)) if self.ours(&response) => match response.status() {
-                    StatusCode::SERVICE_UNAVAILABLE => (said(response).await)
-                        .unwrap_or_else(|| "it isn't reachable yet".to_owned()),
+                    StatusCode::SERVICE_UNAVAILABLE => {
+                        let said = said(response).await;
+                        refused = said.clone().or(refused);
+                        said.unwrap_or_else(|| "it isn't reachable yet".to_owned())
+                    }
                     status if status.is_success() => return Ok(response),
                     status => {
                         let said = said(response).await.unwrap_or_default();
@@ -151,7 +155,11 @@ impl Copier {
                 Err(_) => "no answer came".to_owned(),
             };
             if Instant::now() >= until {
-                let why = format!("{endpoint} at {}: {why}", self.origin);
+                let mut why = format!("{endpoint} at {}: {why}", self.origin);
+                // What the copier said tells more than a later silence.
+                if let Some(said) = refused.filter(|said| !why.ends_with(said.as_str())) {
+                    why = format!("{why}, after: {said}");
+                }
                 bail!("{why}, for {} seconds", REACH.as_secs());
             }
             sleep(Duration::from_millis(500)).await;

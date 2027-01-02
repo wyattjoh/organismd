@@ -534,6 +534,58 @@ fn a_swap_that_is_refused_deploys_nothing_more() {
 }
 
 #[test]
+fn a_refused_swap_is_looked_at_again_before_anything_is_deployed() {
+    let export = Export::new();
+    {
+        let mut state = export.fake.state();
+        state.swap_refused = true;
+        state.swap_refused_blind = 1;
+    }
+    let output = export.run();
+    refused(&export, &output, "not allowed");
+    assert_eq!(export.deployed().len(), 1);
+}
+
+#[test]
+fn a_late_swap_over_somebody_elses_deployment_is_restored_and_named() {
+    for lands in [Lands::AtProbe, Lands::AtDelete] {
+        let export = Export::new();
+        export.fake.state().silent_swap = Some(lands);
+        let child = export.start();
+        export.wait_for(|seen| seen.method == "POST" && seen.path.contains("/deployments"));
+        {
+            let mut state = export.fake.state();
+            let version = state.versions["v1"].clone();
+            state.versions.insert("v9".into(), version);
+            state.deployments.insert(0, vec![("v9".into(), 100.0)]);
+        }
+        signal(child.id(), libc::SIGINT);
+        let output = child.wait_with_output().unwrap();
+        refused(&export, &output, "interrupted");
+        let errors = text(&output).1;
+        assert_eq!(export.live(), [("v1".to_string(), 100.0)], "{errors}");
+        assert!(errors.contains("v9, was replaced"), "{errors}");
+        assert!(!errors.contains("somebody else"), "{errors}");
+    }
+}
+
+#[test]
+fn a_worker_that_cannot_be_looked_at_is_not_said_to_be_restored() {
+    let export = Export::new();
+    {
+        let mut state = export.fake.state();
+        state.delete_fails = true;
+        state.blind_after_delete = true;
+    }
+    let output = export.run();
+    let errors = text(&output).1;
+    assert!(!output.status.success(), "{errors}");
+    assert!(errors.contains("NOT restored"), "{errors}");
+    assert!(!errors.contains("runs its own versions"), "{errors}");
+    assert!(!errors.contains("of no use"), "{errors}");
+}
+
+#[test]
 fn what_the_copier_said_is_in_the_error_once_it_is_given_up_on() {
     let export = Export::new();
     export.fake.state().copies = Copies::Unready;
