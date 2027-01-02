@@ -119,6 +119,83 @@ Removing a class from the stack does **not delete its data**, unlike on Cloudfla
 
 No command deletes one retired class. To reclaim the space, call `ctx.storage.deleteAll()` in the objects before you remove the class, or delete the whole app.
 
+## Move objects from Cloudflare
+
+`organismctl cloudflare export` copies the objects of one class from a Worker on Cloudflare to a file, which [`do import`](/docs/cli#do) writes into a class on Organism. It needs no Organism to export.
+
+> **The whole Worker is down while it copies**, not only the class. Every route and class of it answers `503`, and its crons are missed.
+
+Cloudflare can't run this kind of copy beside your code, so the command deploys a copier in the Worker's place, and afterwards deploys your own versions again.
+
+**Anything written after the export is lost.** The Worker runs again when the export ends, so stop writes first. Rehearse with an earlier export before the real move. The finished command has not yet been run against Cloudflare itself (see [what hasn't been tried](#what-hasnt-been-tried)), so try it on a copy of your Worker first.
+
+<!-- rehearsal figures -->
+
+1. Deploy the app to Organism with the class.
+2. Collect the objects' names, one on each line, in a file such as `names.txt`. Only names you give are copied, and Cloudflare can't list them: take them from your own data, such as user or room IDs.
+3. Stop writes on both sides, for example with a maintenance mode in your Worker.
+4. Pause the delivery of the Worker's queues, or their messages use up their retries while it is down:
+
+   ```sh
+   npx wrangler queues pause-delivery <queue>
+   ```
+
+5. Create an API token with **Workers Scripts: Edit**, and export:
+
+   ```sh
+   export CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=...
+   organismctl cloudflare export my-worker Room --names names.txt --out rooms.ndjson
+   ```
+
+   It asks you to type the Worker's name before it takes the Worker down. Each class needs its own export, and its own outage.
+6. Read the report. Names whose objects hold nothing must come out of the names file, or the import is refused. It also counts objects with data that no name was given for: **those are not in the file**.
+7. Check the file, then import it. A file from Cloudflare always needs `--names`:
+
+   ```sh
+   organismctl do shop import Room rooms.ndjson --names names.txt --check
+   organismctl do shop import Room rooms.ndjson --names names.txt
+   ```
+
+8. Check your data, send your traffic to the app and allow writes again. Resume the queues if the Worker on Cloudflare still needs them.
+
+Keep the Worker and the file until you are sure. **The file holds the objects' data unencrypted.**
+
+If the command is killed or can't restore the Worker, it has printed two commands that do: one with `curl`, one with `npx wrangler versions deploy`. Run either, and check the Worker.
+
+<!-- agents -->
+The Worker needs a `workers.dev` URL, or pass `--url` with one that reaches it without a login in front. The account also comes from `--account`. Without a terminal the command refuses unless you pass `--yes`. It warns that running Workflows of the Worker may fail. All flags, exit codes and refusals are in the [CLI](/docs/cli#cloudflare-export).
+<!-- /agents -->
+
+### What hasn't been tried
+
+The way the copier takes the Worker's place and gives it back was tested on a scratch Worker. The finished command has not been run against Cloudflare. Neither have large objects (an object there has 128 MB of memory) or Workers that still use legacy migrations.
+
+## Move objects between Organisms
+
+1. Deploy the app to the new Organism with the class.
+2. Stop writes.
+3. Export on the old one: `organismctl do shop export Room --out rooms.ndjson`. The app is down while it copies.
+4. Check and import on the new one:
+
+   ```sh
+   organismctl do shop import Room rooms.ndjson --check
+   organismctl do shop import Room rooms.ndjson
+   ```
+
+5. Check your data, then send your traffic to the new app.
+
+If the class has another worker or class name than it was first deployed with, add `--names <file>` to both imports ([when you need it](/docs/cli#import)). To reach an Organism over the network, see [from another machine](/docs/cli#from-another-machine).
+
+## What can't move
+
+- **Objects made with `newUniqueId()`** have no name, so they can't move from Cloudflare, or into a class with another identity.
+- **Classes with key-value storage on Cloudflare.** Only SQLite-backed classes can be exported from there.
+- **Objects in a jurisdiction on Cloudflare.** Names are looked up without one, so such an object is not found.
+- **Facets on Cloudflare.** The data of `ctx.facets` is not in the file, and **nothing tells you**. An export from Organism refuses them instead.
+- Some tables and values, such as other virtual tables. An export refuses these and writes no file: see [what cannot be exported](/docs/cli#what-cannot-be-exported).
+
+**`do import --replace` can't be undone.** Export the class it overwrites first.
+
 ## Other differences from Cloudflare
 
 - **A binding cannot reach another worker's class**, even in the same app. Expose an RPC method on the worker that hosts the class and call it through a service binding.

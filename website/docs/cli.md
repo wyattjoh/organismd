@@ -1,12 +1,12 @@
 # CLI
 
-`organismctl` inspects and maintains a running Organism. Run it on the host, as a user who can open the daemon's Unix socket, which takes no token. The `d1` and `do` commands also work [over the network](#from-another-machine). To create and deploy apps, use [Alchemy](/docs/deploys).
+`organismctl` inspects and maintains a running Organism. Run it on the host, as a user who can open the daemon's Unix socket, which takes no token. The `d1` and `do` commands also work [over the network](#from-another-machine), and [`cloudflare export`](#cloudflare-export) talks to Cloudflare, not to an Organism. To create and deploy apps, use [Alchemy](/docs/deploys).
 
 ## Common options
 
 | Option | Applies to | Default |
 | --- | --- | --- |
-| `--socket <path>` | every command but `daemon` and `layout` | `ORGANISM_SOCKET`, else the [default socket](/docs/configuration). `d1` and `do` also read [`ORGANISM_URL`](#from-another-machine) |
+| `--socket <path>` | every command but `daemon`, `layout` and `cloudflare` | `ORGANISM_SOCKET`, else the [default socket](/docs/configuration). `d1` and `do` also read [`ORGANISM_URL`](#from-another-machine) |
 | `--timeout-seconds <n>` | `app`, `token`, `d1`, `do`, `kv`, `r2` | `60`, or `600` for [`d1 … import`](#d1) |
 | `--help`, `--version` | `organismctl` (`--help` on every command) | |
 
@@ -296,4 +296,34 @@ Deploys and other changes are refused with a `409` until then, except a new memo
 A few things are found only while writing: a full-text index over a view or over generated columns that is too large to build, an index over an expression that is too large to build, and a row that only SQLite refuses. If the same import fails again for such a reason, discard it.
 
 An earlier release, without these commands, does not start or list an app that is stopped for an import. Finish or discard the import first.
+<!-- /agents -->
+
+## cloudflare export
+
+```sh
+organismctl cloudflare export my-worker Room --names names.txt --out rooms.ndjson
+```
+
+Copies the named [Durable Objects](/docs/durable-objects#move-objects-from-cloudflare) of a class from a Worker on Cloudflare to a new file, which [`do import`](#import) takes with the same `--names`.
+
+> **The whole Worker is down meanwhile.** The command says what that means and asks for the Worker's name first.
+
+The API token is read from `CLOUDFLARE_API_TOKEN` and needs **Workers Scripts: Edit**.
+
+| Flag | Effect |
+| --- | --- |
+| `--names <file>` | The objects' names, one on each line. Required. |
+| `--out <file>` | The file to create, which must not exist. Required. |
+| `--account <id>` | The account. Default: `CLOUDFLARE_ACCOUNT_ID`. |
+| `--url <url>` | Where the Worker answers. Default: its `workers.dev` URL. |
+| `--yes` | Don't ask before taking the Worker down. |
+
+The command exits with `0` once the file is written and the Worker runs its own versions again, else with `1`. If it says the Worker is **not restored**, run one of the commands it prints right away.
+
+<!-- agents -->
+- `--url` must be `https`, except for this machine. Without a terminal, `--yes` is needed.
+- Ctrl-C, SIGTERM and a closed terminal end the export and still restore the Worker. Only a kill does not.
+- A failed export writes no file. If somebody else deploys the Worker meanwhile, that deployment stays, the command exits with `1` and says so, and the file is written if the copy was complete.
+- Restoring by hand: `curl` needs `CLOUDFLARE_API_TOKEN` set, and `npx wrangler versions deploy <version>@<percent>% --name <worker> --durable-objects-code-update-mode immediate` does the same. The command prints both with the values filled in.
+- It refuses, before anything is uploaded: a class that isn't there or has key-value storage, a class of the Worker whose name isn't a plain identifier, a class that is `expecting-transfer`, and a live version left by an earlier copier.
 <!-- /agents -->

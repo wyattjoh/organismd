@@ -37,6 +37,7 @@ You also need to look after a Linux host, a bucket and their backups.
 <!-- agents -->
 - **Renaming a store creates an empty one.** The old data remains in the bucket, but Organism has no command to move it.
 <!-- /agents -->
+- **Moving Durable Objects from Cloudflare takes an outage**, and copies only objects whose names you know. Nothing copies them back. See [the steps](/docs/durable-objects#move-objects-from-cloudflare).
 - **Apps can't share data.** Put workers that need the same KV namespace, database or R2 bucket in one app by joining them with a service binding, or give one app an HTTP API.<!-- agents --> An app can't connect to another app's local port, so call it at its public hostname, or at its Tailscale address if the host itself is on your tailnet.<!-- /agents --> Joining or splitting apps that are already deployed is refused.
 - **D1 migrations only go forward.** A failed deploy restores the old code but not the old schema.
 

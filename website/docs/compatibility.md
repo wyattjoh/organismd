@@ -67,7 +67,7 @@ Every other binding type is refused by name. That includes Containers, Hyperdriv
 
 ## Moving Durable Objects
 
-[`organismctl do`](/docs/cli#do) exports a class to a file and imports it into a class of an app on Organism. If the class has another identity there, only objects whose names you know can move. There is no command to copy objects between Cloudflare and Organism.
+[`organismctl do`](/docs/cli#do) exports a class to a file and imports it into a class of an app on Organism. [`organismctl cloudflare export`](/docs/durable-objects#move-objects-from-cloudflare) exports a class from a Worker on Cloudflare. Only objects whose names you know can move from there, or into a class with another identity. There is no command to copy objects to Cloudflare.
 
 ## Organism's own settings
 

@@ -17,9 +17,9 @@ Answer the question or make the change on the running Organism the user named, u
 
 ## Boundaries
 
-- Reading status, logs, config key names and an App's settings needs no approval. Every change does, with its interruption stated: a daemon restart stops every App until it is restored, a memory or `env` change Rolls one App, and an export or import of a class's Durable Objects keeps its App down until it ends. An import that fails while it writes leaves the App stopped until someone repeats or discards it.
+- Reading status, logs, config key names and an App's settings needs no approval. Every change does, with its interruption stated: a daemon restart stops every App until it is restored, a memory or `env` change Rolls one App, and an export or import of a class's Durable Objects keeps its App down until it ends. An import that fails while it writes leaves the App stopped until someone repeats or discards it. Get approval before `do import --replace`, which can't be undone (export the class first), before `organismctl cloudflare export`, which takes a Cloudflare Worker down, and before passing `--yes` to it.
 - Deleting an App deletes its whole Prefix and all its data, with no undo. Get approval for the exact App name, and never delete to fix a fault. A failed or timed-out delete may still be running: read its state before anything else.
-- Treat the bucket as organismd's. Leave `_organism/`, the leases and each App's ownership records alone, and use `organismctl d1`, `kv`, `r2` and `do` for App data. A file that `do` exports holds that data unencrypted: agree where it goes, and keep its contents out of the conversation.
+- Treat the bucket as organismd's. Leave `_organism/`, the leases and each App's ownership records alone, and use `organismctl d1`, `kv`, `r2` and `do` for App data. A file that `do` or `cloudflare export` writes holds that data unencrypted: agree where it goes, and keep its contents out of the conversation.
 - Keep the secrets identity as it is. Nothing can move an Organism to a new one, and what the old one sealed becomes unreadable.
 - `organismctl app show --json` prints environment values, and `token create` prints a token once. Keep both, and the contents of credential files, out of the conversation.
 - An App that Alchemy manages takes its lasting settings from its stack. Change them there; an `organismctl` change lasts until the next deploy.
@@ -34,7 +34,7 @@ Read the one that covers the task before acting:
 | Config, bucket and store requirements, App ports, starting the daemon | [daemon](references/daemon.md) |
 | The NixOS module: ownership, hardening, stop and restart behavior | [NixOS](references/nixos.md) |
 | Mint, scope or revoke API tokens | [API tokens](references/api-tokens.md) |
-| An App's memory, `env`, Rolls, restarts, deletion or backup; D1, KV and R2 data; exporting and importing Durable Objects; the management HTTP API | [Apps and their data](references/apps.md) |
+| An App's memory, `env`, Rolls, restarts, deletion or backup; D1, KV and R2 data; exporting and importing Durable Objects, also out of Cloudflare; the management HTTP API | [Apps and their data](references/apps.md) |
 | Landlock, a denied path or port, a Worker's outbound network | [sandbox](references/sandbox.md) |
 | Each App's storage key: modes, store permissions, rotation, moving off `shared` | [storage credentials](references/storage-credentials.md) |
 | App secrets, sealed State, rotating what an older release stored in plaintext | [sealed State](references/sealed-state.md) |

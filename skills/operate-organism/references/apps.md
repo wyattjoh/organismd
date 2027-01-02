@@ -70,7 +70,7 @@ Each point has `count`, `errors` (outcome not `ok`, or a 5xx), `triggers`, `stat
 
 ## Work with an App's data
 
-Use `organismctl d1`, `organismctl kv`, and `organismctl r2`, and `organismctl do` to [export](#export-a-classs-durable-objects) and [import](#import-a-classs-durable-objects) Durable Objects. `kv` and `r2` run on the daemon host and connect to organismd's management socket (`--socket` or `ORGANISM_SOCKET`), not to the App's public URL.
+Use `organismctl d1`, `organismctl kv`, and `organismctl r2`, and `organismctl do` to [export](#export-a-classs-durable-objects) and [import](#import-a-classs-durable-objects) Durable Objects; [`organismctl cloudflare export`](#export-durable-objects-from-a-cloudflare-worker) copies them out of Cloudflare. `kv` and `r2` run on the daemon host and connect to organismd's management socket (`--socket` or `ORGANISM_SOCKET`), not to the App's public URL.
 
 `d1` and `do` also reach a remote Organism over its TCP API (`api.listen`), with `ORGANISM_URL` (`http` or `https`, a base path allowed, no user name, password, query or fragment) and `ORGANISM_API_TOKEN`, an admin token or a deploy token with `operator` whose Scope reaches the App. The target is the first of `--socket`, `ORGANISM_URL`, `ORGANISM_SOCKET`, the default socket; `ORGANISM_URL` with `ORGANISM_SOCKET` and no `--socket` is an error, as is a URL without a token, and an empty variable counts as unset. They print the target to stderr (`--json` on stdout is unaffected), follow no redirect, use no proxy, and never retry: a `d1` request that fails after it was sent may have run its SQL. The client machine needs a system CA bundle (or `SSL_CERT_FILE`), for an `http` URL too.
 
@@ -187,7 +187,7 @@ What happens, in order:
 | Option | Effect |
 | --- | --- |
 | `--check` | Uploads and checks the file, reports objects, rows, keys, size, overdue alarms, another compatibility date or flags, and every refusal known while the App serves. Exits with `1` if the import would be refused, and also if objects may hold data and `--replace` isn't given. |
-| `--names FILE` | Needed when the class has another `uniqueKey` than the file's (another Worker or class name when it was first deployed). Each object then gets the ID that `idFromName` gives its name in this class. |
+| `--names FILE` | Needed when the class has another `uniqueKey` than the file's (another Worker or class name when it was first deployed), and always for a file from `cloudflare export`. Each object then gets the ID that `idFromName` gives its name in this class. |
 | `--skip-unnamed` | With `--names`: leaves out the objects without a name instead of refusing. Objects made with `newUniqueId()` have none, so they can't move to another `uniqueKey`. |
 | `--replace` | Empties a target object that holds data, its tables, keys and alarm, before writing it. Objects that the file doesn't hold are never touched. |
 
@@ -228,3 +228,26 @@ What can fail only in step 4, and will again: the index of a full-text table ove
 **An older organismd**, one without these commands, doesn't start or list an App with such a mark, and its name can't be created. Its data is safe. `layout back` refuses it. Finish or discard the import before going back.
 
 Over HTTP, the import answers refusals known before the upload is whole as JSON, and otherwise 200 with `application/x-ndjson`, control lines only: `progress` (`phase` `writing` comes before the first write, and before organismd records that it writes), `plan`, `refusal` (`reason`, `id`, `name`, `message`), `error`, `imported`, and last `done` with `started` and, if it isn't, `held` or `startError`. With `names=true`, a line `{"control":"name","name":"…"}` for each name comes before the file. The discard answers alike, with `discarded` (`emptied`, `whole`).
+
+## Export Durable Objects from a Cloudflare Worker
+
+```sh
+organismctl cloudflare export WORKER CLASS --names names.txt --out rooms.ndjson   # --account ID, --url URL, --yes
+```
+
+**Get the user's approval before running it, with or without `--yes`, and again before passing `--yes`.** It changes a live Worker on Cloudflare: every route and class of it answers 503 until the export ends, its crons are missed, its queues' messages are retried and may use up their retries (have the user pause delivery), and running Workflows may fail. Writes made after the export are not in the file, so stop them first. The finished command has not been run against Cloudflare, nor with large objects (an object there has 128 MB) or Workers on legacy migrations; say so.
+
+The token is `CLOUDFLARE_API_TOKEN` (Workers Scripts edit), the account `--account` or `CLOUDFLARE_ACCOUNT_ID`. Keep the token out of the conversation. No organismd takes part. The URL is `--url` (https, or loopback) or the `workers.dev` one, and must reach the Worker without a login in front. Without `--yes` it wants the Worker's name typed on a terminal.
+
+What it does: reads the live deployment, the version's settings and the class; uploads a copier as a new version that inherits the secrets and plain bindings and has every Durable Object class of the Worker; prints the restore commands; deploys it at 100% with code update mode `immediate`; copies the named objects; deploys the recorded versions again, and deletes the copier's version. The file is written like `do export`'s (mode 0600, unencrypted, never over an existing file), with IDs of its own, so the import always needs `--names`.
+
+**Restoring by hand.** It restores after any failure, an interrupt included. After a kill, or when it says `NOT restored`, run one of the two commands it printed, right away and without asking for the export again:
+
+- the `curl` `POST …/workers/scripts/WORKER/deployments?force=true`, with `CLOUDFLARE_API_TOKEN` set;
+- `npx wrangler versions deploy VERSION@PERCENT% --name WORKER --durable-objects-code-update-mode immediate`.
+
+Then check that the Worker answers with its own code.
+
+**Report.** Names whose objects hold nothing are listed (20 at most): remove them from the names file, or the import is refused; `import --check` names them all. Objects with data that no name was given for are only counted and are **not in the file**. Objects made with `newUniqueId()` have no name, and objects in a jurisdiction are not found, as names are resolved without one. **Facets are not detected: their data is silently left out.** Ask whether the class uses `ctx.facets` before relying on the file.
+
+Exit `0`: the file is written and the Worker is restored. Exit `1`: no file (restored or never changed, unless it says otherwise), or the file is written but the Worker is not restored or somebody else deployed it meanwhile; read the message. Refused before anything is uploaded: a class not found or key-value-backed, a class name that isn't a plain identifier, an `expecting-transfer` export, a live version of an earlier copier, no deployment, and no usable URL. Tables and values that `do export` refuses (above), and an object with the key `__organismd_import`, are refused here too, once the Worker is down.

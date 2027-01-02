@@ -4,7 +4,7 @@ status: accepted
 
 # Copy Durable Objects through a copier Instance
 
-_Amended 2027-01-01: an import writes such a file into a class the same way (see [Amendment](#amendment-the-import))._
+_Amended 2027-01-01: an import writes such a file into a class the same way (see [Amendment](#amendment-the-import)). Amended again the same day: a copier Worker [exports from Cloudflare](#amendment-the-copier-on-cloudflare)._
 
 `organismctl do <app> export <Class> --out <file>` writes every object of a class, with its tables, keys and alarm, to a file. Only workerd reads back all that it stored: a Durable Object's database is a snapshot and a log in the bucket, under ownership records that workerd keeps. The App's own code can't be asked to read it either, since a class exposes only what it was written to expose, and runs its constructor and alarms when it is opened.
 
@@ -107,3 +107,26 @@ Nothing brings back what `--replace` overwrote. A held App takes one change, of 
 - A row that only SQLite refuses.
 
 workerd cuts off a transaction that takes more than about 30 seconds or changes about 1 GiB, and an index built at the end is one transaction.
+
+## Amendment: the copier on Cloudflare
+
+Added 2027-01-01. `organismctl cloudflare export <Worker> <Class>` writes the same file from a Worker on Cloudflare. No organismd takes part, and there is no way to read an object's storage from outside, so the command deploys a copier Worker in the App's place and then the App's own versions again.
+
+**Code swap**, not a route in the App, for the reason above. A test on a scratch Worker showed that swapping a class's code and back keeps all data, if:
+
+1. both deployments use code update mode `immediate`;
+2. the copier has an `alarm()` that sets the alarm again 20 seconds later. Without a handler the alarm is lost. One that never returns, as the local copier's, was not tried there;
+3. every object proves which code it runs before its data is trusted, as the Worker and each object switch separately, seconds apart. The Worker reaches objects only by an RPC method no App has, so one still on the App's code fails without running the App's handlers;
+4. the recorded versions are always deployed again once the swap was sent, whatever happened: a deploy reported as cancelled had gone live.
+
+So an alarm that falls due during the copy runs in the App at a later time than it was set for. The file has the time the copier first saw, while the object stays in memory.
+
+**Signed requests.** The copier is reachable on the App's public URL, and the original Worker may still answer there while deployments switch. Each request carries an HMAC of its path and body with a one-time secret, which itself never travels after the upload. Anything else gets a plain 503 and reaches no object.
+
+**Our own IDs in the file.** Cloudflare doesn't say what key its IDs are made with. The header's `uniqueKey` is `cloudflare:v1:<worker>:<class>` and each object's ID is derived from its name under that key, so the format and the importer stay as they are: `import --names` checks each name against its ID, and an import without names is refused by the key. Only named objects are in the file, and facets are not detected.
+
+**Pages of 1 MiB**, as an object there has 128 MB of memory, in which a page is held several times over.
+
+**Secrets.** The copier's version inherits the App's secrets and plain bindings, since a later `wrangler deploy` keeps secrets from the latest uploaded version. The command deletes that version afterwards, which also removes the one-time secret.
+
+Not tried on Cloudflare: the finished command, large objects, and Workers on legacy migrations.
