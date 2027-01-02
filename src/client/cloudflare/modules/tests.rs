@@ -459,6 +459,7 @@ async fn the_copier_exports_a_class_and_leaves_every_object_and_alarm_to_the_app
     );
     for (operation, body) in [
         ("export", json!({"id": ids[0], "as": "x"})),
+        ("export", json!({"id": ids[0], "as": ["0".repeat(64)]})),
         ("inspect", json!({"id": "00"})),
         ("ids", json!({"names": vec!["x"; 1001]})),
         ("ids", json!({"names": [1]})),
@@ -611,7 +612,7 @@ async fn only_a_signed_request_reaches_an_object_and_only_one_that_runs_this_cop
             assert!(error.contains(reason), "{objects}: {error}");
         }
         assert_eq!(workerd.app("/count").await["handled"], 0, "{objects}");
-        workerd.stop().await;
+        assert_eq!(workerd.stop().await, "", "{objects}");
     }
 }
 

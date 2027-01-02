@@ -118,7 +118,7 @@ async function serve(request, env) {
   if (operation !== "inspect" && operation !== "export") {
     return failure(422, "unknown copier route");
   }
-  if (operation === "export" && !/^[0-9a-f]{64}$/.test(input?.as)) {
+  if (operation === "export" && !(typeof input?.as === "string" && /^[0-9a-f]{64}$/.test(input.as))) {
     return failure(422, "as must be 64 digits of lowercase hex");
   }
   let id;
