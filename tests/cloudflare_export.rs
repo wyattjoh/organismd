@@ -622,8 +622,8 @@ fn nothing_is_deployed_over_what_cannot_be_seen() {
 
 #[test]
 fn a_restore_waits_until_the_deployments_can_be_read_again() {
-    // More than one look asks for, and all that are asked for before the time is over.
-    let exports = [4, 24].map(|blind| {
+    // More than the looks at first ask for, and all that are asked for before the time is over.
+    let exports = [5, 25].map(|blind| {
         let export = Export::new();
         export.fake.state().blind_after_swap = blind;
         let child = export.start();
@@ -705,26 +705,177 @@ fn a_stderr_that_nobody_reads_holds_up_neither_the_copy_nor_the_restore() {
 }
 
 #[test]
-fn a_late_swap_over_somebody_elses_deployment_is_restored_and_named() {
+fn a_late_swap_over_somebody_elses_deployment_brings_that_back() {
     for lands in [Lands::AtProbe, Lands::AtDelete] {
         let export = Export::new();
         export.fake.state().silent_swap = Some(lands);
         let child = export.start();
         export.wait_for(|seen| seen.method == "POST" && seen.path.contains("/deployments"));
         {
-            let mut state = export.fake.state();
-            let version = state.versions["v1"].clone();
-            state.versions.insert("v9".into(), version);
-            state.deployments.insert(0, vec![("v9".into(), 100.0)]);
+            export.fake.state().deploy_other();
         }
         signal(child.id(), libc::SIGINT);
         let output = child.wait_with_output().unwrap();
         refused(&export, &output, "interrupted");
         let errors = text(&output).1;
-        assert_eq!(export.live(), [("v1".to_string(), 100.0)], "{errors}");
-        assert!(errors.contains("v9, was replaced"), "{errors}");
-        assert!(!errors.contains("somebody else"), "{errors}");
+        assert_eq!(export.live(), [("v9".to_string(), 100.0)], "{errors}");
+        assert!(errors.contains("somebody else deployed"), "{errors}");
     }
+}
+
+#[test]
+fn a_deployment_that_comes_while_the_restore_command_is_shown_is_not_replaced() {
+    use std::io::{Read as _, Write as _};
+
+    let export = Export::new();
+    export.fake.state().uploads = Uploads::Slow;
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    let mut command = export.with_url("Room");
+    let stderr = writer.try_clone().unwrap();
+    let mut child = command.arg("--yes").stderr(stderr).spawn().unwrap();
+    drop(command);
+    // What is shown before the copier's upload is written by then, and the pipe has room for
+    // little else.
+    export.wait_for(|seen| seen.method == "POST" && seen.body.contains("ORGANISM_OBJECTS"));
+    let filling = std::thread::spawn(move || writer.write_all(&vec![b'x'; 1 << 20]));
+    let until = Instant::now() + Duration::from_secs(20);
+    let looks = || {
+        let looks = |seen: &&Seen| seen.method == "GET" && seen.path.ends_with("/deployments");
+        export.fake.state().seen.iter().filter(looks).count()
+    };
+    while looks() < 2 {
+        assert!(
+            Instant::now() < until,
+            "the deployments were not looked at again"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(child.try_wait().unwrap().is_none());
+    assert_eq!(export.deployed(), Vec::<Value>::new());
+    export.fake.state().deploy_other();
+    let mut errors = String::new();
+    reader.read_to_string(&mut errors).unwrap();
+    let errors = errors.replace('x', "");
+    filling.join().unwrap().unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1), "{errors}");
+    assert!(errors.contains("was deployed meanwhile"), "{errors}");
+    assert_eq!(export.deployed(), Vec::<Value>::new());
+    assert_eq!(export.live(), [("v9".to_string(), 100.0)]);
+}
+
+#[test]
+fn what_somebody_deploys_between_a_look_and_a_deployment_is_brought_back() {
+    let v9 = json!([share("v9", 100.0)]);
+    // Before the swap, and before the restore.
+    for (before, deployments) in [(1, 2), (2, 3)] {
+        let export = Export::new();
+        export.fake.state().other_before = vec![before];
+        let output = export.run();
+        let errors = text(&output).1;
+        assert_eq!(output.status.code(), Some(1), "{errors}");
+        assert!(errors.contains("somebody else deployed"), "{errors}");
+        assert_eq!(export.live(), [("v9".to_string(), 100.0)], "{errors}");
+        let deployed = export.deployed();
+        assert_eq!(deployed.len(), deployments, "{errors}");
+        assert_eq!(deployed.last(), Some(&v9), "{errors}");
+        // The copy is not begun over somebody else's deployment, and is whole when it was done.
+        assert_eq!(export.out().exists(), before == 2, "{errors}");
+    }
+}
+
+#[test]
+fn bringing_back_a_deployment_does_not_replace_a_newer_one() {
+    let export = Export::new();
+    export.fake.state().other_before = vec![1, 2];
+    let output = export.run();
+    refused(&export, &output, "just before the copier");
+    let deployed = export.deployed();
+    let others = [json!([share("v9", 100.0)]), json!([share("v10", 100.0)])];
+    assert_eq!(deployed[1..], others, "{}", text(&output).1);
+    assert_eq!(export.live(), [("v10".to_string(), 100.0)]);
+}
+
+#[test]
+fn a_deployment_that_cannot_be_brought_back_does_not_keep_the_worker_down() {
+    // Tried for as long as a restore has, so both at once.
+    let exports = [true, false].map(|refused| {
+        let export = Export::new();
+        {
+            let mut state = export.fake.state();
+            state.other_before = vec![1];
+            state.other_refused = refused;
+            state.other_unreadable = !refused;
+        }
+        let child = export.start();
+        (export, child)
+    });
+    for (export, _) in &exports {
+        // At once, and not only when that time is over.
+        wait_until("the restore", Duration::from_secs(20), || {
+            (export.deployed().len() > 1 && export.live()[0].0 == "v1").then_some(())
+        });
+    }
+    for (export, child) in exports {
+        let output = child.wait_with_output().unwrap();
+        refused(&export, &output, "v9, was replaced");
+        assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
+    }
+}
+
+#[test]
+fn nothing_is_uploaded_over_a_version_of_somebody_elses() {
+    // After the trial, the copier and the stand-in.
+    for uploads in 1..=3 {
+        let export = Export::new();
+        export.fake.state().other_after = Some(uploads);
+        let output = export.run();
+        refused(
+            &export,
+            &output,
+            "got a new version meanwhile: other is the latest",
+        );
+        assert_eq!(export.uploads().len(), uploads);
+        assert_eq!(export.deployed(), Vec::<Value>::new());
+        assert_eq!(export.fake.state().latest, "other");
+    }
+}
+
+#[test]
+fn nothing_is_uploaded_over_a_latest_version_that_cannot_be_read() {
+    let export = Export::new();
+    export.fake.state().latest_blind_after = Some(2);
+    let output = export.run();
+    refused(&export, &output, "can't read the Worker's latest version");
+    assert_eq!(export.uploads().len(), 2);
+    assert_eq!(export.deployed(), Vec::<Value>::new());
+    assert!(text(&output).1.contains("NEXT STEP"));
+}
+
+#[test]
+fn a_worker_that_kept_an_earlier_copiers_variables_is_exported() {
+    let export = Export::new();
+    {
+        let mut state = export.fake.state();
+        let version = state.versions.get_mut("v1").unwrap();
+        let bindings = version["bindings"].as_array_mut().unwrap();
+        for name in ["ORGANISM_RUN", "ORGANISM_KEY"] {
+            bindings.push(json!({ "type": "plain_text", "name": name, "text": "00".repeat(16) }));
+        }
+    }
+    let output = export.run();
+    assert!(output.status.success(), "{}", text(&output).1);
+    let copier = export.copier();
+    for name in ["ORGANISM_RUN", "ORGANISM_KEY", "API_KEY", "MODE"] {
+        let bindings = copier["bindings"].as_array().unwrap().iter();
+        assert_eq!(
+            bindings.filter(|own| own["name"] == name).count(),
+            1,
+            "{name}"
+        );
+    }
+    // The Worker's own keep theirs.
+    export.latest_is_own("v1");
 }
 
 #[test]

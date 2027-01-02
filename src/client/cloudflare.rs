@@ -120,8 +120,9 @@ pub async fn run(command: Command) -> i32 {
 
 /// What is known of the Worker before anything is changed.
 struct Found {
-    /// The live versions.
+    /// The live versions, and the ID of their deployment.
     recorded: Vec<Share>,
+    base: String,
     /// The one of those with the most traffic, and its settings.
     main: String,
     version: Value,
@@ -137,6 +138,8 @@ struct Found {
 
 /// What this run has uploaded, besides what was deployed.
 struct Uploaded {
+    /// What the copier's version has as [`RUN`].
+    run: String,
     copier: Upload,
     /// What was live before.
     recorded: Vec<Share>,
@@ -167,6 +170,13 @@ fn is_copier(version: &Value) -> bool {
     let mut bindings = bindings.into_iter().flatten();
     // Not the copier's variables, which a `wrangler deploy` with `keep_vars` can carry along.
     bindings.any(|binding| binding["name"] == OBJECTS)
+}
+
+/// Whether `version` is the copier of this `run`.
+fn is_run(version: &Value, run: &str) -> bool {
+    let bindings = version["bindings"].as_array();
+    let mut bindings = bindings.into_iter().flatten();
+    is_copier(version) && bindings.any(|binding| binding["name"] == RUN && binding["text"] == run)
 }
 
 /// `lead` and the command that restores by hand.
@@ -230,6 +240,7 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
     let api = Api::new(&account, token)?;
 
     let mut uploaded = Uploaded {
+        run: token::hex(&token::random::<16>()?),
         copier: Upload::NotMade,
         recorded: Vec::new(),
         plan: None,
@@ -286,31 +297,42 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
         )
         .await
         .context("what to do after a kill can't be shown, so the copier wasn't uploaded")?;
-        let run = token::hex(&token::random::<16>()?);
+        // Showing that may have taken any time.
+        let before = uploaded.trial.as_ref().unwrap_or(&found.latest).clone();
+        standin::expect_latest(&api, worker, &[&before]).await?;
+        let run = uploaded.run.clone();
         let key = Ed25519KeyPair::from_seed_unchecked(&token::random::<32>()?)
             .map_err(|_| anyhow!("can't make a key pair"))?;
         let public = token::hex(key.public_key().as_ref());
         let ours = upload(&api, args, &found, &run, &public, &mut uploaded.copier).await?;
         if let Some(plan) = &uploaded.plan {
-            let made = plan.make_latest(&api, worker).await;
+            let made = plan.make_latest(&api, worker, &[&ours, &before]).await;
             uploaded.standin = Some(made.context(
                 "the Worker's own code can't be made its latest version again, so nothing was \
                  deployed",
             )?);
         }
         // The prompt and the uploads took a while, and what was recorded is what gets restored.
-        let live = deployments.live().await?;
-        if !swap::same(&live, &found.recorded) {
-            bail!(
-                "Worker {worker} was deployed meanwhile, so nothing was deployed; run this again"
-            );
-        }
+        let unchanged = async || {
+            if !swap::same(&deployments.live().await?, &found.recorded) {
+                bail!(
+                    "Worker {worker} was deployed meanwhile, so nothing was deployed; run this \
+                     again"
+                );
+            }
+            anyhow::Ok(())
+        };
+        unchanged().await?;
         let copier = Copier::new(found.origin.clone(), run, key)?;
         let by_hand = deployments.by_hand(&found.recorded);
         let lead = format!("If this command is killed, restore Worker {worker} with:");
         show_by_hand(&lead, &by_hand)
             .await
             .context("the restore command can't be shown, so nothing was deployed")?;
+        // Showing it may have taken any time too, and the swap comes right after this.
+        let latest = uploaded.standin.as_ref().unwrap_or(&ours);
+        standin::expect_latest(&api, worker, &[latest]).await?;
+        unchanged().await?;
         anyhow::Ok((found, copier, ours, by_hand))
     };
     let prepared = tokio::select! {
@@ -346,7 +368,7 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
         anyhow::Ok((exported, ids))
     };
     say!("Worker {worker} is down while its {class} objects are copied.");
-    let mut meanwhile = Meanwhile::default();
+    let mut meanwhile = Meanwhile::since(found.base.clone());
     let (result, mut restored) = deployments
         .swapped(
             &found.recorded,
@@ -375,14 +397,10 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
             }
         };
         let ours_live = swap::among(&live, &ours);
-        restored = if swap::same(&live, &found.recorded) {
-            Restored::Back
-        } else {
-            // It leaves alone what somebody else deployed.
-            deployments
-                .restore(&found.recorded, &ours, &mut meanwhile)
-                .await
-        };
+        // It leaves alone what somebody else deployed.
+        restored = deployments
+            .unless_live(&found.recorded, &ours, &mut meanwhile)
+            .await;
         // The URL has to be asked again after a deployment.
         if ours_live && !matches!(restored, Restored::Failed(_)) {
             continue;
@@ -441,8 +459,8 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
         Restored::Back => say!("Worker {worker} runs its own versions again."),
         Restored::Others => {
             say!(
-                "warning: somebody else deployed Worker {worker} meanwhile, so that was left as \
-                 it is"
+                "warning: somebody else deployed Worker {worker} meanwhile, so that is what is \
+                 live"
             );
             let lead = "What was live before can be deployed again with:";
             say_by_hand(lead, &by_hand);
@@ -514,7 +532,8 @@ fn origin(url: &str) -> anyhow::Result<String> {
 /// Reads all that the export needs, and refuses what can't be exported.
 async fn look(api: &Api, worker: &str, class: &str, url: Option<String>) -> anyhow::Result<Found> {
     let deployments = Deployments { api, worker };
-    let recorded = deployments.live().await?;
+    let live = deployments.history().await?.swap_remove(0);
+    let (base, recorded) = (live.id, live.versions);
     let main = (recorded.iter())
         .max_by(|one, other| one.percentage.total_cmp(&other.percentage))
         .expect("a deployment has a version")
@@ -606,6 +625,7 @@ async fn look(api: &Api, worker: &str, class: &str, url: Option<String>) -> anyh
     };
     Ok(Found {
         recorded,
+        base,
         main,
         version,
         classes,
@@ -733,8 +753,11 @@ async fn upload(
     for binding in recorded.into_iter().flatten() {
         let kind = binding["type"].as_str().unwrap_or_default();
         let kept = ["secret_text", "secret_key", "plain_text", "json"].contains(&kind);
-        // A `wrangler deploy` with `keep_vars` may have carried an earlier key along.
-        if kept && binding["name"] != KEY {
+        // A `wrangler deploy` with `keep_vars` may have carried an earlier copier's along.
+        let own = [OBJECTS, RUN, KEY]
+            .iter()
+            .any(|own| binding["name"] == *own);
+        if kept && !own {
             let version = &found.main;
             bindings
                 .push(json!({ "type": "inherit", "name": binding["name"], "version_id": version }));
@@ -835,8 +858,9 @@ async fn give_up(api: &Api, worker: &str, mut uploaded: Uploaded) {
     let (mut kept, mut down) = (None, false);
     if !matches!(uploaded.copier, Upload::NotMade) {
         if let (Some(plan), None) = (&uploaded.plan, &uploaded.standin) {
-            let latest = deployments.version("latest").await;
-            if latest.map_or(true, |latest| is_copier(&latest)) {
+            // Only over this run's copier: any other version is somebody else's.
+            let latest = deployments.latest().await;
+            if latest.is_ok_and(|latest| is_run(&latest, &uploaded.run)) {
                 match plan.upload(api, worker, LAST_TRY).await {
                     Ok(id) => uploaded.standin = Some(id),
                     Err(error) => say!("warning: one more upload failed too: {error}"),

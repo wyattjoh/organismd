@@ -75,6 +75,8 @@ pub enum Lands {
 pub enum Uploads {
     #[default]
     Answered,
+    /// The answer takes two seconds.
+    Slow,
     /// The version is made, and no answer comes.
     Silent,
     /// Somebody else deploys while it is made.
@@ -112,6 +114,16 @@ pub struct Cloudflare {
     pub silent_swap: Option<Lands>,
     /// The versions of a deployment that has yet to take effect.
     pub pending: Option<(Lands, Vec<(String, f64)>)>,
+    /// Just before which deployments, counted from 1, somebody else's take effect.
+    pub other_before: Vec<usize>,
+    /// Whether deploying `v9` again is refused.
+    pub other_refused: bool,
+    /// Whether the settings of `v9` can't be read.
+    pub other_unreadable: bool,
+    /// Just after which upload, counted from 1, somebody else uploads the version `other`.
+    pub other_after: Option<usize>,
+    /// After which upload, counted from 1, the latest version can't be read.
+    pub latest_blind_after: Option<usize>,
     /// Whether the first deployment is refused.
     pub swap_refused: bool,
     /// How many looks at the deployments fail after the first deployment was asked for.
@@ -149,6 +161,18 @@ impl Cloudflare {
     pub fn add(&mut self, id: &str, version: Value) {
         self.versions.insert(id.into(), version);
         self.latest = id.into();
+    }
+
+    /// Somebody else deploys a version of their own: `v9`, then `v10`.
+    pub fn deploy_other(&mut self) {
+        let version = self.versions["v1"].clone();
+        let id = if self.versions.contains_key("v9") {
+            "v10"
+        } else {
+            "v9"
+        };
+        self.versions.insert(id.into(), version);
+        self.deployments.insert(0, vec![(id.into(), 100.0)]);
     }
 
     /// As `wrangler versions secret put`: a version made from the latest, with one more secret.
@@ -240,6 +264,11 @@ impl FakeCloudflareWorkers {
             uploads: Uploads::Answered,
             silent_swap: None,
             pending: None,
+            other_before: Vec::new(),
+            other_refused: false,
+            other_unreadable: false,
+            other_after: None,
+            latest_blind_after: None,
             swap_refused: false,
             blind_after_swap: 0,
             failing_looks: 0,
@@ -335,7 +364,7 @@ async fn api(
     let path = uri.path().to_string();
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let mut delay = None;
-    let mut silent = false;
+    let (mut silent, mut slow) = (false, false);
     let answer = {
         let mut state = cloudflare.lock().unwrap();
         record(&mut state, false, &method, &uri, &headers, &body);
@@ -371,6 +400,11 @@ async fn api(
                         |(id, percentage)| json!({ "version_id": id, "percentage": percentage }),
                     );
                     json!({ "strategy": "percentage", "versions": versions.collect::<Vec<_>>() })
+                });
+                let count = state.deployments.len();
+                let deployments = deployments.enumerate().map(|(at, mut made)| {
+                    made["id"] = format!("deployment-{}", count - at).into();
+                    made
                 });
                 ok(json!({ "deployments": deployments.collect::<Vec<_>>() }))
             }
@@ -412,17 +446,23 @@ async fn api(
                         state.failing_looks = state.blind_after_swap;
                         no(StatusCode::FORBIDDEN, "not allowed")
                     }
+                    _ if state.other_refused && versions[0].0 == "v9" => {
+                        no(StatusCode::BAD_REQUEST, "no such version")
+                    }
                     _ if state.restore_fails && state.deploys > 1 => {
                         no(StatusCode::INTERNAL_SERVER_ERROR, "try again")
                     }
                     _ => {
+                        if state.other_before.contains(&state.deploys) {
+                            state.deploy_other();
+                        }
                         state.deployments.insert(0, versions);
                         if state.deploys == 1 {
                             state.failing_looks = state.blind_after_swap;
                         } else if state.deaf_after_restore {
                             state.deaf = true;
                         }
-                        ok(json!({}))
+                        ok(json!({ "id": format!("deployment-{}", state.deployments.len()) }))
                     }
                 }
             }
@@ -438,7 +478,11 @@ async fn api(
                     id,
                 ],
             ) => {
-                let id = if *id == "latest" {
+                let blind = (state.latest_blind_after).is_some_and(|after| state.uploaded >= after);
+                let blind = *id == "latest" && blind || *id == "v9" && state.other_unreadable;
+                let id = if blind {
+                    "unreadable".to_string()
+                } else if *id == "latest" {
                     state.latest.clone()
                 } else {
                     id.to_string()
@@ -452,6 +496,7 @@ async fn api(
             ("POST", ["accounts", "acct", "workers", "workers", "shop", "versions"]) => {
                 let (answer, unanswered) = upload(&mut state, body);
                 silent = unanswered;
+                slow = state.uploads == Uploads::Slow;
                 answer
             }
             (
@@ -541,6 +586,9 @@ async fn api(
             cloudflare.lock().unwrap().deployments.insert(0, versions);
         });
     }
+    if slow {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
     if silent {
         std::future::pending::<()>().await;
     }
@@ -564,6 +612,13 @@ fn upload(state: &mut Cloudflare, mut body: Value) -> (Response, bool) {
             None => return (no(StatusCode::BAD_REQUEST, "nothing to inherit"), false),
         }
     }
+    let names: Vec<&Value> = (body["bindings"].as_array().into_iter().flatten())
+        .map(|binding| &binding["name"])
+        .collect();
+    if (1..names.len()).any(|at| names[..at].contains(&names[at])) {
+        let answer = no(StatusCode::BAD_REQUEST, "a binding is there twice");
+        return (answer, false);
+    }
     let bindings = body["bindings"].as_array().into_iter().flatten();
     let copier = { bindings }.any(|binding| binding["name"] == "ORGANISM_OBJECTS");
     let mut silent = false;
@@ -583,9 +638,7 @@ fn upload(state: &mut Cloudflare, mut body: Value) -> (Response, bool) {
     state.add(&id, body);
     if copier {
         if state.uploads == Uploads::Meanwhile {
-            state.deployments.insert(0, vec![("v9".into(), 100.0)]);
-            let version = state.versions["v1"].clone();
-            state.versions.insert("v9".into(), version);
+            state.deploy_other();
         }
         if state.uploads == Uploads::Deployed {
             state.deployments.insert(0, vec![(id.clone(), 100.0)]);
@@ -594,6 +647,12 @@ fn upload(state: &mut Cloudflare, mut body: Value) -> (Response, bool) {
             state.failing_looks = usize::MAX;
         }
         silent = state.uploads == Uploads::Silent;
+    }
+    if state.other_after == Some(state.uploaded) {
+        // The same bindings, and other code.
+        let mut version = state.versions["v1"].clone();
+        version["modules"][0]["content_base64"] = "b3RoZXI=".into();
+        state.add("other", version);
     }
     (ok(json!({ "id": id })), silent)
 }
