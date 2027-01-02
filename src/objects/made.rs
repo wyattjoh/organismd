@@ -85,6 +85,7 @@ impl Made {
     }
 
     /// The object alone, as if a check had let it pass, and the file it is in.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn unchecked(&self) -> (Object, Vec<u8>) {
         let file = self.lines().into_bytes();
         let object = Object {
