@@ -194,6 +194,15 @@ fn is_copier(version: &Value) -> bool {
     bindings.any(|binding| binding["name"] == OBJECTS)
 }
 
+/// What to do before the command that restores by hand, which replaces whatever is live.
+fn look_first(worker: &str) -> String {
+    format!(
+        "Look at what is live before you restore: npx wrangler deployments status --name {worker}. \
+         The next command replaces all of it. If anything but the copier's version alone is live, \
+         or somebody else deployed it, they have to decide first. To restore:"
+    )
+}
+
 /// `lead` and the command that restores by hand.
 fn by_hand_text(lead: &str, command: &str) -> String {
     format!("{}\n  {}\n", printable(lead), printable(command))
@@ -295,7 +304,7 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
                 "If this command is killed before it says how it ended, look at Worker {worker}'s \
                  latest version. If that is a copier (it has the binding {OBJECTS}):"
             ),
-            "if a command that restores the Worker follows here, run that first, as `npx wrangler \
+            "if a command that restores the Worker follows here, go by that first, as `npx wrangler \
              deploy` can fail (code 10074) while a copier is live; then deploy the Worker from its \
              own source, for example with: npx wrangler deploy; and don't run `wrangler versions \
              secret put` or deploy the latest version before",
@@ -331,7 +340,10 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
         unchanged().await?;
         let copier = Copier::new(found.origin.clone(), run, key)?;
         let by_hand = deployments.by_hand(&found.live.versions);
-        let lead = format!("If this command is killed, restore Worker {worker} with:");
+        let lead = format!(
+            "If this command is killed: the copier is version {ours}. {}",
+            look_first(worker)
+        );
         show_by_hand(&lead, &by_hand)
             .await
             .context("the restore command can't be shown, so nothing was deployed")?;
@@ -470,7 +482,7 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
         }
         Restored::Failed(reason) => {
             say!("Worker {worker} is NOT restored: {reason}");
-            say_by_hand("Restore it now, with:", &by_hand);
+            say_by_hand(&look_first(worker), &by_hand);
         }
     }
     if swap.unanswered() && !gone && !matches!(restored, Restored::Failed(_)) {
@@ -478,7 +490,7 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
             "warning: Cloudflare never confirmed the copier's deployment, and it may still take \
              effect: the Worker then answers 503."
         );
-        say_by_hand("If it does, restore with:", &by_hand);
+        say_by_hand(&format!("If it does: {}", look_first(worker)), &by_hand);
     }
     match copying {
         None if !matches!(restored, Restored::Failed(_)) => say!(
@@ -563,8 +575,8 @@ async fn look(api: &Api, worker: &str, class: &str, url: Option<String>) -> anyh
         if is_copier(&read) {
             bail!(
                 "version {id}, which is live, has the bindings of an earlier copier; let any other \
-                 export of the Worker end, or restore it with the command that the earlier one \
-                 printed (`npx wrangler deploy` can fail while a copier is live, with code 10074)"
+                 export of the Worker end, or restore it as the earlier one said (`npx wrangler \
+                 deploy` can fail while a copier is live, with code 10074)"
             );
         }
         if *id == main {
@@ -887,13 +899,16 @@ async fn give_up(api: &Api, worker: &str, mut uploaded: Uploaded) {
             }
         }
         Ok((_, Some(id))) => {
-            say!("Worker {worker} is NOT restored: version {id}, which is live, is a copier");
-            say_by_hand("Restore it now, with:", &by_hand);
+            say!(
+                "Worker {worker} is NOT restored: version {id}, which is live, is a copier, and \
+                 somebody else deployed it"
+            );
+            say_by_hand(&look_first(worker), &by_hand);
         }
         // So that nothing says it isn't.
         Err(error) => {
             say!("warning: can't tell whether a copier is live: {error:#}");
-            say_by_hand("If a copier is live, restore with:", &by_hand);
+            say_by_hand(&format!("If one is: {}", look_first(worker)), &by_hand);
         }
     }
     let mut kept = uploaded.copier.id().map(str::to_owned);
@@ -904,7 +919,8 @@ async fn give_up(api: &Api, worker: &str, mut uploaded: Uploaded) {
                 Err(error) => {
                     // A refusal may be because somebody else has just deployed it.
                     say!("warning: the copier's version {version} stays: {error}");
-                    say_by_hand("If the Worker answers 503, restore it with:", &by_hand);
+                    let lead = format!("If the Worker answers 503: {}", look_first(worker));
+                    say_by_hand(&lead, &by_hand);
                 }
             }
         }

@@ -428,7 +428,7 @@ fn a_version_made_from_the_copier_counts_as_not_restored() {
     let output = export.run();
     refused(&export, &output, "NOT restored");
     let errors = text(&output).1;
-    assert!(errors.contains("Restore it now, with:"), "{errors}");
+    assert!(errors.contains("they have to decide first"), "{errors}");
     // The latest version is a copier, which is said last.
     assert!(
         errors.contains("NEXT STEP: The copier's version derived"),
@@ -542,7 +542,7 @@ fn a_split_with_the_copier_in_it_is_left_alone_and_named() {
     refused(&export, &output, "NOT restored");
     let errors = text(&output).1;
     assert!(errors.contains("copier-2 (50%), v9 (50%)"), "{errors}");
-    assert!(errors.contains("Restore it now, with:"), "{errors}");
+    assert!(errors.contains("they have to decide first"), "{errors}");
     assert_eq!(export.deployed().len(), 1);
     export.deleted_nothing();
 }
@@ -865,7 +865,7 @@ fn a_swap_without_an_answer_that_may_still_take_effect_is_warned_about() {
     signal(child.id(), libc::SIGINT);
     let output = child.wait_with_output().unwrap();
     refused(&export, &output, "may still take effect");
-    assert!(text(&output).1.contains("If it does, restore with:"));
+    assert!(text(&output).1.contains("If it does: Look at what is live"));
     assert_eq!(export.deployed().len(), 1);
 }
 
@@ -1390,7 +1390,7 @@ fn where_the_deployments_cannot_be_read_the_copier_is_not_said_to_be_down_or_up(
     let errors = text(&output).1;
     assert!(!output.status.success(), "{errors}");
     assert!(
-        errors.contains("If a copier is live, restore with:"),
+        errors.contains("If one is: Look at what is live"),
         "{errors}"
     );
     assert!(errors.contains("deployments?force=true"), "{errors}");
