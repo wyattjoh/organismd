@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::Uri;
 
@@ -52,7 +51,9 @@ struct Fixture {
     store: Store,
     endpoint: Arc<Endpoint>,
     fence: CancellationToken,
-    held: Arc<AtomicBool>,
+    /// For how long no other organismd can take the bucket, in seconds; none
+    /// once this one lost it.
+    held: Arc<Mutex<Option<u64>>>,
 }
 
 const NODES: &str = "/bucket?list-type=2&prefix=shop%2Fv1%2Fnodes%2F";
@@ -78,11 +79,15 @@ impl Fixture {
         let credentials = Arc::new(AppCredentials::new(&config, &credentials, None).unwrap());
         credentials.ensure("shop", 1).await.unwrap();
         let fence = CancellationToken::new();
-        let held = Arc::new(AtomicBool::new(true));
+        let held = Arc::new(Mutex::new(Some(20)));
         let storage = StorageAccess::new(&config, credentials);
         let endpoint = Endpoint::start(storage, config.port_range, fence.clone(), {
             let held = held.clone();
-            move || held.load(Ordering::SeqCst)
+            move |time: Duration| {
+                held.lock()
+                    .unwrap()
+                    .is_some_and(|held| time.as_secs() <= held)
+            }
         })
         .await
         .unwrap();
@@ -100,6 +105,16 @@ impl Fixture {
 }
 
 async fn ask(access: &Access, method: Method, target: &str, body: &str) -> (u16, String) {
+    ask_if(access, method, target, body, "\"earlier\"").await
+}
+
+async fn ask_if(
+    access: &Access,
+    method: Method,
+    target: &str,
+    body: &str,
+    version: &str,
+) -> (u16, String) {
     let target = target.replacen("/bucket?", "/bucket/?", 1);
     let answer = reqwest::Client::new()
         .request(method, format!("{}{target}", access.url()))
@@ -110,7 +125,7 @@ async fn ask(access: &Access, method: Method, target: &str, body: &str) -> (u16,
                 access.key()
             ),
         )
-        .header("if-match", "\"earlier\"")
+        .header("if-match", version)
         .header("x-amz-meta-own", "kept")
         .body(body.to_owned())
         .timeout(Duration::from_secs(5))
@@ -317,7 +332,7 @@ async fn a_daemon_frozen_past_its_lease_forwards_nothing_as_it_wakes() {
     let fixture = Fixture::start().await;
     let access = fixture.admit();
     // The fence fires only once its watcher runs.
-    fixture.held.store(false, Ordering::SeqCst);
+    *fixture.held.lock().unwrap() = None;
     let late = ask(&access, Method::PUT, "/bucket/shop/v1/cells/a", "late").await;
     assert_eq!(late.0, 503);
     assert!(fixture.store.asked().is_empty());
@@ -335,4 +350,119 @@ fn a_listing_that_is_not_whole_is_not_kept() {
     ] {
         assert!(parse_listing(&cut, "shop/v1/nodes/").is_none(), "{cut}");
     }
+}
+
+const NODE: &str = "/bucket/shop/v1/nodes/a.json";
+
+/// A node's record that runs out `seconds` from now.
+fn node(write: u64, seconds: i64, more: serde_json::Value) -> String {
+    let mut record = serde_json::json!({
+        "node": "a", "address": "127.0.0.1:1", "instance": 7, "draining": false,
+        "expires_ms": crate::lease::now_ms().saturating_add_signed(seconds * 1000), "write": write,
+    });
+    for (key, value) in more.as_object().unwrap() {
+        record[key] = value.clone();
+    }
+    record.to_string()
+}
+
+fn expiry(record: &str) -> u64 {
+    let record: serde_json::Value = serde_json::from_str(record).unwrap();
+    record["expires_ms"].as_u64().unwrap()
+}
+
+/// An Instance whose record the store holds as version 1, running out `seconds`
+/// from now.
+async fn joined(fixture: &Fixture, seconds: i64) -> Access {
+    let access = fixture.admit();
+    fixture.store.then(200, "\"1\"", "");
+    let first = node(1, seconds, serde_json::json!({}));
+    assert_eq!(ask(&access, Method::PUT, NODE, &first).await.0, 200);
+    access
+}
+
+#[tokio::test]
+async fn a_renewal_that_changes_nothing_else_never_reaches_the_store() {
+    let fixture = Fixture::start().await;
+    let access = joined(&fixture, 10).await;
+    for write in 2..5 {
+        let renewal = node(write, 10 + write as i64, serde_json::json!({}));
+        let answer = ask_if(&access, Method::PUT, NODE, &renewal, "\"1\"").await;
+        assert_eq!(answer.0, 200);
+        assert_eq!(ask(&access, Method::GET, NODE, "").await, (200, renewal));
+    }
+    assert_eq!(fixture.store.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn any_other_write_of_a_record_reaches_the_store() {
+    use serde_json::json;
+    let renewal = |more| node(9, 15, more);
+    for (body, version) in [
+        (renewal(json!({"draining": true})), "\"1\""),
+        (renewal(json!({"expires_ms": 0, "draining": true})), "\"1\""),
+        (renewal(json!({"namespaces": ["new"]})), "\"1\""),
+        (renewal(json!({"instance": 8})), "\"1\""),
+        // Not the version there is.
+        (renewal(json!({})), "\"0\""),
+        // Longer than the lease organismd allows for.
+        (node(9, 60, json!({})), "\"1\""),
+        // No later than the one before.
+        (node(9, 5, json!({})), "\"1\""),
+        ("no record".into(), "\"1\""),
+    ] {
+        let fixture = Fixture::start().await;
+        let access = joined(&fixture, 10).await;
+        fixture.store.then(412, "", "");
+        let answer = ask_if(&access, Method::PUT, NODE, &body, version).await;
+        assert_eq!(answer.0, 412, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_renewal_reaches_the_store_while_another_organismd_could_take_the_bucket_first() {
+    let fixture = Fixture::start().await;
+    let access = joined(&fixture, 10).await;
+    *fixture.held.lock().unwrap() = Some(15);
+    fixture.store.then(200, "\"2\"", "");
+    let renewal = node(2, 15, serde_json::json!({}));
+    assert_eq!(
+        ask_if(&access, Method::PUT, NODE, &renewal, "\"1\"")
+            .await
+            .0,
+        200
+    );
+    assert_eq!(fixture.store.asked().len(), 2);
+}
+
+#[tokio::test]
+async fn a_lease_granted_here_outlives_what_the_store_says_of_it() {
+    let fixture = Fixture::start().await;
+    let old = joined(&fixture, -300).await;
+    let store = &fixture.store;
+    let in_store = node(1, -300, serde_json::json!({}));
+    let renewal = node(2, 15, serde_json::json!({}));
+    assert_eq!(
+        ask_if(&old, Method::PUT, NODE, &renewal, "\"1\"").await.0,
+        200
+    );
+    // A write that may have landed: a peer must not take the node for dead.
+    store.then(500, "", "");
+    let draining = node(3, 16, serde_json::json!({"draining": true}));
+    ask_if(&old, Method::PUT, NODE, &draining, "\"1\"").await;
+    store.then(200, "\"1\"", &in_store);
+    let (_, read) = ask(&old, Method::GET, NODE, "").await;
+    assert_eq!(expiry(&read), expiry(&renewal));
+    // Nor must the App's next Instance, should this one's end be unsure.
+    drop(old);
+    let new = fixture.admit();
+    store.then(200, "\"1\"", &in_store);
+    let (_, read) = ask(&new, Method::GET, NODE, "").await;
+    assert_eq!(expiry(&read), expiry(&renewal));
+    // One that gave its lease up has none.
+    store.then(200, "", &listing(&[("a.json", "4")]));
+    ask(&new, Method::GET, NODES, "").await;
+    let left = node(4, 0, serde_json::json!({"expires_ms": 0, "draining": true}));
+    store.then(200, "\"4\"", &left);
+    assert_eq!(ask(&new, Method::GET, NODE, "").await.1, left);
 }

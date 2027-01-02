@@ -7,8 +7,8 @@ mod harness;
 use std::time::Duration;
 
 use harness::{
-    Daemon, DaemonConfig, Harness, Proxy, TestBucket, counter, now_ms, signal, try_http_get,
-    wait_until,
+    Daemon, DaemonConfig, Harness, Proxy, TestBucket, counter, layouts::lease_end, now_ms, signal,
+    try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -16,16 +16,6 @@ use serde_json::{Value, json};
 const HEARTBEAT: Duration = Duration::from_secs(3);
 /// A dead Instance's lease (20 s) and the margins around it.
 const TAKEOVER: Duration = Duration::from_secs(60);
-
-fn lists(proxy: &Proxy) -> usize {
-    proxy.requests_like(|line| {
-        line.starts_with("GET /") && line.contains("list-type=2&prefix=shop%2F")
-    })
-}
-
-fn node_reads(proxy: &Proxy) -> usize {
-    proxy.requests_like(|line| line.starts_with("GET /") && line.contains("/shop/v1/nodes/"))
-}
 
 fn node_writes(proxy: &Proxy) -> usize {
     proxy.requests_like(|line| line.starts_with("PUT /") && line.contains("/shop/v1/nodes/"))
@@ -50,7 +40,7 @@ fn count(daemon: &Daemon) -> u64 {
 }
 
 #[test]
-fn an_idle_app_lists_nothing_in_the_store_and_a_roll_keeps_its_objects() {
+fn an_idle_app_asks_nothing_of_the_store_and_keeps_its_objects() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
@@ -67,18 +57,10 @@ fn an_idle_app_lists_nothing_in_the_store_and_a_roll_keeps_its_objects() {
     let idle = |when: &str| {
         // The object's own writes settle first.
         std::thread::sleep(2 * HEARTBEAT);
-        let before = (lists(&proxy), node_reads(&proxy), node_writes(&proxy));
+        let asked = || proxy.requests_like(|line| line.contains("shop"));
+        let before = asked();
         std::thread::sleep(6 * HEARTBEAT);
-        let after = (lists(&proxy), node_reads(&proxy), node_writes(&proxy));
-        let writes = after.2 - before.2;
-        eprintln!(
-            "{when}: {} lists, {} reads, {writes} writes of nodes/ in {:?}",
-            after.0 - before.0,
-            after.1 - before.1,
-            6 * HEARTBEAT
-        );
-        assert_eq!((after.0, after.1), (before.0, before.1), "{when}");
-        assert!((4..=8).contains(&writes), "{when}: {writes}");
+        assert_eq!(asked() - before, 0, "{when}");
     };
     idle("idle");
     let first = pid(&daemon);
@@ -88,6 +70,9 @@ fn an_idle_app_lists_nothing_in_the_store_and_a_roll_keeps_its_objects() {
     assert_ne!(pid(&daemon), first);
     assert_eq!(count(&daemon), 2);
     idle("after a Roll");
+    // The store's word on its lease ran out long ago.
+    signal(pid(&daemon), libc::SIGKILL);
+    assert_eq!(count(&daemon), 3);
 }
 
 /// A Worker whose object sets an alarm for the time it is given and keeps when
@@ -165,6 +150,12 @@ fn an_instance_writes_nothing_once_organismd_is_killed() {
     daemon.commit_artifact("shop", counter());
     assert_eq!(count(&daemon), 1);
     let instance = pid(&daemon);
+    // Such a short Bucket lease could pass to another organismd while an
+    // Instance still serves, so every renewal goes to the store.
+    let before = node_writes(&proxy);
+    wait_until("the lease is renewed", 4 * HEARTBEAT, || {
+        (node_writes(&proxy) >= before + 2).then_some(())
+    });
     daemon.kill();
     let writes = node_writes(&proxy);
     let next = successor(&harness, &bucket);
@@ -198,5 +189,32 @@ fn a_frozen_organismd_loses_its_apps_to_the_next_and_writes_nothing_as_it_wakes(
         proxy.requests_like(|line| line.contains("/shop/")),
         requests
     );
+    assert_eq!(count(&next), 3);
+}
+
+#[test]
+fn a_frozen_organismds_instance_stops_before_another_can_take_the_bucket() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", counter());
+    assert_eq!(count(&daemon), 1);
+    let instance = pid(&daemon);
+    // Renewed here alone for a while, as late in the Bucket lease as it gets.
+    std::thread::sleep(3 * HEARTBEAT);
+    signal(daemon.pid(), libc::SIGSTOP);
+    let end = lease_end(&bucket);
+    // organismd, frozen, doesn't reap it.
+    wait_until("the Instance stops", Duration::from_secs(30), || {
+        (!harness::process_alive(instance)).then_some(())
+    });
+    assert!(now_ms() < end, "{} ms late", now_ms() - end);
+    // Past the margin for another host's clock.
+    std::thread::sleep(Duration::from_millis(end - now_ms() + 6_000));
+    let next = harness.daemon(&bucket);
+    assert_eq!(count(&next), 2);
+    signal(daemon.pid(), libc::SIGCONT);
+    assert!(!daemon.wait(Duration::from_secs(20)).success());
     assert_eq!(count(&next), 3);
 }
