@@ -97,7 +97,7 @@ pub struct Cloudflare {
     /// When the first deployment takes effect, which is never answered.
     pub silent_swap: Option<Lands>,
     /// The versions of a deployment that has yet to take effect.
-    pending: Option<(Lands, Vec<(String, f64)>)>,
+    pub pending: Option<(Lands, Vec<(String, f64)>)>,
     /// Whether the first deployment is refused.
     pub swap_refused: bool,
     /// How many looks fail after that refusal.

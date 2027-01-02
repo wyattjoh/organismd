@@ -333,7 +333,7 @@ The API token is read from `CLOUDFLARE_API_TOKEN` and needs **Workers Scripts: E
 | `--names <file>` | The objects' names, one on each line. Required. |
 | `--out <file>` | The file to create, which must not exist. Required. |
 | `--account <id>` | The account. Default: `CLOUDFLARE_ACCOUNT_ID`. |
-| `--url <url>` | Where the Worker answers. Only the host counts, and it must send every path to the Worker. Default: its `workers.dev` URL. |
+| `--url <url>` | Where the Worker answers. No path, query or fragment; the host must send every path to the Worker. Default: its `workers.dev` URL. |
 | `--yes` | Don't ask before taking the Worker down. |
 
 The command exits with `0` once the file is written and the Worker runs its own versions again, else with `1`. A warning that the URL still answers as the copier can come with `0`: check the Worker. If it says the Worker is **not restored**, run one of the commands it prints right away.

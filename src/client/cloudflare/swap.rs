@@ -135,7 +135,9 @@ impl Deployments<'_> {
             })
             .collect();
         let wrangler = format!(
-            "npx wrangler versions deploy {} --name {} --durable-objects-code-update-mode immediate",
+            "CLOUDFLARE_ACCOUNT_ID={} npx wrangler versions deploy {} --name {} \
+             --durable-objects-code-update-mode immediate",
+            quoted(self.api.account().as_ref()),
             versions.join(" "),
             quoted(self.worker.as_ref())
         );
