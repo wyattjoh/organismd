@@ -147,19 +147,19 @@ impl Copier {
                 },
                 Ok(Ok(_)) => "the answer wasn't the copier's".to_owned(),
                 Ok(Err(error)) => format!("{:#}", anyhow!(error.without_url())),
-                Err(_) if patient => bail!(
-                    "{endpoint} at {}: no answer came within {} seconds",
-                    self.origin,
-                    head.as_secs()
-                ),
+                Err(_) if patient => {
+                    let why = format!(
+                        "{endpoint} at {}: no answer came within {} seconds",
+                        self.origin,
+                        head.as_secs()
+                    );
+                    bail!(after(why, refused.as_deref()));
+                }
                 Err(_) => "no answer came".to_owned(),
             };
             if Instant::now() >= until {
-                let mut why = format!("{endpoint} at {}: {why}", self.origin);
-                // What the copier said tells more than a later silence.
-                if let Some(said) = refused.filter(|said| !why.ends_with(said.as_str())) {
-                    why = format!("{why}, after: {said}");
-                }
+                let why = format!("{endpoint} at {}: {why}", self.origin);
+                let why = after(why, refused.as_deref());
                 bail!("{why}, for {} seconds", REACH.as_secs());
             }
             sleep(Duration::from_millis(500)).await;
@@ -270,6 +270,14 @@ impl Copier {
     }
 }
 
+/// `why`, with what the copier `said` before, which tells more than a later silence.
+fn after(why: String, said: Option<&str>) -> String {
+    match said.filter(|said| !why.ends_with(said)) {
+        Some(said) => format!("{why}, after: {said}"),
+        None => why,
+    }
+}
+
 /// The copier's `error`, if that is what it answered.
 async fn said(mut response: Response) -> Option<String> {
     #[derive(Deserialize)]
@@ -371,6 +379,39 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[tokio::test]
+    async fn what_the_copier_said_is_kept_when_no_answer_comes_in_time() {
+        use std::io::{BufRead as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for (number, stream) in listener.incoming().enumerate() {
+                let mut stream = std::io::BufReader::new(stream.unwrap());
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    stream.read_line(&mut line).unwrap();
+                }
+                if number == 0 {
+                    // The request's body too, so that closing sends no reset.
+                    stream.consume(stream.buffer().len());
+                    let said = r#"{"error":"boom"}"#;
+                    let head = "HTTP/1.1 503 x\r\norganism-copier: run\r\nconnection: close";
+                    let length = said.len();
+                    let answer = format!("{head}\r\ncontent-length: {length}\r\n\r\n{said}");
+                    stream.get_mut().write_all(answer.as_bytes()).unwrap();
+                }
+                held.push(stream);
+            }
+        });
+        let mut copier = Copier::new(origin, "run".into(), b"secret").unwrap();
+        copier.patience = Duration::from_millis(200);
+        let error = copier.is_empty("id").await.unwrap_err().to_string();
+        assert!(error.contains("within 0 seconds, after: boom"), "{error}");
+    }
 
     #[tokio::test]
     async fn a_look_that_gets_no_answer_in_time_is_not_asked_again() {
