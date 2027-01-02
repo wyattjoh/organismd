@@ -1,0 +1,202 @@
+//! The loopback endpoint between each Instance and the store: what an idle App
+//! costs, and that no Durable Object or alarm is lost when an Instance,
+//! organismd or the Bucket lease goes.
+
+mod harness;
+
+use std::time::Duration;
+
+use harness::{
+    Daemon, DaemonConfig, Harness, Proxy, TestBucket, counter, now_ms, signal, try_http_get,
+    wait_until,
+};
+use serde_json::{Value, json};
+
+/// workerd lists its cluster and renews its lease this often.
+const HEARTBEAT: Duration = Duration::from_secs(3);
+/// A dead Instance's lease (20 s) and the margins around it.
+const TAKEOVER: Duration = Duration::from_secs(60);
+
+fn lists(proxy: &Proxy) -> usize {
+    proxy.requests_like(|line| {
+        line.starts_with("GET /") && line.contains("list-type=2&prefix=shop%2F")
+    })
+}
+
+fn node_reads(proxy: &Proxy) -> usize {
+    proxy.requests_like(|line| line.starts_with("GET /") && line.contains("/shop/v1/nodes/"))
+}
+
+fn node_writes(proxy: &Proxy) -> usize {
+    proxy.requests_like(|line| line.starts_with("PUT /") && line.contains("/shop/v1/nodes/"))
+}
+
+fn pid(daemon: &Daemon) -> u32 {
+    let (status, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(status, 200, "{app}");
+    app["instances"][0]["pid"].as_u64().unwrap() as u32
+}
+
+/// Counts one request, and only one: a request given up may still count.
+fn count(daemon: &Daemon) -> u64 {
+    let path = "/?name=one";
+    wait_until("the counter answers", TAKEOVER, || {
+        let address = daemon.app_address("shop");
+        match try_http_get(&address, "shop", path, Some(TAKEOVER)) {
+            Ok(answer) if answer.status == 200 => answer.body.trim().parse().ok(),
+            _ => None,
+        }
+    })
+}
+
+#[test]
+fn an_idle_app_lists_nothing_in_the_store_and_a_roll_keeps_its_objects() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", counter());
+    assert_eq!(count(&daemon), 1);
+    let idle = |when: &str| {
+        // The object's own writes settle first.
+        std::thread::sleep(2 * HEARTBEAT);
+        let before = (lists(&proxy), node_reads(&proxy), node_writes(&proxy));
+        std::thread::sleep(6 * HEARTBEAT);
+        let after = (lists(&proxy), node_reads(&proxy), node_writes(&proxy));
+        let writes = after.2 - before.2;
+        eprintln!(
+            "{when}: {} lists, {} reads, {writes} writes of nodes/ in {:?}",
+            after.0 - before.0,
+            after.1 - before.1,
+            6 * HEARTBEAT
+        );
+        assert_eq!((after.0, after.1), (before.0, before.1), "{when}");
+        assert!((4..=8).contains(&writes), "{when}: {writes}");
+    };
+    idle("idle");
+    let first = pid(&daemon);
+    let patch = json!({ "memoryMb": 192 });
+    let (status, body) = daemon.request("PATCH", "/apps/shop", Some(patch));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_ne!(pid(&daemon), first);
+    assert_eq!(count(&daemon), 2);
+    idle("after a Roll");
+}
+
+/// A Worker whose object sets an alarm for the time it is given and keeps when
+/// it ran in an R2 object of its own.
+fn alarmed() -> Value {
+    json!({
+        "module": {"name": "worker.js", "content": r#"
+export class Clock {
+  constructor(state, env) { this.state = state; this.env = env; }
+  async fetch(request) {
+    await this.state.storage.setAlarm(Number(new URL(request.url).searchParams.get("at")));
+    return new Response("set");
+  }
+  async alarm() { await this.env.SEEN.put("ran", String(Date.now())); }
+}
+export default {
+  fetch(request, env) { return env.CLOCK.get(env.CLOCK.idFromName("one")).fetch(request); },
+};
+"#},
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "durable_objects": {"bindings": [{"name": "CLOCK", "class_name": "Clock"}]},
+            "migrations": [{"tag": "v1", "new_sqlite_classes": ["Clock"]}],
+            "r2_buckets": [{"binding": "SEEN", "bucket_name": "seen"}],
+        },
+    })
+}
+
+fn ran(bucket: &TestBucket) -> bool {
+    bucket
+        .all_keys()
+        .iter()
+        .any(|key| key.contains("/seen/") && key.ends_with("ran"))
+}
+
+#[test]
+fn a_killed_instances_alarm_runs_in_the_next_one() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", alarmed());
+    let at = now_ms() + 8_000;
+    assert_eq!(
+        daemon.app_get("shop", &format!("/?at={at}")),
+        (200, "set".into())
+    );
+    signal(pid(&daemon), libc::SIGKILL);
+    // Nothing asks for the object again: the alarm alone must start it.
+    wait_until("the alarm runs", TAKEOVER, || ran(&bucket).then_some(()));
+    assert!(now_ms() >= at);
+}
+
+fn short_lease(proxy: Option<&Proxy>) -> DaemonConfig {
+    DaemonConfig {
+        lease_ttl_seconds: Some(3),
+        endpoint: proxy.map(|proxy| proxy.endpoint.clone()),
+        ..DaemonConfig::default()
+    }
+}
+
+/// Starts organismd once the lease another one left has run out.
+fn successor(harness: &Harness, bucket: &TestBucket) -> Daemon {
+    std::thread::sleep(Duration::from_secs(5));
+    harness.daemon_with(bucket, short_lease(None))
+}
+
+#[test]
+fn an_instance_writes_nothing_once_organismd_is_killed() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(&bucket, short_lease(Some(&proxy)));
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", counter());
+    assert_eq!(count(&daemon), 1);
+    let instance = pid(&daemon);
+    daemon.kill();
+    let writes = node_writes(&proxy);
+    let next = successor(&harness, &bucket);
+    assert_eq!(count(&next), 2);
+    // Where nothing ends the Instance with organismd, as on macOS, it has lost
+    // its way to the store.
+    assert_eq!(node_writes(&proxy), writes);
+    if harness::process_alive(instance) {
+        signal(instance, libc::SIGKILL);
+    }
+}
+
+#[test]
+fn a_frozen_organismd_loses_its_apps_to_the_next_and_writes_nothing_as_it_wakes() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(&bucket, short_lease(Some(&proxy)));
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", counter());
+    assert_eq!(count(&daemon), 1);
+    let instance = pid(&daemon);
+    signal(daemon.pid(), libc::SIGSTOP);
+    let next = successor(&harness, &bucket);
+    assert_eq!(count(&next), 2);
+    let requests = proxy.requests_like(|line| line.contains("/shop/"));
+    signal(daemon.pid(), libc::SIGCONT);
+    assert!(!daemon.wait(Duration::from_secs(20)).success());
+    assert!(!harness::process_alive(instance));
+    assert_eq!(
+        proxy.requests_like(|line| line.contains("/shop/")),
+        requests
+    );
+    assert_eq!(count(&next), 3);
+}

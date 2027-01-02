@@ -110,6 +110,9 @@ pub struct Supervisor {
     port_range: PortRange,
     /// Ports no App's block may hold.
     reserved: Vec<u16>,
+    /// The loopback endpoint Instances reach the store through; without one
+    /// they reach it directly.
+    endpoint: Option<Arc<crate::storage::endpoint::Endpoint>>,
     /// The concrete bound TCP API and the Apps granted access to it.
     native_api: Option<(SocketAddr, Vec<String>)>,
     /// How long a Roll waits for the App's new Instance to serve.
@@ -476,6 +479,7 @@ impl Supervisor {
             budget,
             port_range: PortRange::default(),
             reserved: Vec::new(),
+            endpoint: None,
             native_api: None,
             roll_timeout: Duration::from_secs(120),
             unready_restart: Duration::from_secs(30),
@@ -525,6 +529,14 @@ impl Supervisor {
     /// Picks every App's block of ports from `range`.
     pub fn with_port_range(mut self, range: PortRange) -> Self {
         self.port_range = range;
+        self
+    }
+
+    pub fn with_storage_endpoint(
+        mut self,
+        endpoint: Arc<crate::storage::endpoint::Endpoint>,
+    ) -> Self {
+        self.endpoint = Some(endpoint);
         self
     }
 

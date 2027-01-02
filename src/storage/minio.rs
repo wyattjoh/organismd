@@ -309,19 +309,41 @@ pub(super) struct SignedRequest<'a> {
 /// The headers that sign `request` with AWS Signature Version 4, as MinIO's
 /// admin API and AWS IAM check them.
 pub(super) fn sign(request: &SignedRequest<'_>, now: SystemTime) -> Vec<(&'static str, String)> {
-    let (date, stamp) = amz_date(now);
     let payload = token::hex(&Sha256::digest(request.body));
-    let mut headers = vec![
-        ("host", request.host.to_string()),
+    sign_payload(request, payload, Vec::new(), now)
+}
+
+/// [`sign`] for a body that is streamed, and so not hashed, and with the
+/// request's own `x-amz-` headers, which must all be signed.
+pub(super) fn sign_unsigned_payload(
+    request: &SignedRequest<'_>,
+    own: Vec<(String, String)>,
+    now: SystemTime,
+) -> Vec<(&'static str, String)> {
+    sign_payload(request, "UNSIGNED-PAYLOAD".into(), own, now)
+}
+
+fn sign_payload(
+    request: &SignedRequest<'_>,
+    payload: String,
+    own: Vec<(String, String)>,
+    now: SystemTime,
+) -> Vec<(&'static str, String)> {
+    let (date, stamp) = amz_date(now);
+    let mut added = vec![
         ("x-amz-content-sha256", payload.clone()),
         ("x-amz-date", stamp.clone()),
     ];
     if let Some(token) = &request.credentials.session_token {
-        headers.push(("x-amz-security-token", token.clone()));
+        added.push(("x-amz-security-token", token.clone()));
     }
+    let mut headers = own;
+    headers.push(("host".into(), request.host.to_string()));
+    headers.extend((added.iter()).map(|(name, value)| (name.to_string(), value.clone())));
+    headers.sort();
     let names = headers
         .iter()
-        .map(|(name, _)| *name)
+        .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>()
         .join(";");
     let canonical_headers: String = headers
@@ -346,19 +368,18 @@ pub(super) fn sign(request: &SignedRequest<'_>, now: SystemTime) -> Vec<(&'stati
     let key = mac(key.as_ref(), request.service);
     let key = mac(key.as_ref(), "aws4_request");
     let signature = token::hex(mac(key.as_ref(), &to_sign).as_ref());
-    headers.retain(|(name, _)| *name != "host");
-    headers.push((
+    added.push((
         "authorization",
         format!(
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={signature}",
             request.credentials.access_key_id
         ),
     ));
-    headers
+    added
 }
 
 /// `now` as SigV4's date (`YYYYMMDD`) and timestamp (`YYYYMMDDTHHMMSSZ`).
-fn amz_date(now: SystemTime) -> (String, String) {
+pub(super) fn amz_date(now: SystemTime) -> (String, String) {
     let seconds = now
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()

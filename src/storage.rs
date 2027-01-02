@@ -8,6 +8,7 @@
 //! ([`AppCredentials::bucket`]), which its delete empties and removes.
 
 mod aws;
+pub mod endpoint;
 mod minio;
 mod r2;
 mod seaweedfs;
@@ -1279,6 +1280,7 @@ fn refused<T>(result: object_store::Result<T>, app: &str, what: &str) -> anyhow:
 
 /// The S3 endpoint, signing region and per-App bucket credentials the
 /// Supervisor hands each App's Instances.
+#[derive(Clone)]
 pub struct StorageAccess {
     endpoint: Option<String>,
     region: String,

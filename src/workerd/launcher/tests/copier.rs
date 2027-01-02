@@ -97,6 +97,7 @@ impl Rig {
             region: self.bucket.region.clone(),
             credentials,
             ca_env: false,
+            storage_access: None,
             sockets,
             socket_names: SocketNames {
                 public: "public".into(),
