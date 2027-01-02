@@ -906,6 +906,31 @@ fn a_refused_upload_of_the_workers_own_code_stops_before_the_copier() {
 }
 
 #[test]
+fn a_refused_upload_warns_of_secrets_that_only_an_undeployed_version_has() {
+    let export = Export::new();
+    {
+        let mut state = export.fake.state();
+        state.put_secret("NEW");
+        state.standin_refused_from = Some(1);
+    }
+    let mut command = export.with_url("Room");
+    let output = command
+        .args(["--yes", "--leave-copier-latest"])
+        .output()
+        .unwrap();
+    let errors = text(&output).1;
+    assert!(output.status.success(), "{errors}");
+    // Said before the copier is uploaded.
+    let (before, _) = errors
+        .split_once("If this command is killed before it says")
+        .expect(&errors);
+    assert!(
+        before.contains("version with-NEW, the latest one, isn't live"),
+        "{errors}"
+    );
+}
+
+#[test]
 fn a_copier_that_cannot_be_covered_is_never_deployed() {
     let export = Export::new();
     export.fake.state().standin_refused_from = Some(2);

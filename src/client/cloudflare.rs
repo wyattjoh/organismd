@@ -173,6 +173,18 @@ fn say_by_hand(lead: &str, command: &str) -> io::Result<()> {
     writeln!(stderr, "  {}", printable(command))
 }
 
+/// Where the copier stays the latest version, the next deploy takes its secrets, which are those
+/// of what is live.
+fn warn_dropped_secrets(found: &Found) {
+    let latest = &found.latest;
+    if !swap::among(&found.recorded, latest) {
+        say!(
+            "warning: version {latest}, the latest one, isn't live; secrets that only it has aren't \
+             in the copier, so the next deploy drops them"
+        );
+    }
+}
+
 /// Why an export is refused where the copier would stay the latest version.
 fn cannot_stand_in(why: &str) -> anyhow::Error {
     anyhow!(
@@ -245,6 +257,7 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
                         return Err(cannot_stand_in(&why));
                     }
                     say!("warning: the copier's version will stay the latest one, as {why}");
+                    warn_dropped_secrets(&found);
                 }
                 Err(error) => {
                     return Err(anyhow!(error).context("upload the Worker's own code again"));
@@ -615,12 +628,8 @@ async fn confirm(args: &Args, found: &Found) -> anyhow::Result<()> {
         say!("- its running Workflows may fail.");
     }
     if args.leave_copier_latest {
-        let latest = &found.latest;
-        if found.standin.is_err() && !swap::among(&found.recorded, latest) {
-            say!(
-                "warning: version {latest}, the latest one, isn't live; secrets that only it has \
-                 aren't in the copier, so the next deploy drops them"
-            );
+        if found.standin.is_err() {
+            warn_dropped_secrets(found);
         }
         let stays = "the copier's version stays the latest one, though not live: until the Worker \
                      is deployed again from its own source, `wrangler versions secret put` or \
