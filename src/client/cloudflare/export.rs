@@ -20,6 +20,15 @@ use crate::token::{hex, sha256_hex};
 /// How long the copier has to answer, or to go on answering.
 const IDLE: Duration = Duration::from_secs(60);
 
+/// How long the first byte about one object may take: SQLite checks the whole object first.
+const PATIENCE: Duration = Duration::from_secs(330);
+
+/// How long the URL is given to stop answering as the copier.
+const LEAVE: Duration = Duration::from_secs(30);
+
+/// The most bytes that are read of why the copier didn't do something.
+const MAX_SAID: usize = 4 << 10;
+
 /// How long the copier, or one object, may take to be reached.
 const REACH: Duration = Duration::from_secs(60);
 
@@ -36,6 +45,8 @@ pub struct Copier {
     run: String,
     key: hmac::Key,
     client: reqwest::Client,
+    /// [`PATIENCE`], but in a test.
+    patience: Duration,
 }
 
 impl Copier {
@@ -49,6 +60,7 @@ impl Copier {
             run,
             key: hmac::Key::new(hmac::HMAC_SHA256, secret),
             client,
+            patience: PATIENCE,
         })
     }
 
@@ -56,26 +68,25 @@ impl Copier {
         format!("/__organism/{}/{endpoint}", self.run)
     }
 
-    /// Whether the answer is from this run's copier, and not the App or another one.
+    /// Whether the answer is from this run's copier, and not the Worker's own code or another copier.
     fn ours(&self, response: &Response) -> bool {
         let run = response.headers().get("organism-copier");
         run.is_some_and(|run| *run == *self.run)
     }
 
-    /// Whether the URL answers with this run, which an unsigned request is enough to see.
-    pub async fn answers(&self) -> bool {
+    /// Whether the URL answers with this run, which an unsigned request is enough to see. No
+    /// answer at all tells nothing.
+    async fn answers(&self) -> Option<bool> {
         let url = format!("{}{}", self.origin, self.path(""));
         let request = self.client.get(url).timeout(Duration::from_secs(10));
-        request
-            .send()
-            .await
-            .is_ok_and(|response| self.ours(&response))
+        let response = request.send().await.ok()?;
+        Some(self.ours(&response))
     }
 
     /// Waits until the URL answers with this run.
     pub async fn reached(&self) -> anyhow::Result<()> {
         let until = Instant::now() + REACH;
-        while !self.answers().await {
+        while self.answers().await != Some(true) {
             if Instant::now() >= until {
                 bail!(
                     "{} didn't answer as the copier within {} seconds",
@@ -88,6 +99,21 @@ impl Copier {
         Ok(())
     }
 
+    /// Waits for the URL to stop answering with this run, and answers whether it still does, as
+    /// far as any answer has said.
+    pub async fn still_answers(&self) -> Option<bool> {
+        let until = Instant::now() + LEAVE;
+        let mut last = None;
+        loop {
+            let answer = self.answers().await;
+            last = answer.or(last);
+            if answer == Some(false) || Instant::now() >= until {
+                return last;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    }
+
     /// The answer to one signed request, which is asked again while the copier or the object
     /// isn't there yet. It touches nothing, so asking twice does no harm.
     async fn post(&self, endpoint: &str, body: &Value) -> anyhow::Result<Response> {
@@ -95,6 +121,9 @@ impl Copier {
         let body = body.to_string();
         let signed = format!("{path}\n{}", sha256_hex(body.as_bytes()));
         let signature = hex(hmac::sign(&self.key, signed.as_bytes()).as_ref());
+        // Asked again, a look at a large object would start over, and take as long.
+        let patient = matches!(endpoint, "inspect" | "export");
+        let head = if patient { self.patience } else { IDLE };
         let until = Instant::now() + REACH;
         loop {
             let request = self
@@ -102,26 +131,27 @@ impl Copier {
                 .request(Method::POST, format!("{}{path}", self.origin))
                 .header("organism-signature", &signature)
                 .body(body.clone());
-            let mut why = match timeout(IDLE, request.send()).await {
+            let why = match timeout(head, request.send()).await {
                 Ok(Ok(response)) if self.ours(&response) => match response.status() {
-                    StatusCode::SERVICE_UNAVAILABLE => "it isn't reachable yet".to_owned(),
+                    StatusCode::SERVICE_UNAVAILABLE => (said(response).await)
+                        .unwrap_or_else(|| "it isn't reachable yet".to_owned()),
                     status if status.is_success() => return Ok(response),
                     status => {
-                        #[derive(Deserialize)]
-                        struct Refusal {
-                            error: String,
-                        }
-                        let refusal = read::<Refusal>(response).await;
-                        let said = refusal.map_or_else(|_| String::new(), |refusal| refusal.error);
+                        let said = said(response).await.unwrap_or_default();
                         bail!("the copier answered {endpoint} with {status}: {said}");
                     }
                 },
                 Ok(Ok(_)) => "the answer wasn't the copier's".to_owned(),
                 Ok(Err(error)) => format!("{:#}", anyhow!(error.without_url())),
+                Err(_) if patient => bail!(
+                    "{endpoint} at {}: no answer came within {} seconds",
+                    self.origin,
+                    head.as_secs()
+                ),
                 Err(_) => "no answer came".to_owned(),
             };
             if Instant::now() >= until {
-                why = format!("{endpoint} at {}: {why}", self.origin);
+                let why = format!("{endpoint} at {}: {why}", self.origin);
                 bail!("{why}, for {} seconds", REACH.as_secs());
             }
             sleep(Duration::from_millis(500)).await;
@@ -232,6 +262,26 @@ impl Copier {
     }
 }
 
+/// The copier's `error`, if that is what it answered.
+async fn said(mut response: Response) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        error: String,
+    }
+    let body = async {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_SAID {
+                return None;
+            }
+        }
+        Some(body)
+    };
+    let body = timeout(IDLE, body).await.ok()??;
+    Some(serde_json::from_slice::<Refusal>(&body).ok()?.error)
+}
+
 async fn read<T: DeserializeOwned>(response: Response) -> anyhow::Result<T> {
     let body = timeout(IDLE, response.bytes())
         .await
@@ -248,13 +298,15 @@ pub struct Exported {
 }
 
 /// Writes to `output` a whole file of those of `names`, whose Cloudflare IDs are `ids`, that
-/// hold data. `header` says how many there are, so each is looked at first.
+/// hold data, of the `stored` that the namespace has. `header` says how many there are, so each
+/// is looked at first.
 pub async fn write(
     copier: &Copier,
     names: &[String],
     ids: &[String],
     mut header: Header,
     output: &mut Output,
+    stored: usize,
 ) -> anyhow::Result<Exported> {
     let mut shown = Shown::default();
     let (mut held, mut empty) = (Vec::new(), Vec::new());
@@ -274,6 +326,12 @@ pub async fn write(
         } else {
             held.push((name, id));
         }
+    }
+    if held.is_empty() {
+        bail!(
+            "none of the names holds data, though the namespace has {stored} objects with data; \
+             objects in a jurisdiction can't be found by name"
+        );
     }
     header.objects = held.len() as u64;
     let file_ids = Ids::new(&header.unique_key);
@@ -296,4 +354,34 @@ pub async fn write(
         objects: header.objects,
         empty,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_look_that_gets_no_answer_in_time_is_not_asked_again() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut stream = stream.unwrap();
+                // Held open, unanswered, until the client gives up.
+                std::thread::spawn(move || std::io::copy(&mut stream.by_ref(), &mut Vec::new()));
+            }
+        });
+        let mut copier = Copier::new(origin, "run".into(), b"secret").unwrap();
+        copier.patience = Duration::from_millis(200);
+        let error = copier.is_empty("id").await.unwrap_err().to_string();
+        assert!(error.contains("no answer came within"), "{error}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
 }

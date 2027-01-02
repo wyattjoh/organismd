@@ -3,6 +3,7 @@
 //! All of the restoring is here. It happens once the deployment of the copier may have reached
 //! Cloudflare, however what ran on it ended.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
@@ -12,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
 use super::api::{Api, Error};
+use super::{is_copier, plain};
 use crate::client::objects::quoted;
 
 /// How long deploying the recorded versions is tried for.
@@ -54,11 +56,17 @@ pub enum Restored {
 enum Swap {
     NotSent,
     Unanswered,
+    Refused,
     Answered,
 }
 
 pub fn same(one: &[Share], other: &[Share]) -> bool {
     one.len() == other.len() && one.iter().all(|share| other.contains(share))
+}
+
+/// Whether `version` has any of the traffic.
+pub fn among(shares: &[Share], version: &str) -> bool {
+    shares.iter().any(|share| share.version_id == version)
 }
 
 fn body(shares: &[Share]) -> Value {
@@ -83,6 +91,15 @@ impl Deployments<'_> {
             bail!("Worker {} has no deployment", self.worker);
         }
         Ok(shares)
+    }
+
+    /// The settings of one version.
+    pub async fn version(&self, id: &str) -> anyhow::Result<Value> {
+        if !plain(id) {
+            bail!("{id:?} is no version ID");
+        }
+        let path = format!("workers/workers/{}/versions/{id}", self.worker);
+        Ok(self.api.get(&path).await?)
     }
 
     async fn deploy(&self, path: &str, shares: &[Share]) -> Result<(), Error> {
@@ -117,15 +134,17 @@ impl Deployments<'_> {
     }
 
     /// Runs `work` while the version `ours` has all the traffic, unless `interrupted`, then
-    /// deploys `recorded` again. Nothing stops the restore.
+    /// deploys `recorded` again. Nothing stops the restore. The other versions of a deployment
+    /// that the restore replaced go into `replaced`.
     pub async fn swapped<T>(
         &self,
         recorded: &[Share],
         ours: &str,
         interrupted: impl Future<Output = ()>,
         work: impl Future<Output = anyhow::Result<T>>,
+        replaced: &mut BTreeSet<String>,
     ) -> (anyhow::Result<T>, Restored) {
-        let ours = [Share {
+        let copier = [Share {
             version_id: ours.to_owned(),
             percentage: 100.0,
         }];
@@ -136,10 +155,10 @@ impl Deployments<'_> {
             () = interrupted => Err(anyhow!("interrupted")),
             result = async {
                 swap = Swap::Unanswered;
-                if let Err(error) = self.deploy(&self.path(), &ours).await {
+                if let Err(error) = self.deploy(&self.path(), &copier).await {
                     match error {
                         Error::NotSent(_) => swap = Swap::NotSent,
-                        Error::Refused(_) => swap = Swap::Answered,
+                        Error::Refused(_) => swap = Swap::Refused,
                         Error::Unanswered(_) => {}
                     }
                     return Err(error.into());
@@ -150,15 +169,12 @@ impl Deployments<'_> {
         };
         let restored = match swap {
             Swap::NotSent => Restored::Back,
-            Swap::Answered => self.restore(recorded, &ours).await,
-            Swap::Unanswered => match self.restore(recorded, &ours).await {
+            Swap::Answered => self.restore(recorded, ours, replaced).await,
+            Swap::Refused => self.unless_live(recorded, ours, replaced).await,
+            Swap::Unanswered => match self.restore(recorded, ours, replaced).await {
                 Restored::Back => {
                     sleep(LATE).await;
-                    match self.live().await {
-                        Ok(live) if same(&live, recorded) => Restored::Back,
-                        Ok(live) if !same(&live, &ours) => Restored::Others,
-                        _ => self.restore(recorded, &ours).await,
-                    }
+                    self.unless_live(recorded, ours, replaced).await
                 }
                 restored => restored,
             },
@@ -166,7 +182,41 @@ impl Deployments<'_> {
         (result, restored)
     }
 
-    async fn restore(&self, recorded: &[Share], ours: &[Share]) -> Restored {
+    /// Restores, unless `recorded` is what is live.
+    async fn unless_live(
+        &self,
+        recorded: &[Share],
+        ours: &str,
+        replaced: &mut BTreeSet<String>,
+    ) -> Restored {
+        match self.live().await {
+            Ok(live) if same(&live, recorded) => Restored::Back,
+            _ => self.restore(recorded, ours, replaced).await,
+        }
+    }
+
+    /// The first of `live`, but for the `recorded`, that has a copier's bindings.
+    async fn copier_among(
+        &self,
+        live: &[Share],
+        recorded: &[Share],
+    ) -> anyhow::Result<Option<String>> {
+        for share in live {
+            let id = &share.version_id;
+            if !among(recorded, id) && is_copier(&self.version(id).await?) {
+                return Ok(Some(id.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Deploys `recorded`, unless somebody else's deployment without `ours` is live.
+    pub async fn restore(
+        &self,
+        recorded: &[Share],
+        ours: &str,
+        replaced: &mut BTreeSet<String>,
+    ) -> Restored {
         let forced = format!("{}?force=true", self.path());
         let until = Instant::now() + RESTORE;
         let mut wait = Duration::from_secs(1);
@@ -180,19 +230,40 @@ impl Deployments<'_> {
                 sleep(Duration::from_secs(1)).await;
                 live = self.live().await;
             }
-            if let Ok(live) = live
-                && !same(&live, ours)
-                && !same(&live, recorded)
-            {
-                return Restored::Others;
+            let mut unknown = None;
+            match &live {
+                // Any share of the traffic means the copier is live.
+                Ok(live) if among(live, ours) => {
+                    let others = live.iter().filter(|share| share.version_id != ours);
+                    replaced.extend(others.map(|share| share.version_id.clone()));
+                }
+                Ok(live) if !same(live, recorded) => {
+                    match self.copier_among(live, recorded).await {
+                        Ok(None) => return Restored::Others,
+                        Ok(Some(id)) => {
+                            let reason = format!("version {id}, which is live, is a copier too");
+                            return Restored::Failed(reason);
+                        }
+                        Err(error) => {
+                            unknown = Some(format!(
+                                "can't tell whether what was deployed meanwhile is a copier: \
+                                 {error:#}"
+                            ));
+                        }
+                    }
+                }
+                _ => {}
             }
-            let failed = match self.deploy(&forced, recorded).await {
-                Ok(()) => match self.live().await {
-                    Ok(live) if same(&live, recorded) => return Restored::Back,
-                    Ok(_) => "another deployment is live".to_owned(),
-                    Err(error) => format!("{error:#}"),
+            let failed = match unknown {
+                Some(reason) => reason,
+                None => match self.deploy(&forced, recorded).await {
+                    Ok(()) => match self.live().await {
+                        Ok(live) if same(&live, recorded) => return Restored::Back,
+                        Ok(_) => "another deployment is live".to_owned(),
+                        Err(error) => format!("{error:#}"),
+                    },
+                    Err(error) => error.to_string(),
                 },
-                Err(error) => error.to_string(),
             };
             if Instant::now() + wait >= until {
                 // The deployment may have been made, and its answer lost.

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use harness::cloudflare_workers::{Copies, FakeCloudflareWorkers, Seen, Uploads};
+use harness::cloudflare_workers::{Copies, FakeCloudflareWorkers, Lands, Seen, Uploads};
 use harness::layouts::serving;
 use harness::{Harness, http_get, now_ms, signal, wait_until};
 use serde_json::{Value, json};
@@ -173,6 +173,7 @@ fn the_named_objects_are_written_and_the_worker_is_restored() {
         "crons",
         "queues",
         "Workflows",
+        "mail to an Email Worker fails",
         "wrangler versions deploy v1@100%",
     ] {
         assert!(errors.contains(said), "{said} is not in {errors}");
@@ -419,7 +420,7 @@ fn an_interrupt_during_the_export_restores_the_worker() {
 #[test]
 fn a_swap_that_is_never_answered_is_restored_even_when_it_takes_effect_late() {
     let export = Export::new();
-    export.fake.state().silent_swap = Some(Duration::from_secs(2));
+    export.fake.state().silent_swap = Some(Lands::After(Duration::from_secs(2)));
     let child = export.start();
     export.wait_for(|seen| seen.method == "POST" && seen.path.contains("/deployments"));
     signal(child.id(), libc::SIGINT);
@@ -469,6 +470,109 @@ fn a_version_that_cannot_be_deleted_is_warned_about() {
     let (_, errors) = text(&output);
     assert!(output.status.success(), "{errors}");
     assert!(errors.contains("copier-1"), "{errors}");
+}
+
+#[test]
+fn a_split_with_the_copier_in_it_is_restored_and_named() {
+    let export = Export::new();
+    export.fake.state().copies = Copies::Split;
+    let output = export.run();
+    refused(&export, &output, "moved");
+    let errors = text(&output).1;
+    assert!(errors.contains("v9, was replaced"), "{errors}");
+    assert_eq!(export.deployed()[1], json!([share("v1", 100.0)]));
+    assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
+    assert!(!export.fake.state().versions.contains_key("copier-1"));
+}
+
+#[test]
+fn a_copier_that_the_url_does_not_show_counts_as_not_restored() {
+    let export = Export::new();
+    export.fake.state().copies = Copies::Unseen;
+    let output = export.run();
+    refused(&export, &output, "NOT restored");
+    assert_eq!(export.deployed().len(), 1);
+    assert!(export.fake.state().versions.contains_key("copier-1"));
+}
+
+#[test]
+fn a_url_that_answers_no_more_is_not_taken_for_restored() {
+    let export = Export::new();
+    export.fake.state().copies = Copies::Deaf;
+    let output = export.run();
+    refused(&export, &output, "somebody else");
+    let errors = text(&output).1;
+    assert!(errors.contains("can't tell whether"), "{errors}");
+}
+
+#[test]
+fn a_swap_that_takes_effect_after_the_restore_is_restored_again() {
+    for lands in [Lands::AtProbe, Lands::AtDelete] {
+        let export = Export::new();
+        export.fake.state().silent_swap = Some(lands);
+        let child = export.start();
+        export.wait_for(|seen| seen.method == "POST" && seen.path.contains("/deployments"));
+        signal(child.id(), libc::SIGINT);
+        let output = child.wait_with_output().unwrap();
+        refused(&export, &output, "interrupted");
+        let errors = text(&output).1;
+        assert_eq!(export.live(), [("v1".to_string(), 100.0)], "{errors}");
+        assert!(errors.contains("runs its own versions again"), "{errors}");
+        assert!(!errors.contains("of no use"), "{errors}");
+        assert!(!export.fake.state().versions.contains_key("copier-1"));
+    }
+}
+
+#[test]
+fn a_swap_that_is_refused_deploys_nothing_more() {
+    let export = Export::new();
+    export.fake.state().swap_refused = true;
+    let output = export.run();
+    refused(&export, &output, "not allowed");
+    assert_eq!(export.deployed().len(), 1);
+    assert!(!export.fake.state().versions.contains_key("copier-1"));
+}
+
+#[test]
+fn what_the_copier_said_is_in_the_error_once_it_is_given_up_on() {
+    let export = Export::new();
+    export.fake.state().copies = Copies::Unready;
+    let output = export.run();
+    refused(&export, &output, "the object can't be reached: boom");
+}
+
+#[test]
+fn an_answer_that_takes_over_a_minute_to_start_is_waited_for() {
+    let export = Export::new();
+    export.fake.state().copies = Copies::Slow;
+    let output = export.run();
+    assert!(output.status.success(), "{}", text(&output).1);
+}
+
+#[test]
+fn names_that_all_hold_nothing_make_no_file() {
+    let export = Export::new();
+    std::fs::write(export.directory.path().join("names"), "ghost\n").unwrap();
+    let output = export.run();
+    refused(&export, &output, "none of the names holds data");
+    let errors = text(&output).1;
+    for said in ["3 objects with data", "jurisdiction"] {
+        assert!(errors.contains(said), "{said} is not in {errors}");
+    }
+    assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
+}
+
+#[test]
+fn restore_commands_that_cannot_be_shown_keep_the_worker_up() {
+    let export = Export::new();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut command = export.with_url("Room");
+    let status = command.arg("--yes").stderr(writer).status().unwrap();
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(export.deployed(), Vec::<Value>::new());
+    assert!(!export.fake.state().versions.contains_key("copier-1"));
+    assert!(!export.out().exists());
 }
 
 /// The App, both on "Cloudflare" and in organismd: `Room` keeps rows, a `Map`, a `Date` and an
@@ -572,7 +676,7 @@ impl Drop for Served {
     }
 }
 
-/// Fake API, real copier: the uploaded modules run on the disk the App's objects were written to,
+/// Fake API, real copier: the uploaded modules run on the disk the Worker's objects were written to,
 /// and `do import` takes the file into organismd.
 #[test]
 fn what_real_workerd_holds_is_exported_and_imported() {
@@ -644,7 +748,7 @@ fn what_real_workerd_holds_is_exported_and_imported() {
         &upload["compatibility_flags"],
         &bindings.join(", "),
     );
-    // Gone once the App's version is deployed again, as the copier is on Cloudflare.
+    // Gone once the Worker's own version is deployed again, as the copier is on Cloudflare.
     wait_until("the restore", Duration::from_secs(60), || {
         (export.deployed().len() == 2).then_some(())
     });

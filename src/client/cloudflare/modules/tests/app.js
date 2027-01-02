@@ -1,4 +1,4 @@
-// An App on Cloudflare, as far as the copier meets one: its classes write, and count what runs.
+// A Worker on Cloudflare, as far as the copier meets one: its classes write, and count what runs.
 import { DurableObject } from "cloudflare:workers";
 
 let constructed = 0;

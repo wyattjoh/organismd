@@ -1,4 +1,4 @@
-//! The copier's modules on real workerd, over objects that an App wrote to the same disk.
+//! The copier's modules on real workerd, over objects that a Worker wrote to the same disk.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ fn a_class_name_that_is_no_plain_identifier_is_refused() {
     }
 }
 
-/// The disk that the App and then the copier run on.
+/// The disk that the Worker and then the copier run on.
 struct Disk(tempfile::TempDir);
 
 impl Disk {
@@ -93,7 +93,7 @@ impl Disk {
         )
     }
 
-    /// The App, which keeps both classes' objects on the disk.
+    /// The Worker, which keeps both classes' objects on the disk.
     fn app(&self, date: &str) -> String {
         self.worker(
             "app",
@@ -261,7 +261,7 @@ impl Workerd {
         }
     }
 
-    /// Calls the App, which answers with what its object did.
+    /// Calls the Worker, which answers with what its object did.
     async fn app(&self, path: &str) -> Value {
         let answer = self.send("app", Method::GET, path, &[], Vec::new()).await;
         let body = String::from_utf8_lossy(&answer.body);
@@ -521,7 +521,7 @@ async fn only_a_signed_request_reaches_an_object_and_only_one_that_runs_this_cop
     }
     app.stop().await;
 
-    // A copier whose objects still run the App's classes, and one whose run another copier's do.
+    // A copier whose objects still run the Worker's classes, and one whose run another copier's do.
     for (objects, reason) in [
         (
             r#"(className = "Room", serviceName = "app")"#,
