@@ -494,7 +494,7 @@ const titleOf = (route: AppRoute): string => {
   return [route.params.app, sectionOf(route), "Organism"].filter(Boolean).join(" · ");
 };
 
-const TopBar = <M>(
+export const TopBar = <M>(
   h: Html.H<M>,
   options: {
     status: Status;

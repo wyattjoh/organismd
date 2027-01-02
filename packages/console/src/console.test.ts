@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import {
   AppsTable,
   InstanceCard,
+  TopBar,
   cardHref,
   cpuUse,
   memoryInUse,
@@ -316,6 +317,20 @@ test("the Apps table warns about an App over its storage limit", async () => {
     `vault Healthy v1 1 / 1 ready 40% auto — ${bytes(2 * MiB)} Over 1 MiB`,
     "shop Down v1 0 / 0 ready — auto — —",
   ]);
+});
+
+test("the top bar warns while an App is over its storage limit", async () => {
+  const bar = (over: Partial<AppStatus>) =>
+    renderView((h) =>
+      TopBar(h, {
+        status: Schema.decodeUnknownSync(Status)(fixtureStatus),
+        app: { ...named("vault", undefined, []), storageWarnAtMb: 512, ...over },
+        page: { _tag: "AppOverview", params: { app: "vault" }, search: {} },
+        feed: { snapshot: null, error: null, connected: true, updatedAt: 0 },
+      }),
+    );
+  expect(text(await bar({ storageWarning: true }))).toContain("Over 512 MiB");
+  expect(text(await bar({}))).not.toContain("Over 512 MiB");
 });
 
 test("the status Schema keeps each Instance's cgroup figures and no celld state", async () => {
