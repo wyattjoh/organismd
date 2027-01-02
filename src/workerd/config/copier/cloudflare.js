@@ -6,6 +6,8 @@ import { Copier } from "./copier.js";
 
 // How long after an alarm is due it is set again.
 const LATER = 20_000;
+// An object on Cloudflare has 128 MB of memory, in which a page is held several times over.
+const PAGE_BYTES = 1 << 20;
 const MAX_BODY = 1 << 20;
 const MAX_NAMES = 1000;
 
@@ -21,7 +23,7 @@ export class CloudflareCopier extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     // Only a class with SQLite is exported.
-    this.copier = new Copier(ctx, { SQLITE: true });
+    this.copier = new Copier(ctx, { SQLITE: true, PAGE_BYTES });
   }
 
   // Keeps the App's alarm: it is set again until the App is back to take it. The export reports the
