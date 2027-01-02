@@ -1,0 +1,292 @@
+//! Asking the copier Worker for the objects, and writing them to the file.
+
+use std::time::Duration;
+
+use anyhow::{Context as _, anyhow, bail};
+use reqwest::{Method, Response, StatusCode};
+use ring::hmac;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::time::{Instant, sleep, timeout};
+
+use crate::client::connection::client_builder;
+use crate::client::objects::{Output, Shown};
+use crate::objects::ids::Ids;
+use crate::objects::{self, Header, Kind, Lines, ObjectEnd, Piece, Tally};
+
+/// How long the copier has to answer, or to go on answering.
+const IDLE: Duration = Duration::from_secs(60);
+
+/// How long the copier, or one object, may take to be reached.
+const REACH: Duration = Duration::from_secs(60);
+
+/// The most names of one `ids` request, and the most bytes of them.
+const BATCH: (usize, usize) = (1000, 900 * 1024);
+
+/// The copier Worker at one origin, and what proves who each side is. It has no `Debug`, as it
+/// holds the secret.
+pub struct Copier {
+    origin: String,
+    run: String,
+    key: hmac::Key,
+    client: reqwest::Client,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+impl Copier {
+    pub fn new(origin: String, run: String, secret: &[u8]) -> anyhow::Result<Self> {
+        let client = client_builder()
+            .connect_timeout(IDLE)
+            .build()
+            .context("set up the HTTP client")?;
+        Ok(Self {
+            origin,
+            run,
+            key: hmac::Key::new(hmac::HMAC_SHA256, secret),
+            client,
+        })
+    }
+
+    fn path(&self, endpoint: &str) -> String {
+        format!("/__organism/{}/{endpoint}", self.run)
+    }
+
+    /// Whether the answer is from this run's copier, and not the App or another one.
+    fn ours(&self, response: &Response) -> bool {
+        let run = response.headers().get("organism-copier");
+        run.is_some_and(|run| *run == *self.run)
+    }
+
+    /// Whether the URL answers with this run, which an unsigned request is enough to see.
+    pub async fn answers(&self) -> bool {
+        let url = format!("{}{}", self.origin, self.path(""));
+        let request = self.client.get(url).timeout(Duration::from_secs(10));
+        request
+            .send()
+            .await
+            .is_ok_and(|response| self.ours(&response))
+    }
+
+    /// Waits until the URL answers with this run.
+    pub async fn reached(&self) -> anyhow::Result<()> {
+        let until = Instant::now() + REACH;
+        while !self.answers().await {
+            if Instant::now() >= until {
+                bail!(
+                    "{} didn't answer as the copier within {} seconds",
+                    self.origin,
+                    REACH.as_secs()
+                );
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        Ok(())
+    }
+
+    /// The answer to one signed request, which is asked again while the copier or the object
+    /// isn't there yet. It touches nothing, so asking twice does no harm.
+    async fn post(&self, endpoint: &str, body: &Value) -> anyhow::Result<Response> {
+        let path = self.path(endpoint);
+        let body = body.to_string();
+        let signed = format!("{path}\n{}", hex(&Sha256::digest(&body)));
+        let signature = hex(hmac::sign(&self.key, signed.as_bytes()).as_ref());
+        let until = Instant::now() + REACH;
+        loop {
+            let request = self
+                .client
+                .request(Method::POST, format!("{}{path}", self.origin))
+                .header("organism-signature", &signature)
+                .body(body.clone());
+            let mut why = match timeout(IDLE, request.send()).await {
+                Ok(Ok(response)) if self.ours(&response) => match response.status() {
+                    StatusCode::SERVICE_UNAVAILABLE => "it isn't reachable yet".to_owned(),
+                    status if status.is_success() => return Ok(response),
+                    status => {
+                        #[derive(Deserialize)]
+                        struct Refusal {
+                            error: String,
+                        }
+                        let refusal = read::<Refusal>(response).await;
+                        let said = refusal.map_or_else(|_| String::new(), |refusal| refusal.error);
+                        bail!("the copier answered {endpoint} with {status}: {said}");
+                    }
+                },
+                Ok(Ok(_)) => "the answer wasn't the copier's".to_owned(),
+                Ok(Err(error)) => format!("{:#}", anyhow!(error.without_url())),
+                Err(_) => "no answer came".to_owned(),
+            };
+            if Instant::now() >= until {
+                why = format!("{endpoint} at {}: {why}", self.origin);
+                bail!("{why}, for {} seconds", REACH.as_secs());
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// The Cloudflare ID of each name, in order.
+    pub async fn ids(&self, names: &[String]) -> anyhow::Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Answer {
+            ids: Vec<String>,
+        }
+        let mut ids = Vec::with_capacity(names.len());
+        let mut left = names;
+        while !left.is_empty() {
+            let mut bytes = 0;
+            let fits = (left.iter().take(BATCH.0))
+                .take_while(|name| {
+                    bytes += json!(name).to_string().len() + 1;
+                    bytes <= BATCH.1
+                })
+                .count();
+            let (batch, rest) = left.split_at(fits.max(1));
+            let response = self.post("ids", &json!({ "names": batch })).await?;
+            let answer: Answer = read(response).await?;
+            if answer.ids.len() != batch.len() {
+                bail!(
+                    "the copier answered {} IDs for {} names",
+                    answer.ids.len(),
+                    batch.len()
+                );
+            }
+            ids.extend(answer.ids);
+            left = rest;
+        }
+        Ok(ids)
+    }
+
+    /// Whether the object holds nothing.
+    async fn is_empty(&self, id: &str) -> anyhow::Result<bool> {
+        #[derive(Deserialize)]
+        struct Answer {
+            empty: bool,
+        }
+        let response = self.post("inspect", &json!({ "id": id })).await?;
+        Ok(read::<Answer>(response).await?.empty)
+    }
+
+    /// Writes the object `id` to the file, under the ID `file_id`.
+    async fn export(
+        &self,
+        id: &str,
+        file_id: &str,
+        output: &mut Output,
+        tally: &mut Tally,
+    ) -> anyhow::Result<()> {
+        let body = json!({ "id": id, "as": file_id });
+        let mut response = self.post("export", &body).await?;
+        if response.status() == StatusCode::NO_CONTENT {
+            bail!("an object that held data holds nothing now");
+        }
+        let mut lines = Lines::default();
+        let mut whole = false;
+        loop {
+            let chunk = timeout(IDLE, response.chunk())
+                .await
+                .map_err(|_| anyhow!("the copier sent nothing for {} seconds", IDLE.as_secs()))?
+                .map_err(|error| {
+                    anyhow!(error.without_url()).context("the answer ended before the object did")
+                })?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            let mut chunk = &chunk[..];
+            while let Some(piece) = lines.next(&mut chunk)? {
+                let bytes = match piece {
+                    Piece::Record(Kind::Control, line) => {
+                        #[derive(Deserialize)]
+                        struct Control {
+                            message: Option<String>,
+                        }
+                        if let Some(message) = objects::parse::<Control>(line)?.message {
+                            bail!("the copier reported: {message}");
+                        }
+                        continue;
+                    }
+                    _ if whole => bail!("the object goes on after its end"),
+                    Piece::Bytes(bytes) => bytes,
+                    Piece::Record(Kind::ObjectEnd, line) => {
+                        let end: ObjectEnd = objects::parse(line)?;
+                        if end.id != file_id {
+                            bail!("the copier answered with another object");
+                        }
+                        tally.object(&end);
+                        whole = true;
+                        line
+                    }
+                    Piece::Record(..) => bail!("the copier answered with the end of a file"),
+                };
+                tally.bytes(bytes);
+                output.write(bytes)?;
+            }
+        }
+        if !whole || !lines.between_lines() {
+            bail!("the answer ended before the object did");
+        }
+        Ok(())
+    }
+}
+
+async fn read<T: DeserializeOwned>(response: Response) -> anyhow::Result<T> {
+    let body = timeout(IDLE, response.bytes())
+        .await
+        .map_err(|_| anyhow!("the copier sent nothing for {} seconds", IDLE.as_secs()))?
+        .map_err(|error| anyhow!(error.without_url()))?;
+    serde_json::from_slice(&body).context("the copier's answer can't be read")
+}
+
+/// What was written.
+pub struct Exported {
+    pub objects: u64,
+    /// The names whose objects hold nothing.
+    pub empty: Vec<String>,
+}
+
+/// Writes to `output` a whole file of those of `names`, whose Cloudflare IDs are `ids`, that
+/// hold data. `header` says how many there are, so each is looked at first.
+pub async fn write(
+    copier: &Copier,
+    names: &[String],
+    ids: &[String],
+    mut header: Header,
+    output: &mut Output,
+) -> anyhow::Result<Exported> {
+    let mut shown = Shown::default();
+    let (mut held, mut empty) = (Vec::new(), Vec::new());
+    for (looked, (name, id)) in names.iter().zip(ids).enumerate() {
+        if shown.is_due("inspecting") {
+            super::say!("inspecting: {looked} of {} objects", names.len());
+        }
+        if copier.is_empty(id).await? {
+            empty.push(name.clone());
+        } else {
+            held.push((name, id));
+        }
+    }
+    header.objects = held.len() as u64;
+    let file_ids = Ids::new(&header.unique_key);
+    let mut tally = Tally::default();
+    let line = objects::line(&header)?;
+    tally.bytes(&line);
+    output.write(&line)?;
+    for (done, (name, id)) in held.iter().enumerate() {
+        if shown.is_due("exporting") {
+            super::say!("exporting: {done} of {} objects", held.len());
+        }
+        let file_id = file_ids.of_name(name).to_string();
+        copier
+            .export(id, &file_id, output, &mut tally)
+            .await
+            .with_context(|| format!("object {name:?}"))?;
+    }
+    output.write(&objects::line(&tally.end())?)?;
+    Ok(Exported {
+        objects: header.objects,
+        empty,
+    })
+}

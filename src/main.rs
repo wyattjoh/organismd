@@ -132,6 +132,11 @@ enum Command {
         #[arg(long, global = true, default_value_t = client::objects::TIMEOUT_SECONDS, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_seconds: u64,
     },
+    /// Copy Durable Objects out of a Worker on Cloudflare; organismd takes no part.
+    Cloudflare {
+        #[command(subcommand)]
+        command: client::cloudflare::Command,
+    },
     /// Read and manage KV namespaces bound by an App.
     Kv {
         app: String,
@@ -210,6 +215,7 @@ async fn run(command: Command) -> ExitCode {
                 Err(error) => Err(error),
             }
         }
+        Command::Cloudflare { command } => Ok(client::cloudflare::run(command).await),
         Command::Kv {
             app,
             command,

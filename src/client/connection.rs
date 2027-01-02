@@ -147,11 +147,7 @@ pub fn resolve(inputs: Inputs, timeout: Duration) -> anyhow::Result<Connection> 
         .and_then(|token| HeaderValue::from_str(&format!("Bearer {token}")).ok())
         .with_context(|| format!("{API_TOKEN_ENV} holds characters an HTTP header can't carry"))?;
     authorization.set_sensitive(true);
-    // The token goes to the URL's host alone: no redirect, and no proxy.
-    let client = reqwest::Client::builder()
-        .redirect(redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .no_proxy()
+    let client = client_builder()
         // Shorter than the request's deadline, so a connection that never
         // opens is reported as nothing sent.
         .connect_timeout(timeout.mul_f32(0.9).min(CONNECT_TIMEOUT))
@@ -165,6 +161,14 @@ pub fn resolve(inputs: Inputs, timeout: Duration) -> anyhow::Result<Connection> 
         },
         timeout,
     })
+}
+
+/// A client that sends a token to the URL's host alone: no redirect, and no proxy.
+pub fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
 }
 
 /// The URL that API paths follow. No error repeats it, since it may hold a
