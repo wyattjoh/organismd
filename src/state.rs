@@ -28,10 +28,12 @@
 //! other and nothing else, and a state write never holds them up: it checks
 //! the lease its caller presents, then watches that lease while it runs,
 //! following renewals, and is abandoned the moment the lease expires, is
-//! released, or changes hands. Only a whole-stack delete excludes the
-//! stack's stage writes and lease acquisitions. Lease record transitions and
-//! State-root commits use conditional writes and fresh nonces, so an old
-//! commit CAS cannot succeed again after lease handoff or identical payloads.
+//! released, or changes hands. One stage's State commits take turns, so that
+//! parallel writes don't redo each other's snapshots. Only a whole-stack
+//! delete excludes the stack's stage writes and lease acquisitions. Lease
+//! record transitions and State-root commits use conditional writes and fresh
+//! nonces, so an old commit CAS cannot succeed again after lease handoff or
+//! identical payloads.
 //!
 //! A lease records the stored API token that took it and ends with that
 //! token: revoking the token ends the lease, and the lease never outlasts the
@@ -142,6 +144,11 @@ pub const MAX_HOLDER: usize = 256;
 /// How many stages a stack listing checks at once.
 const READ_CONCURRENCY: usize = 16;
 
+/// How long a State commit may keep the other commits of its stage waiting: far
+/// longer than one takes, and short enough that a bucket request without an
+/// answer doesn't hold them all up.
+const COMMIT_TURN: Duration = Duration::from_secs(5);
+
 /// A Stack lease as it is stored.
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -218,6 +225,12 @@ enum Known {
 struct StageLease {
     /// Serializes taking, renewing and releasing the lease, and loading it.
     transition: tokio::sync::Mutex<()>,
+    /// Lets one State commit at a time read the accepted snapshot and replace
+    /// it, for at most [`COMMIT_TURN`], or parallel writes would each redo the
+    /// snapshots of the others. It only saves work: the CAS keeps commits
+    /// apart. Nothing that takes, renews, releases or fences the lease waits
+    /// on it.
+    commit: tokio::sync::Mutex<()>,
     known: watch::Sender<Known>,
 }
 
@@ -1083,6 +1096,7 @@ impl Stacks {
             (stack.to_string(), stage.to_string()),
             || StageLease {
                 transition: tokio::sync::Mutex::new(()),
+                commit: tokio::sync::Mutex::new(()),
                 known: watch::Sender::new(Known::Unloaded),
             },
             |lease| match &*lease.known.borrow() {
@@ -1242,6 +1256,8 @@ impl Stacks {
 
     /// Commit a resource or stage tombstone by changing the same accepted
     /// root as ordinary writes. Physical removal is not a logical commit.
+    /// Commits of one stage take turns. One that outlasts its turn goes on
+    /// beside the next, and the CAS decides between them.
     async fn publish(
         &self,
         stack: &str,
@@ -1251,6 +1267,28 @@ impl Stacks {
         value: Option<&Value>,
     ) -> anyhow::Result<()> {
         let lease = self.stage_lease(stack, stage);
+        let turn = lease.commit.lock().await;
+        let mut commit = std::pin::pin!(self.advance(&lease, stack, stage, key, token, value));
+        match tokio::time::timeout(COMMIT_TURN, &mut commit).await {
+            Ok(done) => done,
+            Err(_) => {
+                drop(turn);
+                commit.await
+            }
+        }
+    }
+
+    /// Advances the accepted root to a snapshot with the change, starting
+    /// again from the new record whenever another write of it came first.
+    async fn advance(
+        &self,
+        lease: &StageLease,
+        stack: &str,
+        stage: &str,
+        key: String,
+        token: Option<&str>,
+        value: Option<&Value>,
+    ) -> anyhow::Result<()> {
         let token = token.map(digest);
         let lease_key = lease_path(stack, stage).map_err(|_| anyhow::anyhow!("invalid stage"))?;
         loop {
@@ -1345,7 +1383,7 @@ impl Stacks {
                 .await;
             match result {
                 Ok(written) => {
-                    replace_if_version(&lease, &version, Known::Held(next, written));
+                    replace_if_version(lease, &version, Known::Held(next, written));
                     if key != STAGE_TOMBSTONE {
                         self.rotated(stack, stage, &snapshot).await;
                     }
@@ -1358,7 +1396,7 @@ impl Stacks {
                     let fresh = self.read_lease(&lease_key).await.map_err(|_| {
                         anyhow::anyhow!("reload the Stack lease after a State conflict")
                     })?;
-                    replace_if_version(&lease, &version, fresh);
+                    replace_if_version(lease, &version, fresh);
                 }
                 Err(error) => return Err(error),
             }
