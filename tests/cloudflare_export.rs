@@ -174,6 +174,8 @@ fn the_named_objects_are_written_and_the_worker_is_restored() {
         "queues",
         "Workflows",
         "mail to an Email Worker fails",
+        "Data in facets (ctx.facets) isn't copied, and the export can't tell whether there is any",
+        "CLOUDFLARE_ACCOUNT_ID=acct npx wrangler",
         "wrangler versions deploy v1@100%",
     ] {
         assert!(errors.contains(said), "{said} is not in {errors}");
@@ -442,7 +444,7 @@ fn a_restore_that_fails_prints_the_step_to_take() {
     for said in [
         "curl",
         "Bearer $CLOUDFLARE_API_TOKEN",
-        "npx wrangler versions deploy v1@100% --name shop --durable-objects-code-update-mode immediate",
+        "CLOUDFLARE_ACCOUNT_ID=acct npx wrangler versions deploy v1@100% --name shop --durable-objects-code-update-mode immediate",
     ] {
         assert!(after.contains(said), "{said} is not in {after}");
     }
@@ -583,6 +585,76 @@ fn a_worker_that_cannot_be_looked_at_is_not_said_to_be_restored() {
     assert!(errors.contains("NOT restored"), "{errors}");
     assert!(!errors.contains("runs its own versions"), "{errors}");
     assert!(!errors.contains("of no use"), "{errors}");
+}
+
+#[test]
+fn only_the_durable_object_exports_are_uploaded() {
+    let room = json!({ "type": "durable-object", "storage": "sqlite" });
+    let old = json!({ "type": "durable-object", "state": "deleted" });
+    let cached = json!({ "type": "worker", "cache": { "enabled": true } });
+    for (exports, uploaded) in [
+        (
+            json!({ "default": cached, "Api": cached, "Room": room, "Old": old }),
+            Some(json!({ "Room": room, "Old": old })),
+        ),
+        (json!({ "default": cached }), None),
+    ] {
+        let export = Export::new();
+        export.fake.state().versions.get_mut("v1").unwrap()["exports"] = exports;
+        let output = export.run();
+        assert!(output.status.success(), "{}", text(&output).1);
+        let state = export.fake.state();
+        let upload = (state.seen.iter())
+            .find(|seen| seen.method == "POST" && seen.path.ends_with("/versions"))
+            .unwrap()
+            .json();
+        assert_eq!(upload.get("exports"), uploaded.as_ref());
+    }
+}
+
+#[test]
+fn an_export_of_a_type_that_is_not_known_is_refused_before_any_upload() {
+    let export = Export::new();
+    export.fake.state().versions.get_mut("v1").unwrap()["exports"] =
+        json!({ "Mystery": { "type": "queue" } });
+    let output = export.run();
+    refused(&export, &output, "\"Mystery\"");
+    export.changed_nothing();
+}
+
+#[test]
+fn a_url_with_more_than_an_origin_is_refused_before_cloudflare_is_asked() {
+    for rest in ["/app", "/?a=1", "/#top", "?"] {
+        let export = Export::new();
+        let url = format!("{}{rest}", export.fake.worker);
+        let mut command = export.command("Room");
+        let output = command.args(["--yes", "--url", &url]).output().unwrap();
+        refused(&export, &output, "no path, query or fragment");
+        assert!(export.fake.state().seen.is_empty(), "{rest}");
+    }
+}
+
+#[test]
+fn what_is_deployed_after_the_restore_is_not_taken_for_the_workers_own() {
+    for (version, expected) in [("derived", "NOT restored"), ("v9", "somebody else")] {
+        let export = Export::new();
+        {
+            let mut state = export.fake.state();
+            let mut deployed = state.versions["v1"].clone();
+            if version == "derived" {
+                deployed["bindings"] = json!([{ "name": "ORGANISM_OBJECTS" }]);
+            }
+            state.versions.insert(version.into(), deployed);
+            state.pending = Some((Lands::AtProbe, vec![(version.into(), 100.0)]));
+        }
+        let output = export.run();
+        let errors = text(&output).1;
+        assert!(!output.status.success(), "{errors}");
+        assert!(errors.contains(expected), "{errors}");
+        assert!(!errors.contains("runs its own versions"), "{errors}");
+        assert_eq!(export.live(), [(version.to_string(), 100.0)]);
+        assert_eq!(export.deployed().len(), 2);
+    }
 }
 
 #[test]

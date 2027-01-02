@@ -163,7 +163,7 @@ Keep the Worker and the file until you are sure. **The file holds the objects' d
 If the command is killed or can't restore the Worker, it has printed two commands that do: one with `curl`, one with `npx wrangler versions deploy`. Run either, and check the Worker.
 
 <!-- agents -->
-The Worker needs a `workers.dev` URL, or pass `--url` with one whose host sends every path to it, without a login in front. The path of `--url` is ignored. The account also comes from `--account`. Without a terminal the command refuses unless you pass `--yes`. It warns that running Workflows of the Worker may fail. All flags, exit codes and refusals are in the [CLI](/docs/cli#cloudflare-export).
+The Worker needs a `workers.dev` URL, or pass `--url` with one whose host sends every path to it, without a login in front. A `--url` with a path, query or fragment is refused. The account also comes from `--account`. Without a terminal the command refuses unless you pass `--yes`. It warns that running Workflows of the Worker may fail. All flags, exit codes and refusals are in the [CLI](/docs/cli#cloudflare-export).
 <!-- /agents -->
 
 ### What hasn't been tried

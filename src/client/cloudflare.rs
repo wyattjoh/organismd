@@ -299,7 +299,8 @@ async fn export_class(args: &Args) -> anyhow::Result<()> {
         }
     }
     if !settled {
-        restored = Restored::Failed("the copier's version is live again".into());
+        let reason = "can't tell whether the copier's version is gone";
+        restored = Restored::Failed(reason.into());
     }
     // What was left alone is gone too, if the recorded versions are live after all.
     if matches!(restored, Restored::Back) {
@@ -362,7 +363,9 @@ fn flags(version: &Value) -> Vec<String> {
     flags.into_iter().flatten().map(text).collect()
 }
 
-/// The origin of `url`, which has to be https but for this machine.
+/// The origin of `url`, which has to be https but for this machine, and have nothing after it:
+/// the copier is asked at the origin, so a Worker that answers under a path would go down for
+/// nothing.
 fn origin(url: &str) -> anyhow::Result<String> {
     let url = Url::parse(url)
         .ok()
@@ -376,6 +379,9 @@ fn origin(url: &str) -> anyhow::Result<String> {
             .is_ok_and(|address| address.is_loopback());
     if !(url.scheme() == "https" || url.scheme() == "http" && loopback) {
         bail!("--url must be an https URL");
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        bail!("--url must be where the Worker answers, with no path, query or fragment");
     }
     Ok(url.origin().ascii_serialization())
 }
@@ -436,10 +442,15 @@ async fn look(api: &Api, worker: &str, class: &str, url: Option<String>) -> anyh
         bail!("Worker {worker} has the class {other:?}, whose name the copier can't export");
     }
     let exports = version["exports"].as_object();
-    let transfer =
-        (exports.into_iter().flatten()).find(|(_, export)| export["state"] == "expecting-transfer");
-    if let Some((name, _)) = transfer {
-        bail!("class {name} is expecting-transfer; finish or undo the transfer first");
+    for (name, export) in exports.into_iter().flatten() {
+        if export["state"] == "expecting-transfer" {
+            bail!("class {name} is expecting-transfer; finish or undo the transfer first");
+        }
+        // What leaving out any other would do isn't known.
+        let kind = export["type"].as_str().unwrap_or_default();
+        if !["durable-object", "worker"].contains(&kind) {
+            bail!("the export {name:?} has the type {kind:?}, which the copier can't carry over");
+        }
     }
 
     let mut stored = Vec::new();
@@ -508,6 +519,9 @@ async fn confirm(args: &Args, found: &Found) -> anyhow::Result<()> {
     if workflows {
         say!("- its running Workflows may fail.");
     }
+    say!(
+        "Data in facets (ctx.facets) isn't copied, and the export can't tell whether there is any."
+    );
     if args.yes {
         return Ok(());
     }
@@ -587,12 +601,15 @@ async fn upload(
         "limits": { "cpu_ms": CPU_MS },
         "bindings": bindings,
     });
-    let exports = &found.version["exports"];
-    if exports
-        .as_object()
-        .is_some_and(|exports| !exports.is_empty())
-    {
-        body["exports"] = exports.clone();
+    // A `worker` export only has cache settings: it may name an entrypoint that the copier hasn't,
+    // or let the copier's answers be cached.
+    let exports = found.version["exports"].as_object();
+    let objects: serde_json::Map<String, Value> = (exports.into_iter().flatten())
+        .filter(|(_, export)| export["type"] == "durable-object")
+        .map(|(name, export)| (name.clone(), export.clone()))
+        .collect();
+    if !objects.is_empty() {
+        body["exports"] = objects.into();
     }
     let path = format!("workers/workers/{}/versions", args.worker);
     *uploaded = Upload::Unknown;

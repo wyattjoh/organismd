@@ -18,6 +18,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// It has no `Debug`, as it holds the token.
 pub struct Api {
     base: String,
+    account: String,
     token: String,
     client: reqwest::Client,
 }
@@ -75,9 +76,14 @@ impl Api {
             .context("set up the HTTP client")?;
         Ok(Self {
             base: format!("{base}/accounts/{account}"),
+            account: account.to_owned(),
             token,
             client,
         })
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
     }
 
     /// The URL of `path`, which follows the account's.
