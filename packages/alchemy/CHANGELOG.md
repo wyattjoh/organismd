@@ -1,5 +1,47 @@
 # Changelog
 
+## [2.0.0](https://github.com/wyattjoh/organismd/compare/organism-alchemy-v1.0.1...organism-alchemy-v2.0.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* a Worker's `anchor` attribute is now `primary`, and organismd reports the Worker role `primary` instead of `anchor`.
+
+### Features
+
+* **alchemy:** let the console's stack keep its own observer token ([fc6cc2a](https://github.com/wyattjoh/organismd/commit/fc6cc2a3f74cec0a89ddce5b8addc17428111428))
+* **alchemy:** send the git commit with each deploy ([250a9d1](https://github.com/wyattjoh/organismd/commit/250a9d195283e5e7f57b8472cec5c2b2c03b5cad))
+* **alchemy:** set an App's tailnet tags ([3cc4854](https://github.com/wyattjoh/organismd/commit/3cc4854ba725edf851dfcb7753d9236f40e5e0ee))
+* **apps:** protect an App from deletion ([735ac70](https://github.com/wyattjoh/organismd/commit/735ac70f5ec7ef5f8b52875d25a02e970c47b165))
+* **apps:** warn when an App passes its storage limit ([3443734](https://github.com/wyattjoh/organismd/commit/3443734c7fcf72c410c342adf0604d32e418f0cf))
+* **metrics:** let an App turn request recording off ([c0ef5a8](https://github.com/wyattjoh/organismd/commit/c0ef5a84f8dc985cebc89c358514f39b4911f4ae))
+* **outbound:** let a stack declare the tailnet destinations of its App ([f1ceec7](https://github.com/wyattjoh/organismd/commit/f1ceec79f09233bc62a8ff16697f3718f8f32ac4))
+* **tailscale:** run a Tailscale machine for each new App ([c2617d3](https://github.com/wyattjoh/organismd/commit/c2617d3a13843f242f5334b2a97d9ef3eda6e973))
+* **workerd:** update workerd to 1.20261229.1 ([4e6a8be](https://github.com/wyattjoh/organismd/commit/4e6a8bece61d6b414c2112deaae23ed68284ffcd))
+
+
+### Bug Fixes
+
+* **alchemy:** keep a protected App nameable and let deploy tokens set protect ([c1e42f3](https://github.com/wyattjoh/organismd/commit/c1e42f3ff727c8f046544c1e6122168eaf7e1b37))
+* **alchemy:** keep every Worker's state when a protected App's destroy is refused ([3a8782c](https://github.com/wyattjoh/organismd/commit/3a8782c4cc520ba06d4df8a52a6944c05d56016c))
+* **alchemy:** let a deploy remove one Worker from a protected App ([9bf28db](https://github.com/wyattjoh/organismd/commit/9bf28dbee8b989e9b2d189734f53ba3dbaaba8b1))
+* **alchemy:** name a git commit only when it is what was built ([258ed87](https://github.com/wyattjoh/organismd/commit/258ed8780e9f54382fb51ab7f2761160286ffad5))
+* **alchemy:** refuse a bad storage warning limit before a deploy commits ([7b89ca0](https://github.com/wyattjoh/organismd/commit/7b89ca0ea1d7f68abf7142656e8929c0c2046fd8))
+* **alchemy:** refuse a bad storage warning limit that another resource gives ([29db732](https://github.com/wyattjoh/organismd/commit/29db732b43fcab4bf30affd2b432651084ec75f3))
+* **console:** answer 404 for a missing asset ([a5681c1](https://github.com/wyattjoh/organismd/commit/a5681c1f83fdf58085062435ea86f97787bffc30))
+* **supervisor:** give an App only a port block with both slots free ([5c7359b](https://github.com/wyattjoh/organismd/commit/5c7359b0954b570a4f59a089dae958834e79e870))
+* **tailscale:** start a machine whose restore a failed delete ended ([a89250e](https://github.com/wyattjoh/organismd/commit/a89250e1bd273870dca2735fbf5c08479261223a))
+
+
+### Performance Improvements
+
+* **console:** let browsers cache the hashed assets ([0ba2029](https://github.com/wyattjoh/organismd/commit/0ba20293126a39b07731a88058f05fca8b088be7))
+
+
+### Code Refactoring
+
+* call the anchor Worker the primary Worker ([5d7ba20](https://github.com/wyattjoh/organismd/commit/5d7ba2082ddaaca3b0bfac672a97a7874e308291))
+
 ## [1.0.1](https://github.com/wyattjoh/organismd/compare/organism-alchemy-v1.0.0...organism-alchemy-v1.0.1) (2026-12-31)
 
 
