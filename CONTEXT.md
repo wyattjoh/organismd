@@ -37,7 +37,7 @@ One running workerd process of an App's Cluster, started from the App's App Conf
 _Avoid_: Node, cell, worker, replica, process
 
 **Copier Instance**:
-The stock workerd process that takes a stopped App's place while one class's Durable Objects are copied. It runs on the App's Prefix, Slot and Ceiling from a Config of its own, which holds none of the App's code (ADR 0038). "Copier" for short.
+The stock workerd process that takes a stopped App's place while one class's Durable Objects are copied. It runs on the App's Prefix, Slot and Ceiling from a Config of its own, which holds none of the App's code (ADR 0038). "Copier" for short. An export from Cloudflare uses a copier Worker instead, deployed in the Worker's place.
 _Avoid_: exporter, helper, sidecar, maintenance Instance
 
 **Copy mark**:
