@@ -640,7 +640,7 @@ struct CommittedWorker {
     #[serde(flatten)]
     view: supervisor::WorkerView,
     /// Shared by the Workers that name one Artifact.
-    config: Arc<serde_json::Map<String, Value>>,
+    config: Arc<RawValue>,
 }
 
 async fn update_app(

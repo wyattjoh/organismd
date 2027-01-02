@@ -66,6 +66,40 @@ use workerd_instance::WorkerdInstance;
 /// write to it failed or was abandoned.
 const REPAIR_ATTEMPTS: usize = 3;
 
+/// The most bytes of Artifact configs organismd keeps for all Apps together.
+const CONFIG_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// What keeping one config takes besides its id and JSON: the map's slot,
+/// the `Arc`'s counts and the allocator's share, rounded up.
+const CONFIG_OVERHEAD_BYTES: usize = 128;
+
+fn config_bytes(id: &str, config: &commit::ArtifactConfig) -> usize {
+    CONFIG_OVERHEAD_BYTES + id.len() + config.get().len()
+}
+
+/// Keeps the config of the Artifact `id` for the App `name`, if the App is
+/// live, still names that Artifact, and the configs of all `apps` stay within
+/// `budget` bytes. One that isn't kept is read again when next asked for.
+fn keep_config(
+    apps: &mut BTreeMap<String, Entry>,
+    name: &str,
+    id: &str,
+    config: &Arc<commit::ArtifactConfig>,
+    budget: usize,
+) {
+    let kept: usize = (apps.values().flat_map(|entry| &entry.configs))
+        .map(|(id, config)| config_bytes(id, config))
+        .sum();
+    if let Some(entry) = apps.get_mut(name)
+        && entry.deletion == Deletion::Live
+        && entry.names_artifact(id)
+        && !entry.configs.contains_key(id)
+        && kept + config_bytes(id, config) <= budget
+    {
+        entry.configs.insert(id.to_owned(), config.clone());
+    }
+}
+
 /// The outer storage error carries request timings; compare its root cause
 /// so equivalent failures do not become a new log event on every retry.
 fn cleanup_log_reason(error: &Error) -> String {
@@ -240,7 +274,8 @@ struct Entry {
     /// How that Commit deployed it; see [`Record::deployed`].
     deployed: Option<Deployed>,
     /// The configs already read of the Artifacts the App names, by id. An id
-    /// is a content hash, so none goes stale; never the module code.
+    /// is a content hash, so none goes stale; never the module code. Filled
+    /// by [`keep_config`] alone, which bounds them for all Apps.
     configs: HashMap<String, Arc<commit::ArtifactConfig>>,
     /// How a Commit under way exposes the App once it deploys; see
     /// [`Self::exposure`].
@@ -1286,6 +1321,7 @@ impl Supervisor {
                 if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
                     if landed {
                         entry.deletion = Deletion::Uncertain;
+                        entry.configs.clear();
                     } else {
                         entry.deletion = Deletion::Live;
                         entry.operators.send_replace(false);
@@ -1299,6 +1335,7 @@ impl Supervisor {
         // The tombstone carries no mark, and the delete ends what it held.
         if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
             entry.copying = None;
+            entry.configs.clear();
         }
         // The Instance goes and the Prefix with it, so there is no one to hand
         // ownership to. Its service stays advertised and keeps proxying to
@@ -2254,14 +2291,6 @@ impl Entry {
                 .any(|worker| worker.artifact == id)
     }
 
-    /// Keeps the config of the Artifact `id`, unless a Commit dropped that
-    /// Artifact while it was read.
-    fn keep_config(&mut self, id: &str, config: &Arc<commit::ArtifactConfig>) {
-        if self.names_artifact(id) {
-            self.configs.insert(id.to_owned(), config.clone());
-        }
-    }
-
     /// Forgets the configs of Artifacts the App no longer names.
     fn drop_unused_configs(&mut self) {
         let mut configs = std::mem::take(&mut self.configs);
@@ -3009,31 +3038,83 @@ mod config_cache_tests {
             .unwrap()
     }
 
+    fn apps(names: &[&str]) -> BTreeMap<String, Entry> {
+        let entry = |name: &str| {
+            let record: Record = serde_json::from_value(serde_json::json!({
+                "app": { "name": name },
+                "created": 1,
+                "generation": 0,
+                "port": 1
+            }))
+            .unwrap();
+            let mut entry = Entry::new(record);
+            entry.deployed = deployed(&["a", "b"]);
+            (name.to_owned(), entry)
+        };
+        names.iter().map(|name| entry(name)).collect()
+    }
+
+    fn config(json: &str) -> Arc<commit::ArtifactConfig> {
+        serde_json::value::RawValue::from_string(json.to_owned())
+            .unwrap()
+            .into()
+    }
+
+    fn kept(apps: &BTreeMap<String, Entry>, name: &str) -> BTreeSet<String> {
+        apps[name].configs.keys().cloned().collect()
+    }
+
     #[test]
-    fn an_entry_keeps_only_the_configs_of_artifacts_its_app_names() {
-        let record: Record = serde_json::from_value(serde_json::json!({
-            "app": { "name": "shop" },
-            "created": 1,
-            "generation": 0,
-            "port": 1
-        }))
-        .unwrap();
-        let mut entry = Entry::new(record);
-        let kept = |entry: &Entry| -> BTreeSet<String> { entry.configs.keys().cloned().collect() };
-        let config = Arc::default();
+    fn an_app_keeps_only_the_configs_of_artifacts_it_names() {
+        let mut apps = apps(&["shop"]);
+        let config = config("{}");
+        let keep = |apps: &mut _, id| keep_config(apps, "shop", id, &config, CONFIG_CACHE_BYTES);
+        keep(&mut apps, "a");
+        keep(&mut apps, "b");
+        assert_eq!(kept(&apps, "shop"), ["a".into(), "b".into()].into());
 
-        entry.deployed = deployed(&["a", "b"]);
-        entry.keep_config("a", &config);
-        entry.keep_config("b", &config);
-        assert_eq!(kept(&entry), BTreeSet::from(["a".into(), "b".into()]));
-
+        let entry = apps.get_mut("shop").unwrap();
         entry.deployed = deployed(&["b", "c"]);
         entry.drop_unused_configs();
-        assert_eq!(kept(&entry), BTreeSet::from(["b".into()]));
+        assert_eq!(kept(&apps, "shop"), ["b".into()].into());
 
         // Its read began before the Commit that dropped it.
-        entry.keep_config("a", &config);
-        assert_eq!(kept(&entry), BTreeSet::from(["b".into()]));
+        keep(&mut apps, "a");
+        assert_eq!(kept(&apps, "shop"), ["b".into()].into());
+    }
+
+    #[test]
+    fn the_configs_of_all_apps_share_one_budget() {
+        let mut apps = apps(&["blog", "shop"]);
+        let config = config(r#"{"vars":{"A":"1"}}"#);
+        let budget = 2 * config_bytes("a", &config);
+        keep_config(&mut apps, "blog", "a", &config, budget);
+        // Kept already, as when two first requests read it at once.
+        keep_config(&mut apps, "blog", "a", &config, budget);
+        keep_config(&mut apps, "shop", "a", &config, budget);
+        keep_config(&mut apps, "shop", "b", &config, budget);
+        assert_eq!(kept(&apps, "blog"), ["a".into()].into());
+        assert_eq!(kept(&apps, "shop"), ["a".into()].into());
+
+        // What one App drops is room for another.
+        apps.remove("blog");
+        keep_config(&mut apps, "shop", "b", &config, budget);
+        assert_eq!(kept(&apps, "shop"), ["a".into(), "b".into()].into());
+    }
+
+    #[test]
+    fn only_a_live_app_keeps_configs() {
+        let mut apps = apps(&["shop"]);
+        let config = config("{}");
+        for deletion in [Deletion::Active, Deletion::Pending, Deletion::Uncertain] {
+            apps.get_mut("shop").unwrap().deletion = deletion;
+            keep_config(&mut apps, "shop", "a", &config, CONFIG_CACHE_BYTES);
+            assert_eq!(kept(&apps, "shop"), BTreeSet::new());
+        }
+        // A refused delete makes the App live again.
+        apps.get_mut("shop").unwrap().deletion = Deletion::Live;
+        keep_config(&mut apps, "shop", "a", &config, CONFIG_CACHE_BYTES);
+        assert_eq!(kept(&apps, "shop"), ["a".into()].into());
     }
 }
 

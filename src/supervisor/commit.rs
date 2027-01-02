@@ -17,10 +17,11 @@ use std::sync::Arc;
 use anyhow::{Context, anyhow};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::{
-    Deletion, Error, Supervisor, check_incarnation, deployed_scripts, exposure, not_found,
+    CONFIG_CACHE_BYTES, Deletion, Error, Supervisor, check_incarnation, deployed_scripts, exposure,
+    keep_config, not_found,
 };
 use crate::access::{self, Scope};
 use crate::app;
@@ -317,8 +318,9 @@ pub struct Committed {
     pub artifact: String,
 }
 
-/// An Artifact's own config, as staged.
-pub(super) type ArtifactConfig = serde_json::Map<String, Value>;
+/// An Artifact's own config, as staged: its JSON, which takes the memory its
+/// length says, where a parsed one takes several times that.
+pub(super) type ArtifactConfig = RawValue;
 
 /// The config of the Artifact an App's last Commit deployed.
 pub struct CommittedConfig {
@@ -635,14 +637,14 @@ impl Supervisor {
         name: &str,
         scope: Option<&Scope>,
     ) -> Result<CommittedConfig, Error> {
-        let (version, artifact, configs) = {
+        let (version, artifact, kept) = {
             let apps = self.apps.lock().unwrap();
             let entry = apps.get(name).ok_or_else(|| not_found(name))?;
             access::reach_app(scope, name, entry.managed_by.as_ref())?;
             (
                 entry.version.clone(),
                 entry.artifact.clone(),
-                entry.configs.clone(),
+                (entry.artifact.as_ref()).and_then(|id| entry.configs.get(id).cloned()),
             )
         };
         let Some(id) = artifact else {
@@ -652,8 +654,8 @@ impl Supervisor {
                 config: None,
             });
         };
-        let config = match configs.get(&id) {
-            Some(config) => config.clone(),
+        let config = match kept {
+            Some(config) => config,
             None => self.recorded_config(name, &id).await?,
         };
         Ok(CommittedConfig {
@@ -707,10 +709,12 @@ impl Supervisor {
     }
 
     /// The config of `id`, an Artifact the App `name`'s record names, which
-    /// must still be staged. Read from the bucket and kept in the App's entry.
+    /// must still be staged. Read from the bucket and kept, if there is room.
     async fn recorded_config(&self, name: &str, id: &str) -> Result<Arc<ArtifactConfig>, Error> {
         let config = match self.load_artifact(id).await {
-            Ok((staged, _)) => Arc::new(staged.config),
+            Ok((staged, _)) => Arc::<ArtifactConfig>::from(
+                serde_json::value::to_raw_value(&staged.config).expect("a config serializes"),
+            ),
             Err(Error::NotFound(why)) => {
                 return Err(Error::Internal(anyhow!(
                     "App {name} recorded Artifact {id}, but {why}"
@@ -718,9 +722,8 @@ impl Supervisor {
             }
             Err(failure) => return Err(failure),
         };
-        if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
-            entry.keep_config(id, &config);
-        }
+        let mut apps = self.apps.lock().unwrap();
+        keep_config(&mut apps, name, id, &config, CONFIG_CACHE_BYTES);
         Ok(config)
     }
 
