@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
+use futures::stream::{self, StreamExt as _};
 use reqwest::{Method, Response, StatusCode};
 use ring::hmac;
 use serde::Deserialize;
@@ -21,6 +22,9 @@ const IDLE: Duration = Duration::from_secs(60);
 
 /// How long the copier, or one object, may take to be reached.
 const REACH: Duration = Duration::from_secs(60);
+
+/// How many objects are inspected at once.
+const LOOKS: usize = 16;
 
 /// The most names of one `ids` request, and the most bytes of them.
 const BATCH: (usize, usize) = (1000, 900 * 1024);
@@ -254,11 +258,18 @@ pub async fn write(
 ) -> anyhow::Result<Exported> {
     let mut shown = Shown::default();
     let (mut held, mut empty) = (Vec::new(), Vec::new());
-    for (looked, (name, id)) in names.iter().zip(ids).enumerate() {
+    let looks = names.iter().zip(ids).map(|(name, id)| async move {
+        let empty = copier.is_empty(id).await;
+        empty.map(|empty| (name, id, empty))
+    });
+    // The Worker is down meanwhile, and each look is mostly a wait.
+    let mut looks = stream::iter(looks).buffered(LOOKS).enumerate();
+    while let Some((looked, look)) = looks.next().await {
         if shown.is_due("inspecting") {
             super::say!("inspecting: {looked} of {} objects", names.len());
         }
-        if copier.is_empty(id).await? {
+        let (name, id, is_empty) = look?;
+        if is_empty {
             empty.push(name.clone());
         } else {
             held.push((name, id));
