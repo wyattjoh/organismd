@@ -117,6 +117,11 @@ impl Export {
             .collect()
     }
 
+    fn deleted_nothing(&self) {
+        let state = self.fake.state();
+        assert!(state.seen.iter().all(|seen| seen.method != "DELETE"));
+    }
+
     /// The latest version is no copier, and has the bindings of `source`.
     #[track_caller]
     fn latest_is_own(&self, source: &str) {
@@ -212,7 +217,7 @@ fn the_named_objects_are_written_and_the_worker_is_restored() {
         "mail to an Email Worker fails",
         "Data in facets (ctx.facets) isn't copied, and the export can't tell whether there is any",
         "deployments?force=true",
-        "Version standin-3, with the same code and settings as version v1, is now the latest",
+        "Version standin-3, this command's copy of version v1, is now the latest",
         "wrangler secret put` works again",
         "If this command is killed before it says how it ended",
     ] {
@@ -389,8 +394,13 @@ fn a_deployment_made_before_the_swap_is_not_replaced() {
     let output = export.run();
     refused(&export, &output, "was deployed meanwhile");
     assert_eq!(export.deployed(), Vec::<Value>::new());
-    assert!(!export.fake.state().versions.contains_key("copier-2"));
     export.latest_is_own("v1");
+    // Nothing more is changed, and what is live and what is left is said.
+    let errors = text(&output).1;
+    assert!(errors.contains("v9 (100%) is live"), "{errors}");
+    assert!(errors.contains("left version copier-2"), "{errors}");
+    assert!(export.fake.state().versions.contains_key("copier-2"));
+    export.deleted_nothing();
 }
 
 #[test]
@@ -398,12 +408,14 @@ fn an_upload_that_is_never_answered_is_warned_about() {
     let export = Export::new();
     export.fake.state().uploads = Uploads::Silent;
     let child = export.start();
-    export.wait_for(|seen| seen.method == "POST" && seen.path.ends_with("/versions"));
+    export.wait_for(|seen| seen.method == "POST" && seen.body.contains("ORGANISM_OBJECTS"));
     signal(child.id(), libc::SIGINT);
     let output = child.wait_with_output().unwrap();
     refused(&export, &output, "may have been uploaded");
     assert_eq!(export.deployed(), Vec::<Value>::new());
-    export.latest_is_own("v1");
+    // Nothing tells that the latest version is this command's, so nothing goes over it.
+    assert_eq!(export.uploads().len(), 2);
+    export.deleted_nothing();
     // It may still become the latest version.
     let errors = text(&output).1;
     assert!(errors.contains("If it turns up:\nNEXT STEP"), "{errors}");
@@ -474,7 +486,7 @@ fn a_swap_that_is_never_answered_is_restored_even_when_it_takes_effect_late() {
     assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
     export.latest_is_own("v1");
     let v1 = json!([share("v1", 100.0)]);
-    assert_eq!(export.deployed()[1..], [v1.clone(), v1]);
+    assert_eq!(export.deployed()[1..], [v1]);
 }
 
 #[test]
@@ -523,16 +535,16 @@ fn a_version_that_cannot_be_deleted_is_warned_about() {
 }
 
 #[test]
-fn a_split_with_the_copier_in_it_is_restored_and_named() {
+fn a_split_with_the_copier_in_it_is_left_alone_and_named() {
     let export = Export::new();
     export.fake.state().copies = Copies::Split;
     let output = export.run();
-    refused(&export, &output, "moved");
+    refused(&export, &output, "NOT restored");
     let errors = text(&output).1;
-    assert!(errors.contains("v9, was replaced"), "{errors}");
-    assert_eq!(export.deployed()[1], json!([share("v1", 100.0)]));
-    assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
-    assert!(!export.fake.state().versions.contains_key("copier-2"));
+    assert!(errors.contains("copier-2 (50%), v9 (50%)"), "{errors}");
+    assert!(errors.contains("Restore it now, with:"), "{errors}");
+    assert_eq!(export.deployed().len(), 1);
+    export.deleted_nothing();
 }
 
 #[test]
@@ -623,16 +635,18 @@ fn nothing_is_deployed_over_what_cannot_be_seen() {
 #[test]
 fn a_restore_waits_until_the_deployments_can_be_read_again() {
     // More than the looks at first ask for, and all that are asked for before the time is over.
-    let exports = [5, 25].map(|blind| {
+    let exports = [3, 25].map(|blind| {
         let export = Export::new();
         export.fake.state().blind_after_swap = blind;
         let child = export.start();
-        (export, child)
+        (export, child, blind == 3)
     });
-    for (export, child) in exports {
+    for (export, child, copied) in exports {
         let output = child.wait_with_output().unwrap();
         let errors = text(&output).1;
-        assert!(output.status.success(), "{errors}");
+        // Nothing is copied until it is known what the copier went over.
+        assert_eq!(output.status.success(), copied, "{errors}");
+        assert_eq!(export.out().exists(), copied, "{errors}");
         assert_eq!(export.deployed().len(), 2, "{errors}");
         assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
     }
@@ -705,21 +719,21 @@ fn a_stderr_that_nobody_reads_holds_up_neither_the_copy_nor_the_restore() {
 }
 
 #[test]
-fn a_late_swap_over_somebody_elses_deployment_brings_that_back() {
-    for lands in [Lands::AtProbe, Lands::AtDelete] {
+fn a_late_swap_over_somebody_elses_deployment_is_restored_and_that_is_named() {
+    for (lands, live) in [(Lands::AtProbe, "v1"), (Lands::AtDelete, "v9")] {
         let export = Export::new();
         export.fake.state().silent_swap = Some(lands);
         let child = export.start();
         export.wait_for(|seen| seen.method == "POST" && seen.path.contains("/deployments"));
-        {
-            export.fake.state().deploy_other();
-        }
+        export.fake.state().deploy_other();
         signal(child.id(), libc::SIGINT);
         let output = child.wait_with_output().unwrap();
         refused(&export, &output, "interrupted");
         let errors = text(&output).1;
-        assert_eq!(export.live(), [("v9".to_string(), 100.0)], "{errors}");
+        // Nothing is deleted while somebody else's is live, so the other one never lands.
+        assert_eq!(export.live(), [(live.to_string(), 100.0)], "{errors}");
         assert!(errors.contains("somebody else deployed"), "{errors}");
+        assert!(errors.contains("v9 (100%)"), "{errors}");
     }
 }
 
@@ -765,61 +779,141 @@ fn a_deployment_that_comes_while_the_restore_command_is_shown_is_not_replaced() 
 }
 
 #[test]
-fn what_somebody_deploys_between_a_look_and_a_deployment_is_brought_back() {
-    let v9 = json!([share("v9", 100.0)]);
+fn what_somebody_deploys_between_a_look_and_a_deployment_is_named() {
     // Before the swap, and before the restore.
-    for (before, deployments) in [(1, 2), (2, 3)] {
+    for before in [1, 2] {
         let export = Export::new();
         export.fake.state().other_before = vec![before];
         let output = export.run();
         let errors = text(&output).1;
         assert_eq!(output.status.code(), Some(1), "{errors}");
-        assert!(errors.contains("somebody else deployed"), "{errors}");
-        assert_eq!(export.live(), [("v9".to_string(), 100.0)], "{errors}");
-        let deployed = export.deployed();
-        assert_eq!(deployed.len(), deployments, "{errors}");
-        assert_eq!(deployed.last(), Some(&v9), "{errors}");
+        let (_, said) =
+            (errors.split_once("somebody else deployed v9 (100%) meanwhile")).expect(&errors);
+        assert!(said.contains(r#""version_id":"v9""#), "{errors}");
+        // It is for somebody to decide whether that is deployed again.
+        assert_eq!(export.deployed().len(), 2, "{errors}");
+        assert_eq!(export.live(), [("v1".to_string(), 100.0)], "{errors}");
         // The copy is not begun over somebody else's deployment, and is whole when it was done.
         assert_eq!(export.out().exists(), before == 2, "{errors}");
     }
 }
 
 #[test]
-fn bringing_back_a_deployment_does_not_replace_a_newer_one() {
+fn nothing_is_copied_where_the_list_does_not_show_what_the_copier_went_over() {
     let export = Export::new();
-    export.fake.state().other_before = vec![1, 2];
+    export.fake.state().listed = 1;
     let output = export.run();
-    refused(&export, &output, "just before the copier");
-    let deployed = export.deployed();
-    let others = [json!([share("v9", 100.0)]), json!([share("v10", 100.0)])];
-    assert_eq!(deployed[1..], others, "{}", text(&output).1);
-    assert_eq!(export.live(), [("v10".to_string(), 100.0)]);
+    refused(
+        &export,
+        &output,
+        "can't tell what the copier was deployed over",
+    );
+    let copied = |seen: &Seen| seen.worker && seen.path.ends_with("/export");
+    assert!(!export.fake.state().seen.iter().any(copied));
+    let errors = text(&output).1;
+    assert!(errors.contains("runs its own versions again"), "{errors}");
+    assert!(
+        errors.contains("doesn't show whether somebody else"),
+        "{errors}"
+    );
+    assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
 }
 
 #[test]
-fn a_deployment_that_cannot_be_brought_back_does_not_keep_the_worker_down() {
-    // Tried for as long as a restore has, so both at once.
-    let exports = [true, false].map(|refused| {
-        let export = Export::new();
-        {
-            let mut state = export.fake.state();
-            state.other_before = vec![1];
-            state.other_refused = refused;
-            state.other_unreadable = !refused;
-        }
-        let child = export.start();
-        (export, child)
-    });
-    for (export, _) in &exports {
-        // At once, and not only when that time is over.
-        wait_until("the restore", Duration::from_secs(20), || {
-            (export.deployed().len() > 1 && export.live()[0].0 == "v1").then_some(())
-        });
+fn nothing_is_changed_where_deployments_have_no_ids() {
+    let export = Export::new();
+    export.fake.state().unnamed_deployments = true;
+    let output = export.run();
+    refused(&export, &output, "names no live deployment");
+    export.changed_nothing();
+}
+
+#[test]
+fn a_release_that_comes_after_a_failed_restore_is_not_replaced() {
+    let export = Export::new();
+    export.fake.state().other_after_failed_restore = true;
+    let output = export.run();
+    let errors = text(&output).1;
+    assert_eq!(output.status.code(), Some(1), "{errors}");
+    assert!(errors.contains("v9 (100%) is live"), "{errors}");
+    assert_eq!(export.deployed().len(), 2, "{errors}");
+    assert_eq!(export.live(), [("v9".to_string(), 100.0)]);
+}
+
+#[test]
+fn a_list_that_lags_behind_the_restore_gets_no_second_one() {
+    let export = Export::new();
+    export.fake.state().lagging_looks = 3;
+    let output = export.run();
+    assert!(output.status.success(), "{}", text(&output).1);
+    assert_eq!(export.deployed().len(), 2);
+    assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
+}
+
+#[test]
+fn a_swap_without_an_answer_that_may_still_take_effect_is_warned_about() {
+    let export = Export::new();
+    {
+        let mut state = export.fake.state();
+        state.silent_swap = Some(Lands::AtDelete);
+        // The copier stays the latest version, so it isn't deleted.
+        state.versions.get_mut("v1").unwrap()["assets"] = json!({});
     }
-    for (export, child) in exports {
-        let output = child.wait_with_output().unwrap();
-        refused(&export, &output, "v9, was replaced");
-        assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
+    let mut command = export.with_url("Room");
+    let child = (command.args(["--yes", "--leave-copier-latest"]).spawn()).unwrap();
+    export.wait_for(|seen| seen.method == "POST" && seen.path.contains("/deployments"));
+    signal(child.id(), libc::SIGINT);
+    let output = child.wait_with_output().unwrap();
+    refused(&export, &output, "may still take effect");
+    assert!(text(&output).1.contains("If it does, restore with:"));
+    assert_eq!(export.deployed().len(), 1);
+}
+
+#[test]
+fn a_rollback_after_an_unanswered_restore_stays() {
+    let export = Export::new();
+    export.fake.state().rolled_back_after_restore = true;
+    let output = export.run();
+    let errors = text(&output).1;
+    assert_eq!(output.status.code(), Some(1), "{errors}");
+    assert!(errors.contains("runs its own versions again"), "{errors}");
+    assert!(
+        errors.contains("somebody else deployed v9 (100%) meanwhile"),
+        "{errors}"
+    );
+    assert_eq!(export.deployed().len(), 2, "{errors}");
+    assert_eq!(export.live(), [("v1".to_string(), 100.0)]);
+}
+
+#[test]
+fn nothing_is_uploaded_over_a_secret_that_somebody_put_on_the_copier() {
+    let export = Export::new();
+    export.fake.state().secret_after = Some(2);
+    let output = export.run();
+    refused(&export, &output, "with-NEW");
+    let errors = text(&output).1;
+    // It has the copier, and this run's ID.
+    assert!(
+        errors.contains("NEXT STEP: The copier's version with-NEW"),
+        "{errors}"
+    );
+    assert!(errors.contains("left version copier-2"), "{errors}");
+    assert_eq!(export.uploads().len(), 2);
+    assert_eq!(export.fake.state().latest, "with-NEW");
+    assert_eq!(export.deployed(), Vec::<Value>::new());
+    export.deleted_nothing();
+}
+
+#[test]
+fn nothing_is_uploaded_over_a_latest_version_without_an_id() {
+    for (after, uploads) in [(0, 0), (1, 1), (2, 2), (3, 3)] {
+        let export = Export::new();
+        export.fake.state().latest_unnamed_after = Some(after);
+        let output = export.run();
+        refused(&export, &output, "names no latest version");
+        assert_eq!(export.uploads().len(), uploads, "{}", text(&output).1);
+        assert_eq!(export.deployed(), Vec::<Value>::new());
+        export.deleted_nothing();
     }
 }
 
@@ -838,6 +932,12 @@ fn nothing_is_uploaded_over_a_version_of_somebody_elses() {
         assert_eq!(export.uploads().len(), uploads);
         assert_eq!(export.deployed(), Vec::<Value>::new());
         assert_eq!(export.fake.state().latest, "other");
+        export.deleted_nothing();
+        let errors = text(&output).1;
+        for left in &["standin-1", "copier-2", "standin-3"][..uploads] {
+            let left = format!("left version {left}");
+            assert!(errors.contains(&left), "{left} is not in {errors}");
+        }
     }
 }
 
@@ -1227,14 +1327,13 @@ fn a_copier_that_cannot_be_covered_is_never_deployed() {
             .contains("NEXT STEP: The copier's version copier-2")
     );
     assert_eq!(export.deployed(), Vec::<Value>::new());
-    // The trial, the copier, three tries and one more.
-    assert_eq!(export.uploads().len(), 6);
-    let deleted = |seen: &Seen| seen.method == "DELETE" && seen.path.ends_with("/copier-2");
-    assert!(export.fake.state().seen.iter().any(deleted));
+    // The trial, the copier and the stand-in.
+    assert_eq!(export.uploads().len(), 3);
+    export.deleted_nothing();
 }
 
 #[test]
-fn an_interrupt_while_the_copier_is_covered_tries_once_more() {
+fn an_interrupt_while_the_copier_is_covered_uploads_nothing_more() {
     let export = Export::new();
     export.fake.state().standin_silent = Some(2);
     let child = export.start();
@@ -1250,9 +1349,17 @@ fn an_interrupt_while_the_copier_is_covered_tries_once_more() {
     let output = child.wait_with_output().unwrap();
     refused(&export, &output, "interrupted");
     assert_eq!(export.deployed(), Vec::<Value>::new());
-    export.latest_is_own("v1");
-    assert!(!export.fake.state().versions.contains_key("copier-2"));
-    assert!(!text(&output).1.contains("NEXT STEP"));
+    // The upload without an answer may be the latest version, or may still become that.
+    assert_eq!(export.uploads().len(), 3);
+    export.deleted_nothing();
+    let errors = text(&output).1;
+    for said in [
+        "standin-3 is now the latest version",
+        "left version copier-2",
+        "may have been uploaded, or may still be",
+    ] {
+        assert!(errors.contains(said), "{said} is not in {errors}");
+    }
 }
 
 #[test]

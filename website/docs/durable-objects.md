@@ -158,7 +158,7 @@ Cloudflare can't run this kind of copy beside your code, so the command deploys 
 
 Keep the Worker and the file until you are sure. **The file holds the objects' data unencrypted.**
 
-If the command is killed or can't restore the Worker, it has printed a `curl` command that does. Run it, and check the Worker. If it prints **NEXT STEP**, deploy the Worker from its own source (for example `npx wrangler deploy`) before anything else.
+If the command is killed or can't restore the Worker, it has printed a `curl` command that does. Run it before you deploy anything else, and check the Worker. If it prints **NEXT STEP**, deploy the Worker from its own source (for example `npx wrangler deploy`) before anything else.
 
 A command killed with SIGKILL also leaves a partial file named `.tmp` and six random characters in the folder of `--out`. **It holds objects' data unencrypted**: delete it.
 
@@ -172,7 +172,7 @@ A check against Cloudflare on 2027-01-01 showed: the upload is also taken from a
 
 A second check the same day ran the command without a proxy: your own code stayed the latest version, the copier's versions were deleted, `wrangler versions secret put`, `wrangler deploy` and a second export worked afterwards, the printed `curl` command restored the Worker after a SIGKILL, a Worker with static assets was refused and `--leave-copier-latest` exported it, and the file was imported.
 
-An export after the objects began to check the signature themselves worked too. Not tried there: queues, crons, mail, Workflows, `--url`, split deployments, and somebody else's deployment or upload in the middle of an export.
+An export after the objects began to check the signature themselves worked too. Not tried there: queues, crons, mail, Workflows, `--url`, split deployments, and somebody else's upload in the middle of an export. Somebody else's deployment during the copy stayed live.
 
 ## Move objects between Organisms
 

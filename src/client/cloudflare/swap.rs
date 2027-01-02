@@ -3,7 +3,6 @@
 //! All of the restoring is here. It happens once the deployment of the copier may have reached
 //! Cloudflare, however what ran on it ended.
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
@@ -36,68 +35,112 @@ pub struct Share {
 }
 
 /// One entry of the Worker's deployments, which Cloudflare lists newest first.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct Deployment {
-    #[serde(default)]
     pub id: String,
     pub versions: Vec<Share>,
 }
 
-/// What was deployed since the recorded versions were, by this command and by others.
-#[derive(Default)]
-pub struct Meanwhile {
-    /// The ID of the deployment that was recorded.
-    base: String,
-    /// The IDs of this command's own, but for the copier's.
-    made: BTreeSet<String>,
-    /// Whether one of those may have been made without an answer.
-    unanswered: bool,
-    /// The ID of somebody else's deployment that can't be made again.
-    given_up: Option<String>,
-    /// The versions that restoring replaced.
-    pub replaced: BTreeSet<String>,
-    /// The versions that were seen live and left alone.
-    pub left: BTreeSet<String>,
+impl Deployment {
+    /// Whether it can be told from any other, and names what it deployed.
+    fn known(&self) -> bool {
+        let mut versions = self.versions.iter();
+        plain(&self.id)
+            && !self.versions.is_empty()
+            && versions.all(|share| plain(&share.version_id))
+    }
 }
 
-impl Meanwhile {
-    /// `base` is the ID of the deployment that was recorded.
-    pub fn since(base: String) -> Self {
+/// What became of the copier's deployment.
+enum Sent {
+    Not,
+    Refused,
+    /// No answer came, and until then it is waited for.
+    Unanswered(Instant),
+    /// Its ID.
+    Answered(String),
+}
+
+/// What a list of deployments shows.
+enum Shows {
+    /// This command's copier is live.
+    Copier,
+    /// Its deployment isn't there yet.
+    Unlisted,
+    Before,
+    Other,
+}
+
+/// The swap of the copier for what was live before.
+pub struct Swap {
+    before: Deployment,
+    /// The copier's version.
+    copier: String,
+    sent: Sent,
+    /// The ID of the restore that Cloudflare answered. Nothing is deployed after it.
+    restored: Option<String>,
+    /// How many restores were sent.
+    pub restores: usize,
+}
+
+impl Swap {
+    pub fn new(before: Deployment, copier: String) -> Self {
         Self {
-            base,
-            ..Self::default()
+            before,
+            copier,
+            sent: Sent::Not,
+            restored: None,
+            restores: 0,
         }
     }
 
-    /// Notes what `live` has besides the copier's version `ours`.
-    fn replaces(&mut self, live: &[Share], ours: &str) {
-        let others = live.iter().filter(|share| share.version_id != ours);
-        self.replaced
-            .extend(others.map(|share| share.version_id.clone()));
+    /// Whether its deployment may still take effect unseen.
+    pub fn unanswered(&self) -> bool {
+        matches!(self.sent, Sent::Unanswered(_)) && self.restores == 0
     }
 
-    /// What somebody else deployed last in place of the `recorded` versions, even if a deployment
-    /// of this command is over it by now: nothing can be deployed on a condition, so another
-    /// deployment can come between a look and what is sent after it.
-    fn others<'a>(
-        &self,
-        history: &'a [Deployment],
-        recorded: &[Share],
-        ours: &str,
-    ) -> Option<&'a Deployment> {
-        // Without the recorded one, nothing says what is newer.
-        let since =
-            (history.iter()).position(|made| !self.base.is_empty() && made.id == self.base)?;
-        let swapped = (history.iter()).position(|made| among(&made.versions, ours));
-        let other = history[..since].iter().enumerate().find(|(at, made)| {
-            let after = swapped.is_some_and(|swapped| *at < swapped);
-            let unanswered = self.unanswered && after && same(&made.versions, recorded);
-            let ours = among(&made.versions, ours) || self.made.contains(&made.id);
-            !(ours || unanswered || made.versions.is_empty())
+    /// Whether `deployment` is the copier's that this command made. Without an answer it is told
+    /// by the copier's version having all the traffic, which only this command uploaded.
+    fn made(&self, deployment: &Deployment) -> bool {
+        match &self.sent {
+            Sent::Not => false,
+            Sent::Answered(id) => deployment.id == *id,
+            _ => same(&deployment.versions, &whole(&self.copier)),
+        }
+    }
+
+    fn shows(&self, history: &[Deployment]) -> Shows {
+        let live = &history[0];
+        if self.made(live) {
+            return Shows::Copier;
+        }
+        let seen =
+            self.restored.as_ref() == Some(&live.id) || history.iter().any(|made| self.made(made));
+        let awaited = match &self.sent {
+            Sent::Not | Sent::Refused => false,
+            Sent::Unanswered(until) => Instant::now() < *until,
+            Sent::Answered(_) => true,
+        };
+        if awaited && !seen {
+            Shows::Unlisted
+        } else if same(&live.versions, &self.before.versions) {
+            Shows::Before
+        } else {
+            Shows::Other
+        }
+    }
+
+    /// What somebody else deployed since, and isn't live any more, or `None` where the list doesn't
+    /// tell.
+    fn others(&self, history: &[Deployment]) -> Option<Vec<Deployment>> {
+        let since = history.iter().position(|made| made.id == self.before.id)?;
+        let since = &history[..since];
+        let others = since.iter().skip(1).filter(|made| {
+            let ours = self.made(made) || self.restored.as_ref() == Some(&made.id);
+            !ours && !same(&made.versions, &self.before.versions)
         });
-        let (_, other) = other?;
-        let wanted = !same(&other.versions, recorded) && self.given_up.as_ref() != Some(&other.id);
-        wanted.then_some(other)
+        (since.iter().all(Deployment::known)).then(|| others.cloned().collect())
     }
 }
 
@@ -109,21 +152,28 @@ pub struct Deployments<'a> {
 
 /// How the Worker was left.
 pub enum Restored {
-    /// The recorded versions are live, or nothing was ever deployed.
-    Back,
-    /// Somebody else deployed meanwhile, and that stays.
-    Others,
+    /// The recorded versions are live, or nothing was ever deployed. Holds what somebody else
+    /// deployed meanwhile, which this command may have gone over, or `None` if that isn't known.
+    Back(Option<Vec<Deployment>>),
+    /// Somebody else deployed this meanwhile, and it stays.
+    Others(Deployment),
     /// Why the recorded versions aren't known to be live.
     Failed(String),
 }
 
-/// Whether the copier's deployment may have taken effect.
-#[derive(Clone, Copy)]
-enum Swap {
-    NotSent,
-    Unanswered,
-    Refused,
-    Answered,
+fn whole(version: &str) -> [Share; 1] {
+    [Share {
+        version_id: version.to_owned(),
+        percentage: 100.0,
+    }]
+}
+
+/// The versions and their shares, to say them.
+pub fn shown(shares: &[Share]) -> String {
+    let shares: Vec<String> = (shares.iter())
+        .map(|share| format!("{} ({}%)", share.version_id, share.percentage))
+        .collect();
+    shares.join(", ")
 }
 
 pub fn same(one: &[Share], other: &[Share]) -> bool {
@@ -148,35 +198,25 @@ impl Deployments<'_> {
         format!("workers/scripts/{}/deployments", self.worker)
     }
 
-    /// The last deployments. The first is live, and has versions.
-    pub async fn history(&self) -> anyhow::Result<Vec<Deployment>> {
+    /// The last deployments. The first is live, and has an ID and versions.
+    async fn history(&self) -> anyhow::Result<Vec<Deployment>> {
         let answer = self.api.send(Method::GET, &self.path(), None, LOOK).await?;
         let listed = answer.result["deployments"].as_array();
         let history: Vec<Deployment> = (listed.into_iter().flatten())
             .map(|made| serde_json::from_value(made.clone()).unwrap_or_default())
             .collect();
-        if history.first().is_none_or(|live| live.versions.is_empty()) {
-            bail!("Worker {} has no deployment", self.worker);
+        if !history.first().is_some_and(Deployment::known) {
+            bail!(
+                "Cloudflare names no live deployment of Worker {}",
+                self.worker
+            );
         }
         Ok(history)
     }
 
-    /// The versions that are live.
-    pub async fn live(&self) -> anyhow::Result<Vec<Share>> {
-        Ok(self.history().await?.swap_remove(0).versions)
-    }
-
-    /// The settings of the latest version, asked for a few times.
-    pub async fn latest(&self) -> anyhow::Result<Value> {
-        let mut latest = self.version("latest").await;
-        for _ in 0..2 {
-            if latest.is_ok() {
-                break;
-            }
-            sleep(Duration::from_secs(1)).await;
-            latest = self.version("latest").await;
-        }
-        latest
+    /// What is live.
+    pub async fn live(&self) -> anyhow::Result<Deployment> {
+        Ok(self.history().await?.swap_remove(0))
     }
 
     /// The settings of one version.
@@ -195,7 +235,12 @@ impl Deployments<'_> {
             .api
             .send(Method::POST, &self.forced(), Some(&body), REQUEST)
             .await?;
-        Ok(text(&answer.result["id"]))
+        let id = text(&answer.result["id"]);
+        if !plain(&id) {
+            let reason = "Cloudflare answered the deployment without an ID";
+            return Err(Error::Unanswered(reason.into()));
+        }
+        Ok(id)
     }
 
     /// Deploys even over a newer version's secrets, which Cloudflare refuses otherwise.
@@ -214,76 +259,57 @@ impl Deployments<'_> {
         )
     }
 
-    /// Runs `work` while the version `ours` has all the traffic, unless `interrupted`, then
-    /// deploys `recorded` again. Nothing stops the restore.
+    /// Runs `work` while the copier has all the traffic, unless `interrupted`, then deploys what
+    /// was live before. Nothing stops the restore.
     pub async fn swapped<T>(
         &self,
-        recorded: &[Share],
-        ours: &str,
+        swap: &mut Swap,
         interrupted: impl Future<Output = ()>,
         work: impl Future<Output = anyhow::Result<T>>,
-        meanwhile: &mut Meanwhile,
     ) -> (anyhow::Result<T>, Restored) {
-        let copier = [Share {
-            version_id: ours.to_owned(),
-            percentage: 100.0,
-        }];
-        let mut swap = Swap::NotSent;
         let result = tokio::select! {
             // So that nothing is sent after an interrupt.
             biased;
             () = interrupted => Err(anyhow!("interrupted")),
             result = async {
-                swap = Swap::Unanswered;
-                if let Err(error) = self.deploy(&copier).await {
-                    match error {
-                        Error::NotSent(_) => swap = Swap::NotSent,
-                        Error::Refused(_) => swap = Swap::Refused,
-                        Error::Unanswered(_) => {}
-                    }
-                    return Err(error.into());
-                }
-                swap = Swap::Answered;
-                // The copier may be over what was deployed just before it.
-                if let Ok(history) = self.history().await
-                    && meanwhile.others(&history, recorded, ours).is_some()
-                {
-                    bail!("somebody else deployed the Worker just before the copier");
-                }
+                swap.sent = Sent::Unanswered(Instant::now() + REQUEST + LATE);
+                let answer = self.deploy(&whole(&swap.copier)).await;
+                swap.sent = match &answer {
+                    Ok(id) => Sent::Answered(id.clone()),
+                    Err(Error::NotSent(_)) => Sent::Not,
+                    Err(Error::Refused(_)) => Sent::Refused,
+                    Err(Error::Unanswered(_)) => Sent::Unanswered(Instant::now() + LATE),
+                };
+                answer?;
+                self.went_over(swap).await?;
                 work.await
             } => result,
         };
-        let restored = match swap {
-            Swap::NotSent => Restored::Back,
-            Swap::Answered => self.restore(recorded, ours, meanwhile).await,
-            Swap::Refused => self.unless_live(recorded, ours, meanwhile).await,
-            Swap::Unanswered => match self.restore(recorded, ours, meanwhile).await {
-                Restored::Back => {
-                    sleep(LATE).await;
-                    self.unless_live(recorded, ours, meanwhile).await
-                }
-                restored => restored,
-            },
-        };
-        (result, restored)
+        match &mut swap.sent {
+            Sent::Not => return (result, Restored::Back(Some(Vec::new()))),
+            // An interrupt may have cut the wait short.
+            Sent::Unanswered(until) => *until = Instant::now() + LATE,
+            _ => {}
+        }
+        (result, self.restore(swap).await)
     }
 
-    /// Restores, unless `recorded` is what is live, and not over what somebody else deployed.
-    pub async fn unless_live(
-        &self,
-        recorded: &[Share],
-        ours: &str,
-        meanwhile: &mut Meanwhile,
-    ) -> Restored {
-        match self.look_back().await {
-            Ok(history)
-                if same(&history[0].versions, recorded)
-                    && meanwhile.others(&history, recorded, ours).is_none() =>
+    /// Fails unless the copier is seen to be live in place of what was recorded, and of nothing
+    /// that came between the last look and the swap.
+    async fn went_over(&self, swap: &Swap) -> anyhow::Result<()> {
+        for _ in 0..5 {
+            if let Ok(history) = self.history().await
+                && let [live, under, ..] = &history[..]
+                && swap.made(live)
             {
-                Restored::Back
+                if under.id == swap.before.id {
+                    return Ok(());
+                }
+                bail!("somebody else deployed the Worker just before the copier");
             }
-            _ => self.restore(recorded, ours, meanwhile).await,
+            sleep(Duration::from_secs(1)).await;
         }
+        bail!("can't tell what the copier was deployed over, so nothing was copied")
     }
 
     /// The last deployments, asked for a few times.
@@ -299,9 +325,9 @@ impl Deployments<'_> {
         history
     }
 
-    /// The live versions, asked for a few times.
-    pub async fn look(&self) -> anyhow::Result<Vec<Share>> {
-        Ok(self.look_back().await?.swap_remove(0).versions)
+    /// What is live, asked for a few times.
+    pub async fn look(&self) -> anyhow::Result<Deployment> {
+        Ok(self.look_back().await?.swap_remove(0))
     }
 
     /// The first of `live`, but for the `recorded`, that has a copier's bindings.
@@ -319,26 +345,21 @@ impl Deployments<'_> {
         Ok(None)
     }
 
-    /// Deploys `recorded`, or what somebody else deployed after it without `ours`, unless that
-    /// is live.
-    pub async fn restore(
-        &self,
-        recorded: &[Share],
-        ours: &str,
-        meanwhile: &mut Meanwhile,
-    ) -> Restored {
+    /// Deploys what was live before, and only over the copier's deployment that this command made.
+    /// Anything else that is live stays.
+    pub async fn restore(&self, swap: &mut Swap) -> Restored {
         let until = Instant::now() + RESTORE;
         let mut wait = Duration::from_secs(1);
         loop {
-            if let Ok(restored) = self.restore_once(recorded, ours, meanwhile).await {
-                return restored;
-            }
+            let error = match self.restore_once(swap).await {
+                Ok(restored) => return restored,
+                Err(error) => error,
+            };
             if Instant::now() + wait >= until {
-                // The last answer may have been lost, or what is live be seen only now.
-                let last = self.restore_once(recorded, ours, meanwhile).await;
-                return match last {
-                    Ok(restored) => restored,
-                    Err(error) => self.without_others(recorded, ours, meanwhile, error).await,
+                // The answer of the last restore may have been lost.
+                return match self.left(swap).await {
+                    Ok(Some(restored)) => restored,
+                    _ => Restored::Failed(format!("{error:#}")),
                 };
             }
             sleep(wait).await;
@@ -346,100 +367,83 @@ impl Deployments<'_> {
         }
     }
 
-    /// What is left when the time for restoring is over: the recorded versions are good enough if
-    /// somebody else's can't be deployed again.
-    async fn without_others(
-        &self,
-        recorded: &[Share],
-        ours: &str,
-        meanwhile: &mut Meanwhile,
-        error: anyhow::Error,
-    ) -> Restored {
-        if let Ok(history) = self.look_back().await
-            && same(&history[0].versions, recorded)
-        {
-            if let Some(other) = meanwhile.others(&history, recorded, ours) {
-                let versions = other.versions.iter().map(|share| share.version_id.clone());
-                meanwhile.given_up = Some(other.id.clone());
-                meanwhile.replaced.extend(versions);
-            }
-            return Restored::Back;
+    /// One look, and right after it a deployment if it takes one. The error says why to try again.
+    async fn restore_once(&self, swap: &mut Swap) -> anyhow::Result<Restored> {
+        if let Some(restored) = self.left(swap).await? {
+            return Ok(restored);
         }
-        Restored::Failed(format!("{error:#}"))
+        // The list may lag, and somebody else may have deployed since.
+        if swap.restored.is_some() {
+            bail!("the restore was answered, and the copier is still listed as live");
+        }
+        swap.restores += 1;
+        swap.restored = Some(self.deploy(&swap.before.versions).await?);
+        let restored = self.left(swap).await?;
+        restored.context("the copier is still live")
     }
 
-    /// One look, and a deployment if it takes one. The error says why to try again.
-    async fn restore_once(
-        &self,
-        recorded: &[Share],
-        ours: &str,
-        meanwhile: &mut Meanwhile,
-    ) -> anyhow::Result<Restored> {
-        // Nothing is deployed over what can't be seen: it may be somebody else's.
+    /// How the Worker is left, or `None` while this command's copier is live. Writes nothing.
+    async fn left(&self, swap: &Swap) -> anyhow::Result<Option<Restored>> {
         let history = (self.look_back().await).context("can't tell what is live")?;
-        let live = &history[0].versions;
-        let down = among(live, ours);
-        let unread = "can't tell whether what was deployed meanwhile is a copier";
-        let other = meanwhile.others(&history, recorded, ours);
-        if down {
-            // Any share of the traffic means the copier is live.
-            meanwhile.replaces(live, ours);
-        } else if !same(live, recorded) {
-            if let Some(id) = (self.copier_among(live, recorded).await).context(unread)? {
-                let reason = format!("version {id}, which is live, is a copier too");
-                return Ok(Restored::Failed(reason));
-            }
-            if other.is_none_or(|other| same(&other.versions, live)) {
-                let left = live.iter().map(|share| share.version_id.clone());
-                meanwhile.left.extend(left);
-                return Ok(Restored::Others);
-            }
+        let live = &history[0];
+        match swap.shows(&history) {
+            Shows::Copier => return Ok(None),
+            Shows::Unlisted => bail!(
+                "the copier's deployment isn't listed yet; live is {}",
+                shown(&live.versions)
+            ),
+            Shows::Before => return Ok(Some(Restored::Back(swap.others(&history)))),
+            Shows::Other => {}
         }
-        // The recorded ones take the copier's place even while somebody else's can't be read.
-        let (mut wanted, mut later) = (recorded, None);
-        if let Some(other) = other {
-            match self.copier_among(&other.versions, recorded).await {
-                Ok(None) => wanted = &other.versions,
-                // Another run's, which that run takes away.
-                Ok(Some(_)) => meanwhile.given_up = Some(other.id.clone()),
-                // What is live is somebody else's or the recorded one, so there is no hurry.
-                Err(error) if !down => return Err(error.context(unread)),
-                Err(error) => later = Some(error.context(unread)),
-            }
-        }
-        let swapped = history.iter().any(|made| among(&made.versions, ours));
-        if !(swapped && same(live, wanted)) {
-            let made = self.deploy_ours(wanted, meanwhile).await;
-            if let Err(error) = made {
-                // Nor do they wait for one that can't be deployed.
-                if down && !same(wanted, recorded) {
-                    self.deploy_ours(recorded, meanwhile).await?;
-                }
-                return Err(error.into());
-            }
-        }
-        if let Some(later) = later {
-            return Err(later);
-        }
-        let history = self.history().await?;
-        if !same(&history[0].versions, wanted) {
-            bail!("another deployment is live");
-        }
-        let other = meanwhile.others(&history, recorded, ours);
-        if other.is_some_and(|other| !same(&other.versions, wanted)) {
-            bail!("the restore replaced what somebody else had just deployed");
-        }
-        Ok(if same(wanted, recorded) {
-            Restored::Back
+        let copier = if among(&live.versions, &swap.copier) {
+            Some(swap.copier.clone())
         } else {
-            Restored::Others
-        })
+            (self
+                .copier_among(&live.versions, &swap.before.versions)
+                .await)
+                .context("can't tell whether what was deployed meanwhile is a copier")?
+        };
+        Ok(Some(match copier {
+            None => Restored::Others(live.clone()),
+            Some(id) => Restored::Failed(format!(
+                "somebody else deployed {}, and version {id} is a copier",
+                shown(&live.versions)
+            )),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn made(id: &str, version: &str) -> Deployment {
+        Deployment {
+            id: id.into(),
+            versions: whole(version).into(),
+        }
     }
 
-    async fn deploy_ours(&self, shares: &[Share], meanwhile: &mut Meanwhile) -> Result<(), Error> {
-        let made = self.deploy(shares).await;
-        meanwhile.unanswered |= matches!(made, Err(Error::Unanswered(_)));
-        meanwhile.made.insert(made?);
-        Ok(())
+    #[test]
+    fn a_swap_that_was_never_sent_is_not_waited_for() {
+        let swap = Swap::new(made("first", "v1"), "copier".into());
+        assert!(!swap.unanswered());
+        let history = [made("first", "v1")];
+        assert!(matches!(swap.shows(&history), Shows::Before));
+        // Somebody else deployed the copier's version.
+        let history = [made("second", "copier"), made("first", "v1")];
+        assert!(matches!(swap.shows(&history), Shows::Other));
+    }
+
+    #[test]
+    fn an_answered_swap_is_waited_for_and_told_by_its_id() {
+        let mut swap = Swap::new(made("first", "v1"), "copier".into());
+        swap.sent = Sent::Answered("second".into());
+        let history = [made("first", "v1")];
+        assert!(matches!(swap.shows(&history), Shows::Unlisted));
+        let history = [made("second", "copier"), made("first", "v1")];
+        assert!(matches!(swap.shows(&history), Shows::Copier));
+        let history = [made("third", "copier"), made("second", "copier")];
+        assert!(matches!(swap.shows(&history), Shows::Other));
     }
 }
