@@ -133,14 +133,21 @@ test(
     for (const route of ["/", "/apps/shop", "/favicon.svg"]) {
       expect(await cacheControl(route)).toBe("public, max-age=0, must-revalidate");
     }
-    // A missing asset is no page: its URL must not keep the SPA's for a year.
-    // A browser that kept the page from before asks with its ETag.
-    const etag = (await fetch(`${address}/`)).headers.get("etag");
-    expect(etag).not.toBeNull();
-    for (const headers of [new Headers(), new Headers({ "if-none-match": etag! })]) {
-      const missing = await fetch(`${address}/assets/missing-00000000.js`, { headers });
+    // A missing asset is no page: its URL must not keep the SPA's for a year,
+    // nor may a browser that kept the page from before be told it is current.
+    const ask = (route: string, tag?: string) =>
+      fetch(`${address}${route}`, tag === undefined ? {} : { headers: { "if-none-match": tag } });
+    const page = (await ask("/")).headers.get("etag")!;
+    expect((await ask("/", page)).status).toBe(304);
+    for (const tag of [undefined, page, `W/${page}`]) {
+      const missing = await ask("/assets/missing-00000000.js", tag);
       expect(missing.status).toBe(404);
       expect(missing.headers.get("cache-control")).toBe("no-store");
+    }
+    // A real asset still answers that the browser's copy is current.
+    for (const route of assets) {
+      const tag = (await ask(route)).headers.get("etag")!;
+      expect((await ask(route, tag)).status).toBe(304);
     }
     const other = unique("console-other");
     const first = await connect();
