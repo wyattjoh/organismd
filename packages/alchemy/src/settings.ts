@@ -181,13 +181,24 @@ const skipped = (value: unknown, skip: (value: unknown) => boolean) =>
 
 /**
  * Why the members can't share one App's settings, or `undefined` when they
- * can: two members may set one App-wide setting only to one value. A value
- * `skip` says is unknown yet is left out.
+ * can: two members may set one App-wide setting only to one value, and a
+ * storage warning limit organismd would refuse is refused here, since its
+ * PATCH comes only after the new code is live. A value `skip` says is unknown
+ * yet is left out.
  */
 export const appSettingsRefusal = (
   members: readonly Declaring[],
   skip: (value: unknown) => boolean = () => false,
 ): string | undefined => {
+  for (const { id, options } of members) {
+    const limit: unknown = options?.storageWarnAtMb;
+    if (limit === undefined || skip(limit)) {
+      continue;
+    }
+    if (!Number.isSafeInteger(limit) || (limit as number) <= 0) {
+      return `Worker ${id}: \`organism.storageWarnAtMb\` must be a whole number of MB greater than 0`;
+    }
+  }
   for (const { setting, of, shares } of SHARED) {
     let first: { id: string; value: unknown } | undefined;
     for (const { id, options } of members) {

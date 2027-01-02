@@ -9,6 +9,7 @@ import {
   primaryTagsRefusal,
   settingsChange,
   tagsRefusal,
+  type OrganismWorkerOptions,
 } from "../../src/settings.ts";
 import * as Organism from "../../src/index.ts";
 
@@ -104,6 +105,27 @@ describe("appSettingsRefusal", () => {
         { id: "Api", options: { recordRequests: true } },
       ]),
     ).toContain("Workers Greeter and Api set `organism.recordRequests` to false and true");
+  });
+});
+
+describe("a storage warning limit", () => {
+  const limit = (storageWarnAtMb: unknown) => [
+    { id: "Api", options: { storageWarnAtMb } as OrganismWorkerOptions },
+  ];
+
+  // Without `skip`, as in reconcile, where an output has become its value.
+  test("is refused once resolved unless it is a positive whole number", () => {
+    for (const value of [0, -1, 1.5, "512", null]) {
+      expect(appSettingsRefusal(limit(value))).toBe(
+        "Worker Api: `organism.storageWarnAtMb` must be a whole number of MB greater than 0",
+      );
+    }
+    expect(appSettingsRefusal(limit(512))).toBeUndefined();
+  });
+
+  test("waits while it is unknown", () => {
+    const unknown = Symbol("unknown");
+    expect(appSettingsRefusal(limit(unknown), (value) => value === unknown)).toBeUndefined();
   });
 });
 
