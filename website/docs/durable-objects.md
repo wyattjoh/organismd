@@ -123,13 +123,11 @@ No command deletes one retired class. To reclaim the space, call `ctx.storage.de
 
 `organismctl cloudflare export` copies the objects of one class from a Worker on Cloudflare to a file, which [`do import`](/docs/cli#do) writes into a class on Organism. It needs no Organism to export.
 
-> **The whole Worker is down while it copies**, not only the class. Every route and class of it answers `503`, and its crons are missed.
+> **The whole Worker is down while it copies**, not only the class. Every route and class of it answers `503`, its crons are missed, and mail to an Email Worker fails.
 
 Cloudflare can't run this kind of copy beside your code, so the command deploys a copier in the Worker's place, and afterwards deploys your own versions again.
 
 **Anything written after the export is lost.** The Worker runs again when the export ends, so stop writes first. Rehearse with an earlier export before the real move. The finished command has not yet been run against Cloudflare itself (see [what hasn't been tried](#what-hasnt-been-tried)), so try it on a copy of your Worker first.
-
-<!-- rehearsal figures -->
 
 1. Deploy the app to Organism with the class.
 2. Collect the objects' names, one on each line, in a file such as `names.txt`. Only names you give are copied, and Cloudflare can't list them: take them from your own data, such as user or room IDs.
@@ -148,7 +146,7 @@ Cloudflare can't run this kind of copy beside your code, so the command deploys 
    ```
 
    It asks you to type the Worker's name before it takes the Worker down. Each class needs its own export, and its own outage.
-6. Read the report. Names whose objects hold nothing must come out of the names file, or the import is refused. It also counts objects with data that no name was given for: **those are not in the file**.
+6. Read the report. Names whose objects hold nothing must come out of the names file, or the import is refused. It also counts objects with data that no name was given for: **those are not in the file**. If no name holds data, the export fails and writes no file.
 7. Check the file, then import it. A file from Cloudflare always needs `--names`:
 
    ```sh
@@ -184,6 +182,10 @@ The way the copier takes the Worker's place and gives it back was tested on a sc
 
 5. Check your data, then send your traffic to the new app.
 
+As a guide: in one rehearsal between two Organisms on one machine, with a limit of 8 GB, 2,001 objects holding 1.25 GB (one of them 755 MB) took 41 s to export (app down 39 s), 6 s to check (no downtime) and 53 s to import (app down 46 s). That is no figure for Cloudflare.
+
+Large objects need more [memory](/docs/resources#memory-for-an-import) than an import asks for: for an object of several hundred MB, give the app 2 GB or more for the copy.
+
 If the class has another worker or class name than it was first deployed with, add `--names <file>` to both imports ([when you need it](/docs/cli#import)). To reach an Organism over the network, see [from another machine](/docs/cli#from-another-machine).
 
 ## What can't move
@@ -191,7 +193,7 @@ If the class has another worker or class name than it was first deployed with, a
 - **Objects made with `newUniqueId()`** have no name, so they can't move from Cloudflare, or into a class with another identity.
 - **Classes with key-value storage on Cloudflare.** Only SQLite-backed classes can be exported from there.
 - **Objects in a jurisdiction on Cloudflare.** Names are looked up without one, so such an object is not found.
-- **Facets on Cloudflare.** The data of `ctx.facets` is not in the file, and **nothing tells you**. An export from Organism refuses them instead.
+- **Facets on Cloudflare.** The data of `ctx.facets` is **not in the file**. The command warns of this every time, but can't tell whether there is any. An export from Organism refuses them instead.
 - Some tables and values, such as contentless FTS5 tables. An export refuses these and writes no file: see [what cannot be exported](/docs/cli#what-cannot-be-exported).
 
 **`do import --replace` can't be undone.** Export the class it overwrites first.

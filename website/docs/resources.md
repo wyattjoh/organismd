@@ -61,8 +61,12 @@ There is no warning as an app approaches its limit. Watch `MEMORY` against `CEIL
 
 [Importing Durable Objects](/docs/cli#import) runs under the app's limit, and needs at least 256 MB. Large rows and key-value values need more. If the limit is too low, the import is refused before the app stops, and the message names the limit to set.
 
+For an object of several hundred MB, give the app 2 GB or more for the copy, export or import: the figure the command asks for is too low there, and nothing checks for it.
+
 <!-- agents -->
 The need is 160 MB and 19 MB for each MiB of the largest row or value, at least 256 MB. So a value of 32 MiB needs 768 MB. To that come 72 MB for each MiB of the largest schema and 1 MB for every 16 of its tables, indexes, views and triggers. An object with an FTS5 table of external content needs 160 MB and 33 MB for each MiB of its rows, and can't be imported with more than 64 MiB of them. With limits off, only the 64 MiB hold.
+
+In a rehearsal with rows of 1 MiB, the copier used 1.0 to 1.4 GB; at 1024 MB the export of a 755 MB object was killed, and the import needed a second copier. The cause isn't known.
 <!-- /agents -->
 
 ### Turning limits off
