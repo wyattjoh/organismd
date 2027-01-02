@@ -2,6 +2,8 @@
 
 mod import;
 
+pub(super) use import::{quoted, read_names};
+
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufWriter, Write as _};
@@ -158,7 +160,7 @@ async fn export(
 }
 
 /// Resolves when the terminal closes, unless that is ignored, as under nohup.
-fn hung_up() -> impl Future<Output = ()> {
+pub(super) fn hung_up() -> impl Future<Output = ()> {
     let mut action = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
     // SAFETY: a null new action changes nothing, and all zeroes is a valid `sigaction`.
     let ignored = unsafe {
@@ -192,7 +194,7 @@ async fn error_body(reply: &mut Reply) -> Vec<u8> {
 }
 
 /// `text` without what a terminal would act on.
-fn printable(text: &str) -> String {
+pub(super) fn printable(text: &str) -> String {
     text.replace(is_unprintable, "\u{fffd}")
 }
 
@@ -374,11 +376,11 @@ impl Received {
 
 /// The phase whose progress was last shown, and when.
 #[derive(Default)]
-struct Shown(Option<(String, Instant)>);
+pub(super) struct Shown(Option<(String, Instant)>);
 
 impl Shown {
     /// Whether to show progress now, which then counts as shown.
-    fn is_due(&mut self, phase: &str) -> bool {
+    pub(super) fn is_due(&mut self, phase: &str) -> bool {
         let recent = |(shown, at): &(String, Instant)| shown == phase && at.elapsed() < PROGRESS;
         let due = !self.0.as_ref().is_some_and(recent);
         if due {
@@ -390,7 +392,7 @@ impl Shown {
 
 /// A new file, which has no name of its own until all of it is stored. It is
 /// removed when dropped before that.
-struct Output {
+pub(super) struct Output {
     path: PathBuf,
     directory: File,
     file: BufWriter<NamedTempFile>,
@@ -398,7 +400,7 @@ struct Output {
 
 impl Output {
     /// Refuses a `path` that something has, a dangling symlink included.
-    fn new(path: &Path) -> anyhow::Result<Self> {
+    pub(super) fn new(path: &Path) -> anyhow::Result<Self> {
         // `file_name` passes over a slash or `/.` at the end, which name a directory.
         let written = path.as_os_str().as_encoded_bytes();
         let name = (path.file_name())
@@ -424,13 +426,19 @@ impl Output {
         })
     }
 
-    fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+    pub(super) fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         (self.file.write_all(bytes)).with_context(|| format!("write {}", self.path.display()))
+    }
+
+    /// What was written so far, to be read from its start.
+    pub(super) fn reader(&mut self) -> anyhow::Result<File> {
+        let read = (self.file.flush()).and_then(|()| self.file.get_ref().reopen());
+        read.with_context(|| format!("read back {}", self.path.display()))
     }
 
     /// Stores the file and gives it its name, unless something took that
     /// meanwhile.
-    fn keep(self) -> anyhow::Result<PathBuf> {
+    pub(super) fn keep(self) -> anyhow::Result<PathBuf> {
         let Self {
             path,
             directory,

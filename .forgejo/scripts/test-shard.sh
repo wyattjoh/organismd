@@ -26,7 +26,7 @@ SHARDS_PER_KIND=${ORGANISM_SHARDS_PER_KIND:-6}
 LISTS_PER_KIND=6
 
 RUST_SHARD_1=(public)
-RUST_SHARD_2=(workerd_activation events harness_smoke static_assets app_cli layout)
+RUST_SHARD_2=(workerd_activation events harness_smoke static_assets app_cli layout cloudflare_export)
 RUST_SHARD_3=(tailscale status conversion convert_restore way_back)
 RUST_SHARD_4=(storage_credentials state_service daemon_apps metrics_counts)
 RUST_SHARD_5=(registry_lease supervision d1_migrations d1_import state_seal)

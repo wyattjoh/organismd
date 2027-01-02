@@ -142,7 +142,7 @@ impl Args {
 }
 
 /// `word` as a shell reads it back.
-fn quoted(word: &OsStr) -> String {
+pub(in crate::client) fn quoted(word: &OsStr) -> String {
     let word = word.to_string_lossy();
     let plain = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
     if !word.is_empty() && word.chars().all(plain) {
@@ -257,7 +257,7 @@ async fn send(target: &Target<'_>, args: &Args, seen: &mut Seen) -> anyhow::Resu
     } = target;
     let class = &args.class;
     let names = match &args.names {
-        Some(path) => read_names(path)?,
+        Some(path) => control_lines(path)?,
         None => Vec::new(),
     };
     let source = Source::open(&args.file)?;
@@ -785,12 +785,29 @@ impl Upload {
 }
 
 /// The names in the file at `path`, as the control lines that go before the exported file.
-fn read_names(path: &Path) -> anyhow::Result<Vec<u8>> {
+fn control_lines(path: &Path) -> anyhow::Result<Vec<u8>> {
+    names_of(path, |file| name_lines(file, |_| {}))
+}
+
+/// The names in the file at `path`, in its order.
+pub(in crate::client) fn read_names(path: &Path) -> anyhow::Result<Vec<String>> {
+    let mut names = Vec::new();
+    names_of(path, |file| {
+        name_lines(file, |name| names.push(name.to_owned()))
+    })?;
+    Ok(names)
+}
+
+/// What `read` makes of the names file at `path`, which has to hold a name.
+fn names_of(
+    path: &Path,
+    read: impl FnOnce(BufReader<io::Take<File>>) -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<Vec<u8>> {
     let source = Source::open(path)?;
     if source.version.length > MAX_NAMES {
         bail!("{} is over {}", source.path, mebibytes(MAX_NAMES));
     }
-    let lines = name_lines(BufReader::new(source.file.take(MAX_NAMES)))
+    let lines = read(BufReader::new(source.file.take(MAX_NAMES)))
         .with_context(|| format!("names in {}", source.path))?;
     if lines.is_empty() {
         bail!("{} holds no names", source.path);
@@ -798,7 +815,8 @@ fn read_names(path: &Path) -> anyhow::Result<Vec<u8>> {
     Ok(lines)
 }
 
-fn name_lines(mut file: impl io::BufRead) -> anyhow::Result<Vec<u8>> {
+/// The control lines of the names in `file`, each of which `each` is given too.
+fn name_lines(mut file: impl io::BufRead, mut each: impl FnMut(&str)) -> anyhow::Result<Vec<u8>> {
     let (mut names, mut lines) = (HashSet::new(), Vec::new());
     let mut line = Vec::new();
     for number in 1_u64.. {
@@ -824,6 +842,7 @@ fn name_lines(mut file: impl io::BufRead) -> anyhow::Result<Vec<u8>> {
         if lines.len() - start > MAX_HELD {
             bail!("line {number} holds a name that is too long");
         }
+        each(&name);
         if !names.insert(name) {
             bail!("line {number} repeats a name");
         }
@@ -838,13 +857,13 @@ mod tests {
     #[test]
     fn names_become_control_lines() {
         let file = "lobby\n\n é \r\n\"a\\nb\"\n\"\"\n\"\\\"q\"\nlast";
-        let lines = String::from_utf8(name_lines(file.as_bytes()).unwrap()).unwrap();
+        let lines = String::from_utf8(name_lines(file.as_bytes(), |_| {}).unwrap()).unwrap();
         let names = ["lobby", " é \r", "a\nb", "", "\"q", "last"];
         let expected: String = (names.iter())
             .map(|name| format!("{{\"control\":\"name\",\"name\":{}}}\n", json!(name)))
             .collect();
         assert_eq!(lines, expected);
-        assert!(name_lines(&b"\n"[..]).unwrap().is_empty());
+        assert!(name_lines(&b"\n"[..], |_| {}).unwrap().is_empty());
     }
 
     #[test]
@@ -858,7 +877,7 @@ mod tests {
             (b"/\n\"\\/\"\n", "line 2 repeats a name"),
             (long.as_bytes(), "line 1 holds a name that is too long"),
         ] {
-            let error = name_lines(file).unwrap_err().to_string();
+            let error = name_lines(file, |_| {}).unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
         }
     }

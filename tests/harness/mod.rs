@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 mod cloudflare;
+pub mod cloudflare_workers;
 mod daemon;
 pub mod layouts;
 mod ndjson;
