@@ -125,13 +125,15 @@ No command deletes one retired class. To reclaim the space, call `ctx.storage.de
 
 > **The whole Worker is down while it copies**, not only the class. Every route and class of it answers `503`, its crons are missed, and mail to an Email Worker fails.
 
+> **Nobody may upload or deploy to the Worker while an export runs**, CI included. Cloudflare has no lock for this, so another deployment can be replaced.
+
 Cloudflare can't run this kind of copy beside your code, so the command deploys a copier in the Worker's place, and afterwards deploys your own versions again. It also uploads your latest version again, without deploying it, so that the copier is never the latest one.
 
 **Anything written after the export is lost.** The Worker runs again when the export ends, so stop writes first. Rehearse with an earlier export before the real move. Not all of it has been tried on Cloudflare (see [what hasn't been tried](#what-hasnt-been-tried)), so try it on a copy of your Worker first.
 
 1. Deploy the app to Organism with the class.
 2. Collect the objects' names, one on each line, in a file such as `names.txt`. Only names you give are copied, and Cloudflare can't list them: take them from your own data, such as user or room IDs.
-3. Stop writes on both sides, for example with a maintenance mode in your Worker.
+3. Stop writes on both sides, for example with a maintenance mode in your Worker. Then pause everything that uploads or deploys the Worker, such as CI, until the export has ended.
 4. Pause the delivery of the Worker's queues, or their messages use up their retries while it is down:
 
    ```sh
@@ -158,7 +160,7 @@ Cloudflare can't run this kind of copy beside your code, so the command deploys 
 
 Keep the Worker and the file until you are sure. **The file holds the objects' data unencrypted.**
 
-If the command is killed or can't restore the Worker, it has printed a `curl` command that does. Run it before you deploy anything else, and check the Worker. If it prints **NEXT STEP**, deploy the Worker from its own source (for example `npx wrangler deploy`) before anything else.
+If the command is killed or can't restore the Worker, it has printed a `curl` command that does. That replaces whatever is live, so first [look at what is live](/docs/cli#cloudflare-export), and decide yourself before you replace somebody else's deployment. Then check the Worker. If it prints **NEXT STEP**, deploy the Worker from its own source (for example `npx wrangler deploy`) before anything else.
 
 A command killed with SIGKILL also leaves a partial file named `.tmp` and six random characters in the folder of `--out`. **It holds objects' data unencrypted**: delete it.
 

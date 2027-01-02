@@ -326,6 +326,8 @@ Copies the named [Durable Objects](/docs/durable-objects#move-objects-from-cloud
 
 > **The whole Worker is down meanwhile.** The command says what that means and asks for the Worker's name first.
 
+> **Nobody may upload or deploy to the Worker while an export runs**, CI included. Pause automatic deploys first. Cloudflare has no lock for this, so another deployment can be replaced.
+
 The API token is read from `CLOUDFLARE_API_TOKEN` and needs **Workers Scripts: Edit**.
 
 | Flag | Effect |
@@ -337,7 +339,14 @@ The API token is read from `CLOUDFLARE_API_TOKEN` and needs **Workers Scripts: E
 | `--yes` | Don't ask before taking the Worker down. |
 | `--leave-copier-latest` | Export even if the copier has to stay the Worker's latest version. Default: refuse. |
 
-The command exits with `0` once the file is written and the Worker runs its own versions again, else with `1`. A warning that it can't tell whether the URL still answers as the copier can come with `0`: check the Worker. If it says the Worker is **not restored**, run the command it prints right away. That can also come with a whole file.
+The command exits with `0` once the file is written and the Worker runs its own versions again, else with `1`. A warning that it can't tell whether the URL still answers as the copier can come with `0`: check the Worker.
+
+If it says the Worker is **not restored** (which can also come with a whole file), can't tell what is live, or was killed, look before you restore, as the command it prints replaces whatever is live:
+
+1. Run `npx wrangler deployments status --name my-worker`.
+2. If only the copier's version is live, run the printed command.
+3. If your own versions from before the export are live, there is nothing to restore.
+4. If anything else is live, a split that includes the copier too, or somebody else deployed the copier's version, run the command only once you have decided to replace their deployment.
 
 The command uploads your latest version again afterwards, so that the copier is not the latest one. It isn't deployed, so `wrangler secret put` works again after your next deploy. If the command prints **NEXT STEP**, do that before anything else.
 
@@ -348,7 +357,7 @@ The command uploads your latest version again afterwards, so that the copier is 
 - It restores only over its own copier. If anything else is live, that stays: the command changes nothing more, says what is live and which versions it left, prints the command that restores, and exits with `1`. The file is written if the copy was complete.
 - A deployment made in the same moment as the swap or the restore may be replaced. It is then named, with the command that deploys it again, and the exit code is `1`.
 - A version that somebody else uploads before the Worker goes down stops the export, with nothing deployed.
-- While a copier is live, run the printed `curl` command before `npx wrangler deploy`, which can fail with code 10074 for a Worker with `migrations`.
+- While a copier is live, restore as above before `npx wrangler deploy`, which can fail with code 10074 for a Worker with `migrations`.
 - One object may take 330 seconds before its first byte.
 - Restoring by hand: the command prints a `curl` command, with the values filled in, before it deploys anything. It needs `CLOUDFLARE_API_TOKEN` set. If it can't be printed, nothing is deployed.
 - It refuses, before anything is uploaded: a class that isn't there or has key-value storage, a class of the Worker whose name isn't a plain identifier, a class that is `expecting-transfer`, an export of a type other than a Durable Object or Worker, and a live version left by an earlier copier.
